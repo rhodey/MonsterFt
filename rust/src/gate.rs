@@ -8,7 +8,7 @@ use crate::{
         self, ApplyCompletion, CommandResult, Envelope, Event, Execute, Outcome, State, Status,
     },
     rpc::GateNotice,
-    storage::Capture,
+    storage::{Capture, Digest},
     wire,
 };
 use bytes::Bytes;
@@ -192,6 +192,7 @@ impl Gate {
             hello_done: BTreeSet::new(),
             phase_wait: BTreeSet::new(),
             captures: Vec::new(),
+            reconciled: Vec::new(),
             requests: BTreeMap::new(),
             queue: VecDeque::new(),
             current: None,
@@ -394,6 +395,7 @@ pub struct GateRunner {
     hello_done: BTreeSet<String>,
     phase_wait: BTreeSet<String>,
     captures: Vec<Capture>,
+    reconciled: Vec<Digest>,
     requests: BTreeMap<(String, String), Pending>,
     queue: VecDeque<Input>,
     current: Option<Flight>,
@@ -714,12 +716,22 @@ impl GateRunner {
         }
         Ok(())
     }
-    fn startup_reply(&mut self, from: &str, selection: Option<Capture>) -> Result<()> {
+    fn startup_reply(
+        &mut self,
+        from: &str,
+        selection: Option<Capture>,
+        state: Option<Digest>,
+    ) -> Result<()> {
         if self.stage == Stage::Capture {
             self.captures
                 .push(selection.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "capture ACK missing selection")
                 })?);
+        }
+        if self.stage == Stage::Reconcile {
+            self.reconciled.push(
+                state.ok_or_else(|| Error::new(Code::RpcIllegal, "reconcile ACK missing state"))?,
+            );
         }
         self.phase_wait.remove(from);
         if !self.phase_wait.is_empty() {
@@ -741,7 +753,19 @@ impl GateRunner {
                 self.startup(Stage::Adopt, &PROCS)
             }
             Stage::Adopt => self.startup(Stage::Reconcile, &PROCS),
-            Stage::Reconcile => self.startup(Stage::Ready, &["apply"]),
+            Stage::Reconcile => {
+                if !self
+                    .reconciled
+                    .iter()
+                    .all(|state| state == &self.reconciled[0])
+                {
+                    return Err(Error::new(
+                        Code::LocalDivergence,
+                        "reconciled DB1 pages disagree",
+                    ));
+                }
+                self.startup(Stage::Ready, &["apply"])
+            }
             Stage::Ready => {
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
@@ -977,6 +1001,7 @@ impl GateRunner {
                 tick_count,
                 outputs,
                 selection,
+                state,
                 receipt,
                 outcomes,
             } => match purpose {
@@ -987,7 +1012,7 @@ impl GateRunner {
                     }
                     Ok(())
                 }
-                Purpose::Startup => self.startup_reply(&from, selection),
+                Purpose::Startup => self.startup_reply(&from, selection, state),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
                 Purpose::Apply(_) => {
                     let reply = ApplyCompletion {

@@ -214,7 +214,7 @@ impl Proc {
                     *selection = Some(capture);
                 }
             }
-            StartupAction::ConstructEngine => {
+            StartupAction::ConstructEngine(digest) => {
                 self.engine = Some(Engine::new(
                     self.id.clone(),
                     self.nodes.clone(),
@@ -222,6 +222,9 @@ impl Proc {
                     self.options.protocol.clone(),
                     &self.store,
                 )?);
+                if let LocalReply::Ack { state, .. } = &mut reply {
+                    *state = Some(digest);
+                }
             }
         }
         self.send_reply(reply);
@@ -399,6 +402,7 @@ impl Proc {
             tick_count: Some(input.tick_count),
             outputs: Some(committed_outputs),
             selection: None,
+            state: None,
             receipt: None,
             outcomes: None,
         });

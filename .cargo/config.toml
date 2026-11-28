@@ -1,0 +1,4 @@
+[env]
+# libsqlite3-sys compiles the pinned bundled SQLite with these options. Cargo
+# does not read dependency configs; downstream workspaces need the same flags.
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_DBPAGE_VTAB SQLITE_DEFAULT_DEFENSIVE"

@@ -95,6 +95,21 @@ impl LocalProcs {
 #[test]
 fn three_independent_startups_commit_matching_halves() {
     let locals = LocalProcs::new();
+    let states: Vec<_> = locals
+        .replies
+        .iter()
+        .map(|replies| {
+            replies
+                .borrow()
+                .iter()
+                .find_map(|reply| match reply {
+                    LocalReply::Ack { cid, state, .. } if cid == "reconcile" => *state,
+                    _ => None,
+                })
+                .expect("reconcile returns its canonical DB1 page digest")
+        })
+        .collect();
+    assert!(states.iter().all(|state| state == &states[0]));
     let outputs = locals
         .replies
         .iter()

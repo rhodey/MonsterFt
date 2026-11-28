@@ -50,6 +50,14 @@ name = "storage"
 path = "test/storage.rs"
 
 [[test]]
+name = "dbpage"
+path = "test/dbpage.rs"
+
+[[test]]
+name = "db1_pages"
+path = "test/db1_pages.rs"
+
+[[test]]
 name = "proc"
 path = "test/proc.rs"
 

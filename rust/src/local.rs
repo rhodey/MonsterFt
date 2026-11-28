@@ -129,6 +129,12 @@ pub enum LocalReply {
         outputs: Option<Vec<Bytes>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Capture>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::storage::optional_digest"
+        )]
+        state: Option<crate::storage::Digest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +153,7 @@ impl LocalReply {
             tick_count: None,
             outputs: None,
             selection: None,
+            state: None,
             receipt: None,
             outcomes: None,
         }
@@ -162,6 +169,7 @@ impl LocalReply {
             tick_count: Some(completion.tick_count),
             outputs: None,
             selection: None,
+            state: None,
             receipt: Some(completion.receipt),
             outcomes: Some(completion.outcomes),
         }

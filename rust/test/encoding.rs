@@ -2,7 +2,7 @@ use bytes::Bytes;
 use monsterft::{
     Value,
     error::{Code, Error},
-    local::StartupRequest,
+    local::{LocalReply, StartupRequest},
     log::LogEntry,
     protocol::{self, Entry, Execute, Outcome},
     storage::Receipt,
@@ -151,5 +151,28 @@ fn binary_fields_remain_strict_about_types_and_lengths() {
         ]);
         assert!(wire::decode_payload::<Entry>(&wire::encode_payload(&cmd).unwrap()).is_err());
         assert!(rmpv::ext::from_value::<Entry>(cmd).is_err());
+    }
+}
+
+#[test]
+fn reconciled_state_is_encoded_as_a_binary_hash() {
+    let mut reply = LocalReply::ack("reconcile");
+    if let LocalReply::Ack { state, .. } = &mut reply {
+        *state = Some([7; 16]);
+    }
+    let payload = wire::encode_payload(&reply).unwrap();
+    let value: Value = wire::decode_payload(&payload).unwrap();
+    let state = value
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("state"))
+        .unwrap();
+    assert_eq!(state.1, Value::Binary(vec![7; 16]));
+    for decoded in [
+        wire::decode_payload::<LocalReply>(&payload).unwrap(),
+        rmpv::ext::from_value::<LocalReply>(value).unwrap(),
+    ] {
+        assert!(matches!(decoded, LocalReply::Ack { state: Some(state), .. } if state == [7; 16]));
     }
 }

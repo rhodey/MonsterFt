@@ -17,7 +17,7 @@ enum Step {
 pub(crate) enum StartupAction {
     Ack,
     Capture(Capture),
-    ConstructEngine,
+    ConstructEngine([u8; 16]),
 }
 
 pub(crate) struct Startup {
@@ -79,8 +79,9 @@ impl Startup {
             }
             (StartupRequest::Reconcile { .. }, Step::Adopted) => {
                 store.reconcile()?;
+                let state = store.page_digest()?;
                 self.step = Step::Reconciled;
-                Ok(StartupAction::ConstructEngine)
+                Ok(StartupAction::ConstructEngine(state))
             }
             _ => Err(Error::new(
                 Code::MonsterIllegal,

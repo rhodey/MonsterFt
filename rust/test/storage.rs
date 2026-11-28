@@ -245,7 +245,7 @@ fn every_proc_captures_majority_and_outlier_adopts_without_changing_generation()
 }
 
 #[test]
-fn adoption_rechecks_the_other_witness_before_destructive_copy() {
+fn adoption_uses_the_captured_image_after_both_peers_change() {
     let mut locals = Locals::new();
     locals.append_all(1, b"original");
     locals.stores[0]
@@ -256,7 +256,15 @@ fn adoption_rechecks_the_other_witness_before_destructive_copy() {
             [b"outlier".as_slice()],
         )
         .unwrap();
-    locals.stores[0].capture().unwrap();
+    let capture = locals.stores[0].capture().unwrap();
+    locals.stores[1]
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE raft_log SET entry=? WHERE seq=0",
+            [b"changed donor".as_slice()],
+        )
+        .unwrap();
     locals.stores[2]
         .db()
         .unwrap()
@@ -265,21 +273,22 @@ fn adoption_rechecks_the_other_witness_before_destructive_copy() {
             [b"changed witness".as_slice()],
         )
         .unwrap();
-    assert_eq!(
-        locals.stores[0].adopt().unwrap_err().code,
-        Some(Code::MonsterCorrupt)
-    );
+    locals.stores[0].adopt().unwrap();
     let entry: Vec<u8> = locals.stores[0]
         .db()
         .unwrap()
         .query_row("SELECT entry FROM raft_log WHERE seq=0", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(entry, b"outlier");
-    locals.stores[0]
-        .db()
-        .unwrap()
-        .execute_batch("ROLLBACK")
-        .unwrap();
+    assert_eq!(entry, b"original");
+    assert_eq!(locals.stores[0].page_digest().unwrap(), capture.state);
+    for (index, expected) in [(1, b"changed donor".as_slice()), (2, b"changed witness")] {
+        let entry: Vec<u8> = locals.stores[index]
+            .db()
+            .unwrap()
+            .query_row("SELECT entry FROM raft_log WHERE seq=0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entry, expected);
+    }
 }
 
 #[test]

@@ -85,18 +85,11 @@ impl Harness {
                 starts.push((to, wire::decode_frame::<OrderedInput>(&frame).unwrap()));
                 continue;
             }
-            let mut reply = LocalReply::ack(cid);
-            if kind == "capture"
-                && let LocalReply::Ack { selection, .. } = &mut reply
-            {
-                *selection = Some(Capture {
-                    state: [1; 16],
-                    receipt: [2; 16],
-                    donor: ProcRole::A,
-                });
-            }
             self.gate
-                .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                .on_receive(
+                    wire::encode_frame(&startup_reply(kind, cid)).unwrap(),
+                    Some(&to),
+                )
                 .unwrap();
         }
         starts
@@ -107,6 +100,7 @@ impl Harness {
             tick_count: Some(input.tick_count),
             outputs: Some(outputs),
             selection: None,
+            state: None,
             receipt: None,
             outcomes: None,
         };
@@ -145,6 +139,237 @@ impl Harness {
         }
         closing.await.unwrap();
     }
+    async fn reconcile_requests(&mut self) -> Vec<(String, String)> {
+        let mut requests = Vec::new();
+        while requests.len() < 3 {
+            let (to, frame) = self.local.recv().await.unwrap();
+            let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
+            if matches!(request, monsterft::local::StartupRequest::Reconcile { .. }) {
+                requests.push((to, request.cid().to_owned()));
+                continue;
+            }
+            let kind = if matches!(request, monsterft::local::StartupRequest::Capture { .. }) {
+                "capture"
+            } else {
+                "ack"
+            };
+            self.gate
+                .on_receive(
+                    wire::encode_frame(&startup_reply(kind, request.cid())).unwrap(),
+                    Some(&to),
+                )
+                .unwrap();
+        }
+        requests
+    }
+}
+fn startup_reply(kind: &str, cid: &str) -> LocalReply {
+    let mut reply = LocalReply::ack(cid);
+    if let LocalReply::Ack {
+        selection, state, ..
+    } = &mut reply
+    {
+        if kind == "capture" {
+            *selection = Some(Capture {
+                state: [1; 16],
+                receipt: [2; 16],
+                donor: ProcRole::A,
+            });
+        } else if kind == "reconcile" {
+            *state = Some([3; 16]);
+        }
+    }
+    reply
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reconciled_page_disagreement_blocks_apply_ready_and_protocol_start() {
+    LocalSet::new()
+        .run_until(async {
+            for outlier in PROCS {
+                let mut h = Harness::new();
+                let driver = h.start();
+                let opening = h.gate.open();
+                let requests = h.reconcile_requests().await;
+                for (index, (to, cid)) in requests.iter().enumerate() {
+                    let mut reply = startup_reply("reconcile", cid);
+                    if to == outlier
+                        && let LocalReply::Ack { state, .. } = &mut reply
+                    {
+                        *state = Some([4; 16]);
+                    }
+                    h.gate
+                        .on_receive(wire::encode_frame(&reply).unwrap(), Some(to))
+                        .unwrap();
+                    if index < 2 {
+                        tokio::task::yield_now().await;
+                        assert!(!h.gate.is_stopped());
+                        assert!(h.local.try_recv().is_err());
+                    }
+                }
+                assert_eq!(opening.await.unwrap_err().code, Some(Code::LocalDivergence));
+                assert_eq!(
+                    h.errors.recv().await.unwrap().message,
+                    "reconciled DB1 pages disagree"
+                );
+                assert!(h.local.try_recv().is_err(), "no Apply ready or Proc start");
+                assert!(h.remote.try_recv().is_err());
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reconcile_completion_requires_a_binary_sixteen_byte_state() {
+    LocalSet::new()
+        .run_until(async {
+            for bad in [
+                None,
+                Some(Value::Nil),
+                Some(Value::Array(vec![3.into(); 16])),
+                Some(Value::Binary(vec![3; 15])),
+                Some(Value::Binary(vec![3; 17])),
+                Some("sixteen-letters!!".into()),
+            ] {
+                let mut h = Harness::new();
+                let driver = h.start();
+                let opening = h.gate.open();
+                let requests = h.reconcile_requests().await;
+                let (to, cid) = &requests[0];
+                let expected = if bad.as_ref().is_none_or(Value::is_nil) {
+                    Code::RpcIllegal
+                } else {
+                    Code::FrameCorrupt
+                };
+                let mut reply = vec![
+                    ("type".into(), "ack".into()),
+                    ("cid".into(), cid.clone().into()),
+                ];
+                if let Some(bad) = bad {
+                    reply.push(("state".into(), bad));
+                }
+                h.gate
+                    .on_receive(wire::encode_frame(&Value::Map(reply)).unwrap(), Some(to))
+                    .unwrap();
+                assert_eq!(opening.await.unwrap_err().code, Some(expected));
+                assert!(h.local.try_recv().is_err());
+                assert!(h.remote.try_recv().is_err());
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retained_donor_adoption_reaches_the_barrier_before_a_changed_owner_is_rejected() {
+    use monsterft::{
+        apply::{Apply, apply_sync},
+        local::StartupRequest,
+        proc::{Options, Proc},
+        storage::{self, ProtocolStore},
+    };
+    LocalSet::new().run_until(async {
+        for outlier in ProcRole::ALL {
+            let directory = tempfile::tempdir().unwrap();
+            let base = directory.path().join("db");
+            let mut stores: Vec<_> = ProcRole::ALL.into_iter().map(|role| {
+                let mut store = ProtocolStore::new(role, &base, 1024).unwrap();
+                store.open(&[1; 16]).unwrap();
+                store
+            }).collect();
+            storage::open_apply_database(&base, &[1; 16]).unwrap().close().unwrap();
+            for store in &mut stores {
+                if store.role != outlier {
+                    store.log.election(5, Some("b".into())).unwrap();
+                }
+                store.close().unwrap();
+            }
+            let mut h = Harness::new();
+            let mut procs: Vec<_> = ProcRole::ALL.into_iter().map(|role| {
+                let gate = h.gate.clone();
+                Proc::new(
+                    role, "a", vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(move |to, frame| {
+                        assert_eq!(to, "gate");
+                        gate.on_receive(frame, Some(role.as_str()))
+                    }),
+                    &base, Options::default(),
+                ).unwrap()
+            }).collect();
+            let calls = Rc::new(RefCell::new(0));
+            let observed = calls.clone();
+            let mut apply = Apply::new("a", &base, apply_sync(move |_, _, _| {
+                *observed.borrow_mut() += 1;
+                Ok(Value::Nil)
+            })).unwrap();
+            let driver = h.start();
+            let mut opening = Box::pin(h.gate.open());
+            let changed = ProcRole::ALL.into_iter().find(|role| *role != outlier).unwrap();
+            let mut phases = Vec::new();
+            let error = loop {
+                tokio::select! {
+                    result = &mut opening => break result.unwrap_err(),
+                    request = h.local.recv() => {
+                        let (to, frame) = request.unwrap();
+                        let request: StartupRequest = wire::decode_frame(&frame).unwrap();
+                        phases.push(request.clone());
+                        if to == "apply" {
+                            match request {
+                                StartupRequest::Hello { seed, .. } => apply.hello(seed).unwrap(),
+                                StartupRequest::Open { .. } => apply.open().unwrap(),
+                                _ => panic!("Apply must not become ready after disagreement"),
+                            }
+                            h.gate.on_receive(wire::encode_frame(&LocalReply::ack(request.cid())).unwrap(), Some(&to)).unwrap();
+                        } else {
+                            let owner = procs.iter_mut().find(|proc| proc.role.as_str() == to).unwrap();
+                            if owner.role == changed && matches!(request, StartupRequest::Adopt { .. }) {
+                                owner.store.log.election(6, Some("c".into())).unwrap();
+                            }
+                            owner.on_receive(frame, "gate");
+                            assert!(!owner.is_stopped(), "{:?}", owner.fatal_error());
+                        }
+                    }
+                }
+            };
+            assert_eq!(error.code, Some(Code::LocalDivergence));
+            assert!(phases.iter().any(|request| matches!(request, StartupRequest::Reconcile { .. })));
+            assert!(!phases.iter().any(|request| matches!(request, StartupRequest::Ready { .. })));
+            assert!(h.local.try_recv().is_err());
+            assert!(h.remote.try_recv().is_err());
+            assert_eq!(*calls.borrow(), 0);
+            let expected = procs[outlier.index()].store.page_digest().unwrap();
+            for proc in &mut procs {
+                let state = storage::read_state(proc.store.db().unwrap()).unwrap();
+                assert_eq!(state.election.term, if proc.role == changed { 6 } else { 5 });
+                assert_eq!(proc.store.page_digest().unwrap() == expected, proc.role != changed);
+                proc.close().unwrap();
+            }
+            apply.close().unwrap();
+            h.close().await;
+            driver.abort();
+
+            // A new startup still has the original two matching images.
+            let mut stores: Vec<_> = ProcRole::ALL.into_iter().map(|role| {
+                let mut store = ProtocolStore::new(role, &base, 1024).unwrap();
+                store.open(&[2; 16]).unwrap();
+                store
+            }).collect();
+            let apply = storage::open_apply_database(&base, &[2; 16]).unwrap();
+            for store in &mut stores { store.capture().unwrap(); }
+            for store in &mut stores { store.adopt().unwrap(); }
+            for store in &mut stores { store.reconcile().unwrap(); }
+            let expected = stores[0].page_digest().unwrap();
+            for store in &mut stores {
+                assert_eq!(store.page_digest().unwrap(), expected);
+                assert_eq!(storage::read_state(store.db().unwrap()).unwrap().election.term, 5);
+                store.close().unwrap();
+            }
+            apply.close().unwrap();
+        }
+    }).await;
 }
 fn remote_value() -> Value {
     Value::Map(vec![

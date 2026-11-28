@@ -110,6 +110,7 @@ fn setup(
                     receipt: [0; 16],
                     donor: ProcRole::A,
                 }),
+                state: None,
                 receipt: None,
                 outcomes: None,
             }
@@ -163,9 +164,16 @@ fn setup(
                 tick_count: Some(tick),
                 outputs: Some(outputs),
                 selection: None,
+                state: None,
                 receipt: None,
                 outcomes: None,
             }
+        } else if kind == "reconcile" {
+            let mut reply = LocalReply::ack(cid);
+            if let LocalReply::Ack { state, .. } = &mut reply {
+                *state = Some([0; 16]);
+            }
+            reply
         } else {
             LocalReply::ack(cid)
         };

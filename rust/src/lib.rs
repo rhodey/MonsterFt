@@ -6,6 +6,7 @@ pub use rmpv::Value;
 pub use rusqlite;
 
 pub mod apply;
+pub mod dbpage;
 pub mod diagnostics;
 pub mod error;
 pub mod executor;
