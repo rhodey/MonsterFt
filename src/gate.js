@@ -474,7 +474,10 @@ class Gate extends EventEmitter {
         throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DIVERGENCE)
       }
       await this._startupRequest('adopt')
-      await this._startupRequest('reconcile')
+      const reconciled = await this._startupRequest('reconcile')
+      if (!reconciled.every((reply) => reply.state.equals(reconciled[0].state))) {
+        throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DIVERGENCE)
+      }
       await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       this._open = true

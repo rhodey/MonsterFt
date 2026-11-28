@@ -5,6 +5,7 @@ import { SQLiteLog } from './log.js'
 import * as Err from './error.js'
 import * as util from './util.js'
 import * as sql from './utils.js'
+import { readDb1Image, writeDb1Image } from './dbpage.js'
 
 const PROCS = ['procA', 'procB', 'procC']
 const TABLES = ['raft_log', 'raft_election', 'monsterft_meta']
@@ -240,11 +241,11 @@ class ProtocolStore {
 
   capture() {
     this.log._assertOpen()
-    const states = PROCS.map((role) => readDatabase(this.paths[role], (db1) => {
+    const digests = PROCS.map((role) => readDatabase(this.paths[role], (db1) => {
       sql.checkGeneration(db1, 'monsterft_meta', this._generation)
-      return readState(db1)
+      readState(db1)
+      return readDb1Image(db1).digest
     }))
-    const digests = states.map(stateDigest)
     const winner = digests.findIndex((digest) =>
       digests.filter((other) => digest.equals(other)).length >= 2)
     if (winner < 0) { corrupt('DB1 states have no majority') }
@@ -266,36 +267,65 @@ class ProtocolStore {
       throw new Err.ErrorWithCode('DB1 state has not been captured', Err.MONSTER_ILLEGAL)
     }
     const { ownDigest, selectedDigest, donor } = captured
-    this.db.exec('BEGIN IMMEDIATE')
-    this.checkGeneration()
-    if (!stateDigest(readState(this.db)).equals(ownDigest)) {
-      corrupt('DB1 changed after capture')
-    }
     if (!ownDigest.equals(selectedDigest)) {
       if (!PROCS.includes(donor) || donor === this.role) {
         throw new Err.ErrorWithCode('DB1 donor is illegal', Err.MONSTER_ILLEGAL)
       }
       const otherProc = PROCS.find((role) => role !== this.role && role !== donor)
-      readDatabase(this.paths[donor], (donorDb) => {
-        sql.checkGeneration(donorDb, 'monsterft_meta', this._generation)
-        readDatabase(this.paths[otherProc], (otherDb) => {
-          sql.checkGeneration(otherDb, 'monsterft_meta', this._generation)
-          if (!stateDigest(readState(otherDb)).equals(selectedDigest)) {
-            corrupt(`DB1 ${otherProc} does not match selected state`)
-          }
-          // Both other local Procs must support the original selection. Keep their
-          // read snapshots while copying; the donor and destination are checked too.
-          copyDb1Into(this.db, donorDb, selectedDigest)
+      const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
+      try {
+        installer.prepare('ATTACH DATABASE ? AS repair').run(this.paths[this.role])
+        installer.exec('PRAGMA repair.journal_mode = WAL; PRAGMA repair.synchronous = FULL; BEGIN IMMEDIATE')
+        sql.checkGeneration(installer, 'monsterft_meta', this._generation,
+          installer.prepare('SELECT generation FROM repair.monsterft_meta WHERE id = 1'))
+        if (!readDb1Image(installer, 'repair').digest.equals(ownDigest)) {
+          corrupt('DB1 changed after capture')
+        }
+        readDatabase(this.paths[donor], (donorDb) => {
+          sql.checkGeneration(donorDb, 'monsterft_meta', this._generation)
+          const image = readDb1Image(donorDb)
+          if (!image.digest.equals(selectedDigest)) { corrupt('DB1 donor changed after capture') }
+          readDatabase(this.paths[otherProc], (otherDb) => {
+            sql.checkGeneration(otherDb, 'monsterft_meta', this._generation)
+            if (!readDb1Image(otherDb).digest.equals(selectedDigest)) {
+              corrupt(`DB1 ${otherProc} does not match selected state`)
+            }
+            // Keep both supporting read snapshots pinned through installation.
+            writeDb1Image(installer, image)
+            installer.exec('COMMIT')
+          })
         })
-      })
+      } catch (err) {
+        try { installer.close() } catch { }
+        throw err
+      }
+      installer.close()
+      // Discard schema, prepared statements and log caches after page replacement.
+      this.log.close()
+      this._generationGet = null
+      this.log.open()
+      this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
+    } else {
+      this.db.exec('BEGIN IMMEDIATE')
+      this.checkGeneration()
+      if (!readDb1Image(this.db).digest.equals(ownDigest)) {
+        corrupt('DB1 changed after capture')
+      }
+      this.db.exec('COMMIT')
     }
-    // Also verify a decision to keep this DB1, before marking adoption complete.
-    if (!stateDigest(readState(this.db)).equals(selectedDigest)) {
+    if (!this.pageDigest().equals(selectedDigest)) {
       corrupt('adopted DB1 state does not match majority')
     }
     this.log.readHead()
-    this.db.exec('COMMIT')
     this._adopted = true
+  }
+
+  pageDigest() {
+    this.db.exec('BEGIN')
+    this.checkGeneration()
+    const digest = readDb1Image(this.db).digest
+    this.db.exec('COMMIT')
+    return digest
   }
 
   reconcile() {

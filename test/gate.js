@@ -47,6 +47,8 @@ function harness(options = {}) {
         type: 'ack', cid: message.cid,
         selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
       })
+    } else if (message.type === 'reconcile') {
+      reply(to, { type: 'ack', cid: message.cid, state: Buffer.alloc(16) })
     } else if (isInputType(message.type)) {
       complete(to, message, options.outputs?.(message) ?? [])
     } else {
@@ -1235,6 +1237,26 @@ test('Gate rejects differing startup selections before adoption', async (t) => {
   await h.gate.close()
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4,
     'explicit close still coordinates all owners after failed open')
+  t.end()
+})
+
+test('Gate requires matching complete DB1 images after receipt reconciliation', async (t) => {
+  for (const malformed of [false, true]) {
+    const h = harness({ local({ to, message, reply }) {
+      if (message.type !== 'reconcile') { return false }
+      reply(to, { type: 'ack', cid: message.cid,
+        state: to === 'procC' ? Buffer.alloc(malformed ? 15 : 16, 1) : Buffer.alloc(16),
+      })
+      return true
+    } })
+    try {
+      await assert.rejects(h.gate.open(), {
+        code: malformed ? Err.RPC_ILLEGAL : Err.LOCAL_DIVERGENCE,
+      })
+      t.notOk(h.requests.some(({ message }) => message.type === 'ready' || message.type === 'start'),
+        'no Apply readiness or protocol execution precedes image agreement')
+    } finally { await h.gate.close() }
+  }
   t.end()
 })
 

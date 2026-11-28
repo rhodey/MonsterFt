@@ -4,10 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { MonsterProc } from '../src/proc.js'
-import { databasePaths, openApplyDatabase, readDatabase, readState, stateDigest } from '../src/storage.js'
+import { databasePaths, openApplyDatabase, readDatabase } from '../src/storage.js'
 import { digestEntry } from '../src/utilm.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
+import { interceptPageWrites } from './fixtures/dbpage-fault.js'
+import { readDb1Image } from '../src/dbpage.js'
 
 const roles = ['procA', 'procB', 'procC']
 const seed = Buffer.alloc(16, 1)
@@ -175,10 +177,15 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
     const group = f.group().open()
     const proc = group.procs[0]
     proc.log.append({ term: 1n, entry: Buffer.from('minority history') })
-    proc.db.exec(`CREATE TRIGGER reject_adoption BEFORE INSERT ON raft_election
-      BEGIN SELECT RAISE(ABORT, 'adoption rejected'); END`)
     group.phase('capture')
-    t.equal(group.request(0, 'adopt'), undefined, 'failed adoption sends no completion')
+    let writes = 0
+    const restore = interceptPageWrites((args, write) => {
+      if (++writes === 2) { throw new Error('adoption rejected') }
+      return write()
+    })
+    try { t.equal(group.request(0, 'adopt'), undefined, 'failed adoption sends no completion') }
+    finally { restore() }
+    t.equal(writes, 2, 'one page is written before the injected failure')
     t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
       'Proc reports the failure and closes its database')
     t.ok(group.events[0][0].error.message.includes('adoption rejected'))
@@ -189,7 +196,6 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
         'minority history', 'partial donor replacement rolls back the removed log row')
       t.equal(db.prepare('SELECT current_term FROM raft_election').get().current_term,
         0n, 'partial donor replacement rolls back the removed election row')
-      db.exec('DROP TRIGGER reject_adoption')
     } finally { db.close() }
     const replacement = f.group(replacementSeed).open()
     for (const phase of ['capture', 'adopt', 'reconcile']) { replacement.phase(phase) }
@@ -201,19 +207,10 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
   t.end()
 })
 
-test('adoption readback rejects wrong copied values before commit and preserves recovery', (t) => {
-  const faults = {
-    election: `AFTER INSERT ON raft_election BEGIN
-      UPDATE raft_election SET current_term = 99 WHERE id = NEW.id; END`,
-    meta: `AFTER UPDATE OF applied_local_digest ON monsterft_meta
-      WHEN NEW.applied_local_digest = zeroblob(16) BEGIN
-      UPDATE monsterft_meta SET applied_local_digest = X'01010101010101010101010101010101'
-        WHERE id = NEW.id; END`,
-    head: `AFTER INSERT ON raft_log BEGIN
-      UPDATE raft_log SET entry = X'ff' WHERE seq = NEW.seq; END`,
-  }
-  for (const [name, trigger] of Object.entries(faults)) {
+test('adoption readback rejects altered pages before commit and preserves recovery', (t) => {
+  for (const table of ['raft_election', 'monsterft_meta', 'raft_log']) {
     const f = fixture()
+    let restore = () => {}
     try {
       const group = f.group().open()
       const entryHash = digestEntry(1n, Buffer.alloc(0))
@@ -229,29 +226,44 @@ test('adoption readback rejects wrong copied values before commit and preserves 
           entry_hash = ?, local_digest = ?`).run(entryHash, Buffer.alloc(16))
       } finally { db2.close() }
       const snapshot = () => roles.map((role) =>
-        readDatabase(f.paths[role], (db) => stateDigest(readState(db))))
+        readDatabase(f.paths[role], (db) => readDb1Image(db).digest.toString('hex')))
       const before = snapshot()
-      group.procs[0].db.exec(`CREATE TRIGGER corrupt_copy ${trigger}`)
+      const pgno = Number(group.procs[1].db.prepare(
+        'SELECT rootpage FROM sqlite_schema WHERE name = ?').get(table).rootpage)
+      let injected = false
       group.phase('capture')
-      t.equal(group.request(0, 'adopt'), undefined, `${name}: failed copy sends no completion`)
+      restore = interceptPageWrites((args, write) => {
+        const index = args.findIndex((value) => ArrayBuffer.isView(value))
+        if (!injected && Number(args[0]) === pgno && index >= 0) {
+          injected = true
+          const page = Buffer.from(args[index])
+          const pointerEnd = 8 + 2 * page.readUInt16BE(3)
+          if (page[0] !== 13 || pointerEnd >= page.readUInt16BE(5)) {
+            throw new Error('fixture must leave unused bytes in a table leaf')
+          }
+          page[pointerEnd] ^= 1
+          args[index] = page
+        }
+        return write()
+      })
+      t.equal(group.request(0, 'adopt'), undefined, `${table}: failed copy sends no completion`)
+      restore()
+      t.ok(injected, 'the copied page was changed')
       t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
-        `${name}: original failure precedes owner shutdown`)
+        `${table}: original failure precedes owner shutdown`)
       t.equal(group.events[0][0].error.code, Err.MONSTER_CORRUPT,
-        `${name}: structurally valid wrong content fails verification`)
-      t.match(group.events[0][0].error.message, /adopted DB1 state does not match majority/,
-        `${name}: destination readback detects the changed value`)
-      t.deepEqual(snapshot(), before, `${name}: rollback preserves every original protocol summary`)
-      const db1 = new DatabaseSync(f.paths.procA)
-      try { db1.exec('DROP TRIGGER corrupt_copy') } finally { db1.close() }
+        `${table}: structurally valid wrong page fails verification`)
+      t.deepEqual(snapshot(), before, `${table}: rollback preserves every original page image`)
       for (const proc of group.procs) { proc.close() }
       const replacement = f.group(replacementSeed).open()
       for (const phase of ['capture', 'adopt', 'reconcile']) { replacement.phase(phase) }
       const after = snapshot()
-      t.ok(after.every((digest) => digest.equals(before[1])),
-        `${name}: reopening still adopts the original majority`)
+      t.ok(after.every((digest) => digest === after[0]),
+        `${table}: reopening still adopts the original majority`)
+      t.ok(replacement.procs.every((proc) => proc.log.elec.term === 5n), 'majority election preserved')
       t.ok(replacement.events.every((events) => events.length === 0),
-        `${name}: replacement finishes without diagnostics`)
-    } finally { f.cleanup() }
+        `${table}: replacement finishes without diagnostics`)
+    } finally { restore(); f.cleanup() }
   }
   t.end()
 })

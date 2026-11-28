@@ -8,6 +8,7 @@ import { ProtocolStore, databasePaths, openApplyDatabase, readDatabase, readStat
 import * as sql from '../src/utils.js'
 import { digestEntry } from '../src/utilm.js'
 import * as Err from '../src/error.js'
+import { interceptPageWrites } from './fixtures/dbpage-fault.js'
 
 const seed = Buffer.alloc(16, 1)
 const roles = ['procA', 'procB', 'procC']
@@ -289,20 +290,20 @@ test('owner teardown rolls back the entire failed history copy', (t) => {
     }
     const outlier = f.stores[2]
     outlier.log.append(record(2n, 'original'))
-    outlier.db.exec(`
-      CREATE TRIGGER reject_copy BEFORE INSERT ON raft_log WHEN NEW.seq = 1
-      BEGIN SELECT RAISE(ABORT, 'injected adoption'); END
-    `)
     f.capture()
-    t.throws(() => outlier.adopt(), /injected adoption/)
+    let writes = 0
+    const restore = interceptPageWrites((args, write) => {
+      if (++writes === 2) { throw new Error('injected adoption') }
+      return write()
+    })
+    try { t.throws(() => outlier.adopt(), /injected adoption/) }
+    finally { restore() }
+    t.equal(writes, 2, 'failure occurs after one actual page write')
     outlier.close()
     t.notOk(outlier.log.isOpen, 'owner closes the failed destination')
     const rows = readDatabase(f.paths.procC, (db) => db.prepare('SELECT seq, term, entry FROM raft_log').all())
     t.equal(rows.length, 1, 'replacement delete rolled back')
     t.equal(Buffer.from(rows[0].entry).toString(), 'original', 'original suffix remains')
-    const db = new DatabaseSync(f.paths.procC)
-    db.exec('DROP TRIGGER reject_copy')
-    db.close()
     outlier.open(seed)
     f.reconcile()
     t.equal(outlier.log.seq, 2n, 'reopened repair completes')
@@ -359,12 +360,12 @@ test('failed receipt import preserves DB2 work for reopening', (t) => {
     const data = record(1n, '')
     f.stores.forEach((store) => store.log.append(data))
     receipt(f.apply, 0n, data)
+    f.capture()
+    f.stores.forEach((store) => store.adopt())
     f.stores[0].db.exec(`
       CREATE TRIGGER reject_import BEFORE UPDATE ON monsterft_meta
       BEGIN SELECT RAISE(ABORT, 'injected import'); END
     `)
-    f.capture()
-    f.stores.forEach((store) => store.adopt())
     t.throws(() => f.stores[0].reconcile(), /injected import/)
     f.stores[0].close()
     t.equal(readDatabase(f.paths.procA, sql.readMeta).applied_seq, -1n, 'DB1 import rolled back')

@@ -73,6 +73,7 @@ const checksumCompletionSchema = completionSchema.extend({
 const captureSchema = z.looseObject({ selection: z.looseObject({
   state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB', 'procC']),
 }) })
+const reconciledSchema = z.looseObject({ state: schemas.hash })
 const fenceSchema = z.looseObject({
   type: z.literal('fence'),
   code: z.union([z.literal(Err.REPAIR_NO_QUORUM), z.literal(Err.REPAIR_OUTSIDE)]),
@@ -248,6 +249,8 @@ function validateLocalAckErr(message, request, role) {
     validate(completionSchema, message, 'Apply ACK')
   } else if (request.type === 'capture') {
     validate(captureSchema, message, 'capture ACK')
+  } else if (request.type === 'reconcile') {
+    validate(reconciledSchema, message, 'reconcile ACK')
   }
   if ((procInput || request.type === 'execute') &&
       message.tickCount !== request.tickCount) {

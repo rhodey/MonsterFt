@@ -39,9 +39,10 @@ class ProcStartup {
       proc._ack(message)
     } else if (message.type === 'reconcile' && this.step === 'adopted') {
       proc.store.reconcile()
+      const state = proc.store.pageDigest()
       proc.engine = new MonsterEngine(proc, this.opts)
       this.step = 'reconciled'
-      proc._ack(message)
+      proc._ack(message, { state })
     } else if (isInputType(message.type) && this.step === 'reconciled') {
       if (message.type !== 'start') { throw illegal('Proc runtime has not started') }
       proc._input(message, parsed.clusterMessage, parsed.warning)
