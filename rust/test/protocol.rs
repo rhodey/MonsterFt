@@ -8,13 +8,133 @@ use monsterft::{
     certify::certify,
     engine::{Options, Retention},
     error::{Code, Error},
-    local::Input,
+    local::{Input, OrderedInput},
     protocol::{Event, State},
     rpc::{ClientReply, Rpc, RpcEnvelope},
     storage::{self, ProcRole},
 };
 use std::collections::VecDeque;
 use support::*;
+
+#[test]
+fn no_quorum_sync_stays_unfenced_until_commit_then_blocks_repeated_restart() {
+    let mut f = Protocol::new(Options::default());
+    f.setup();
+    f.pending();
+    let decision = monsterft::log::LogEntry {
+        term: 1,
+        entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+            cmd_seq: 1,
+            quorum: false,
+            agree: vec![],
+            disagree: f.nodes.clone(),
+            digest: None,
+        })
+        .unwrap(),
+    };
+    f.rpc("b", append(1, 1, 1, 1, Some(vec![decision])));
+    assert!(f.procs.iter().all(|proc| proc.is_open()));
+    assert!(f.snapshot().iter().all(|(state, _)| {
+        state.meta.repair_state == storage::REPAIR_NONE && state.meta.pending_cmd_seq == Some(1)
+    }));
+    let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+    assert!(
+        f.try_input(input).is_none(),
+        "terminal input has no completion/RPCs"
+    );
+    let receipt = f.receipt();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            assert!(f.try_reopen().is_none(), "normal restart must stay fenced");
+        }
+        for proc in &f.procs {
+            assert!(proc.is_stopped());
+            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RepairNoQuorum));
+        }
+        for (state, _) in f.snapshot() {
+            assert_eq!(state.meta.repair_state, storage::REPAIR_NO_QUORUM);
+            assert_eq!(state.meta.applied_seq, 2);
+            assert_eq!(state.meta.pending_cmd_seq, None);
+        }
+        assert_eq!(f.receipt(), receipt, "restart does not execute Apply");
+    }
+}
+
+#[test]
+fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecutes_apply() {
+    for applied in [1, 2] {
+        let mut f = Protocol::new(Options::default());
+        f.setup();
+        f.pending();
+        let decision = monsterft::log::LogEntry {
+            term: 1,
+            entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+                cmd_seq: 1,
+                quorum: false,
+                agree: vec![],
+                disagree: f.nodes.clone(),
+                digest: None,
+            })
+            .unwrap(),
+        };
+        f.rpc("b", append(1, 1, 1, 1, Some(vec![decision])));
+        let receipt = f.receipt();
+        let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+        let frame = monsterft::wire::encode_frame(&OrderedInput {
+            cid: "partial-sync".into(),
+            tick_count: f.procs[0].tick_count + 1,
+            timems: f.clock,
+            input,
+        })
+        .unwrap();
+        // Interrupt Gate's delivery after only this many owners committed the
+        // terminal input. The remaining owners never receive that input.
+        for proc in f.procs.iter_mut().take(applied) {
+            proc.on_receive(frame.clone(), "gate");
+            assert!(proc.is_stopped());
+            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RepairNoQuorum));
+        }
+        assert_eq!(
+            f.snapshot()
+                .iter()
+                .filter(|(state, _)| { state.meta.repair_state == storage::REPAIR_NO_QUORUM })
+                .count(),
+            applied
+        );
+        let resumed = f.try_reopen();
+        if applied == 2 {
+            assert!(
+                resumed.is_none(),
+                "the agreed local fence survives adoption"
+            );
+        } else {
+            assert!(
+                resumed.is_some(),
+                "one local outlier cannot overrule two copies"
+            );
+            for (state, rows) in f.snapshot() {
+                assert_eq!(state.meta.repair_state, storage::REPAIR_NONE);
+                assert_eq!(state.meta.applied_seq, 1);
+                assert_eq!(state.meta.pending_cmd_seq, Some(1));
+                assert_eq!(rows.last().unwrap().seq, 2, "retain the no-quorum SYNC");
+            }
+            // Ordinary leader commitment re-applies the retained SYNC. No CMD
+            // is executed again while recovering the missing local fence.
+            let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+            assert!(f.try_input(input).is_none());
+        }
+        for proc in &f.procs {
+            assert!(proc.is_stopped());
+            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RepairNoQuorum));
+        }
+        for (state, _) in f.snapshot() {
+            assert_eq!(state.meta.repair_state, storage::REPAIR_NO_QUORUM);
+            assert_eq!(state.meta.applied_seq, 2);
+            assert_eq!(state.meta.pending_cmd_seq, None);
+        }
+        assert_eq!(f.receipt(), receipt);
+    }
+}
 
 #[test]
 fn votes_are_durable_before_publication_and_cannot_change_after_restart() {

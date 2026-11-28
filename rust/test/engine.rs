@@ -24,16 +24,10 @@ struct Node {
     executed: Vec<i64>,
 }
 impl Node {
-    fn new(base: &std::path::Path, id: &str, opts: Options) -> Result<Self> {
+    fn new(base: &std::path::Path, id: &str, members: &[String], opts: Options) -> Result<Self> {
         let mut store = ProtocolStore::new(ProcRole::A, base, 128)?;
         store.open(&[1; 16])?;
-        let engine = Engine::new(
-            id.into(),
-            vec!["1".into(), "2".into(), "3".into()],
-            [1; 16],
-            opts,
-            &store,
-        )?;
+        let engine = Engine::new(id.into(), members.to_vec(), [1; 16], opts, &store)?;
         Ok(Self {
             engine,
             store,
@@ -47,6 +41,9 @@ impl Node {
         })
     }
     fn input(&mut self, task: Task) -> Result<Vec<Output>> {
+        if self.engine.fatal_error().is_some() {
+            return Ok(Vec::new());
+        }
         self.tick += 1;
         self.store.db()?.execute_batch("BEGIN IMMEDIATE")?;
         self.store.check_generation()?;
@@ -104,12 +101,16 @@ struct Cluster {
 }
 impl Cluster {
     fn new(opts: Options) -> Result<Self> {
+        Self::with_members(opts, 3)
+    }
+    fn with_members(opts: Options, count: usize) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let mut nodes = BTreeMap::new();
-        for id in ["1", "2", "3"] {
+        let members: Vec<String> = (1..=count).map(|n| n.to_string()).collect();
+        for id in &members {
             nodes.insert(
-                id.into(),
-                Node::new(&temp.path().join(id), id, opts.clone())?,
+                id.clone(),
+                Node::new(&temp.path().join(id), id, &members, opts.clone())?,
             );
         }
         Ok(Self {
@@ -127,8 +128,8 @@ impl Cluster {
         Ok(())
     }
     fn start(&mut self) -> Result<()> {
-        for id in ["1", "2", "3"] {
-            self.input(id, Task::Start)?;
+        for id in self.nodes.keys().cloned().collect::<Vec<_>>() {
+            self.input(&id, Task::Start)?;
         }
         self.input("1", Task::Election)?;
         self.pump()?;
@@ -392,7 +393,7 @@ fn dissenting_follower_commits_fence_and_stops_before_next_cmd() -> Result<()> {
 }
 
 #[test]
-fn no_quorum_is_live_error_while_dissenting_leader_is_fatal() -> Result<()> {
+fn no_quorum_and_dissenting_leader_are_terminal_repair_decisions() -> Result<()> {
     for mode in [2, 3] {
         let mut c = Cluster::new(Options::default())?;
         c.start()?;
@@ -401,16 +402,15 @@ fn no_quorum_is_live_error_while_dissenting_leader_is_fatal() -> Result<()> {
         c.submit("1", "b", &[b"b"])?;
         c.pump()?;
         if mode == 2 {
-            assert!(c.nodes["1"].engine.fatal_error().is_none());
+            assert_eq!(
+                c.nodes["1"].engine.fatal_error().unwrap().code,
+                Some(Code::RepairNoQuorum)
+            );
             assert_eq!(
                 c.nodes["1"].store.load()?.repair_state,
                 storage::REPAIR_NO_QUORUM
             );
-            assert!(
-                c.nodes["1"].diagnostics.iter().any(
-                    |d| matches!(d,Diagnostic::Error(e) if e.code==Some(Code::RepairNoQuorum))
-                )
-            );
+            assert!(c.nodes["1"].diagnostics.is_empty());
             assert_eq!(c.entries("1")?.len(), 2);
         } else {
             assert_eq!(
@@ -423,6 +423,118 @@ fn no_quorum_is_live_error_while_dissenting_leader_is_fatal() -> Result<()> {
             );
             assert_eq!(c.entries("1")?.len(), 1);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn early_no_quorum_result_does_not_close_before_sync_commits() -> Result<()> {
+    let mut c = Cluster::new(Options::default())?;
+    c.start()?;
+    c.digest_mode = 2;
+    c.submit("1", "impossible", &[b"a"])?;
+    let mut withheld = Vec::new();
+    while let Some((from, output)) = c.queue.pop_front() {
+        let carries_sync = matches!(
+            &output.message,
+            OutputMessage::Cluster(RpcEnvelope { rpc: Rpc::Append { data: Some(data), .. }, .. })
+                if data.iter().any(|row| matches!(wire::decode_payload::<Entry>(&row.entry), Ok(Entry::Sync { quorum: false, .. })))
+        );
+        if carries_sync {
+            withheld.push((from, output));
+        } else {
+            c.deliver(from, output)?;
+        }
+    }
+    assert_eq!(withheld.len(), 2);
+    assert!(c.nodes["1"].results.iter().any(|reply| matches!(reply,
+        ClientReply::Err { client_id, error }
+            if client_id == "impossible" && error.code == Some(Code::RepairNoQuorum))));
+    assert!(c.nodes["1"].engine.fatal_error().is_none());
+    assert_eq!(c.nodes["1"].engine.commit_seq, 1);
+    assert_eq!(c.nodes["1"].store.log.seq, 2);
+    assert_eq!(
+        c.nodes["1"].store.load()?.repair_state,
+        storage::REPAIR_NONE
+    );
+    c.queue.extend(withheld);
+    c.pump()?;
+    assert_eq!(
+        c.nodes["1"].engine.fatal_error().unwrap().code,
+        Some(Code::RepairNoQuorum)
+    );
+    assert_eq!(c.nodes["1"].store.load()?.applied_seq, 2);
+    Ok(())
+}
+
+#[test]
+fn no_quorum_successor_elections_fence_majority_without_final_commit_notifications() -> Result<()> {
+    for count in [3, 5] {
+        let mut c = Cluster::with_members(Options::default(), count)?;
+        c.start()?;
+        c.digest_mode = 2;
+        c.submit("1", "impossible", &[b"a"])?;
+        let quorum = count / 2 + 1;
+        // Initially only a minimal quorum receives the SYNC. Successors must
+        // repair ordinary log lag as well as establish inherited commitment.
+        let mut dropped = 0;
+        while let Some((from, output)) = c.queue.pop_front() {
+            let excluded = output.to.parse::<usize>().is_ok_and(|id| id > quorum);
+            if from == "1"
+                && excluded
+                && matches!(
+                    &output.message,
+                    OutputMessage::Cluster(RpcEnvelope { rpc: Rpc::Append { data: Some(data), .. }, .. })
+                        if data.iter().any(|row| matches!(wire::decode_payload::<Entry>(&row.entry), Ok(Entry::Sync { quorum: false, .. })))
+                )
+            {
+                dropped += 1;
+            } else {
+                c.deliver(from, output)?;
+            }
+        }
+        assert_eq!(dropped, count - quorum);
+        assert_eq!(c.nodes[&count.to_string()].store.log.seq, 1);
+        for fenced in 1..=quorum {
+            let id = fenced.to_string();
+            if fenced > 1 {
+                assert_eq!(c.nodes[&id].engine.commit_seq, 1);
+                c.input(&id, Task::Election)?;
+                c.pump()?;
+            }
+            let node = &c.nodes[&id];
+            assert_eq!(
+                node.engine.fatal_error().unwrap().code,
+                Some(Code::RepairNoQuorum)
+            );
+            assert_eq!(node.store.load()?.repair_state, storage::REPAIR_NO_QUORUM);
+            assert_eq!(node.store.load()?.applied_seq, 2);
+            assert_eq!(node.executed, [0, 1]);
+            assert_eq!(
+                c.nodes
+                    .values()
+                    .filter(|node| node.engine.fatal_error().is_some())
+                    .count(),
+                fenced
+            );
+            assert!(c.history.iter().all(|(_, output)| !matches!(
+                &output.message,
+                OutputMessage::Cluster(RpcEnvelope { rpc: Rpc::Append { commit_seq, .. }, .. }) if *commit_seq >= 2
+            )), "no final SYNC commit notification escaped a terminal input");
+        }
+        for node in c
+            .nodes
+            .values()
+            .filter(|node| node.engine.fatal_error().is_none())
+        {
+            assert_eq!(node.engine.commit_seq, 1);
+            assert_eq!(node.store.load()?.repair_state, storage::REPAIR_NONE);
+            assert_eq!(node.executed, [0, 1]);
+        }
+        // The remaining minority cannot elect another leader.
+        c.input(&count.to_string(), Task::Election)?;
+        c.pump()?;
+        assert_ne!(c.nodes[&count.to_string()].engine.state, State::Leader);
     }
     Ok(())
 }

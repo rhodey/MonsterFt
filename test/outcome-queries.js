@@ -85,7 +85,7 @@ test('early reports keep their first digest and cannot decide before the local r
 })
 
 for (const dissent of [false, true]) {
-  test(`early reports preserve ${dissent ? 'fatal leader dissent' : 'live no-quorum repair'}`, (t) => {
+  test(`early reports preserve ${dissent ? 'fatal leader dissent' : 'commit-before-close no-quorum repair'}`, (t) => {
     const f = protocol().leader()
     try {
       const execute = begin(f)
@@ -99,9 +99,11 @@ for (const dissent of [false, true]) {
         t.equal(f.diagnostics.filter(({ type }) => type === 'error').length, 3)
       } else {
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
-        ack(f, page(decided))
+        t.ok(f.procs.every((proc) => proc.isOpen), 'early error and uncommitted SYNC do not close')
+        t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
+        t.equal(ack(f, page(decided)), undefined, 'committed SYNC closes without final outputs')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-        t.ok(f.procs.every((proc) => proc.isOpen))
+        t.ok(f.procs.every((proc) => !proc.isOpen))
       }
     } finally { f.close() }
     t.end()

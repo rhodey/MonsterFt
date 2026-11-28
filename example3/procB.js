@@ -1,4 +1,4 @@
-import { ErrorCodes, MonsterProc, udxClient } from '../src/index.js'
+import { MonsterProc, udxClient } from '../src/index.js'
 
 const nodeIds = ['1', '2', '3']
 const [id, socketPath, databasePath] = process.argv.slice(2)
@@ -15,9 +15,7 @@ const proc = new MonsterProc(
 
 proc.on('error', (err) => {
   console.error(`${id}/procB`, err.message, err)
-  if (err.code !== ErrorCodes.REPAIR_NO_QUORUM || !proc.isOpen) {
-    process.exit(1)
-  }
+  process.exit(1)
 })
 socket.on('data', (frame) => proc.onReceive(frame, 'gate'))
 socket.on('error', (err) => {

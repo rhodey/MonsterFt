@@ -452,96 +452,49 @@ fn append_repair_decision(locals: &mut LocalProcs, quorum: bool) {
 }
 
 #[test]
-fn dissenting_follower_commits_repair_before_error_and_publishes_no_final_output() {
-    let mut locals = LocalProcs::new();
-    let replies = locals.replies[0].clone();
-    let path = locals.procs[0].store.log.path.clone();
-    let stop = locals.procs[0].stop_handle();
-    let observed = Rc::new(RefCell::new(Vec::new()));
-    let errors = observed.clone();
-    locals.procs[0].diagnostics.on_error(move |error| {
-        assert!(stop.is_stopped());
-        assert_eq!(error.code, Some(Code::RepairOutside));
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let meta = storage::read_meta(&db).unwrap();
-        assert_eq!(meta.repair_state, storage::REPAIR_OUTSIDE);
-        assert_eq!(meta.applied_seq, 2);
-        assert_eq!(meta.pending_cmd_seq, None);
-        assert!(!replies.borrow().iter().any(|r| matches!(
-            r,
-            LocalReply::Ack {
-                tick_count: Some(4),
-                ..
-            }
-        )));
-        errors.borrow_mut().push("error");
-    });
-    let closes = observed.clone();
-    locals.procs[0]
-        .diagnostics
-        .on_close(move || closes.borrow_mut().push("close"));
-    append_repair_decision(&mut locals, true);
-    assert!(locals.procs[0].is_stopped());
-    assert_eq!(*observed.borrow(), vec!["error", "close"]);
-    assert_eq!(storage::read_apply(&locals._apply).unwrap().seq, 1);
-}
-
-#[test]
-fn quorum_impossible_commits_live_fence_then_stops_before_the_next_command() {
-    let mut locals = LocalProcs::new();
-    let stop = locals.procs[0].stop_handle();
-    let observed = Rc::new(RefCell::new(Vec::new()));
-    let errors = observed.clone();
-    locals.procs[0].diagnostics.on_error(move |error| {
-        assert_eq!(error.code, Some(Code::RepairNoQuorum));
-        errors.borrow_mut().push(stop.is_stopped());
-    });
-    append_repair_decision(&mut locals, false);
-    assert!(locals.procs[0].is_open());
-    assert_eq!(*observed.borrow(), vec![false]);
-    let meta = storage::read_meta(locals.procs[0].store.db().unwrap()).unwrap();
-    assert_eq!(meta.repair_state, storage::REPAIR_NO_QUORUM);
-    assert_eq!(meta.applied_seq, 2);
-    match locals.replies[0].borrow().last().unwrap() {
-        LocalReply::Ack {
-            tick_count: Some(4),
-            outputs: Some(outputs),
-            ..
-        } => {
-            let events = outputs
-                .iter()
-                .filter_map(|bytes| {
-                    let envelope: monsterft::protocol::Envelope<Value> =
-                        wire::decode_payload(bytes).unwrap();
-                    if envelope.to == "gate" {
-                        envelope
-                            .message
-                            .as_map()
-                            .and_then(|map| {
-                                map.iter().find(|(key, _)| key.as_str() == Some("type"))
-                            })
-                            .and_then(|(_, value)| value.as_str())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(events, vec!["cmd", "sync"]);
-        }
-        other => panic!("expected committed repair completion, found {other:?}"),
+fn repair_decisions_commit_before_shutdown_and_publish_no_final_output() {
+    for (quorum, code, repair) in [
+        (true, Code::RepairOutside, storage::REPAIR_OUTSIDE),
+        (false, Code::RepairNoQuorum, storage::REPAIR_NO_QUORUM),
+    ] {
+        let mut locals = LocalProcs::new();
+        let replies = locals.replies[0].clone();
+        let path = locals.procs[0].store.log.path.clone();
+        let stop = locals.procs[0].stop_handle();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let errors = observed.clone();
+        locals.procs[0].diagnostics.on_error(move |error| {
+            assert!(stop.is_stopped());
+            assert_eq!(error.code, Some(code));
+            // Another connection can observe only committed state, even from
+            // the synchronous terminal error listener.
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let meta = storage::read_meta(&db).unwrap();
+            assert_eq!(meta.repair_state, repair);
+            assert_eq!(meta.applied_seq, 2);
+            assert_eq!(meta.pending_cmd_seq, None);
+            assert!(!replies.borrow().iter().any(|r| matches!(
+                r,
+                LocalReply::Ack {
+                    tick_count: Some(4),
+                    ..
+                }
+            )));
+            errors.borrow_mut().push("error");
+        });
+        let closes = observed.clone();
+        locals.procs[0]
+            .diagnostics
+            .on_close(move || closes.borrow_mut().push("close"));
+        append_repair_decision(&mut locals, quorum);
+        assert!(locals.procs[0].is_stopped());
+        assert_eq!(*observed.borrow(), vec!["error", "close"]);
+        assert_eq!(storage::read_apply(&locals._apply).unwrap().seq, 1);
+        let before = locals.replies[0].borrow().len();
+        deliver(&mut locals, 5, append_input(2, 3, vec![command_entry()]));
+        assert_eq!(locals.replies[0].borrow().len(), before);
+        assert_eq!(*observed.borrow(), vec!["error", "close"]);
     }
-    let before = locals.replies[0].borrow().len();
-    let path = locals.procs[0].store.log.path.clone();
-    deliver(&mut locals, 5, append_input(2, 3, vec![command_entry()]));
-    assert!(locals.procs[0].is_stopped());
-    assert_eq!(*observed.borrow(), vec![false, true]);
-    assert_eq!(locals.replies[0].borrow().len(), before);
-    assert_eq!(storage::read_apply(&locals._apply).unwrap().seq, 1);
-    let db = rusqlite::Connection::open(path).unwrap();
-    let meta = storage::read_meta(&db).unwrap();
-    assert_eq!(meta.repair_state, storage::REPAIR_NO_QUORUM);
-    assert_eq!(meta.applied_seq, 2);
 }
 
 #[test]

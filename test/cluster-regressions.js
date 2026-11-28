@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { cluster, until, roles } from './helper.js'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 import { certify } from '../src/certify.js'
+import { databasePaths, readDatabase } from '../src/storage.js'
 import { readApply, readMeta } from '../src/utils.js'
 import { decodeFrame, encodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -19,7 +20,8 @@ const deferred = () => {
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
 }
-const decisions = (node) => [...node.procA.log.iter()].flatMap(({ entry }) => {
+const decisions = (node) => readDatabase(node.procA.store.paths.procA,
+  (db) => db.prepare('SELECT entry FROM raft_log ORDER BY seq').all()).flatMap(({ entry }) => {
   if (!entry.length) { return [] }
   const value = unpack(entry)
   return value.type === 'sync' ? [value] : []
@@ -51,30 +53,44 @@ test('agreement covers the complete batch vector and DB2 transition', async (t) 
       } else {
         t.equal((await rejection(work)).code, Err.REPAIR_NO_QUORUM, mode)
       }
-      await until(() => [...c.nodes.values()].every((node) => decisions(node).length === 1 &&
-        node.procA.engine.pendingCommand === null), 'decision applied on all members')
-      for (const node of c.nodes.values()) {
+      const completed = () => [...c.nodes.values()].filter((node) => {
+        const meta = readDatabase(node.procA.store.paths.procA, readMeta)
+        return decisions(node).length === 1 && meta.pending_cmd_seq === null
+      })
+      await until(() => completed().length >= (mode === 'all rejected' ? 3 : 2),
+        'decision applied on every healthy member or a fenced majority')
+      const completedNodes = completed()
+      for (const node of completedNodes) {
         const sync = decisions(node).at(-1)
         t.equal(sync.quorum, mode === 'all rejected')
         if (mode === 'all rejected') {
           t.deepEqual(rows(node.apply.db), [], 'rejected batch has an empty net patchset')
           t.equal(readMeta(node.procA.db).repair_state, 0n)
         } else {
-          t.equal(readMeta(node.procA.db).repair_state, BigInt(Err.REPAIR_NO_QUORUM))
+          t.equal(readDatabase(node.procA.store.paths.procA, readMeta).repair_state, BigInt(Err.REPAIR_NO_QUORUM))
+          t.notOk(node.procA.isOpen, 'applied no-quorum decision closes the Proc')
         }
       }
       if (mode === 'different patchsets') {
         const digests = [...c.nodes.values()].map((node) => Buffer.from(readApply(node.apply.db).local_digest).toString('hex'))
         t.equal(new Set(digests).size, 3, 'identical return values cannot hide different DB2 writes')
         await Promise.all(c.gates().map((gate) => gate.close()))
-        c.ids.forEach(c.makeNode)
-        await c.open()
-        for (const node of c.nodes.values()) {
-          t.equal((await rejection(node.gate.append(buf('blocked')))).code, Err.REPAIR_NO_QUORUM)
-          t.ok(node.gate.isOpen, 'no-quorum repair remains online after restart')
+        const restarted = completedNodes.map((node) => c.makeNode(node.gate.id))
+        await Promise.all(restarted.map((node) => rejection(node.gate.open())))
+        for (const node of restarted) {
+          t.notOk(node.gate.isOpen, 'no-quorum fence blocks normal startup')
+          t.ok(roles.every((role) => node[role]._fatalError?.code === Err.REPAIR_NO_QUORUM),
+            'each restarted Proc preserves the repair reason')
         }
         await Promise.all(c.gates().map((gate) => gate.close()))
-        for (const id of c.ids) { certify(`${c.directory}/${id}`) }
+        // Explicit operator recovery chooses one stopped member's state as truth.
+        const donor = restarted[0].gate.id
+        const source = databasePaths(`${c.directory}/${donor}`)
+        certify(`${c.directory}/${donor}`)
+        for (const id of c.ids.filter((id) => id !== donor)) {
+          const target = databasePaths(`${c.directory}/${id}`)
+          for (const role of [...roles, 'apply']) { fs.copyFileSync(source[role], target[role]) }
+        }
         divergent = false
         c.ids.forEach(c.makeNode)
         await c.open()
@@ -300,15 +316,16 @@ test('idle drains, unapplied CMD suffixes, and commands received behind a repair
       if (state === 'repair fence') {
         const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }))
         f.complete(messages(r, 'execute')[0])
-        // Use the real protocol to establish the nonfatal fence.
+        // Use the real protocol to establish the terminal fence.
         const sync = pack({ type: 'sync', cmdSeq: 1n, quorum: false, agree: [], disagree: ['a', 'b', 'c'] })
-        f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, sync)], commitSeq: 2n }))
+        t.equal(f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, sync)], commitSeq: 2n })),
+          undefined, 'SYNC shuts down without waiting for another command')
         const r2 = f.rpc(append({ seqP: 2n, termP: 1n, data: [record(1n, cmd())], commitSeq: 3n }))
         t.equal(r2, undefined, 'a committed CMD behind the fence ends the input without a completion')
         t.equal(messages(r2, 'execute').length, 0, 'fenced node never executes a new CMD')
         t.notOk(f.proc.isOpen)
         t.equal(f.diagnostics.filter(({ role, type }) => role === 'procA' && type === 'error').at(-1).error.code,
-          Err.REPAIR_NO_QUORUM, 'the same repair code is fatal when a later CMD reaches the fence')
+          Err.REPAIR_NO_QUORUM, 'the applied SYNC already made the repair code fatal')
         t.equal(f.state().meta.applied_seq, 2n)
         continue
       }

@@ -72,7 +72,7 @@ rejoin flow and interruption/recovery protocol remain important later work.
   Accept avoidable repair sessions when cancellation resulted from stale leader
   replication state.
 - After its no-quorum SYNC is committed and durably applied, a node in
-  `REPAIR_NO_QUORUM` should go offline without waiting for final outbound RPCs.
+  `REPAIR_NO_QUORUM` goes offline without waiting for final outbound RPCs.
   With ordinary 2-of-3 or 3-of-5 quorums, successor elections can carry the
   shutdown through a majority. Automatic recovery from that state is mostly
   outside the initial scope.
@@ -601,12 +601,12 @@ already durable repair fence.
 
 All three repair reasons have the same intended terminal behavior: persist the
 fence, then close normal operation. `REPAIR_OUTSIDE` already uses the terminal
-path; `REPAIR_NO_QUORUM` will use it after its committed SYNC is durably applied;
+path; `REPAIR_NO_QUORUM` uses it after its committed SYNC is durably applied;
 the new `REPAIR_NO_REPL` uses it after accepting the cancellation notification
 and durably recording the local fence. No final outbound RPC drain is required.
-Normal startup and supervisor restarts must not restore participation while
-any of these fences remains. Until repair-only startup is implemented, the node
-stays offline awaiting recovery.
+Normal startup and supervisor restarts must not restore participation when
+local DB1 majority reconciliation selects a fenced state. Until repair-only
+startup is implemented, the node stays offline awaiting recovery.
 
 Current heartbeats continue even when data replication is cancelled, making
 them the notification path. Add the boolean to the existing head/term/commit
@@ -740,9 +740,9 @@ agreement for scrub outcomes and repair-trigger notifications.
 configured quorum. It is distinct from a temporary inability to contact a Raft
 quorum.
 
-Preferred new behavior: stop admitting application work, let the corresponding
-no-quorum SYNC commit, durably apply that decision, then go offline instead of
-remaining online indefinitely. No final outbound RPC, output drain, or
+Implemented in Node.js and Rust: let the corresponding no-quorum SYNC commit,
+durably apply that decision, then go offline instead of remaining online
+indefinitely. No final outbound RPC, output drain, or
 commit-notification acknowledgement is required before shutdown.
 
 Reuse the existing protocol: `MonsterEngine.decide()` constructs and appends
@@ -752,7 +752,24 @@ repair state and the applied checkpoint; the enclosing Proc DB1 transaction
 must commit before shutdown. The early client no-quorum error precedes the SYNC
 append and is not a shutdown trigger. Preserve the durable fence across restart.
 The existing terminal-input behavior, which commits before suppressing outputs,
-is compatible with this rule; do not require those final outputs to be released.
+implements this rule; do not require those final outputs to be released.
+
+Restart preserves the existing two-of-three local DB1 voting rule. If an input
+is interrupted after only one Proc commits its fence, startup can adopt the
+earlier unfenced state from the other two; a single copy does not override that
+majority. Once two copies commit the fence, startup preserves it, repairs the
+third copy as needed, and rejects normal participation. In the one-copy case,
+the retained no-quorum SYNC must be committed/applied through ordinary Raft
+recovery before shutdown; it is not permission to infer commitment from log
+presence alone. Test both interruption boundaries without replaying completed
+Apply work. This qualifies the restart guarantee, not the commit-before-close
+requirement on each Proc.
+
+The [Node shutdown regressions](test/noquorum-shutdown.js),
+[Rust protocol regressions](rust/test/protocol.rs), and
+[Rust election regressions](rust/test/engine.rs) cover these boundaries and the
+successor-election progression below. Supervision tests also verify that a
+replacement cannot bypass the adopted fence.
 
 The intended outcome is that a majority durably applies the fence, not that
 every member learns the final commit position. For an odd-sized cluster with
@@ -965,14 +982,16 @@ remote repair protocol. Until that protocol exists, repair-required nodes stop
 normal participation and remain fenced; they do not automatically discover a
 donor, download images, or rejoin. Backwards compatibility remains out of scope.
 
-1. **Close after durable application of a no-quorum SYNC.** Reuse the existing
+1. **Close after durable application of a no-quorum SYNC. Implemented in Node.js
+   and Rust.** Reuse the existing
    SYNC append, Raft commit, and DB1 apply path. Close only after the transaction
    persisting `REPAIR_NO_QUORUM` and its applied checkpoint commits, including
    when a successor leader or follower applies the decision. Do not close on
    the early client error, an uncommitted SYNC, or a mere loss of connectivity.
-   No final outbound RPC drain is required. Persisted no-quorum fences must also
-   prevent normal startup; supervision must not restore Raft participation by
-   restarting the node. Test commit-before-close, restart persistence, and the
+   No final outbound RPC drain is required. No-quorum fences selected by local
+   DB1 majority reconciliation also prevent normal startup; supervision must
+   not bypass them. Test one- versus two-Proc interrupted commits,
+   commit-before-close, restart persistence, and the
    ordinary 2-of-3 and 3-of-5 successor-election progression with final outputs
    suppressed. Keep unsupported quorum configurations and explicit recovery
    subject to the limitations in the no-quorum section above.

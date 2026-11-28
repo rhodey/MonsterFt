@@ -2,7 +2,7 @@ use crate::config::{NODES, error, io_error};
 use monsterft::{
     Value,
     apply::{Apply, apply_sync},
-    error::{Code, Result},
+    error::Result,
     local::{Received, SendFrame},
     net::{
         ipc::{IpcEndpoint, IpcNamespace, IpcOptions},
@@ -97,12 +97,9 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
             database_path,
             Options::default(),
         )?;
-        let stopped = proc.stop_handle();
         proc.diagnostics.on_error(move |e| {
             eprintln!("{id}/{}: {e}", proc_role.as_str());
-            if e.code != Some(Code::RepairNoQuorum) || stopped.is_stopped() {
-                std::process::exit(1);
-            }
+            std::process::exit(1);
         });
         Box::pin(async move {
             proc.run(rx).await?;

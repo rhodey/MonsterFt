@@ -11,11 +11,21 @@ section of README explains how log size can be kept within limits. The result
 is that a 3 node MonsterFt cluster only uses approx 3x storage (approx the
 size of 3 Apply DBs).
 
-1. Choose the donor whose state you accept, then drain it:
+Applied `REPAIR_OUTSIDE` and `REPAIR_NO_QUORUM` fences shut down normal operation;
+a fence preserved by the local DB1 majority prevents normal startup. The early
+client no-quorum error can precede SYNC commitment and is not proof that shutdown
+has finished. With no outcome quorum, choosing the authoritative donor remains
+an explicit operator decision.
+
+1. Choose the donor whose state you accept. If it is running, drain it:
 
    ```js
    await supervisor.drainCmd() // (donor)
    ```
+
+   If repair has already stopped it, keep it offline and close its Supervisor
+   instead. Before certification, ensure all four owners have stopped and been
+   reaped; do not restart a fenced donor just to drain it.
 
 2. Certify the donor's databasePath:
 

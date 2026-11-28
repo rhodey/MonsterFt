@@ -3,7 +3,7 @@ use crate::{
     engine::*,
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
-    rpc::{ApplyRequest, ClientReply, Diagnostic, Output, OutputMessage, Rpc},
+    rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage::{self, REPAIR_NO_QUORUM, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
 };
@@ -91,7 +91,7 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn start(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if self.repair_state == REPAIR_OUTSIDE {
+        if self.repair_state != REPAIR_NONE {
             return Err(self.repair_error(None));
         }
         self.prune(ctx)?;
@@ -262,11 +262,7 @@ impl Engine {
                 disagree: disagree.clone(),
             },
         );
-        if repair == REPAIR_NO_QUORUM {
-            ctx.diagnostics
-                .push(Diagnostic::Error(self.repair_error(None)));
-        }
-        if repair == REPAIR_OUTSIDE {
+        if repair != REPAIR_NONE {
             self.fatal(ctx, self.repair_error(None));
         }
         Ok(())

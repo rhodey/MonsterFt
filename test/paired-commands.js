@@ -126,9 +126,11 @@ test('no-quorum and dissenting-leader decisions never attach a queued command', 
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
         const fenced = ack(f, page(decided))
         t.equal(messages(fenced, 'execute', 'apply').length, 0)
-        t.equal(clientReplies(fenced, 'second')[0].code, Err.REPAIR_NO_QUORUM)
-        t.ok(f.procs.every((proc) => proc.isOpen), 'no-quorum remains a live fence')
-        t.equal(f.proc.engine.pendingCommand, null)
+        t.equal(fenced, undefined, 'shutdown does not wait for a queued client reply')
+        t.ok(f.procs.every((proc) => !proc.isOpen), 'no-quorum closes after SYNC applies')
+        t.equal(f.state().meta.pending_cmd_seq, null)
+        t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
+        t.equal(f.rows().length, 3, 'queued command is never appended')
       }
     } finally { f.close() }
   }

@@ -86,7 +86,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   start() {
-    if (this.repairState === Err.REPAIR_OUTSIDE) { throw this.repairError() }
+    if (this.repairState !== Err.REPAIR_NONE) { throw this.repairError() }
     this.prune()
     super.start()
   }
@@ -162,8 +162,7 @@ class MonsterEngine extends RaftEngine {
     this.repairState = repair
     this.reports.clear()
     this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree })
-    if (repair === Err.REPAIR_NO_QUORUM) { this.queueLocalEvent('error', this.repairError()) }
-    if (repair === Err.REPAIR_OUTSIDE) { this.fatal(this.repairError()) }
+    if (repair !== Err.REPAIR_NONE) { this.fatal(this.repairError()) }
   }
 
   rememberReport(from, digest) {

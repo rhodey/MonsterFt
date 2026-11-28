@@ -55,11 +55,11 @@ impl Protocol {
             tick: 0,
             generation: 0,
         };
-        f.open();
+        assert!(f.open().is_some(), "fresh startup must complete");
         f
     }
 
-    fn open(&mut self) {
+    fn open(&mut self) -> Option<Outputs> {
         self.tick = 0;
         self.clock = 0;
         self.status = None;
@@ -153,11 +153,14 @@ impl Protocol {
                 assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
             }
         }
-        let out = self.input(Input::Start);
-        assert!(
-            executes(&out).is_empty(),
-            "restart must import receipts without executing Apply"
-        );
+        let out = self.try_input(Input::Start);
+        if let Some(out) = &out {
+            assert!(
+                executes(out).is_empty(),
+                "restart must import receipts without executing Apply"
+            );
+        }
+        out
     }
 
     pub fn stop(&mut self) {
@@ -171,8 +174,12 @@ impl Protocol {
     }
 
     pub fn reopen(&mut self) {
+        assert!(self.try_reopen().is_some(), "restart must complete");
+    }
+
+    pub fn try_reopen(&mut self) -> Option<Outputs> {
         self.stop();
-        self.open();
+        self.open()
     }
 
     pub fn try_input(&mut self, input: Input) -> Option<Outputs> {

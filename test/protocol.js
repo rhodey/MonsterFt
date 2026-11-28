@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { cluster, until, roles } from './helper.js'
 import { decodeFrame } from '../src/wire.js'
 import { readApply, readMeta } from '../src/utils.js'
+import { readDatabase } from '../src/storage.js'
 import * as Err from '../src/error.js'
 
 const buffer = (value) => Buffer.from(value)
@@ -15,7 +16,7 @@ const deferred = () => {
 const writes = (db) => db.prepare('SELECT value FROM items ORDER BY id').all()
   .map((row) => Buffer.from(row.value).toString())
 
-test('impossible command agreement persists a nonfatal fence on every node', async (t) => {
+test('impossible command agreement shuts down a durably fenced majority', async (t) => {
   const c = cluster({
     apply(id, db, data, term, seq) {
       if (seq === 0n) { db.exec(schema); return null }
@@ -29,23 +30,22 @@ test('impossible command agreement persists a nonfatal fence on every node', asy
       () => null, (err) => err,
     )
     t.equal(rejection.code, Err.REPAIR_NO_QUORUM)
-    await until(() => [...c.nodes.values()].every((node) => roles.every((role) =>
-      node[role].engine.repairState === Err.REPAIR_NO_QUORUM && node[role].engine.pendingCommand === null)),
-    'nonfatal repair fence on all protocol copies')
-    for (const node of c.nodes.values()) {
-      t.ok(node.gate.isOpen, `${node.gate.id} remains open to disseminate the repair decision`)
+    const fenced = () => [...c.nodes.values()].filter((node) => roles.every((role) =>
+      node[role]._fatalError?.code === Err.REPAIR_NO_QUORUM))
+    await until(() => fenced().length >= 2, 'a majority applies the fence and stops')
+    for (const node of fenced()) {
       for (const role of roles) {
-        t.equal(readMeta(node[role].db).repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${role} fence is durable`)
+        t.notOk(node[role].isOpen, `${role} shuts down`)
+        const meta = readDatabase(node[role].store.paths[role], readMeta)
+        t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${role} fence is durable`)
+        t.equal(meta.pending_cmd_seq, null, `${role} completed the SYNC`)
       }
-      const next = await node.gate.append(buffer('must not apply')).then(() => null, (err) => err)
-      t.equal(next.code, Err.REPAIR_NO_QUORUM)
       t.deepEqual(writes(node.apply.db), ['different outcomes'])
     }
-    t.ok(c.errors.every(({ error }) => error.code === Err.REPAIR_NO_QUORUM),
-      'repair errors surface without local divergence or fatal processing errors')
-    t.deepEqual(c.errors.map(({ id, role }) => `${id}/${role}`).sort(),
-      c.ids.flatMap((id) => roles.map((role) => `${id}/${role}`)).sort(),
-      'each Proc reports the nonfatal fence locally without Gate mirroring')
+    t.ok(c.errors.filter(({ role }) => roles.includes(role))
+      .every(({ error }) => error.code === Err.REPAIR_NO_QUORUM), 'Proc shutdown reports the repair reason')
+    t.notOk(c.errors.some(({ role, error }) => role === 'gate' && error.code === Err.REPAIR_NO_QUORUM),
+      'owner diagnostics are not mirrored through Gate')
     t.equal(c.warnings.filter(({ error }) => error.code === Err.APPLY_ERROR).length, 0,
       'successful callbacks do not warn merely because their results disagree')
   } finally { await c.close() }

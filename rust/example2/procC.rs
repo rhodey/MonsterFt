@@ -37,16 +37,12 @@ async fn run() -> Result<()> {
         common::timeouts::proc_options(),
     )?;
 
-    let stopped = proc.stop_handle();
     let id = args.id.clone();
 
     proc.diagnostics.on_error(move |error| {
         eprintln!("{id}/procC: {error}");
 
-        // A live no-quorum repair state is allowed to keep replicating.
-        if error.code != Some(Code::RepairNoQuorum) || stopped.is_stopped() {
-            std::process::exit(1);
-        }
+        std::process::exit(1);
     });
 
     // Wait for Gate's endpoint before starting this component.

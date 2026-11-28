@@ -528,11 +528,16 @@ test('Proc keeps local diagnostics outside agreed outputs', (t) => {
   t.end()
 })
 
-test('Proc reports quorum-impossible repair locally without stopping', (t) => {
+test('Proc commits quorum-impossible repair before closing without final outputs', (t) => {
   const f = fixture().startup()
   try {
     const proc = f.procs[0]
     const digest = Buffer.alloc(16, 1)
+    let observed
+    proc.on('error', (err) => {
+      observed = { code: err.code, open: proc.isOpen,
+        meta: readDatabase(f.paths.procA, (db) => db.prepare('SELECT * FROM monsterft_meta').get()) }
+    })
     proc.engine.start = () => {
       proc.db.prepare(`UPDATE monsterft_meta SET applied_seq = 1,
         applied_entry_hash = ?, pending_cmd_seq = 1, applied_local_digest = ?`).run(digest, digest)
@@ -541,11 +546,13 @@ test('Proc reports quorum-impossible repair locally without stopping', (t) => {
         agree: [], disagree: ['a', 'b', 'c'] }, 2n, digest)
     }
     const reply = f.input(0, 'start')
-    t.deepEqual(reply.outputs.map((output) => wire.decodePayload(output).message.type), ['sync', 'change'],
-      'SYNC and final change remain protocol events; repair error does not')
-    t.equal(f.events[0].find((event) => event.type === 'error').value.code, Err.REPAIR_NO_QUORUM)
-    t.equal(proc.db.prepare('SELECT repair_state FROM monsterft_meta').get().repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-    t.ok(proc.isOpen, 'quorum-impossible repair remains nonfatal')
+    t.equal(reply, undefined, 'terminal input publishes no completion or final RPCs')
+    t.equal(observed.code, Err.REPAIR_NO_QUORUM)
+    t.notOk(observed.open, 'error listener observes a stopped owner')
+    t.equal(observed.meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), 'independent reader sees durable fence')
+    t.equal(observed.meta.applied_seq, 2n, 'SYNC checkpoint commits with the fence')
+    t.equal(observed.meta.pending_cmd_seq, null, 'pending command clears in the same commit')
+    t.notOk(proc.isOpen)
   } finally { f.cleanup() }
   t.end()
 })
