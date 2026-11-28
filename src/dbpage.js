@@ -142,7 +142,10 @@ function writeDb1Image(controller, image, schema='repair') {
   const read = controller.prepare(
     'SELECT data FROM main.sqlite_dbpage WHERE schema = ? AND pgno = ?',
   )
+  const lockPage = 0x40000000 / image.pageSize + 1
   for (const page of image.pages()) {
+    // DBPAGE returns zeros for SQLite's reserved lock-byte page but rejects writes.
+    if (page.pgno === lockPage) { continue }
     insert.run(page.pgno, page.type === HEADER ? page.raw : page.canonical, schema)
   }
   // A later DBPAGE write would cancel this pending truncation.

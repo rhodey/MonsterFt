@@ -267,6 +267,36 @@ test('DBPAGE partial installation and final truncation both roll back with their
   t.end()
 })
 
+test('DBPAGE commit regenerates page-1 counters from normalized transfer bytes', (t) => {
+  const f = fixture()
+  try {
+    const donor = f.seed('donor')
+    f.seed('target', 1, 1024, 'old_items').close()
+    donor.exec('BEGIN')
+    const expected = readDb1Image(donor)
+    const transferred = {
+      ...expected,
+      pages: function* () {
+        for (const page of expected.pages()) {
+          yield page.pgno === 1 ? { ...page, raw: page.canonical } : page
+        }
+      },
+    }
+    const controller = f.controller(f.path('target'))
+    controller.exec('BEGIN IMMEDIATE')
+    writeDb1Image(controller, transferred)
+    controller.exec('COMMIT')
+    controller.close()
+    const installed = image(f.open(f.path('target')))
+    t.deepEqual(installed.digest, expected.digest, 'the reopened canonical image matches')
+    const header = installed.pages[0].raw
+    t.notEqual(header.readUInt32BE(24), 0, 'SQLite supplies the recipient change counter')
+    t.equal(header.readUInt32BE(92), header.readUInt32BE(24), 'version-valid-for matches that counter')
+    donor.exec('ROLLBACK')
+  } finally { f.cleanup() }
+  t.end()
+})
+
 test('DB1 page validation rejects unusable freelists and active-page misclassification', (t) => {
   const f = fixture()
   try {
