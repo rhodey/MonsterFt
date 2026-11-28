@@ -72,6 +72,15 @@ function readDatabase(path, read) {
   return result
 }
 
+function closeReaders(readers) {
+  let failure
+  while (readers.length) {
+    const db = readers.pop()
+    try { db.close() } catch (err) { failure ??= err }
+  }
+  if (failure) { throw failure }
+}
+
 function readState(db) {
   const tables = schema(db)
   for (const name of TABLES) {
@@ -201,6 +210,7 @@ class ProtocolStore {
     this.paths = databasePaths(base)
     this.log = new SQLiteLog(this.paths[role], opts)
     this._captured = null
+    this._donorSnapshot = null
     this._adopted = false
     this._generation = null
     this._generationGet = null
@@ -215,10 +225,19 @@ class ProtocolStore {
   }
 
   close() {
-    this.log.close()
+    let failure
+    try { this._releaseDonor() } catch (err) { failure = err }
+    try { this.log.close() } catch (err) { failure ??= err }
     this._generationGet = null
     this._captured = null
     this._adopted = false
+    if (failure) { throw failure }
+  }
+
+  _releaseDonor() {
+    const snapshot = this._donorSnapshot
+    this._donorSnapshot = null
+    snapshot?.db.close()
   }
 
   open(generation) {
@@ -241,24 +260,43 @@ class ProtocolStore {
 
   capture() {
     this.log._assertOpen()
-    const digests = PROCS.map((role) => readDatabase(this.paths[role], (db1) => {
-      sql.checkGeneration(db1, 'monsterft_meta', this._generation)
-      readState(db1)
-      return readDb1Image(db1).digest
-    }))
-    const winner = digests.findIndex((candidateDigest) =>
-      digests.filter((peerDigest) => candidateDigest.equals(peerDigest)).length >= 2)
-    if (winner < 0) { corrupt('DB1 states have no majority') }
-    const receipt = readDatabase(this.paths.apply, (db2) => {
-      sql.checkGeneration(db2, 'monsterft_meta_apply', this._generation)
-      return sql.readApply(db2)
-    })
-    const ownDigest = digests[PROCS.indexOf(this.role)]
-    const selectedDigest = digests[winner]
-    const donorRole = PROCS[winner]
-    this._captured = { ownDigest, selectedDigest, donor: donorRole, receipt }
+    this._captured = null
     this._adopted = false
-    return { state: selectedDigest, receipt: receiptDigest(receipt), donor: donorRole }
+    this._releaseDonor()
+    const readers = []
+    try {
+      const images = PROCS.map((role) => {
+        const path = this.paths[role]
+        if (!fileExists(path)) { corrupt(`database is missing: ${path}`) }
+        const db = new DatabaseSync(path, { readOnly: true, readBigInts: true })
+        readers.push(db)
+        db.exec('BEGIN')
+        sql.checkGeneration(db, 'monsterft_meta', this._generation)
+        readState(db)
+        return readDb1Image(db)
+      })
+      const digests = images.map((image) => image.digest)
+      const winner = digests.findIndex((candidateDigest) =>
+        digests.filter((peerDigest) => candidateDigest.equals(peerDigest)).length >= 2)
+      if (winner < 0) { corrupt('DB1 states have no majority') }
+      const receipt = readDatabase(this.paths.apply, (db2) => {
+        sql.checkGeneration(db2, 'monsterft_meta_apply', this._generation)
+        return sql.readApply(db2)
+      })
+      const selectedDigest = digests[winner]
+      const donorRole = PROCS[winner]
+      if (!digests[PROCS.indexOf(this.role)].equals(selectedDigest)) {
+        // Adoption streams the image already approved by this capture.
+        this._donorSnapshot = { db: readers.splice(winner, 1)[0], image: images[winner] }
+      }
+      closeReaders(readers)
+      this._captured = { selectedDigest, receipt }
+      return { state: selectedDigest, receipt: receiptDigest(receipt), donor: donorRole }
+    } catch (err) {
+      try { closeReaders(readers) } catch { }
+      try { this._releaseDonor() } catch { }
+      throw err
+    }
   }
 
   adopt() {
@@ -266,57 +304,40 @@ class ProtocolStore {
     if (captured === null) {
       throw new Err.ErrorWithCode('DB1 state has not been captured', Err.MONSTER_ILLEGAL)
     }
-    const { ownDigest, selectedDigest, donor: donorRole } = captured
-    if (!ownDigest.equals(selectedDigest)) {
-      if (!PROCS.includes(donorRole) || donorRole === this.role) {
-        throw new Err.ErrorWithCode('DB1 donor is illegal', Err.MONSTER_ILLEGAL)
-      }
-      const confirmingRole = PROCS.find((role) => role !== this.role && role !== donorRole)
-      const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
-      try {
-        installer.prepare('ATTACH DATABASE ? AS repair').run(this.paths[this.role])
-        installer.exec('PRAGMA repair.journal_mode = WAL; PRAGMA repair.synchronous = FULL; BEGIN IMMEDIATE')
-        sql.checkGeneration(installer, 'monsterft_meta', this._generation,
-          installer.prepare('SELECT generation FROM repair.monsterft_meta WHERE id = 1'))
-        if (!readDb1Image(installer, 'repair').digest.equals(ownDigest)) {
-          corrupt('DB1 changed after capture')
+    const { selectedDigest } = captured
+    try {
+      if (this._donorSnapshot !== null) {
+        const donorImage = this._donorSnapshot.image
+        const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
+        try {
+          installer.prepare('ATTACH DATABASE ? AS repair').run(this.paths[this.role])
+          installer.exec('PRAGMA repair.journal_mode = WAL; PRAGMA repair.synchronous = FULL; BEGIN IMMEDIATE')
+          sql.checkGeneration(installer, 'monsterft_meta', this._generation,
+            installer.prepare('SELECT generation FROM repair.monsterft_meta WHERE id = 1'))
+          writeDb1Image(installer, donorImage)
+          installer.exec('COMMIT')
+        } catch (err) {
+          try { installer.close() } catch { }
+          throw err
         }
-        readDatabase(this.paths[donorRole], (donorDb) => {
-          sql.checkGeneration(donorDb, 'monsterft_meta', this._generation)
-          const donorImage = readDb1Image(donorDb)
-          if (!donorImage.digest.equals(selectedDigest)) { corrupt('DB1 donor changed after capture') }
-          readDatabase(this.paths[confirmingRole], (confirmingDb) => {
-            sql.checkGeneration(confirmingDb, 'monsterft_meta', this._generation)
-            if (!readDb1Image(confirmingDb).digest.equals(selectedDigest)) {
-              corrupt(`DB1 ${confirmingRole} does not match selected state`)
-            }
-            // Keep both supporting read snapshots pinned through installation.
-            writeDb1Image(installer, donorImage)
-            installer.exec('COMMIT')
-          })
-        })
-      } catch (err) {
-        try { installer.close() } catch { }
-        throw err
+        installer.close()
+        // Discard schema, prepared statements and log caches after page replacement.
+        this.log.close()
+        this._generationGet = null
+        this.log.open()
+        this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
+        if (!this.pageDigest().equals(selectedDigest)) {
+          corrupt('adopted DB1 state does not match majority')
+        }
+      } else {
+        this.checkGeneration()
       }
-      installer.close()
-      // Discard schema, prepared statements and log caches after page replacement.
-      this.log.close()
-      this._generationGet = null
-      this.log.open()
-      this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
-    } else {
-      this.db.exec('BEGIN IMMEDIATE')
-      this.checkGeneration()
-      if (!readDb1Image(this.db).digest.equals(ownDigest)) {
-        corrupt('DB1 changed after capture')
-      }
-      this.db.exec('COMMIT')
+      this.log.readHead()
+    } catch (err) {
+      try { this._releaseDonor() } catch { }
+      throw err
     }
-    if (!this.pageDigest().equals(selectedDigest)) {
-      corrupt('adopted DB1 state does not match majority')
-    }
-    this.log.readHead()
+    this._releaseDonor()
     this._adopted = true
   }
 

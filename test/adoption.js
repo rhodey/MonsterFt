@@ -8,6 +8,7 @@ import {
   ProtocolStore, databasePaths, openApplyDatabase, readDatabase, readState, stateDigest,
 } from '../src/storage.js'
 import * as Err from '../src/error.js'
+import { interceptPageWrites } from './fixtures/dbpage-fault.js'
 
 const roles = ['procA', 'procB', 'procC']
 const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
@@ -62,9 +63,6 @@ function fixture(outlier = 1) {
   }
 }
 
-const adoptionError = (error) => error.code === Err.MONSTER_CORRUPT ||
-  error.code === Err.MONSTER_ILLEGAL
-
 test('adoption preserves the selected majority for every outlier and execution order', (t) => {
   for (let outlier = 0; outlier < roles.length; outlier++) {
     for (const order of orders) {
@@ -84,101 +82,48 @@ test('adoption preserves the selected majority for every outlier and execution o
   t.end()
 })
 
-test('isolated adoption selection and donor faults cannot commit unsupported replacement', (t) => {
-  const cases = ['selected reference', 'selected bit', 'own reference', 'self donor', 'unknown donor']
-  for (const fault of cases) {
-    const f = fixture()
-    try {
-      const before = f.snapshot()
-      const outlier = f.stores[1]
-      const target = fault === 'selected reference' || fault === 'own reference'
-        ? f.stores[0] : outlier
-      const captured = target._captured
-      if (fault === 'selected reference') { captured.selectedDigest = outlier._captured.ownDigest }
-      if (fault === 'selected bit') { captured.selectedDigest[0] ^= 1 }
-      if (fault === 'own reference') { captured.ownDigest = outlier._captured.ownDigest }
-      if (fault === 'self donor') { captured.donor = target.role }
-      if (fault === 'unknown donor') { captured.donor = 'procD' }
-      t.throws(() => target.adopt(), adoptionError, `${fault}: rejects the fault`)
-      t.notOk(target._adopted, 'failed adoption never marks the owner ready')
-      t.deepEqual(f.snapshot(), before, 'independent readers see no committed replacement')
-      target.close()
-      t.deepEqual(f.snapshot(), before, 'owner cleanup preserves the original durable copies')
-      f.restart(t)
-    } finally { f.cleanup() }
-  }
-  t.end()
-})
-
-test('a donor change to the other supporting local Proc remains a valid adoption', (t) => {
+test('adoption uses the captured donor image without reopening or reconfirming its peers', (t) => {
   const f = fixture()
   try {
     const target = f.stores[1]
-    t.equal(target._captured.donor, 'procA')
-    target._captured.donor = 'procC'
+    const donorReader = target._donorSnapshot.db
+    t.ok(donorReader.isTransaction, 'capture keeps the selected donor snapshot pinned')
+    // Startup is normally quiescent. Changing both live peers here makes a new
+    // donor scan or second majority check distinguishable from snapshot reuse.
+    f.stores[0].log.election(6n, 'new-donor-vote')
+    f.stores[0].log.append({ term: 6n, entry: Buffer.from('after capture') })
+    f.stores[2].log.election(7n, 'new-peer-vote')
+    const changed = f.snapshot()
     target.adopt()
-    t.ok(f.snapshot().every(({ state }) => stateDigest(state).equals(f.selectedSummary)),
-      'the expected state is unchanged when the donor is another majority member')
+    const installed = readDatabase(f.paths.procB, (db) => readDb1Image(db).digest)
+    t.deepEqual(installed, f.selected, 'the installed image is the one approved during capture')
+    t.equal(target.log.elec.term, 5n, 'later donor metadata is not installed')
+    t.equal(target.log.seq, 0n, 'later donor entries are not installed')
+    const after = f.snapshot()
+    t.deepEqual(after[0], changed[0], 'adoption does not modify the donor')
+    t.deepEqual(after[2], changed[2], 'adoption does not modify the second peer')
+    t.ok(target._adopted)
+    t.notOk(donorReader.isOpen, 'installation releases the captured donor reader')
   } finally { f.cleanup() }
   t.end()
 })
 
-test('replacing a complete captured decision cannot turn the minority into the next majority', (t) => {
-  for (let outlier = 0; outlier < roles.length; outlier++) {
-    const f = fixture(outlier)
-    try {
-      const before = f.snapshot()
-      const target = f.stores.find((store, index) => index !== outlier)
-      const captured = target._captured
-      // One aggregate-reference substitution changes source and expected state
-      // together. The independent read of the other local DB1 must contradict this choice.
-      target._captured = {
-        ownDigest: captured.ownDigest,
-        selectedDigest: f.stores[outlier]._captured.ownDigest,
-        donor: roles[outlier],
-        receipt: captured.receipt,
-      }
-      t.throws(() => target.adopt(), (error) => error.code === Err.MONSTER_CORRUPT &&
-        /DB1 proc[ABC] does not match selected state/.test(error.message),
-      `${roles[outlier]} minority: the unaffected local Proc refuses its promotion`)
-      t.deepEqual(f.snapshot(), before, 'no incorrect copy commits before failure')
-      target.close()
-      t.deepEqual(f.snapshot(), before, 'rollback leaves the original majority intact')
-      f.restart(t)
-    } finally { f.cleanup() }
-  }
-  t.end()
-})
-
-test('one flipped copy decision cannot install or approve an unsupported state', (t) => {
-  for (const mode of ['skip outlier copy', 'copy matching owner']) {
-    const f = fixture()
-    const equals = Buffer.prototype.equals
-    let injected = false
-    try {
-      const target = f.stores[mode === 'skip outlier copy' ? 1 : 2]
-      const { ownDigest, selectedDigest } = target._captured
-      const before = f.snapshot()
-      Buffer.prototype.equals = function (other) {
-        const same = equals.call(this, other)
-        if (!injected && this === ownDigest && other === selectedDigest) {
-          injected = true
-          return !same
-        }
-        return same
-      }
-      t.throws(() => target.adopt(), adoptionError, `${mode}: independent evidence rejects the decision`)
-      Buffer.prototype.equals = equals
-      t.ok(injected, 'exactly the intended decision was changed once')
-      t.notOk(target._adopted, 'the faulty decision does not mark adoption complete')
-      t.deepEqual(f.snapshot(), before, 'the decision does not change durable state')
-      target.close()
-      f.restart(t)
-    } finally {
-      Buffer.prototype.equals = equals
-      f.cleanup()
+test('matching owners keep their databases without page installation', (t) => {
+  const f = fixture()
+  let writes = 0
+  const restore = interceptPageWrites((args, write) => { writes++; return write() })
+  try {
+    const donorReader = f.stores[1]._donorSnapshot.db
+    for (const store of [f.stores[0], f.stores[2]]) {
+      const db = store.db
+      t.equal(store._donorSnapshot, null, 'a matching owner retains no donor reader')
+      store.adopt()
+      t.equal(store.db, db, 'a matching owner keeps its existing connection')
+      t.ok(store._adopted)
     }
-  }
+    t.equal(writes, 0, 'the captured keep decisions perform no page writes')
+    t.ok(donorReader.isTransaction, 'the outlier still owns its donor snapshot until it adopts')
+  } finally { restore(); f.cleanup() }
   t.end()
 })
 

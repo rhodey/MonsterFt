@@ -95,7 +95,7 @@ function damagedDonor(base) {
 }
 
 for (const delayed of [false, true]) {
-  test(`a replaced adoption decision cannot promote the minority across startup (${delayed ? 'delayed' : 'sync'})`, async (t) => {
+  test(`final DB1 agreement rejects a copy changed after capture (${delayed ? 'delayed' : 'sync'})`, async (t) => {
     for (const outlier of roles) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-adoption-agreement-'))
       const base = path.join(directory, 'db')
@@ -115,32 +115,36 @@ for (const delayed of [false, true]) {
         (db) => stateDigest(readState(db))))
       const before = snapshot()
       const target = roles.find((role) => role !== outlier)
-      let replaced = false
+      let changed = false
+      const phases = []
       const first = localNode(base, {
         delayed,
         opts: { localTimeout: 200 },
         local({ from, to, message }) {
-          if (from !== 'gate' || message.type !== 'adopt') { return }
-          // Hold the other owners at capture so both original peer states remain
-          // visible while the damaged decision attempts destructive adoption.
-          if (to !== target) { return false }
-          first[target].store._captured = {
-            ...first[target].store._captured,
-            selectedDigest: first[outlier].store._captured.ownDigest,
-            donor: outlier,
+          if (from !== 'gate') { return }
+          phases.push(message.type)
+          if (message.type === 'adopt' && to === target) {
+            // Adoption trusts capture. The final barrier must still detect a
+            // database changed at this normally quiescent phase boundary.
+            first[target].log.election(6n, 'c')
+            changed = true
           }
-          replaced = true
         },
       })
       let second
       try {
         const failure = await first.gate.open().then(() => null, (error) => error)
-        t.ok(replaced, `${outlier}: one captured-decision reference was replaced`)
-        t.equal(failure?.code, Err.LOCAL_TIMEOUT, 'failed owner prevents startup completion')
-        t.equal(first.errors.find(({ role }) => role === target)?.error.code,
-          Err.MONSTER_CORRUPT, 'the actual peer state contradicts the substituted selection')
-        t.notOk(first[target].log.isOpen, 'failed Proc closes and rolls back its database')
-        t.deepEqual(snapshot(), before, 'no unsupported replacement commits')
+        t.ok(changed, `${outlier}: one previously matching copy changed after capture`)
+        t.equal(failure?.code, Err.LOCAL_DIVERGENCE, 'final page disagreement prevents startup completion')
+        t.ok(roles.every((role) => first[role].store._adopted),
+          'each owner follows its captured copy or keep decision')
+        t.ok(phases.includes('reconcile'), 'startup reaches the final agreement phase')
+        t.notOk(phases.includes('ready') || phases.includes('start'),
+          'disagreement prevents Apply readiness and normal protocol startup')
+        const adopted = snapshot()
+        t.ok(roles.filter((role) => role !== target).every((role) =>
+          adopted[roles.indexOf(role)].equals(before[roles.indexOf(target)])),
+        'the outlier receives the captured image and preserves an agreeing pair')
         t.equal(first.sent.length, 0, 'failed startup sends no remote RPC')
         t.equal(first.calls.length, 0, 'failed startup invokes no Apply callback')
         await first.close()

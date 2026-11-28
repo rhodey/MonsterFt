@@ -8,6 +8,8 @@ import { databasePaths, readDatabase, readState, stateDigest } from '../src/stor
 import { readApply, readMeta } from '../src/utils.js'
 import { encodeFrame, decodeFrame, decodePayload } from '../src/wire.js'
 import * as Err from '../src/error.js'
+import { readDb1Image } from '../src/dbpage.js'
+import { interceptPageWrites } from './fixtures/dbpage-fault.js'
 
 const roles = ['procA', 'procB', 'procC']
 const allRoles = [...roles, 'apply']
@@ -231,9 +233,10 @@ for (const claimed of ['procA', 'apply']) {
   })
 }
 
-for (const peer of ['procA', 'procB']) {
-  test(`outlier adoption rejects ${peer === 'procA' ? 'donor' : 'supporting peer'} claimed after capture`, async (t) => {
+for (const claimed of roles) {
+  test(`captured adoption ${claimed === 'procC' ? 'rejects recipient takeover' : `survives ${claimed} takeover`}`, async (t) => {
     const f = fixture()
+    let restore = () => {}
     try {
       const old = f.group(originalSeed)
       await old.open()
@@ -246,15 +249,36 @@ for (const peer of ['procA', 'procB']) {
       await next.open()
       const captured = await next.phase('capture')
       t.equal(captured[2].selection.donor, 'procA', 'outlier selects the matching majority donor')
+      const donorDb = next.components.procC.store._donorSnapshot.db
       const before = f.snapshot()
       t.notOk(before[0].equals(before[2]), 'outlier still needs to copy protocol state')
       const newer = f.group(Buffer.alloc(16, 3))
       await newer.hello()
-      await newer.ack(peer, { type: 'open' })
-      fenced(t, next, 'procC', await next.request('procC', { type: 'adopt' }),
-        `${peer}: changed generation`)
-      t.deepEqual(f.snapshot(), before, 'failed adoption copies no donor contents')
-    } finally { await f.close() }
+      await newer.ack(claimed, { type: 'open' })
+      const claimedImage = readDatabase(f.paths[claimed], (db) => readDb1Image(db).digest)
+      let writes = 0
+      restore = interceptPageWrites((args, write) => { writes++; return write() })
+      const reply = await next.request('procC', { type: 'adopt' })
+      restore()
+      if (claimed === 'procC') {
+        fenced(t, next, 'procC', reply, 'recipient generation changed')
+        t.equal(writes, 0, 'recipient ownership is checked before any page writes')
+        t.deepEqual(f.snapshot(), before, 'stale recipient copies no donor contents')
+      } else {
+        t.equal(reply?.type, 'ack', 'the still-owned recipient installs its captured image')
+        t.ok(writes > 0, 'adoption actually copies the selected pages')
+        t.equal(next.errors.procC.length, 0)
+        t.deepEqual(readDatabase(f.paths.procC, (db) => readDb1Image(db).digest),
+          captured[2].selection.state, 'the recipient receives the exact previously approved image')
+        t.ok(f.snapshot()[2].equals(before[0]), 'the original majority protocol state is restored')
+      }
+      t.deepEqual(readDatabase(f.paths[claimed], (db) => readDb1Image(db).digest), claimedImage,
+        'adoption does not overwrite the database claimed by the newer owner')
+      t.deepEqual(readDatabase(f.paths[claimed], (db) => Buffer.from(db.prepare(
+        'SELECT generation FROM monsterft_meta WHERE id = 1').get().generation)), newer.seed,
+      'the newer ownership token remains intact')
+      t.notOk(donorDb.isOpen, 'the captured donor reader is released on either outcome')
+    } finally { restore(); await f.close() }
     t.end()
   })
 }
