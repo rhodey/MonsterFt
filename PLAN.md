@@ -1,6 +1,6 @@
 # Online repair and DB2 scrubbing
 
-Working draft, 2026-11-27. This records the preferred direction and the remaining
+Working draft, 2026-11-28. This records the preferred direction and the remaining
 questions; it is not a completed protocol specification. Experiments come before
 we rely on the proposed DB2 page-equality rules.
 
@@ -64,9 +64,10 @@ experiments establish the installation behavior.
   through ordinary command-result agreement.
 - A repair target closes normal operation and restarts in a repair-only mode,
   outside Raft, before discovering the leader and requesting repair.
-- Followers monitor leader heartbeats for loss of the retained history needed
-  to catch up. Once catch-up through retained Raft history is impossible, install
-  a durable repair-required fence and enter the repair path.
+- Add a per-follower `replCancelled` boolean to leader heartbeats. A follower
+  receiving `true` from its accepted current leader durably installs a
+  repair-required fence and enters the repair path. Accept avoidable repair
+  sessions when cancellation resulted from stale leader replication state.
 - After its no-quorum SYNC is committed and durably applied, a node in
   `REPAIR_NO_QUORUM` should go offline without waiting for final outbound RPCs.
   With ordinary 2-of-3 or 3-of-5 quorums, successor elections can carry the
@@ -77,6 +78,9 @@ experiments establish the installation behavior.
 
 Page comparisons refer to an explicit shared checkpoint, not merely to readers
 opened at approximately the same wall-clock time.
+
+Here, checkpoint means a Raft/receipt snapshot boundary. SQLite WAL checkpointing
+is a separate local operation; its timing need not match between members.
 
 DB1's applied sequence advances over CMD, SYNC, and no-op entries. DB2's receipt
 sequence advances only for executed commands/setup. Record the corresponding
@@ -558,24 +562,43 @@ Important details to resolve:
   state must prevent activation after partial installation or a crash; copying
   donor metadata must not accidentally clear that protection.
 
-## Heartbeat detection of retention gaps
+## Heartbeat notification of cancelled replication
 
-Followers must learn from accepted current-leader heartbeats when the leader's
-retained history no longer supports their catch-up, then durably install a
-repair-required fence. Use the leader's actual retained-log boundary or
-equivalent explicit catch-up information; a large sequence gap or calculation
-from `keepTarget`/`keepTrigger` alone does not establish which entries remain.
-The comparison must account for the follower's recoverable log/checkpoint and
-the predecessor needed to resume replication. Stale or rejected-leader
-heartbeats must not cause this transition.
+The agreed initial policy is a **per-follower `replCancelled` boolean** in leader
+heartbeats, reflecting that follower's cancelled replication state. The flag
+means that this leader has abandoned ordinary replication to the recipient.
+On `true` from its accepted current leader/term, the follower durably installs a
+repair-required fence and enters the repair path. Ordinary timeouts/retries do
+not by themselves set this flag. Stale or rejected-leader heartbeats must not
+trigger the transition. A later `false` or leadership change does not clear an
+already durable repair fence.
 
-Current heartbeats advertise the leader's head sequence/term and commit sequence,
-but not its retained-log boundary. Extend that information when implementing
-this rule. Keep a real loss of required history distinct from the already
-documented lost-ACK/cancelled-replication case: a follower that already has the
-needed history must not require a database repair merely because the leader's
-replication cursor is stale. Exact message fields, boundary comparisons, and the
-fence transition belong to the upcoming lifecycle work.
+Current heartbeats continue even when data replication is cancelled, making
+them the notification path. Add the boolean to the existing head/term/commit
+information; the initial design does not require an advertised retained-log
+boundary, follower-side retention arithmetic, or a new position-confirmation
+protocol before entering repair.
+
+Cancellation is not proof that the follower's stored data is wrong or missing.
+In the documented lost-ACK case, the follower already has correct entries, but
+the leader's stale retry cursor requires a predecessor that retention removed.
+This policy deliberately accepts the resulting repair-only restart and hash
+comparison even when little or no DB2 replacement is needed. Do not require a
+special resynchronization mechanism to avoid those sessions in the first version.
+
+Use matching `keepTarget`/`keepTrigger` settings across members and choose a
+generous window relative to log-entry throughput and acknowledgement/retry
+delays. Larger windows provide more opportunity for a retry to succeed before
+its predecessor is pruned. Values such as hundreds or thousands of entries do
+not prove that many lost ACKs are necessary: one lost ACK can still suffice if
+the leader advances and prunes far enough before the retry. Exact defaults and
+tuning remain to be chosen; the accepted policy does not depend on that case
+being impossible.
+
+Wire validation, durable fencing, and its shutdown handoff belong to the
+upcoming lifecycle implementation. The repair/rejoin transition must reset the
+leader's cancelled state and replication cursor, and prevent delayed pre-repair
+cancellation notifications from fencing an already repaired incarnation again.
 
 ## Repair-only startup and completion
 
@@ -617,8 +640,10 @@ aborted transfer releases local resources and keeps the target fenced while it
 rediscovers the donor and retries; late replies cannot reactivate an old session.
 
 Successful copying is followed by the still-to-be-specified advancement/rejoin
-step. Reset the leader's per-target replication state as needed; existing docs
-already record cases where donor copying alone leaves replication cancelled.
+step. Clear the leader's per-target cancellation and establish the correct
+replication cursor as part of that transition; copying databases alone does not
+reset them. Handle delayed pre-repair `replCancelled=true` heartbeats so they do
+not immediately send a repaired target back into repair.
 Keep the recipient fenced until its installed state and rejoin conditions have
 been validated.
 
@@ -847,10 +872,14 @@ patchset/changeset application.
   detection of latent page corruption, and concurrent scrub/repair snapshots.
 - Verify minority repair and eventual rejoin without the existing
   cancelled-replication failure.
-- Test heartbeat-driven retention-gap detection and durable fencing, including
-  the exact retained-boundary/predecessor cases, stale heartbeats, and a follower
-  whose data is current despite a lost ACK. Do not mistake the latter for a
-  genuine need to replace its databases.
+- Test per-follower `replCancelled` heartbeats and durable fencing for both
+  genuinely unavailable history and the accepted lost-ACK/stale-cursor case
+  where the follower's data already matches. Verify ordinary retries do not
+  fence, stale leader/term notifications are ignored, and `false` does not clear
+  a durable fence. Exercise generous retention settings with rapid leader
+  progress during a lost-ACK timeout; do not assume multiple ACK losses are
+  necessary. Verify rejoin resets cancellation/cursors and delayed pre-repair
+  notifications cannot cause an immediate repair loop.
 - Test no-quorum SYNC shutdown after durable application with all final outgoing
   messages suppressed. In 2-of-3 and 3-of-5 clusters, verify successor elections
   and election no-op commitment fence a majority even when remaining followers
