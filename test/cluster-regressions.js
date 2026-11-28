@@ -68,7 +68,7 @@ test('agreement covers the complete batch vector and DB2 transition', async (t) 
           t.equal(readMeta(node.procA.db).repair_state, 0n)
         } else {
           t.equal(readDatabase(node.procA.store.paths.procA, readMeta).repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-          t.notOk(node.procA.isOpen, 'applied no-quorum decision closes the Proc')
+          t.ok(node.procA._fenced, 'applied no-quorum decision makes the Proc inert')
         }
       }
       if (mode === 'different patchsets') {
@@ -79,7 +79,8 @@ test('agreement covers the complete batch vector and DB2 transition', async (t) 
         await Promise.all(restarted.map((node) => rejection(node.gate.open())))
         for (const node of restarted) {
           t.notOk(node.gate.isOpen, 'no-quorum fence blocks normal startup')
-          t.ok(roles.every((role) => node[role]._fatalError?.code === Err.REPAIR_NO_QUORUM),
+          t.ok(roles.every((role) => node[role]._fenced &&
+            node[role].engine.repairState === Err.REPAIR_NO_QUORUM),
             'each restarted Proc preserves the repair reason')
         }
         await Promise.all(c.gates().map((gate) => gate.close()))
@@ -137,7 +138,7 @@ test('a late unlisted patchset dissenter fences without producing another decisi
     const db = new DatabaseSync(`${c.directory}/${slow}1a`, { readOnly: true, readBigInts: true })
     try { t.equal(readMeta(db).repair_state, BigInt(Err.REPAIR_OUTSIDE)) } finally { db.close() }
     const reopened = c.makeNode(slow)
-    t.equal((await rejection(reopened.gate.open())).code, Err.LOCAL_TIMEOUT, 'outside-agreement repair cannot start protocol')
+    t.equal((await rejection(reopened.gate.open())).code, Err.REPAIR_OUTSIDE, 'outside-agreement repair cannot start protocol')
     t.ok(c.errors.some(({ id, role, error }) =>
       id === slow && role === 'procA' && error.code === Err.REPAIR_OUTSIDE))
     await reopened.gate.close()
@@ -318,14 +319,15 @@ test('idle drains, unapplied CMD suffixes, and commands received behind a repair
         f.complete(messages(r, 'execute')[0])
         // Use the real protocol to establish the terminal fence.
         const sync = pack({ type: 'sync', cmdSeq: 1n, quorum: false, agree: [], disagree: ['a', 'b', 'c'] })
-        t.equal(f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, sync)], commitSeq: 2n })),
-          undefined, 'SYNC shuts down without waiting for another command')
+        const fenced = f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, sync)], commitSeq: 2n }))
+        t.equal(messages(fenced, 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+          'SYNC reports its fence without waiting for another command')
         const r2 = f.rpc(append({ seqP: 2n, termP: 1n, data: [record(1n, cmd())], commitSeq: 3n }))
         t.equal(r2, undefined, 'a committed CMD behind the fence ends the input without a completion')
         t.equal(messages(r2, 'execute').length, 0, 'fenced node never executes a new CMD')
-        t.notOk(f.proc.isOpen)
+        t.ok(f.proc.isOpen && f.proc._fenced, 'the owner remains alive but inert')
         t.equal(f.diagnostics.filter(({ role, type }) => role === 'procA' && type === 'error').at(-1).error.code,
-          Err.REPAIR_NO_QUORUM, 'the applied SYNC already made the repair code fatal')
+          Err.REPAIR_NO_QUORUM, 'the applied SYNC already reported the repair error')
         t.equal(f.state().meta.applied_seq, 2n)
         continue
       }

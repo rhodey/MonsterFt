@@ -79,10 +79,17 @@ async function processCluster(options = {}) {
         }
         gate = new Gate(id, ids, (to, frame) => {
           if (!stopped) { supervisors.get(to)?.gate?.onReceive(frame) }
-        }, (to, frame) => local ? local.send(to, frame) : sockets.get(to).write(frame), {
+        }, (to, frame) => {
+          const deliver = () => local ? local.send(to, frame) : sockets.get(to).write(frame)
+          if (options.send?.({ id, to, frame, run, deliver }) === false) { return }
+          return deliver()
+        }, {
           tickInterval: 5, localTimeout: 1_500, applyTimeout: 400,
         })
-        gate.on('error', (error) => errors.push({ id, role: 'gate', error }))
+        gate.on('error', (error) => {
+          errors.push({ id, role: 'gate', error })
+          options.gateError?.({ id, error, run })
+        })
         run.gate = gate
         runs.get(id).push(run)
         return {
@@ -251,15 +258,35 @@ test('Supervisor kills hung Apply, rolls back its transaction, and resumes commi
   t.end()
 })
 
-test('supervised Proc errors exit before final repair completion and preserve the local fence', async (t) => {
+test('supervised repair waits for all three durable fences before terminating owners', async (t) => {
   let target = null
+  let delayed = null
+  let heldFence = false
   const completions = []
   const c = await processCluster({
+    send({ id, to, frame, deliver }) {
+      if (id !== target || to !== 'procC') { return }
+      const message = decodeFrame(frame)
+      if (message.tickCount === undefined) { return }
+      delayed = { cid: message.cid, deliver }
+      return false
+    },
     receive({ id, role, frame }) {
       if (id !== target || !roles.includes(role)) { return }
       const message = decodeFrame(frame)
       if (message.type === 'ack' && Array.isArray(message.outputs)) {
         completions.push({ role, message })
+        if (role === 'procA' && delayed?.cid === message.cid) {
+          heldFence = message.outputs.some((output) => {
+            const { to, message } = decodePayload(output)
+            return to === 'gate' && message.type === 'fence'
+          })
+          if (!heldFence) {
+            const next = delayed
+            delayed = null
+            next.deliver()
+          }
+        }
       }
     },
   })
@@ -272,38 +299,63 @@ test('supervised Proc errors exit before final repair completion and preserve th
     const syncs = []
     run.gate.on('sync', (message) => syncs.push(message))
     let stopped = null
-    supervisor.once('error', () => { stopped = supervisor.close() })
+    let shutdownState = null
+    run.gate.on('error', (error) => {
+      if (error.code !== Err.REPAIR_OUTSIDE) { return }
+      shutdownState = roles.map((role) =>
+        read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state)
+      stopped = supervisor.close()
+    })
     fs.writeFileSync(`${base}.reject`, '')
     const result = await c.leader().append(Buffer.from('repair'))
     t.equal(result[1], 'repair', 'the healthy quorum still returns its accepted result')
-    await until(() => stopped, 'Supervisor detects immediate Proc exit')
+    await until(() => heldFence && ['procA', 'procB'].every((role) =>
+      diagnostics(base).some((item) => item.role === role && item.code === Err.REPAIR_OUTSIDE)),
+    'two fenced Procs wait for the third input')
+    t.deepEqual(roles.map((role) =>
+      read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state),
+    [BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_NONE)],
+    'the third Proc has not installed its fence yet')
+    t.ok([...run.children.values()].every((child) =>
+      child.exitCode === null && child.signalCode === null), 'repair notifications leave all owners alive')
+    t.ok(run.gate.isOpen, 'Gate has not stopped after only two completions')
+    t.equal(stopped, null, 'Supervisor has not begun teardown')
+    t.equal(c.runs.get(target).length, 1, 'no replacement races the remaining Proc')
+    const completionId = delayed.cid
+    const last = delayed
+    delayed = null
+    last.deliver()
+    await until(() => stopped, 'Gate signals the agreed repair shutdown')
     await stopped
+    t.deepEqual(shutdownState, Array(3).fill(BigInt(Err.REPAIR_OUTSIDE)),
+      'all three fences are durable before Gate requests teardown')
+    t.deepEqual(completions.filter(({ message }) => message.cid === completionId)
+      .map(({ role }) => role).sort(), [...roles], 'Gate received all three completions')
     const final = completions.find(({ role, message }) => role === 'procA' &&
       message.outputs.some((output) => {
         const envelope = decodePayload(output)
         return envelope.to === 'gate' && envelope.message.type === 'sync' &&
           envelope.message.cmdSeq === result[0]
       }))
-    t.notOk(final, 'fatal repair sends no final completion')
-    t.notOk(syncs.some((sync) => sync.cmdSeq === result[0]),
-      'Gate cannot publish the unfinished repair input')
+    t.ok(final, 'the repair input preserves its final completion and ordinary outputs')
+    t.ok(syncs.some((sync) => sync.cmdSeq === result[0]),
+      'Gate publishes the agreed SYNC before shutdown')
     const local = diagnostics(base)
     t.deepEqual(local.filter(({ kind }) => kind === 'warn').map(({ role, code }) => [role, code]),
       [['apply', Err.APPLY_ERROR]], 'Apply keeps the dissent diagnostic local')
     const repairs = local.filter(({ code }) => code === Err.REPAIR_OUTSIDE)
-    t.ok(repairs.length > 0, 'the failed Proc reports its own diagnostic before exit')
-    t.ok(repairs.every(({ open }) => open === false), 'fatal observers see a stopped Proc')
+    t.ok(repairs.length >= 2, 'repair errors remain visible to Proc listeners')
+    t.ok(repairs.every(({ open }) => open === true), 'repair observers see alive inert owners')
     t.ok(repairs.every(({ role }) =>
       read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state === BigInt(Err.REPAIR_OUTSIDE)),
     'each reported repair fence is durable before its process exits')
     t.ok([...run.children.values()].every((child) =>
       child.exitCode !== null || child.signalCode !== null),
-    'Supervisor reaps every old owner after the first Proc exits')
-    t.ok(repairs.some(({ role }) => run.children.get(role).exitCode === 1),
-      'the reporting child exits itself with failure')
+    'Supervisor reaps every old owner after three-way repair agreement')
+    t.ok(c.errors.some(({ id, role, error }) => id === target && role === 'gate' &&
+      error.code === Err.REPAIR_OUTSIDE), 'Gate reports the agreed repair shutdown')
     t.notOk(c.errors.some(({ id, role, error }) => id === target && role === 'gate' &&
-      [Err.APPLY_ERROR, Err.REPAIR_OUTSIDE].includes(error.code)),
-    'Gate does not mirror owner diagnostics')
+      error.code === Err.APPLY_ERROR), 'Apply diagnostics remain local')
     t.equal(supervisor.gate, null)
   } finally { await c.close() }
   t.end()
@@ -332,6 +384,7 @@ test('supervised Apply warnings keep their owners running', async (t) => {
 test('supervised no-quorum shutdown preserves fences through replacement startup', async (t) => {
   const completions = []
   const closing = new Map()
+  const shutdowns = []
   const c = await processCluster({
     receive({ id, role, frame, run }) {
       const message = decodeFrame(frame)
@@ -339,17 +392,18 @@ test('supervised no-quorum shutdown preserves fences through replacement startup
         completions.push({ id, role, run, message })
       }
     },
+    gateError({ id, error, run }) {
+      if (error.code !== Err.REPAIR_NO_QUORUM) { return }
+      shutdowns.push({ id, run, states: roles.map((role) =>
+        read(`${run.base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state) })
+      // Allow one real replacement attempt, then stop its retry loop.
+      if (c.runs.get(id).length >= 2 && !closing.has(id)) {
+        closing.set(id, c.supervisors.get(id).close())
+      }
+    },
   })
   try {
     await c.open()
-    for (const [id, supervisor] of c.supervisors) {
-      supervisor.on('error', () => {
-        // Allow one real replacement attempt, then stop its retry loop.
-        if (c.runs.get(id).length >= 2 && !closing.has(id)) {
-          closing.set(id, supervisor.close())
-        }
-      })
-    }
     const impossible = await c.leader().append(Buffer.from('diverge')).catch((err) => err)
     t.equal(impossible.code, Err.REPAIR_NO_QUORUM, 'the early client error remains available')
     await until(() => closing.size >= 2, 'a majority shuts down and fails replacement startup', 10_000)
@@ -360,25 +414,31 @@ test('supervised no-quorum shutdown preserves fences through replacement startup
       const base = path.join(c.directory, id)
       const runs = c.runs.get(id)
       const repairs = diagnostics(base).filter(({ code }) => code === Err.REPAIR_NO_QUORUM)
-      t.ok(repairs.length > 0, `${id}: stopped Procs report the repair reason locally`)
-      t.ok(repairs.every(({ open }) => !open), `${id}: repair observers see closed owners`)
+      t.ok(repairs.length > 0, `${id}: Procs report the repair reason locally`)
+      t.ok(repairs.every(({ open }) => open), `${id}: repair observers see alive inert owners`)
       t.ok(repairs.every(({ role }) =>
         read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state === BigInt(Err.REPAIR_NO_QUORUM)),
       `${id}: each reporting Proc retains its durable fence`)
       t.equal(runs.length, 2, `${id}: Supervisor attempted one replacement`)
       for (const run of runs) {
+        t.deepEqual(shutdowns.find((shutdown) => shutdown.run === run)?.states,
+          Array(3).fill(BigInt(Err.REPAIR_NO_QUORUM)), `${id}: teardown observes three durable fences`)
         t.ok([...run.children.values()].every((child) =>
           child.exitCode !== null || child.signalCode !== null), `${id}: all owners are reaped`)
-        t.ok(repairs.some(({ pid }) => [...run.children.values()].some((child) =>
-          child.pid === pid && child.exitCode === 1)), `${id}: original and replacement owners reject normal operation`)
+        const completion = completions.find((item) => item.run === run && item.role === 'procA' &&
+          item.message.outputs.some((output) => {
+            const { to, message } = decodePayload(output)
+            return to === 'gate' && message.type === 'fence' && message.code === Err.REPAIR_NO_QUORUM
+          }))
+        t.ok(completion, `${id}: original and replacement owners publish their fence completion`)
+        t.deepEqual(completions.filter((item) => item.run === run && item.message.cid === completion.message.cid)
+          .map(({ role }) => role).sort(), [...roles], `${id}: all three completions authorize shutdown`)
       }
-      t.notOk(completions.some((completion) => completion.run === runs[1]),
-        `${id}: fenced replacement never completes its runtime start input`)
-      t.notOk(completions.some(({ id: sender, role, message }) => sender === id && role === 'procA' &&
+      t.ok(completions.some(({ id: sender, role, message }) => sender === id && role === 'procA' &&
         message.outputs.some((output) => {
           const { to, message: event } = decodePayload(output)
           return to === 'gate' && event.type === 'sync' && !event.quorum
-        })), `${id}: terminal SYNC never needs a final completion`)
+        })), `${id}: terminal SYNC retains its ordinary output`)
       t.equal(c.supervisors.get(id).gate, null, `${id}: replacement cannot restore participation`)
     }
   } finally { await c.close() }

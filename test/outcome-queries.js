@@ -85,7 +85,7 @@ test('early reports keep their first digest and cannot decide before the local r
 })
 
 for (const dissent of [false, true]) {
-  test(`early reports preserve ${dissent ? 'fatal leader dissent' : 'commit-before-close no-quorum repair'}`, (t) => {
+  test(`early reports preserve ${dissent ? 'leader dissent fencing' : 'commit-before-notify no-quorum repair'}`, (t) => {
     const f = protocol().leader()
     try {
       const execute = begin(f)
@@ -94,16 +94,18 @@ for (const dissent of [false, true]) {
       t.ok(f.procs.every((proc) => proc.isOpen), 'remote reports alone cannot fence the leader')
       const decided = f.complete(execute)
       if (dissent) {
-        t.equal(decided, undefined, 'fatal repair publishes no completion')
+        t.equal(messages(decided, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
+          'leader reports its durable fence in the completion')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
         t.equal(f.diagnostics.filter(({ type }) => type === 'error').length, 3)
       } else {
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
         t.ok(f.procs.every((proc) => proc.isOpen), 'early error and uncommitted SYNC do not close')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
-        t.equal(ack(f, page(decided)), undefined, 'committed SYNC closes without final outputs')
+        t.equal(messages(ack(f, page(decided)), 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+          'committed SYNC publishes the fence after durable application')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-        t.ok(f.procs.every((proc) => !proc.isOpen))
+        t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
       }
     } finally { f.close() }
     t.end()

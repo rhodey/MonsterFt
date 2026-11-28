@@ -1,4 +1,4 @@
-import { MonsterProc, udxClient } from '../src/index.js'
+import { MonsterProc, udxClient, ErrorCodes } from '../src/index.js'
 
 const nodeIds = ['1', '2', '3']
 const [id, socketPath, databasePath] = process.argv.slice(2)
@@ -13,9 +13,13 @@ const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
 )
 
+let repairExit = null
 proc.on('error', (err) => {
   console.error(`${id}/procA`, err.message, err)
-  process.exit(1)
+  if ([ErrorCodes.REPAIR_NO_QUORUM, ErrorCodes.REPAIR_OUTSIDE].includes(err.code)) {
+    // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
+    repairExit ??= setTimeout(() => process.exit(1), 5_000)
+  } else { process.exit(1) }
 })
 socket.on('data', (frame) => proc.onReceive(frame, 'gate'))
 socket.on('error', (err) => {

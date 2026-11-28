@@ -210,12 +210,12 @@ test('cluster dissenting follower warns before its repair fence closes it', asyn
     const before = c.calls.filter((call) => call.id === dissenter).length
     const restarted = c.makeNode(dissenter)
     const error = await restarted.gate.open().then(() => null, (err) => err)
-    t.equal(error.code, Err.LOCAL_TIMEOUT, 'reopening a repair-fenced node cannot complete startup')
+    t.equal(error.code, Err.REPAIR_OUTSIDE, 'reopening a repair-fenced node reports its agreed fence')
     t.equal(c.calls.filter((call) => call.id === dissenter).length, before,
       'receipt recovery and the repair fence prevent completed setup and CMD work from repeating')
-    t.ok(roles.every((role) => !restarted[role].isOpen &&
-      restarted[role]._fatalError.code === Err.REPAIR_OUTSIDE),
-    'every restarted Proc reports its durable repair fence and stops')
+    t.ok(roles.every((role) => restarted[role].isOpen && restarted[role]._fenced &&
+      restarted[role]._fatalError === null),
+    'every restarted Proc reports its durable fence and waits for coordinated cleanup')
   } finally { await c.close() }
   t.end()
 })

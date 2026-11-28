@@ -132,7 +132,8 @@ test('SYNC membership takes precedence over the unlisted digest comparison', (t)
       pending(f)
       f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, pack(sync(fields)))] }))
       t.equal(f.state().meta.repair_state, BigInt(expected))
-      t.equal(f.proc.isOpen, expected === 0)
+      t.ok(f.proc.isOpen, 'Proc remains available for coordinated cleanup')
+      t.equal(f.proc._fenced, expected !== 0)
     } finally { f.close() }
   }
   t.end()
@@ -294,7 +295,7 @@ test('leadership loss rejects queued work and recovery decides without replay', 
         digest: Buffer.alloc(16, outcome === 'outside' ? 8 : 9) }, 'c')
       if (outcome === 'outside') {
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
-        t.notOk(f.proc.isOpen)
+        t.ok(f.proc.isOpen && f.proc._fenced, 'the fenced Proc awaits coordinated cleanup')
       } else {
         t.equal(unpack(f.proc.log.head).quorum, outcome === 'agree')
       }

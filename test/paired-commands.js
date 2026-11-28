@@ -117,17 +117,19 @@ test('no-quorum and dissenting-leader decisions never attach a queued command', 
       decision(f, 1n, Buffer.alloc(16, 1))
       const decided = decision(f, 1n, Buffer.alloc(16, dissent ? 1 : 2), 'c')
       if (dissent) {
-        t.equal(decided, undefined, 'a dissenting leader publishes no completion')
+        t.equal(messages(decided, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
+          'a dissenting leader publishes its fence')
         t.equal(f.rows().length, 2, 'no decision or queued CMD is appended')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
-        t.equal(errors(f).length, 3, 'each Proc stops with its own repair error')
+        t.equal(errors(f).length, 3, 'each Proc reports its own repair error')
       } else {
         t.deepEqual(types(page(decided)), ['sync'])
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
         const fenced = ack(f, page(decided))
         t.equal(messages(fenced, 'execute', 'apply').length, 0)
-        t.equal(fenced, undefined, 'shutdown does not wait for a queued client reply')
-        t.ok(f.procs.every((proc) => !proc.isOpen), 'no-quorum closes after SYNC applies')
+        t.equal(messages(fenced, 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+          'shutdown control does not wait for a queued client reply')
+        t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced), 'no-quorum leaves Procs inert after SYNC applies')
         t.equal(f.state().meta.pending_cmd_seq, null)
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
         t.equal(f.rows().length, 3, 'queued command is never appended')
@@ -152,12 +154,14 @@ test('a dissenting follower fences before executing the CMD paired with SYNC', (
       seqP: 1n, termP: 1n, commitSeq: 3n,
       data: [record(1n, sync), record(1n, cmd([buf('must not execute')], [1n, 2n, 1n]))],
     }))
-    t.equal(fenced, undefined, 'fatal repair publishes no completion or next execution')
+    t.equal(messages(fenced, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
+      'repair reports its durable fence')
+    t.equal(messages(fenced, 'execute', 'apply').length, 0, 'the next command is not executed')
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE), 'the repair fence commits')
     t.equal(f.state().meta.applied_seq, 2n, 'only the SYNC is applied')
     t.equal(readApply(f.db2).seq, 1n, 'the prior Apply receipt remains unchanged')
     t.deepEqual(errors(f).map(({ error }) => error.code), roles.map(() => Err.REPAIR_OUTSIDE))
-    t.ok(f.procs.every((proc) => !proc.isOpen))
+    t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
   } finally { f.close() }
   t.end()
 })

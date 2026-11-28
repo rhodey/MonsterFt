@@ -3,7 +3,7 @@ import { pack, unpack } from 'msgpackr'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase } from '../src/storage.js'
 import { readApply, readMeta } from '../src/utils.js'
-import { encodeFrame } from '../src/wire.js'
+import { encodeFrame, checksum } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
 // Real Proc transactions and Raft messages, with deterministic delivery/time.
@@ -27,12 +27,24 @@ function network(ids, deliver = () => true) {
   }
   const invoke = (id, run) => {
     const member = members.get(id)
-    if (!member.proc.isOpen) { return }
+    if (!member.proc.isOpen || member.proc._fenced) { return }
     const wasLeader = member.proc.engine.state === 'leader'
     const term = member.proc.engine.term
+    const completions = new Map()
+    member.onSend = (proc, reply) => completions.set(proc.role, reply)
     const reply = run(member)
+    if (reply) {
+      for (const [index, role] of ['procB', 'procC'].entries()) {
+        const other = completions.get(role)
+        if (other?.tickCount !== reply.tickCount || other.outputs.length !== reply.outputs.length ||
+            reply.outputs.some((payload, i) =>
+              !checksum(payload).subarray(index * 8, index * 8 + 8).equals(Buffer.from(other.outputs[i])))) {
+          throw new Error('local completion agreement failed')
+        }
+      }
+    }
     collect(id, reply)
-    if (!member.proc.isOpen) { stopped.push({ id, wasLeader, term, reply }) }
+    if (member.proc._fenced) { stopped.push({ id, wasLeader, term, reply }) }
     return reply
   }
   const step = () => {
@@ -74,9 +86,17 @@ for (const size of [3, 5]) {
     const quorum = Math.floor(size / 2) + 1
     // The first leader reaches only the minimum SYNC quorum. Later leaders must
     // backtrack and copy the missing prefix to remaining members to commit.
-    const n = network(ids, ({ from, to, message }) => !(from === 'a' &&
-      ids.indexOf(to) >= quorum && message.type === 'append' &&
-      message.data?.some(({ entry }) => entry.length && unpack(entry).type === 'sync')))
+    const lostCommits = []
+    const n = network(ids, ({ from, to, message }) => {
+      // Final outputs are preserved, but remote delivery is not required for
+      // the local shutdown handshake or the successor-election progression.
+      if (message.type === 'append' && message.commitSeq >= 2n) {
+        lostCommits.push({ from, to, message })
+        return false
+      }
+      return !(from === 'a' && ids.indexOf(to) >= quorum && message.type === 'append' &&
+        message.data?.some(({ entry }) => entry.length && unpack(entry).type === 'sync'))
+    })
     try {
       n.elect('a')
       const first = n.members.get('a')
@@ -120,28 +140,31 @@ for (const size of [3, 5]) {
       }
 
       t.equal(n.stopped.length, quorum, 'a majority has applied the durable fence')
-      t.ok(n.stopped.every(({ wasLeader, reply }) => wasLeader && reply === undefined),
-        'each terminal leader input suppresses its completion and all final outputs')
-      t.equal(n.sent.filter(({ message }) =>
-        message.type === 'append' && message.commitSeq >= 2n).length, 0,
-      'no departing leader communicates the final commit position')
+      t.ok(n.stopped.every(({ wasLeader, reply }) => wasLeader &&
+        outputs(reply).at(-1)?.message.type === 'fence'),
+      'each terminal leader completes with an agreed fence control last')
+      t.ok(lostCommits.length > 0, 'final commit notifications are attempted but deliberately lost')
+      t.equal(lostCommits.length, n.sent.filter(({ message }) =>
+        message.type === 'append' && message.commitSeq >= 2n).length,
+      'no final commit notification reaches another member')
       t.ok(n.sent.some(({ from, to, message }) => from !== 'a' &&
         ids.indexOf(to) >= quorum && message.type === 'append' &&
         message.data?.some(({ entry }) => entry.length && unpack(entry).type === 'sync')),
       'successor replication backtracks and supplies the missing SYNC to other members')
       for (const { id, term } of n.stopped) {
         const member = n.members.get(id)
-        t.ok(member.procs.every((proc) => !proc.isOpen), `${id} closes all local Procs`)
+        t.ok(member.procs.every((proc) => proc.isOpen && proc._fenced),
+          `${id} keeps all local Procs alive and inert for coordinated cleanup`)
         for (const proc of member.procs) {
           const meta = readDatabase(member.paths[proc.role], readMeta)
-          t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${id}/${proc.role} fence survives close`)
+          t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${id}/${proc.role} fence is committed`)
           t.equal(meta.applied_seq, 2n, 'the fence and SYNC checkpoint committed together')
           t.equal(meta.pending_cmd_seq, null, 'the completed SYNC clears the pending command')
         }
         t.equal(member.proc.engine.term, term)
         const before = member.diagnostics.length
         member.reopen()
-        t.ok(member.procs.every((proc) => !proc.isOpen), `${id} cannot rejoin by restarting`)
+        t.ok(member.procs.every((proc) => proc.isOpen && proc._fenced), `${id} cannot rejoin by restarting`)
         t.deepEqual(member.diagnostics.slice(before).filter(({ type }) => type === 'error')
           .map(({ error }) => error.code), Array(3).fill(Err.REPAIR_NO_QUORUM),
         'restart fails with the original durable repair reason')
@@ -175,11 +198,13 @@ for (const committed of [1, 2]) {
       // Interrupt ordered local delivery after only some owners have committed.
       // All three already hold the SYNC, but only these owners learn commitment.
       for (const proc of f.procs.slice(0, committed)) {
-        t.equal(f.request(proc, {
+        const reply = f.request(proc, {
           type: 'cluster_message', tickCount: proc.tickCount + 1n,
           timems: proc.executor.timems,
           frame: encodeFrame({ to: 'a', message: { from: 'b', ...confirmation } }),
-        }), undefined, `${proc.role} commits the fence and stops without final outputs`)
+        })
+        t.equal(reply.type, 'ack', `${proc.role} completes the input after committing its fence`)
+        t.ok(proc.isOpen && proc._fenced, `${proc.role} waits inertly for coordination`)
       }
       const states = () => f.procs.map((proc) =>
         readDatabase(f.paths[proc.role], readMeta))
@@ -195,12 +220,12 @@ for (const committed of [1, 2]) {
       t.deepEqual(Buffer.from(f.rows().find((row) => row.seq === 2n).entry), sync,
         'startup retains the no-quorum SYNC bytes')
       if (committed === 2) {
-        t.ok(f.procs.every((proc) => !proc.isOpen), 'the locally agreed fence blocks all startup')
+        t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced), 'the locally agreed fence blocks protocol startup')
         t.ok(states().every((meta) => meta.repair_state === BigInt(Err.REPAIR_NO_QUORUM) &&
           meta.applied_seq === 2n && meta.pending_cmd_seq === null),
         'the third copy adopts the fenced majority and its applied checkpoint')
       } else {
-        t.ok(f.procs.every((proc) => proc.isOpen), 'the lone fence does not override two unfenced copies')
+        t.ok(f.procs.every((proc) => proc.isOpen && !proc._fenced), 'the lone fence does not override two unfenced copies')
         t.ok(states().every((meta) => meta.repair_state === BigInt(Err.REPAIR_NONE) &&
           meta.applied_seq === 1n && meta.pending_cmd_seq === 1n),
         'startup adopts the earlier checkpoint with its completed Apply receipt')
@@ -208,10 +233,11 @@ for (const committed of [1, 2]) {
         const page = messages(elected, 'append', 'b').find((message) => message.data)
         t.equal(page.data.at(-1).entry.length, 0, 'the new leader appends its election no-op')
         t.equal(f.proc.engine.commitSeq, 1n, 'the inherited SYNC still needs normal commitment')
-        t.equal(f.rpc({ type: 'ack', cid: page.cid, term: page.term,
-          seq: page.seqP + BigInt(page.data.length) }, 'b'), undefined,
-        'normal quorum replication commits the prefix and closes without final outputs')
-        t.ok(f.procs.every((proc) => !proc.isOpen), 'every Proc stops after reapplying the SYNC')
+        const reply = f.rpc({ type: 'ack', cid: page.cid, term: page.term,
+          seq: page.seqP + BigInt(page.data.length) }, 'b')
+        t.equal(messages(reply, 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+          'normal quorum replication commits the prefix and reports its fence')
+        t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced), 'every Proc becomes inert after reapplying the SYNC')
         t.ok(states().every((meta) => meta.repair_state === BigInt(Err.REPAIR_NO_QUORUM) &&
           meta.applied_seq === 2n && meta.pending_cmd_seq === null),
         'the replayed decision durably fences every local copy')

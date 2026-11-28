@@ -42,6 +42,7 @@ class MonsterProc extends EventEmitter {
     this._localEvents = null
     this._watchdog = null
     this._stopped = false
+    this._fenced = false
     this._closeError = null
     this._fatalError = null
   }
@@ -155,6 +156,7 @@ class MonsterProc extends EventEmitter {
     this._localEvents = []
     this.db.exec('BEGIN IMMEDIATE')
     this.store.checkGeneration()
+    let repairError = null
     this.executor.run(message.timems, () => {
       switch (message.type) {
         case 'start': this.engine.start(); break
@@ -167,7 +169,14 @@ class MonsterProc extends EventEmitter {
         case 'apply_result': this.engine.receiveApply(message.reply); break
         case 'tick': break
       }
-    }, () => this.engine.change())
+    }, () => {
+      this.engine.change()
+      const error = this.engine.fatalError
+      if (error?.code === Err.REPAIR_OUTSIDE || error?.code === Err.REPAIR_NO_QUORUM) {
+        repairError = error
+        this.output('gate', { type: 'fence', code: error.code })
+      }
+    })
     this.db.exec('COMMIT')
     const outputs = this._outputs
     const localEvents = this._localEvents
@@ -175,10 +184,15 @@ class MonsterProc extends EventEmitter {
     const fatalError = this.engine.fatalError
     this._outputs = null
     this._localEvents = null
-    // A repair fence is durable, but a terminal input publishes no outputs.
-    if (fatalError) {
+    if (fatalError && repairError === null) {
       this._fatal(fatalError)
       return
+    }
+    if (repairError !== null) {
+      // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
+      this._fenced = true
+      this.engine.stop()
+      this.executor.clear()
     }
     // Complete startup after commit, before synchronous ACK delivery can reenter.
     if (message.type === 'start') { this._startup = null }
@@ -187,6 +201,7 @@ class MonsterProc extends EventEmitter {
     // which may throw or close Proc.
     this._ack(message, { tickCount, outputs })
     for (const { type, error } of localEvents) { this._emitSafe(type, error) }
+    if (repairError !== null) { this._emitSafe('error', repairError) }
   }
 
   onReceive(frame, from) {
@@ -209,7 +224,7 @@ class MonsterProc extends EventEmitter {
         }
         return
       }
-      if (this._stopped) { return }
+      if (this._stopped || this._fenced) { return }
       const parsed = utilm.parseProcRequest(message, this.id, this.nodes)
       if (this._startup !== null) {
         this._startup.receive(parsed)

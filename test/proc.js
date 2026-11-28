@@ -9,6 +9,8 @@ import {
 } from '../src/storage.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
+import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
+import { pack } from 'msgpackr'
 
 const roles = ['procA', 'procB', 'procC']
 const seed = Buffer.from('10111213202122233031323340414243', 'hex')
@@ -479,38 +481,68 @@ test('Proc independently matches Apply replies to the original execution identit
   t.end()
 })
 
-test('Proc commits and reports intentional repair without a final completion', (t) => {
-  const f = fixture().startup()
-  try {
-    const proc = f.procs[0]
-    const err = new Err.ErrorWithCode('repair required', Err.REPAIR_OUTSIDE)
-    err.stack = 'original local repair trace'
-    proc.engine.start = () => {
-      proc.db.prepare('UPDATE monsterft_meta SET repair_state = ?').run(Err.REPAIR_OUTSIDE)
-      proc.engine.output('gate', { type: 'err', clientId: 'caller', ...wire.errorToWire(err, false) })
-      proc.engine.fatal(err)
-    }
-    const fatal = proc._fatal.bind(proc)
-    proc._fatal = (error) => {
-      t.notOk(proc.isOpen, 'a committed fatal fence does not complete startup')
-      fatal(error)
-    }
-    let sends = 0
-    proc._localSend = () => { sends++; throw new Error('send must not run') }
-    const reply = f.input(0, 'start')
-    t.equal(reply, undefined, 'terminal input publishes no buffered results or events')
-    t.equal(sends, 0, 'fatal repair makes no transport attempt')
-    t.equal(f.events[0].find((event) => event.type === 'error').value, err)
-    t.equal(err.stack, 'original local repair trace')
-    t.deepEqual(f.events[0].map(({ type }) => type), ['error', 'close'],
-      'the local error precedes successful resource closure')
-    t.equal(readDatabase(f.paths.procA, (db) => db.prepare('SELECT repair_state FROM monsterft_meta').get().repair_state),
-      BigInt(Err.REPAIR_OUTSIDE), 'repair fence retained through close')
-    t.notOk(proc.isOpen)
-    t.notOk(f.events[0].some((event) => event.type === 'fatal'), 'repair does not emit a redundant fatal event')
-  } finally { f.cleanup() }
-  t.end()
-})
+function repairDecision(f, code) {
+  const committed = f.rpc(append({ seqP: 0n, termP: 1n, commitSeq: 1n,
+    data: [record(1n, cmd())] }))
+  f.complete(messages(committed, 'execute', 'apply')[0])
+  const quorum = code === Err.REPAIR_OUTSIDE
+  return f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n,
+    data: [record(1n, pack({ type: 'sync', cmdSeq: 1n, quorum,
+      agree: quorum ? ['b', 'c'] : [], disagree: quorum ? ['a'] : ['a', 'b', 'c'],
+      ...(quorum ? { digest: Buffer.alloc(16, 1) } : {}),
+    }))],
+  }))
+}
+
+for (const code of [Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM]) {
+  test(`Proc repair ${code} commits, reports and waits alive for coordinated cleanup`, (t) => {
+    const f = protocol().setup()
+    try {
+      const proc = f.proc
+      const err = new Err.ErrorWithCode('repair required', code)
+      err.stack = 'original local repair trace'
+      proc.engine.repairError = () => err
+      const completions = []
+      let observed = null
+      f.onSend = (owner, reply) => {
+        if (reply.outputs && owner._fenced) {
+          t.notOk(owner.db.isTransaction, 'fence completion follows COMMIT')
+          completions.push(reply)
+        }
+      }
+      proc.on('error', (error) => {
+        observed = { error, open: proc.isOpen, fenced: proc._fenced,
+          sent: completions.length, state: readDatabase(f.paths.procA, readState) }
+      })
+      const reply = repairDecision(f, code)
+      const published = outputs(reply)
+      t.ok(published.some(({ message }) => message.type === 'ack'), 'replication ACK is preserved')
+      t.ok(published.some(({ message }) => message.type === 'sync'), 'SYNC event is preserved')
+      const notice = published.at(-1)
+      t.equal(notice.to, 'gate')
+      t.equal(notice.message.type, 'fence', 'repair control follows every ordinary output')
+      t.equal(notice.message.code, code)
+      assertOutputAgreement(t, completions)
+      t.equal(observed.error, err, 'listener keeps the original error and local trace')
+      t.equal(err.stack, 'original local repair trace')
+      t.ok(observed.open && observed.fenced, 'listener sees an inert owner with its database still open')
+      t.equal(observed.sent, 1, 'completion is sent before the listener runs')
+      t.equal(observed.state.meta.repair_state, BigInt(code), 'independent reader sees durable repair')
+      t.equal(observed.state.meta.applied_seq, 2n)
+      t.equal(observed.state.meta.pending_cmd_seq, null)
+      t.equal(proc._fatalError, null, 'repair bypasses fatal teardown')
+      const tick = proc.tickCount
+      t.equal(f.tick(proc.executor.timems + 10_000), undefined, 'inert owner ignores protocol work')
+      t.equal(proc.tickCount, tick)
+      t.ok(stateDigest(f.state()).equals(stateDigest(observed.state)), 'ignored input cannot mutate DB1')
+      t.equal(proc.executor.timers.size, 0, 'protocol timers are stopped')
+      t.ok(proc._watchdog, 'native watchdog remains active')
+      t.equal(f.request(proc, { type: 'close' }).type, 'ack', 'inert owner still acknowledges cleanup')
+      t.notOk(proc.isOpen)
+    } finally { f.close() }
+    t.end()
+  })
+}
 
 test('Proc keeps local diagnostics outside agreed outputs', (t) => {
   const f = fixture().startup()
@@ -528,32 +560,35 @@ test('Proc keeps local diagnostics outside agreed outputs', (t) => {
   t.end()
 })
 
-test('Proc commits quorum-impossible repair before closing without final outputs', (t) => {
-  const f = fixture().startup()
+test('Proc does not publish or report repair when its fence transaction fails', (t) => {
+  const f = protocol().setup()
   try {
-    const proc = f.procs[0]
-    const digest = Buffer.alloc(16, 1)
-    let observed
-    proc.on('error', (err) => {
-      observed = { code: err.code, open: proc.isOpen,
-        meta: readDatabase(f.paths.procA, (db) => db.prepare('SELECT * FROM monsterft_meta').get()) }
-    })
-    proc.engine.start = () => {
-      proc.db.prepare(`UPDATE monsterft_meta SET applied_seq = 1,
-        applied_entry_hash = ?, pending_cmd_seq = 1, applied_local_digest = ?`).run(digest, digest)
-      proc.engine.pendingCommand = { cmdSeq: 1n, localDigest: digest }
-      proc.engine.applySync({ type: 'sync', cmdSeq: 1n, quorum: false,
-        agree: [], disagree: ['a', 'b', 'c'] }, 2n, digest)
+    for (const proc of f.procs) proc.db.exec(`
+      CREATE TRIGGER fail_fence BEFORE UPDATE OF repair_state ON monsterft_meta
+      BEGIN SELECT RAISE(ABORT, 'failed fence'); END
+    `)
+    t.equal(repairDecision(f, Err.REPAIR_NO_QUORUM), undefined)
+    t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
+    t.equal(f.state().meta.applied_seq, 1n)
+    t.ok(f.procs.every((proc) => !proc.isOpen && !proc._fenced))
+    t.ok(f.diagnostics.filter(({ type }) => type === 'error').every(({ error }) => error.code === Err.SQLITE_ERROR),
+      'failed transaction reports its real fatal failure, not a durable repair')
+  } finally { f.close() }
+  t.end()
+})
+
+test('Proc repair waits retain the normal watchdog timeout', async (t) => {
+  const f = protocol({ localTimeout: 80 }).setup()
+  try {
+    repairDecision(f, Err.REPAIR_NO_QUORUM)
+    t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
+    await delay(120)
+    t.ok(f.procs.every((proc) => !proc.isOpen), 'Gate silence still makes each owner close itself')
+    for (const proc of f.procs) {
+      t.equal(proc._fatalError.code, Err.LOCAL_TIMEOUT)
+      t.equal(readDatabase(f.paths[proc.role], readState).meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
     }
-    const reply = f.input(0, 'start')
-    t.equal(reply, undefined, 'terminal input publishes no completion or final RPCs')
-    t.equal(observed.code, Err.REPAIR_NO_QUORUM)
-    t.notOk(observed.open, 'error listener observes a stopped owner')
-    t.equal(observed.meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), 'independent reader sees durable fence')
-    t.equal(observed.meta.applied_seq, 2n, 'SYNC checkpoint commits with the fence')
-    t.equal(observed.meta.pending_cmd_seq, null, 'pending command clears in the same commit')
-    t.notOk(proc.isOpen)
-  } finally { f.cleanup() }
+  } finally { f.close() }
   t.end()
 })
 

@@ -348,7 +348,10 @@ class Gate extends EventEmitter {
         this._enqueue({ type: 'apply_result', reply })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
-      if (message.type === 'ack' || message.type === 'err') { this._clientResult(message) }
+      if (message.type === 'fence') {
+        utilm.validateFence(message)
+        throw new Err.ErrorWithCode('repair required', message.code)
+      } else if (message.type === 'ack' || message.type === 'err') { this._clientResult(message) }
       else { this._emitEvent(message) }
     } else if (this.nodes.includes(to) && to !== this.id) {
       try {

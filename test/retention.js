@@ -133,11 +133,12 @@ test('slow Apply retains its unapplied tail and startup prunes only validated ap
     t.equal(pinned.proc.log.begin, 0n, 'slow Apply cannot trigger pruning from stored row count')
     pinned.complete(execute, [[0, 'ok']], digest)
     t.deepEqual(pinned.rows(), before, 'pending agreement still protects the whole tail')
-    t.equal(sync(pinned, false), undefined, 'no-quorum SYNC closes without final output')
+    t.equal(messages(sync(pinned, false), 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+      'no-quorum SYNC publishes a fence completion')
     t.equal(pinned.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
     t.equal(pinned.state().meta.applied_seq, 10n, 'the SYNC checkpoint commits before close')
     t.equal(pinned.rows()[0].seq, 0n, 'terminal SYNC stops before further retention work')
-    t.ok(pinned.procs.every((proc) => !proc.isOpen))
+    t.ok(pinned.procs.every((proc) => proc.isOpen && proc._fenced))
   } finally { pinned.close() }
   t.end()
 })

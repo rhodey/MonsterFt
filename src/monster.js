@@ -86,7 +86,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   start() {
-    if (this.repairState !== Err.REPAIR_NONE) { throw this.repairError() }
+    if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
     this.prune()
     super.start()
   }

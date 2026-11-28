@@ -73,6 +73,10 @@ const checksumCompletionSchema = completionSchema.extend({
 const captureSchema = z.looseObject({ selection: z.looseObject({
   state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB', 'procC']),
 }) })
+const fenceSchema = z.looseObject({
+  type: z.literal('fence'),
+  code: z.union([z.literal(Err.REPAIR_NO_QUORUM), z.literal(Err.REPAIR_OUTSIDE)]),
+})
 const statusSchema = z.looseObject({
   state: z.enum([FOLLOWER, CANDIDATE, LEADER]), leader: schemas.cid.nullable(),
   term: schemas.term, seq: schemas.seq, commitSeq: schemas.seq,
@@ -253,6 +257,7 @@ function validateLocalAckErr(message, request, role) {
 }
 
 const parseOutput = (payload) => validate(envelopeSchema, wire.decodePayload(payload), 'output')
+const validateFence = (message) => validate(fenceSchema, message, 'repair fence')
 
 function decodeEntry(buffer) {
   let entry
@@ -358,7 +363,7 @@ function parseProcRequest(message, id, nodes) {
 export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
-  parseOutput, validateEvent, validateCommandResult, decodeEntry,
+  parseOutput, validateFence, validateEvent, validateCommandResult, decodeEntry,
   asBuffer, outcomesWire, outcomesPublic, digestCmd, assertEncodable,
   digestEntry, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,

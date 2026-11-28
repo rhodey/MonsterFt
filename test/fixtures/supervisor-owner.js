@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { MonsterProc } from '../../src/proc.js'
 import { MonsterApply } from '../../src/apply.js'
 import { udxClient } from '../../src/net/udx.js'
+import { REPAIR_NO_QUORUM, REPAIR_OUTSIDE } from '../../src/error.js'
 
 const [role, id, base, socketPath] = process.argv.slice(2)
 const connection = await udxClient(socketPath)
@@ -38,9 +39,14 @@ const component = role === 'apply'
       return data.toString() === 'diverge' ? id : data.toString()
     })
   : new MonsterProc(role, id, ['a', 'b', 'c'], localSend, base, opts)
+let repairExit = null
 component.on('error', (err) => {
   try { diagnostics('error')(err) }
-  finally { process.exit(1) }
+  finally {
+    if (role !== 'apply' && [REPAIR_NO_QUORUM, REPAIR_OUTSIDE].includes(err.code)) {
+      repairExit ??= setTimeout(() => process.exit(1), 5_000)
+    } else { process.exit(1) }
+  }
 })
 component.on('warn', diagnostics('warn'))
 connection.on('data', (frame) => component.onReceive(frame, 'gate'))

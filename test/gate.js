@@ -70,6 +70,150 @@ const client = (input, values = input.items.map((buf) => [0, buf.toString()])) =
     to: 'gate', message: { type: 'ack', clientId: input.clientId, cmdSeq: 3n, results: values },
   })
 
+const fence = (code = Err.REPAIR_NO_QUORUM) => wire.encodePayload({
+  to: 'gate', message: { type: 'fence', code },
+})
+
+test('Gate releases preserved outputs then stops on three matching repair completions', async (t) => {
+  for (const code of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
+    for (const order of [procs, [...procs].reverse()]) {
+      const pending = new Map()
+      const events = []
+      const h = harness({
+        local({ to, message, complete }) {
+          if (message.type !== 'append') { return false }
+          const outputs = [
+            wire.encodePayload({ to: 'b', message: { type: 'append', cid: 'final-replication' } }),
+            wire.encodePayload({ to: 'gate', message: { type: 'commit', seq: 3n, status: status() } }),
+            wire.encodePayload({ to: 'gate', message: {
+              type: 'err', clientId: message.clientId,
+              error: wire.errorToWire(new Err.ErrorWithCode('original command repair error', code)),
+            } }),
+            fence(code),
+          ]
+          pending.set(to, { message, outputs, complete: () => complete(to, message, outputs) })
+          return true
+        },
+        send() { events.push('remote') },
+      })
+      h.gate.on('commit', () => events.push('commit'))
+      h.gate.on('error', () => {
+        t.notOk(h.gate.isOpen, 'Supervisor observes an already stopped Gate')
+        events.push('shutdown')
+      })
+      try {
+        await h.gate.open()
+        const work = h.gate.append(Buffer.from('one')).catch((err) => err)
+        const queued = h.gate.append(Buffer.from('two')).catch((err) => err)
+        await immediate()
+        const first = pending.get(order[0])
+        h.complete(order[0], { ...first.message, cid: 'old-input' }, first.outputs)
+        await immediate()
+        t.deepEqual(events, [], 'stale fence completion does not count')
+        for (const role of order.slice(0, 2)) {
+          pending.get(role).complete()
+          pending.get(role).complete()
+          await immediate()
+          t.ok(h.gate.isOpen, 'one or two replies, including duplicates, cannot stop Gate')
+          t.deepEqual(events, [], 'ordinary outputs wait for all three too')
+        }
+        pending.get(order[2]).complete()
+        const result = await work
+        t.equal(result.code, code)
+        t.equal(result.message, 'original command repair error', 'preceding client result is preserved')
+        const stopped = await queued
+        t.equal(stopped.code, code, 'queued work fails with the agreed repair reason')
+        t.deepEqual(events, ['remote', 'commit', 'shutdown'], 'fence follows preserved outputs in order')
+        t.deepEqual(h.errors, [stopped], 'one agreed shutdown notification reaches Supervisor')
+        t.equal(h.requests.filter(({ message }) => message.type === 'append').length, 3,
+          'queued work never reaches the Procs')
+        t.notOk(h.requests.some(({ message }) => message.type === 'close'),
+          'the agreed stop does not require a local close acknowledgement')
+        await h.gate.close()
+        t.equal(h.requests.filter(({ message }) => message.type === 'close').length, 4,
+          'explicit cleanup remains available after the fence')
+      } finally { await h.gate.close() }
+    }
+  }
+  t.end()
+})
+
+test('Gate checks fence agreement before release and validates its code when routing', async (t) => {
+  const prefix = wire.encodePayload({ to: 'b', message: { type: 'append', cid: 'ordinary-output' } })
+  const cases = [
+    ['invalid repair code', fence(Err.SQLITE_ERROR), Err.RPC_ILLEGAL, 1],
+    ['repair code disagreement', fence(), Err.LOCAL_DIVERGENCE, 0],
+  ]
+  for (const [name, notice, code, sentCount] of cases) {
+    const h = harness({ local({ to, message, complete }) {
+      if (message.type !== 'append') { return false }
+      const value = name === 'repair code disagreement' && to === 'procB'
+        ? fence(Err.REPAIR_OUTSIDE) : notice
+      complete(to, message, [prefix, value])
+      return true
+    } })
+    try {
+      await h.gate.open()
+      const err = await h.gate.append(Buffer.from('one')).catch((err) => err)
+      t.equal(err.code, code, name)
+      t.equal(h.sent.length, sentCount, name === 'repair code disagreement'
+        ? 'checksum disagreement prevents preceding output release'
+        : 'ordinary output precedes routing validation')
+      t.deepEqual(h.errors, [err], `${name}: one failure notification`)
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate rejects fenced startup through its ordinary three-Proc completion path', async (t) => {
+  for (const code of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
+    const h = harness({ outputs: (message) => message.type === 'start' ? [fence(code)] : [] })
+    try {
+      const err = await h.gate.open().catch((err) => err)
+      t.equal(err.code, code, 'startup returns the persisted repair reason')
+      t.notOk(h.gate.isOpen)
+      t.deepEqual(h.errors, [err])
+      t.equal(h.requests.filter(({ message }) => message.type === 'start').length, 3)
+      t.equal(h.gate._requests.size, 0, 'startup leaves no pending requests')
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate retains its normal timeout when fewer than three fence completions arrive', async (t) => {
+  for (const count of [1, 2]) {
+    const h = harness({ opts: { localTimeout: 30 }, local({ to, message, complete }) {
+      if (message.type !== 'append') { return false }
+      if (procs.indexOf(to) < count) { complete(to, message, [fence()]) }
+      return true
+    } })
+    try {
+      await h.gate.open()
+      const err = await h.gate.append(Buffer.from('one')).catch((err) => err)
+      t.equal(err.code, Err.LOCAL_TIMEOUT, `${count} replies: missing completion is an ordinary timeout`)
+      t.deepEqual(h.errors, [err])
+      t.equal(h.sent.length, 0)
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('a remote fence-shaped frame cannot directly shut down Gate', async (t) => {
+  const h = harness()
+  try {
+    await h.gate.open()
+    h.gate.onReceive(wire.encodeFrame({ to: 'gate', message: {
+      type: 'fence', code: Err.REPAIR_NO_QUORUM,
+    } }))
+    await immediate()
+    t.ok(h.gate.isOpen)
+    t.deepEqual(h.errors, [])
+    t.equal(h.requests.filter(({ message }) => message.type === 'cluster_message').length, 3,
+      'remote input is delegated to the Procs rather than treated as local agreement')
+  } finally { await h.gate.close() }
+  t.end()
+})
+
 test('Gate defaults Apply timeout to five seconds and permits an override', (t) => {
   const make = (opts) => new Gate('a', ['a', 'b', 'c'], () => {}, () => {}, opts)
   t.equal(make().applyTimeout, 5_000)
