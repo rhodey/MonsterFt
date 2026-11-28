@@ -7,6 +7,7 @@ use crate::{
     protocol::{
         self, ApplyCompletion, CommandResult, Envelope, Event, Execute, Outcome, State, Status,
     },
+    rpc::GateNotice,
     storage::Capture,
     wire,
 };
@@ -1073,7 +1074,13 @@ impl GateRunner {
                 wire::frame_payload(&payload, &hash)?,
             )
         } else if envelope.to == "gate" {
-            if kind == "ack" || kind == "err" {
+            if kind == "fence" {
+                let GateNotice::Fence { code } = local::decode_value(envelope.message)?;
+                if !matches!(code, Code::RepairNoQuorum | Code::RepairOutside) {
+                    return Err(Error::new(Code::RpcIllegal, "repair fence code is illegal"));
+                }
+                Err(Error::new(code, "repair required"))
+            } else if kind == "ack" || kind == "err" {
                 self.client_result(envelope.message)
             } else {
                 let event: Event = local::decode_value(envelope.message)?;

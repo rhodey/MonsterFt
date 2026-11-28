@@ -307,7 +307,10 @@ fn deliver(locals: &mut LocalProcs, tick: i64, input: Input) {
         timems: tick as u64,
         input,
     };
-    locals.procs[0].on_receive(wire::encode_frame(&ordered).unwrap(), "gate");
+    let frame = wire::encode_frame(&ordered).unwrap();
+    for proc in &mut locals.procs {
+        proc.on_receive(frame.clone(), "gate");
+    }
 }
 
 fn append_input(previous: i64, commit: i64, entries: Vec<monsterft::log::LogEntry>) -> Input {
@@ -452,7 +455,11 @@ fn append_repair_decision(locals: &mut LocalProcs, quorum: bool) {
 }
 
 #[test]
-fn repair_decisions_commit_before_shutdown_and_publish_no_final_output() {
+fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_cleanup() {
+    use monsterft::{
+        protocol::{Envelope, Event},
+        rpc::GateNotice,
+    };
     for (quorum, code, repair) in [
         (true, Code::RepairOutside, storage::REPAIR_OUTSIDE),
         (false, Code::RepairNoQuorum, storage::REPAIR_NO_QUORUM),
@@ -464,22 +471,27 @@ fn repair_decisions_commit_before_shutdown_and_publish_no_final_output() {
         let observed = Rc::new(RefCell::new(Vec::new()));
         let errors = observed.clone();
         locals.procs[0].diagnostics.on_error(move |error| {
-            assert!(stop.is_stopped());
+            assert!(!stop.is_stopped());
             assert_eq!(error.code, Some(code));
             // Another connection can observe only committed state, even from
-            // the synchronous terminal error listener.
+            // the synchronous repair error listener.
             let db = rusqlite::Connection::open(&path).unwrap();
             let meta = storage::read_meta(&db).unwrap();
             assert_eq!(meta.repair_state, repair);
             assert_eq!(meta.applied_seq, 2);
             assert_eq!(meta.pending_cmd_seq, None);
-            assert!(!replies.borrow().iter().any(|r| matches!(
-                r,
-                LocalReply::Ack {
-                    tick_count: Some(4),
-                    ..
-                }
-            )));
+            let replies = replies.borrow();
+            let LocalReply::Ack {
+                tick_count: Some(4),
+                outputs: Some(outputs),
+                ..
+            } = replies.last().unwrap()
+            else {
+                panic!("repair error preceded its completion");
+            };
+            let out: Envelope<GateNotice> = wire::decode_payload(outputs.last().unwrap()).unwrap();
+            assert_eq!(out.to, "gate");
+            assert!(matches!(out.message, GateNotice::Fence { code: seen } if seen == code));
             errors.borrow_mut().push("error");
         });
         let closes = observed.clone();
@@ -487,13 +499,170 @@ fn repair_decisions_commit_before_shutdown_and_publish_no_final_output() {
             .diagnostics
             .on_close(move || closes.borrow_mut().push("close"));
         append_repair_decision(&mut locals, quorum);
-        assert!(locals.procs[0].is_stopped());
-        assert_eq!(*observed.borrow(), vec!["error", "close"]);
+        for proc in &locals.procs {
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
+            assert!(proc.store.db().unwrap().is_autocommit());
+            assert_eq!(
+                storage::read_meta(proc.store.db().unwrap())
+                    .unwrap()
+                    .repair_state,
+                repair
+            );
+        }
+        assert_eq!(*observed.borrow(), vec!["error"]);
+        let outputs: Vec<_> = locals
+            .replies
+            .iter()
+            .map(|replies| {
+                let replies = replies.borrow();
+                let LocalReply::Ack {
+                    tick_count: Some(4),
+                    outputs: Some(outputs),
+                    ..
+                } = replies.last().unwrap()
+                else {
+                    panic!("repair completion missing");
+                };
+                outputs.clone()
+            })
+            .collect();
+        assert_eq!(outputs[0].len(), outputs[1].len());
+        assert_eq!(outputs[0].len(), outputs[2].len());
+        for (index, payload) in outputs[0].iter().enumerate() {
+            let hash = wire::checksum(payload);
+            assert_eq!(outputs[1][index].as_ref(), &hash[..8]);
+            assert_eq!(outputs[2][index].as_ref(), &hash[8..]);
+        }
+        let decoded: Vec<Envelope<Value>> = outputs[0]
+            .iter()
+            .map(|out| wire::decode_payload(out).unwrap())
+            .collect();
+        assert!(
+            decoded[..decoded.len() - 1].iter().any(|out| {
+                out.to == "gate"
+                    && matches!(
+                        rmpv::ext::from_value::<Event>(out.message.clone()),
+                        Ok(Event::Sync { cmd_seq: 1, .. })
+                    )
+            }),
+            "committed ordinary SYNC output precedes the fence"
+        );
         assert_eq!(storage::read_apply(&locals._apply).unwrap().seq, 1);
-        let before = locals.replies[0].borrow().len();
+        let before: Vec<_> = locals.replies.iter().map(|r| r.borrow().len()).collect();
+        let snapshots: Vec<_> = locals
+            .procs
+            .iter()
+            .map(|p| storage::read_state(p.store.db().unwrap()).unwrap())
+            .collect();
         deliver(&mut locals, 5, append_input(2, 3, vec![command_entry()]));
-        assert_eq!(locals.replies[0].borrow().len(), before);
+        for (index, proc) in locals.procs.iter_mut().enumerate() {
+            proc.on_receive(
+                wire::encode_frame(&StartupRequest::Hello {
+                    cid: "ignored-restart".into(),
+                    seed: [2; 16],
+                })
+                .unwrap(),
+                "gate",
+            );
+            assert_eq!(locals.replies[index].borrow().len(), before[index]);
+            assert_eq!(proc.tick_count, 4);
+            assert_eq!(
+                storage::read_state(proc.store.db().unwrap()).unwrap(),
+                snapshots[index]
+            );
+            proc.on_receive(
+                wire::encode_frame(&StartupRequest::Close {
+                    cid: "cleanup".into(),
+                })
+                .unwrap(),
+                "gate",
+            );
+            assert!(proc.is_stopped());
+            assert!(!proc.is_open());
+            assert!(proc.store.db().is_err());
+            assert!(proc.fatal_error().is_none());
+            assert!(
+                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if cid == "cleanup")
+            );
+        }
         assert_eq!(*observed.borrow(), vec!["error", "close"]);
+    }
+}
+
+#[test]
+fn inert_repair_owners_keep_the_normal_gate_watchdog() {
+    for (quorum, code) in [(true, Code::RepairOutside), (false, Code::RepairNoQuorum)] {
+        let mut locals = LocalProcs::new();
+        let previous_deadline = locals.procs[0].watchdog_deadline().unwrap();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        locals.procs[0]
+            .diagnostics
+            .on_error(move |error| seen.borrow_mut().push(error.code));
+        append_repair_decision(&mut locals, quorum);
+        let deadline = locals.procs[0].watchdog_deadline().unwrap();
+        assert!(
+            deadline >= previous_deadline,
+            "repair completion resets the ordinary watchdog"
+        );
+        deliver(&mut locals, 5, Input::Tick);
+        let proc = &mut locals.procs[0];
+        assert_eq!(
+            proc.watchdog_deadline(),
+            Some(deadline),
+            "ignored input does not extend the deadline"
+        );
+        proc.check_watchdog(deadline - Duration::from_millis(1));
+        assert!(proc.is_open());
+        assert!(!proc.is_stopped());
+        proc.check_watchdog(deadline);
+        assert!(proc.is_stopped());
+        assert!(!proc.is_open());
+        assert_eq!(proc.fatal_error().unwrap().code, Some(Code::LocalTimeout));
+        assert_eq!(*errors.borrow(), vec![Some(code), Some(Code::LocalTimeout)]);
+        assert_eq!(proc.tick_count, 4);
+    }
+}
+
+#[test]
+fn inert_repair_owners_observe_stop_requests_before_ignoring_inputs() {
+    for quorum in [true, false] {
+        for startup in [true, false] {
+            let mut locals = LocalProcs::new();
+            append_repair_decision(&mut locals, quorum);
+            let proc = &mut locals.procs[0];
+            assert!(proc.is_open());
+            let closes = Rc::new(RefCell::new(0));
+            let seen = closes.clone();
+            proc.diagnostics.on_close(move || *seen.borrow_mut() += 1);
+            let replies = locals.replies[0].borrow().len();
+            proc.stop_handle().stop();
+            let frame = if startup {
+                wire::encode_frame(&StartupRequest::Hello {
+                    cid: "cancelled-startup".into(),
+                    seed: [2; 16],
+                })
+            } else {
+                wire::encode_frame(&OrderedInput {
+                    cid: "cancelled-tick".into(),
+                    tick_count: 5,
+                    timems: 5,
+                    input: Input::Tick,
+                })
+            }
+            .unwrap();
+            proc.on_receive(frame, "gate");
+            assert!(proc.is_stopped());
+            assert!(!proc.is_open());
+            assert!(proc.store.db().is_err());
+            assert!(proc.fatal_error().is_none());
+            assert_eq!(proc.watchdog_deadline(), None);
+            assert_eq!(proc.tick_count, 4);
+            assert_eq!(locals.replies[0].borrow().len(), replies);
+            assert_eq!(*closes.borrow(), 1);
+        }
     }
 }
 

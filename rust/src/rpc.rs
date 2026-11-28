@@ -208,6 +208,12 @@ pub enum ApplyRequest {
     },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GateNotice {
+    Fence { code: Code },
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum OutputMessage {
@@ -215,6 +221,7 @@ pub enum OutputMessage {
     Apply(ApplyRequest),
     Event(Event),
     Client(ClientReply),
+    Notice(GateNotice),
 }
 
 #[derive(Clone, Debug, Serialize)]

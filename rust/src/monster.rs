@@ -92,7 +92,8 @@ impl Engine {
     }
     pub(crate) fn start(&mut self, ctx: &mut Context<'_>) -> Result<()> {
         if self.repair_state != REPAIR_NONE {
-            return Err(self.repair_error(None));
+            self.fatal(ctx, self.repair_error(None));
+            return Ok(());
         }
         self.prune(ctx)?;
         self.reset_election(ctx)

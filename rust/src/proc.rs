@@ -7,7 +7,7 @@ use crate::{
     executor::Executor,
     local::{self, Input, LocalReply, OrderedInput, Received, SendFrame, StartupRequest},
     protocol,
-    rpc::{Diagnostic, Output},
+    rpc::{Diagnostic, GateNotice, Output, OutputMessage},
     startup::{Startup, StartupAction},
     storage::{ProcRole, ProtocolStore},
     wire,
@@ -50,6 +50,7 @@ pub struct Proc {
     watchdog: Option<tokio::time::Instant>,
     stop: StopHandle,
     stopped: bool,
+    fenced: bool,
     close_error: Option<Error>,
     fatal_error: Option<Error>,
 }
@@ -96,6 +97,7 @@ impl Proc {
             watchdog: None,
             stop: StopHandle::default(),
             stopped: false,
+            fenced: false,
             close_error: None,
             fatal_error: None,
         })
@@ -194,6 +196,9 @@ impl Proc {
         }
         if self.stop.is_stopped() {
             self.close()?;
+            return Ok(());
+        }
+        if self.fenced {
             return Ok(());
         }
         let startup = self
@@ -352,26 +357,38 @@ impl Proc {
         // Capture and encode while the transaction still belongs to this input.
         // Encoding failure must roll it back, just like a processing failure.
         let fatal_error = self.engine.as_ref().and_then(Engine::fatal_error).cloned();
-        let committed_outputs = if fatal_error.is_some() {
-            Vec::new()
-        } else {
-            outputs
-                .iter()
-                .map(|output| {
-                    let payload = wire::encode_payload(output)?;
-                    Ok(match self.role {
-                        ProcRole::A => payload.into(),
-                        ProcRole::B => Bytes::copy_from_slice(&wire::checksum(&payload)[..8]),
-                        ProcRole::C => Bytes::copy_from_slice(&wire::checksum(&payload)[8..]),
-                    })
+        let repair_code = fatal_error
+            .as_ref()
+            .and_then(|error| error.code)
+            .filter(|code| matches!(code, Code::RepairOutside | Code::RepairNoQuorum));
+        if let Some(code) = repair_code {
+            outputs.push(Output {
+                to: "gate".into(),
+                message: OutputMessage::Notice(GateNotice::Fence { code }),
+            });
+        }
+        let committed_outputs = outputs
+            .iter()
+            .map(|output| {
+                let payload = wire::encode_payload(output)?;
+                Ok(match self.role {
+                    ProcRole::A => payload.into(),
+                    ProcRole::B => Bytes::copy_from_slice(&wire::checksum(&payload)[..8]),
+                    ProcRole::C => Bytes::copy_from_slice(&wire::checksum(&payload)[8..]),
                 })
-                .collect::<Result<Vec<_>>>()?
-        };
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.store.db()?.prepare_cached("COMMIT")?.execute([])?;
         if let Some(error) = fatal_error {
-            // Repair fences survive; final completion and protocol outputs do not.
-            self.fatal(error);
-            return Ok(());
+            if repair_code.is_none() {
+                self.fatal(error);
+                return Ok(());
+            }
+            // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
+            self.fenced = true;
+            self.engine.as_mut().unwrap().stop();
+            self.executor.clear();
+            diagnostics.push(Diagnostic::Error(error));
         }
         if starting {
             self.startup = None;
@@ -422,6 +439,9 @@ impl Proc {
             }
             if self.stop.is_stopped() {
                 self.close()?;
+                return Ok(());
+            }
+            if self.fenced {
                 return Ok(());
             }
             self.input(local::decode_value(value)?)

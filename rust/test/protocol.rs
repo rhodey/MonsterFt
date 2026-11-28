@@ -10,11 +10,30 @@ use monsterft::{
     error::{Code, Error},
     local::{Input, OrderedInput},
     protocol::{Event, State},
-    rpc::{ClientReply, Rpc, RpcEnvelope},
+    rpc::{ClientReply, GateNotice, Rpc, RpcEnvelope},
     storage::{self, ProcRole},
 };
 use std::collections::VecDeque;
 use support::*;
+
+fn assert_fence(out: &Outputs, code: Code) {
+    assert!(executes(out).is_empty(), "repair does not execute Apply");
+    let final_output = out.last().expect("repair completion contains its fence");
+    assert_eq!(final_output.to, "gate");
+    assert!(matches!(
+        rmpv::ext::from_value::<GateNotice>(final_output.message.clone()).unwrap(),
+        GateNotice::Fence { code: seen } if seen == code
+    ));
+    assert_eq!(
+        out.iter()
+            .filter(|output| {
+                output.to == "gate"
+                    && rmpv::ext::from_value::<GateNotice>(output.message.clone()).is_ok()
+            })
+            .count(),
+        1
+    );
+}
 
 #[test]
 fn no_quorum_sync_stays_unfenced_until_commit_then_blocks_repeated_restart() {
@@ -38,24 +57,48 @@ fn no_quorum_sync_stays_unfenced_until_commit_then_blocks_repeated_restart() {
         state.meta.repair_state == storage::REPAIR_NONE && state.meta.pending_cmd_seq == Some(1)
     }));
     let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+    let out = f.input(input);
+    assert_fence(&out, Code::RepairNoQuorum);
     assert!(
-        f.try_input(input).is_none(),
-        "terminal input has no completion/RPCs"
+        rpcs(&out, "b")
+            .iter()
+            .any(|rpc| matches!(rpc, Rpc::Ack { .. })),
+        "the append ACK is retained"
+    );
+    assert!(
+        out.iter().any(|output| {
+            output.to == "gate"
+                && matches!(
+                    rmpv::ext::from_value::<Event>(output.message.clone()),
+                    Ok(Event::Sync { cmd_seq: 1, .. })
+                )
+        }),
+        "the committed SYNC event is retained"
     );
     let receipt = f.receipt();
     for attempt in 0..3 {
         if attempt > 0 {
-            assert!(f.try_reopen().is_none(), "normal restart must stay fenced");
+            let out = f
+                .try_reopen()
+                .expect("normal restart reports its existing fence");
+            assert_fence(&out, Code::RepairNoQuorum);
         }
         for proc in &f.procs {
-            assert!(proc.is_stopped());
-            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RepairNoQuorum));
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
         }
         for (state, _) in f.snapshot() {
             assert_eq!(state.meta.repair_state, storage::REPAIR_NO_QUORUM);
             assert_eq!(state.meta.applied_seq, 2);
             assert_eq!(state.meta.pending_cmd_seq, None);
         }
+        let before = f.snapshot();
+        assert!(
+            f.try_input(Input::Tick).is_none(),
+            "fenced owners ignore protocol input"
+        );
+        assert_eq!(f.snapshot(), before);
         assert_eq!(f.receipt(), receipt, "restart does not execute Apply");
     }
 }
@@ -88,11 +131,12 @@ fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecut
         })
         .unwrap();
         // Interrupt Gate's delivery after only this many owners committed the
-        // terminal input. The remaining owners never receive that input.
+        // fencing input. The remaining owners never receive that input.
         for proc in f.procs.iter_mut().take(applied) {
             proc.on_receive(frame.clone(), "gate");
-            assert!(proc.is_stopped());
-            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RepairNoQuorum));
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
         }
         assert_eq!(
             f.snapshot()
@@ -101,15 +145,14 @@ fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecut
                 .count(),
             applied
         );
-        let resumed = f.try_reopen();
+        let resumed = f.try_reopen().expect("restart completes local agreement");
         if applied == 2 {
-            assert!(
-                resumed.is_none(),
-                "the agreed local fence survives adoption"
-            );
+            assert_fence(&resumed, Code::RepairNoQuorum);
         } else {
             assert!(
-                resumed.is_some(),
+                resumed
+                    .iter()
+                    .all(|out| rmpv::ext::from_value::<GateNotice>(out.message.clone()).is_err()),
                 "one local outlier cannot overrule two copies"
             );
             for (state, rows) in f.snapshot() {
@@ -121,11 +164,12 @@ fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecut
             // Ordinary leader commitment re-applies the retained SYNC. No CMD
             // is executed again while recovering the missing local fence.
             let input = f.rpc_input("b", append(1, 2, 1, 2, None));
-            assert!(f.try_input(input).is_none());
+            assert_fence(&f.input(input), Code::RepairNoQuorum);
         }
         for proc in &f.procs {
-            assert!(proc.is_stopped());
-            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RepairNoQuorum));
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
         }
         for (state, _) in f.snapshot() {
             assert_eq!(state.meta.repair_state, storage::REPAIR_NO_QUORUM);
@@ -133,6 +177,58 @@ fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecut
             assert_eq!(state.meta.pending_cmd_seq, None);
         }
         assert_eq!(f.receipt(), receipt);
+    }
+}
+
+#[test]
+fn failed_repair_fence_write_rolls_back_without_publishing_completion() {
+    for (quorum, code) in [(true, Code::RepairOutside), (false, Code::RepairNoQuorum)] {
+        let mut f = Protocol::new(Options::default());
+        f.setup();
+        f.pending();
+        let decision = monsterft::log::LogEntry {
+            term: 1,
+            entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+                cmd_seq: 1,
+                quorum,
+                agree: if quorum {
+                    vec!["b".into(), "c".into()]
+                } else {
+                    vec![]
+                },
+                disagree: if quorum {
+                    vec!["a".into()]
+                } else {
+                    f.nodes.clone()
+                },
+                digest: quorum.then_some([9; 16]),
+            })
+            .unwrap(),
+        };
+        f.rpc("b", append(1, 1, 1, 1, Some(vec![decision])));
+        let before = f.snapshot();
+        let receipt = f.receipt();
+        f.sql("CREATE TRIGGER reject_fence BEFORE UPDATE ON monsterft_meta WHEN NEW.repair_state != 0 BEGIN SELECT RAISE(ABORT,'repair fence write failed'); END;");
+        let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+        assert!(f.try_input(input).is_none());
+        for proc in &f.procs {
+            assert!(proc.is_stopped());
+            let error = proc.fatal_error().unwrap();
+            assert_eq!(error.code, Some(Code::SqliteError));
+            assert!(error.message.contains("repair fence write failed"));
+        }
+        assert_eq!(
+            f.snapshot(),
+            before,
+            "a failed fence leaves the committed checkpoint unchanged"
+        );
+        assert_eq!(f.receipt(), receipt);
+        f.sql("DROP TRIGGER reject_fence");
+        f.reopen();
+        assert_eq!(f.snapshot(), before);
+        let out = f.rpc("b", append(1, 2, 1, 2, None));
+        assert_fence(&out, code);
+        assert_eq!(f.receipt(), receipt, "retry never re-executes the CMD");
     }
 }
 

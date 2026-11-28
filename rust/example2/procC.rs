@@ -38,11 +38,23 @@ async fn run() -> Result<()> {
     )?;
 
     let id = args.id.clone();
+    let mut repair_exit_scheduled = false;
 
     proc.diagnostics.on_error(move |error| {
         eprintln!("{id}/procC: {error}");
 
-        std::process::exit(1);
+        if matches!(error.code, Some(Code::RepairNoQuorum | Code::RepairOutside)) {
+            // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
+            if !repair_exit_scheduled {
+                repair_exit_scheduled = true;
+                tokio::task::spawn_local(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    std::process::exit(1);
+                });
+            }
+        } else {
+            std::process::exit(1);
+        }
     });
 
     // Wait for Gate's endpoint before starting this component.

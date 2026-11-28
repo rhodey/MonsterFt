@@ -6,7 +6,7 @@ use monsterft::{
     gate::{Gate, GateOptions},
     local::LocalReply,
     protocol::Envelope,
-    rpc::ClientReply,
+    rpc::{ClientReply, GateNotice},
     storage::{Capture, ProcRole},
     supervisor::{ChildRole, ChildSpec, Children, Setup, Supervisor, SupervisorOptions},
     wire,
@@ -75,6 +75,10 @@ struct Run {
     cleanups: Cell<usize>,
     gate: RefCell<Option<Gate>>,
     failed: RefCell<Option<oneshot::Sender<Result<()>>>>,
+    fence: Cell<Option<Code>>,
+    held_fence: RefCell<Option<GateMessage>>,
+    gate_errors: RefCell<Vec<Error>>,
+    live_children_at_stop: Cell<usize>,
 }
 
 fn setup(
@@ -138,6 +142,22 @@ fn setup(
                     })
                 });
             }
+            if let Some(code) = logs.fence.get() {
+                let payload = wire::encode_payload(&Envelope {
+                    to: "gate".into(),
+                    message: GateNotice::Fence { code },
+                })?;
+                outputs.push(if to == "procA" {
+                    Bytes::from(payload)
+                } else {
+                    let hash = wire::checksum(&payload);
+                    Bytes::copy_from_slice(if to == "procB" {
+                        &hash[..8]
+                    } else {
+                        &hash[8..]
+                    })
+                });
+            }
             LocalReply::Ack {
                 cid: cid.into(),
                 tick_count: Some(tick),
@@ -151,6 +171,10 @@ fn setup(
         };
         let receiver = send_to.borrow().as_ref().unwrap().clone();
         let message = (wire::encode_frame(&reply)?, Some(to.to_owned()));
+        if logs.fence.get().is_some() && to == "procC" && field(&value, "tickCount").is_some() {
+            assert!(logs.held_fence.borrow_mut().replace(message).is_none());
+            return Ok(());
+        }
         let delay = if kind == "close" {
             logs.close_delay.get()
         } else {
@@ -168,7 +192,7 @@ fn setup(
         }
         Ok(())
     });
-    let (gate, runner) = Gate::new(
+    let (gate, mut runner) = Gate::new(
         "1",
         vec!["1".into(), "2".into(), "3".into()],
         Box::new(|_, _| Ok(())),
@@ -181,6 +205,10 @@ fn setup(
     )?;
     *receiver.borrow_mut() = Some(gate.receiver());
     *record.gate.borrow_mut() = Some(gate.clone());
+    let diagnostics = record.clone();
+    runner
+        .diagnostics()
+        .on_error(move |error| diagnostics.gate_errors.borrow_mut().push(error.clone()));
     let gate_task = tokio::task::spawn_local(runner.run());
     let (failed_tx, failed_rx) = oneshot::channel();
     *record.failed.borrow_mut() = Some(failed_tx);
@@ -195,6 +223,13 @@ fn setup(
         .failed(async move { failed_rx.await.unwrap_or(Ok(())) })
         .stop(move || {
             stop.stops.set(stop.stops.get() + 1);
+            stop.live_children_at_stop.set(
+                stop.children
+                    .borrow()
+                    .values()
+                    .filter(|child| !child.has_exited())
+                    .count(),
+            );
             assert!(stop.gate.borrow().as_ref().unwrap().is_stopped());
             if stop_fails {
                 Err(Error::new(Code::SupervisorError, "injected stop failure"))
@@ -348,6 +383,80 @@ fn failed_transport_restarts_without_forwarding_its_diagnostic() {
         assert!(errors.borrow().is_empty());
         supervisor.close(false).await?;
         task.await.unwrap();
+        Ok(())
+    })
+}
+
+#[test]
+fn repair_agreement_stops_supervision_only_after_the_third_completion() {
+    run(async {
+        for code in [Code::RepairNoQuorum, Code::RepairOutside] {
+            for starting in [false, true] {
+                let record = Rc::new(Run::default());
+                if starting {
+                    record.fence.set(Some(code));
+                }
+                let copy = record.clone();
+                let (supervisor, runner) = Supervisor::new(
+                    move || {
+                        let copy = copy.clone();
+                        async move { setup(copy, false, false, false) }
+                    },
+                    SupervisorOptions {
+                        restart_delay: Duration::from_secs(60),
+                        ..options()
+                    },
+                )?;
+                let opens = Rc::new(Cell::new(0));
+                let count = opens.clone();
+                supervisor.on_open(move |_| count.set(count.get() + 1))?;
+                let task = tokio::task::spawn_local(runner.run());
+                let mut opening = Some(supervisor.open());
+                let mut operation = None;
+                if !starting {
+                    opening.take().unwrap().await?;
+                    record.fence.set(Some(code));
+                    operation = Some(
+                        supervisor
+                            .gate()
+                            .unwrap()
+                            .append_batch(vec![Bytes::from_static(b"repair")]),
+                    );
+                }
+                until(|| record.held_fence.borrow().is_some()).await;
+                // Let Gate consume A/B's replies while C's completion remains held.
+                tokio::task::yield_now().await;
+                let gate = record.gate.borrow().as_ref().unwrap().clone();
+                assert!(!gate.is_stopped());
+                assert_eq!(opens.get(), usize::from(!starting));
+                assert!(record.gate_errors.borrow().is_empty());
+                assert_eq!(record.stops.get(), 0);
+                assert_eq!(record.cleanups.get(), 0);
+                assert_eq!(record.children.borrow().len(), 4);
+                assert!(record.children.borrow().values().all(|c| !c.has_exited()));
+
+                let completion = record.held_fence.borrow_mut().take().unwrap();
+                gate.receiver().try_send(completion).unwrap();
+                until(|| record.cleanups.get() == 1).await;
+                assert!(gate.is_stopped());
+                assert!(!gate.is_open());
+                assert_eq!(opens.get(), usize::from(!starting));
+                assert_eq!(gate.wait_stopped().await.code, Some(code));
+                assert_eq!(record.gate_errors.borrow().len(), 1);
+                assert_eq!(record.gate_errors.borrow()[0].code, Some(code));
+                assert_eq!(record.stops.get(), 1);
+                assert_eq!(record.live_children_at_stop.get(), 4);
+                assert!(record.children.borrow().values().all(|c| c.has_exited()));
+                if let Some(operation) = operation {
+                    assert_eq!(operation.await.unwrap_err().code, Some(code));
+                }
+                supervisor.close(false).await?;
+                if let Some(opening) = opening {
+                    assert!(opening.await.is_err());
+                }
+                task.await.unwrap();
+            }
+        }
         Ok(())
     })
 }

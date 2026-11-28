@@ -4,7 +4,8 @@ use monsterft::{
     Value,
     error::{Code, Error},
     gate::{EventKind, Gate, GateEvent, GateOptions, GateRunner},
-    local::{LocalReply, OrderedInput, PROCS},
+    local::{Input, LocalReply, OrderedInput, PROCS},
+    rpc::{ClientReply, GateNotice, Output, OutputMessage},
     storage::{Capture, ProcRole},
     wire,
 };
@@ -60,6 +61,12 @@ impl Harness {
     }
     async fn open(&mut self) {
         let opening = self.gate.open();
+        for (to, input) in self.start_requests().await {
+            self.complete(&to, &input, vec![]);
+        }
+        opening.await.unwrap();
+    }
+    async fn start_requests(&mut self) -> Vec<(String, OrderedInput)> {
         let mut starts = Vec::new();
         while starts.len() < 3 {
             let (to, frame) = self.local.recv().await.unwrap();
@@ -92,10 +99,7 @@ impl Harness {
                 .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
                 .unwrap();
         }
-        for (to, input) in starts {
-            self.complete(&to, &input, vec![]);
-        }
-        opening.await.unwrap();
+        starts
     }
     fn complete(&self, to: &str, input: &OrderedInput, outputs: Vec<Bytes>) {
         let reply = LocalReply::Ack {
@@ -166,6 +170,215 @@ fn outputs(payloads: &[Bytes], role: &str) -> Vec<Bytes> {
             _ => panic!("unknown role"),
         })
         .collect()
+}
+
+fn fence(code: Code) -> Bytes {
+    wire::encode_payload(&Output {
+        to: "gate".into(),
+        message: OutputMessage::Notice(GateNotice::Fence { code }),
+    })
+    .unwrap()
+    .into()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
+    LocalSet::new()
+        .run_until(async {
+            for code in [Code::RepairNoQuorum, Code::RepairOutside] {
+                for reverse in [false, true] {
+                    let mut h = Harness::new();
+                    let observed = Rc::new(RefCell::new(Vec::new()));
+                    let errors = observed.clone();
+                    let gate = h.gate.clone();
+                    h.runner.as_mut().unwrap().diagnostics().on_error(move |_| {
+                        assert!(gate.is_stopped());
+                        errors.borrow_mut().push("shutdown");
+                    });
+                    let driver = h.start();
+                    h.open().await;
+                    let events = observed.clone();
+                    h.gate
+                        .on(EventKind::Commit, move |_| {
+                            events.borrow_mut().push("commit")
+                        })
+                        .unwrap();
+                    let work = h.gate.append(Bytes::from_static(b"one"));
+                    let queued = h.gate.append(Bytes::from_static(b"two"));
+                    let mut requests = h.next_input().await;
+                    let Input::Append { client_id, .. } = &requests[0].1.input else {
+                        panic!("expected append");
+                    };
+                    let expected = Error::new(code, "original command repair error");
+                    let payloads = vec![
+                        wire::encode_payload(&remote_value()).unwrap().into(),
+                        shutdown_event_payload(EventKind::Commit),
+                        wire::encode_payload(&Output {
+                            to: "gate".into(),
+                            message: OutputMessage::Client(ClientReply::Err {
+                                client_id: client_id.clone(),
+                                error: expected.clone(),
+                            }),
+                        })
+                        .unwrap()
+                        .into(),
+                        fence(code),
+                    ];
+                    if reverse {
+                        requests.reverse();
+                    }
+                    let (to, input) = &requests[0];
+                    let mut stale = input.clone();
+                    stale.cid = "old-input".into();
+                    h.complete(to, &stale, outputs(&payloads, to));
+                    for (to, input) in &requests[..2] {
+                        h.complete(to, input, outputs(&payloads, to));
+                        h.complete(to, input, outputs(&payloads, to));
+                        tokio::task::yield_now().await;
+                        assert!(h.gate.is_open());
+                        assert!(h.remote.try_recv().is_err());
+                        assert!(h.errors.try_recv().is_err());
+                        assert!(observed.borrow().is_empty());
+                    }
+                    let (to, input) = &requests[2];
+                    h.complete(to, input, outputs(&payloads, to));
+                    assert_eq!(work.await.unwrap_err(), expected);
+                    assert_eq!(queued.await.unwrap_err().code, Some(code));
+                    assert_eq!(h.errors.recv().await.unwrap().code, Some(code));
+                    assert!(h.errors.try_recv().is_err());
+                    assert_eq!(*observed.borrow(), vec!["commit", "shutdown"]);
+                    let (to, frame) = h.remote.try_recv().unwrap();
+                    assert_eq!(to, "b");
+                    assert_eq!(&frame[16..], payloads[0].as_ref());
+                    assert!(h.remote.try_recv().is_err());
+                    assert!(
+                        h.local.try_recv().is_err(),
+                        "no next input or automatic close"
+                    );
+                    h.close().await;
+                    driver.abort();
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repair_fence_rejects_startup_after_three_completions() {
+    LocalSet::new()
+        .run_until(async {
+            for code in [Code::RepairNoQuorum, Code::RepairOutside] {
+                let mut h = Harness::new();
+                let driver = h.start();
+                let opening = h.gate.open();
+                for (to, input) in h.start_requests().await {
+                    h.complete(&to, &input, outputs(&[fence(code)], &to));
+                }
+                assert_eq!(opening.await.unwrap_err().code, Some(code));
+                assert_eq!(h.errors.recv().await.unwrap().code, Some(code));
+                assert!(h.gate.is_stopped());
+                assert!(!h.gate.is_open());
+                assert!(h.local.try_recv().is_err());
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repair_code_agreement_precedes_release_and_validation_occurs_when_routing() {
+    LocalSet::new()
+        .run_until(async {
+            for disagreement in [false, true] {
+                let mut h = Harness::new();
+                let driver = h.start();
+                h.open().await;
+                h.trigger();
+                for (to, input) in h.next_input().await {
+                    let code = if !disagreement {
+                        Code::SqliteError
+                    } else if to == "procB" {
+                        Code::RepairOutside
+                    } else {
+                        Code::RepairNoQuorum
+                    };
+                    let payloads = vec![
+                        wire::encode_payload(&remote_value()).unwrap().into(),
+                        fence(code),
+                    ];
+                    h.complete(&to, &input, outputs(&payloads, &to));
+                }
+                let expected = if disagreement {
+                    Code::LocalDivergence
+                } else {
+                    Code::RpcIllegal
+                };
+                assert_eq!(h.errors.recv().await.unwrap().code, Some(expected));
+                assert_eq!(h.remote.try_recv().is_err(), disagreement);
+                assert!(h.gate.is_stopped());
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incomplete_repair_agreement_uses_normal_input_timeout() {
+    LocalSet::new()
+        .run_until(async {
+            for count in [1, 2] {
+                let mut h = Harness::with_options(GateOptions {
+                    local_timeout: Duration::from_millis(30),
+                    tick_interval: Duration::from_secs(3600),
+                    ..Default::default()
+                });
+                let driver = h.start();
+                h.open().await;
+                h.trigger();
+                let requests = h.next_input().await;
+                for (to, input) in &requests[..count] {
+                    h.complete(to, input, outputs(&[fence(Code::RepairNoQuorum)], to));
+                }
+                assert_eq!(
+                    h.errors.recv().await.unwrap().code,
+                    Some(Code::LocalTimeout)
+                );
+                assert!(h.gate.is_stopped());
+                assert!(h.local.try_recv().is_err());
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remote_fence_frame_is_passed_to_procs_without_stopping_gate() {
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            let payload = fence(Code::RepairNoQuorum);
+            h.gate
+                .on_receive(
+                    wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap(),
+                    None,
+                )
+                .unwrap();
+            for (to, input) in h.next_input().await {
+                assert!(matches!(input.input, Input::ClusterMessage { .. }));
+                h.complete(&to, &input, vec![]);
+            }
+            tokio::task::yield_now().await;
+            assert!(h.gate.is_open());
+            assert!(h.errors.try_recv().is_err());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -2,7 +2,7 @@ use crate::config::{NODES, error, io_error};
 use monsterft::{
     Value,
     apply::{Apply, apply_sync},
-    error::Result,
+    error::{Code, Result},
     local::{Received, SendFrame},
     net::{
         ipc::{IpcEndpoint, IpcNamespace, IpcOptions},
@@ -97,9 +97,21 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
             database_path,
             Options::default(),
         )?;
+        let mut repair_exit_scheduled = false;
         proc.diagnostics.on_error(move |e| {
             eprintln!("{id}/{}: {e}", proc_role.as_str());
-            std::process::exit(1);
+            if matches!(e.code, Some(Code::RepairNoQuorum | Code::RepairOutside)) {
+                // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
+                if !repair_exit_scheduled {
+                    repair_exit_scheduled = true;
+                    tokio::task::spawn_local(async {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        std::process::exit(1);
+                    });
+                }
+            } else {
+                std::process::exit(1);
+            }
         });
         Box::pin(async move {
             proc.run(rx).await?;

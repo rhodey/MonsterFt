@@ -197,7 +197,16 @@ impl Protocol {
         }
         let replies = self.replies.borrow();
         if replies.is_empty() {
-            assert!(self.procs.iter().all(Proc::is_stopped));
+            assert!(
+                self.procs.iter().all(|proc| {
+                    proc.is_stopped()
+                        || storage::read_meta(proc.store.db().unwrap())
+                            .unwrap()
+                            .repair_state
+                            != storage::REPAIR_NONE
+                }),
+                "only stopped or durably fenced owners omit completion"
+            );
             return None;
         }
         assert_eq!(replies.len(), 3, "each Proc must complete exactly once");

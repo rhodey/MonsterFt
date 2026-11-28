@@ -7,7 +7,7 @@ use monsterft::{
     local::{Received, SendFrame},
     proc::{Options, Proc},
     rusqlite::Connection,
-    storage::ProcRole,
+    storage::{self, ProcRole},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -146,13 +146,18 @@ impl Cluster {
                 }
                 tx.on_receive(frame, Some("apply"))
             });
+            let apply_fault = fault.clone();
+            let apply_id = id.clone();
             let callback = apply_async(
-                async |db: &Connection, command: Option<&[u8]>, _: &ApplyContext| {
+                async move |db: &Connection, command: Option<&[u8]>, _: &ApplyContext| {
                     if let Some(command) = command {
                         db.execute("UPDATE counter SET n=n+1", [])?;
                         tokio::task::yield_now().await;
                         if command == b"reject" {
                             return Err(Error::application("command rejected"));
+                        }
+                        if apply_fault.get() == 3 {
+                            return Ok(apply_id.clone().into());
                         }
                         Ok(db
                             .query_row("SELECT n FROM counter", [], |r| r.get::<_, i64>(0))?
@@ -242,6 +247,64 @@ impl Cluster {
             driver.abort();
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_quorum_stops_gates_with_three_durable_fences_and_live_owners() {
+    LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let fault = Rc::new(Cell::new(0));
+            let cluster = Cluster::with_fault(dir.path(), fault.clone());
+            cluster.open().await;
+            fault.set(3);
+            let error = cluster.gates[0]
+                .append(Bytes::from_static(b"diverge"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, Some(Code::RepairNoQuorum));
+            timeout(WAIT_TIMEOUT, async {
+                while cluster.gates.iter().filter(|gate| !gate.is_open()).count() < 2 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            for gate in cluster.gates.iter().filter(|gate| !gate.is_open()) {
+                for role in ["a", "b", "c"] {
+                    let db =
+                        Connection::open(dir.path().join(format!("{}1{role}", gate.id()))).unwrap();
+                    let meta = storage::read_meta(&db).unwrap();
+                    assert_eq!(meta.repair_state, storage::REPAIR_NO_QUORUM);
+                    assert_eq!(meta.applied_seq, 2);
+                    assert_eq!(meta.pending_cmd_seq, None);
+                }
+            }
+            assert!(cluster.owners.iter().all(|owner| !owner.is_finished()));
+            let (a, b, c) = tokio::join!(
+                cluster.gates[0].close(),
+                cluster.gates[1].close(),
+                cluster.gates[2].close()
+            );
+            a.unwrap();
+            b.unwrap();
+            c.unwrap();
+            for owner in cluster.owners {
+                owner.await.unwrap().unwrap();
+            }
+            assert!(!cluster.errors.borrow().is_empty());
+            assert!(
+                cluster
+                    .errors
+                    .borrow()
+                    .iter()
+                    .all(|error| { error.code == Some(Code::RepairNoQuorum) })
+            );
+            for driver in cluster.drivers {
+                driver.abort();
+            }
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
