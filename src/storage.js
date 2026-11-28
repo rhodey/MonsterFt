@@ -246,8 +246,8 @@ class ProtocolStore {
       readState(db1)
       return readDb1Image(db1).digest
     }))
-    const winner = digests.findIndex((digest) =>
-      digests.filter((other) => digest.equals(other)).length >= 2)
+    const winner = digests.findIndex((candidateDigest) =>
+      digests.filter((peerDigest) => candidateDigest.equals(peerDigest)).length >= 2)
     if (winner < 0) { corrupt('DB1 states have no majority') }
     const receipt = readDatabase(this.paths.apply, (db2) => {
       sql.checkGeneration(db2, 'monsterft_meta_apply', this._generation)
@@ -255,10 +255,10 @@ class ProtocolStore {
     })
     const ownDigest = digests[PROCS.indexOf(this.role)]
     const selectedDigest = digests[winner]
-    const donor = PROCS[winner]
-    this._captured = { ownDigest, selectedDigest, donor, receipt }
+    const donorRole = PROCS[winner]
+    this._captured = { ownDigest, selectedDigest, donor: donorRole, receipt }
     this._adopted = false
-    return { state: selectedDigest, receipt: receiptDigest(receipt), donor }
+    return { state: selectedDigest, receipt: receiptDigest(receipt), donor: donorRole }
   }
 
   adopt() {
@@ -266,12 +266,12 @@ class ProtocolStore {
     if (captured === null) {
       throw new Err.ErrorWithCode('DB1 state has not been captured', Err.MONSTER_ILLEGAL)
     }
-    const { ownDigest, selectedDigest, donor } = captured
+    const { ownDigest, selectedDigest, donor: donorRole } = captured
     if (!ownDigest.equals(selectedDigest)) {
-      if (!PROCS.includes(donor) || donor === this.role) {
+      if (!PROCS.includes(donorRole) || donorRole === this.role) {
         throw new Err.ErrorWithCode('DB1 donor is illegal', Err.MONSTER_ILLEGAL)
       }
-      const otherProc = PROCS.find((role) => role !== this.role && role !== donor)
+      const confirmingRole = PROCS.find((role) => role !== this.role && role !== donorRole)
       const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
       try {
         installer.prepare('ATTACH DATABASE ? AS repair').run(this.paths[this.role])
@@ -281,17 +281,17 @@ class ProtocolStore {
         if (!readDb1Image(installer, 'repair').digest.equals(ownDigest)) {
           corrupt('DB1 changed after capture')
         }
-        readDatabase(this.paths[donor], (donorDb) => {
+        readDatabase(this.paths[donorRole], (donorDb) => {
           sql.checkGeneration(donorDb, 'monsterft_meta', this._generation)
-          const image = readDb1Image(donorDb)
-          if (!image.digest.equals(selectedDigest)) { corrupt('DB1 donor changed after capture') }
-          readDatabase(this.paths[otherProc], (otherDb) => {
-            sql.checkGeneration(otherDb, 'monsterft_meta', this._generation)
-            if (!readDb1Image(otherDb).digest.equals(selectedDigest)) {
-              corrupt(`DB1 ${otherProc} does not match selected state`)
+          const donorImage = readDb1Image(donorDb)
+          if (!donorImage.digest.equals(selectedDigest)) { corrupt('DB1 donor changed after capture') }
+          readDatabase(this.paths[confirmingRole], (confirmingDb) => {
+            sql.checkGeneration(confirmingDb, 'monsterft_meta', this._generation)
+            if (!readDb1Image(confirmingDb).digest.equals(selectedDigest)) {
+              corrupt(`DB1 ${confirmingRole} does not match selected state`)
             }
             // Keep both supporting read snapshots pinned through installation.
-            writeDb1Image(installer, image)
+            writeDb1Image(installer, donorImage)
             installer.exec('COMMIT')
           })
         })
