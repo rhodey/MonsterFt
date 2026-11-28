@@ -12,11 +12,12 @@ free-leaf canonicalization is now the agreed direction, conditional on reliable
 snapshot-specific classification. Its corruption handling and the agreed
 application rules still need implementation and validation.
 
-Immediate work is disposable `sqlite_dbpage` write/repair experiments, including
-page-write ordering, growth/truncation, and reopening repaired images. The exact
-repair start/progress/completion/rejoin flow and interruption/recovery protocol
-remain important open work, deliberately deferred briefly while these storage
-experiments establish the installation behavior.
+The disposable `sqlite_dbpage` write/repair experiments now provide a candidate
+installation path. Immediate work is the staged implementation recorded at the
+bottom of this plan: shutdown/fencing, the pinned runtime, local DB1 page
+reconciliation, DB2 ownership isolation, and scrubbing. This first implementation
+does not include online repair. The exact remote repair start/progress/completion/
+rejoin flow and interruption/recovery protocol remain important later work.
 
 ## Scope and decisions
 
@@ -49,10 +50,10 @@ experiments establish the installation behavior.
   can produce matching page-transfer RPCs.
 - Canonicalize the two SQLite page-1 counters in both DB1 and DB2 for hashing
   and RPC payloads. Raw equality of those counters is not required.
-- Canonicalize DB2 freelist leaf pages to full zero pages for hashing and RPCs,
-  provided their classification comes from validated snapshot allocation
-  metadata. Preserve all allocation metadata; corruption handling remains to
-  be implemented and tested.
+- Canonicalize DB1 and DB2 freelist leaf pages to full zero pages for hashing and
+  RPCs, provided their classification comes from validated snapshot allocation
+  metadata. Preserve all allocation metadata; corruption handling remains to be
+  implemented and tested.
 - Move DB2's local generation into a dedicated singleton ownership table/page.
   Keep the token local and preserve the existing transaction-scoped fence.
 - Application mutations must be deterministic within each command. Dependence
@@ -66,8 +67,10 @@ experiments establish the installation behavior.
   outside Raft, before discovering the leader and requesting repair.
 - Add a per-follower `replCancelled` boolean to leader heartbeats. A follower
   receiving `true` from its accepted current leader durably installs a
-  repair-required fence and enters the repair path. Accept avoidable repair
-  sessions when cancellation resulted from stale leader replication state.
+  `REPAIR_NO_REPL` fence, then automatically shuts down after the DB1 fence
+  transaction commits. The fence blocks normal participation after restart.
+  Accept avoidable repair sessions when cancellation resulted from stale leader
+  replication state.
 - After its no-quorum SYNC is committed and durably applied, a node in
   `REPAIR_NO_QUORUM` should go offline without waiting for final outbound RPCs.
   With ordinary 2-of-3 or 3-of-5 quorums, successor elections can carry the
@@ -147,8 +150,8 @@ applied to that page view before comparison.
 Use one versioned canonicalization rule per database for comparisons, group
 hashes, scrub results, and repair RPC payloads. Raw outgoing payload differences
 would still fail Gate verification even if a separate comparison hash ignored
-them. Both databases normalize page-1 counters; DB2 also substitutes its local
-ownership page and its validated freelist leaves as described below.
+them. Both databases normalize page-1 counters and validated freelist leaves;
+DB2 also substitutes its local ownership page as described below.
 DB1 does not need cross-member page equality.
 
 Each participant independently determines how to normalize its own snapshot
@@ -162,8 +165,8 @@ number and canonical bytes. The four types are:
 | Ownership | Valid deterministic ownership-page template |
 | Free leaf | A full page of zeros |
 
-DB1 uses only the applicable types; ownership and free-leaf substitution are DB2
-rules. These types describe normalization, not every SQLite B-tree/page role.
+DB1 uses Ordinary, Page 1, and Free leaf; Ownership substitution is DB2-only.
+These types describe normalization, not every SQLite B-tree/page role.
 Use a fixed, unambiguous encoding under the normalization version.
 
 For a group starting at page `s` and containing `m` pages, compute one digest:
@@ -277,7 +280,7 @@ page remains fully compared. DB1 can retain its existing local generation: DB1
 does not require cross-member byte equality, and the three Procs on one node
 share the local startup token.
 
-### DB2 freelist leaf pages
+### DB1 and DB2 freelist leaf pages
 
 Identical SQL and identical settings, starting from matching canonical views,
 can diverge after different restart counts. The production Apply reproduction
@@ -286,19 +289,27 @@ page 66 differs, while receipts/outcomes match and integrity checks pass. Even
 writer and fresh-reader DBPAGE views of the same committed database can differ
 on these unused leaves. This affects scrub as well as repair readers.
 
-Agreed direction: substitute page-sized zeros for **whole freelist leaf pages**
-in hashes and RPC payloads, subject to reliable classification. The supported
-format has no extension-reserved bytes (page-1 byte 20 is zero). Identify leaves
+Agreed direction for both DB1 and DB2: substitute page-sized zeros for **whole
+freelist leaf pages** in hashes and RPC payloads, subject to reliable
+classification. The supported format has no extension-reserved bytes (page-1
+byte 20 is zero). Identify leaves
 from explicit allocation metadata: page 1 names the first trunk and total free
 page count; each trunk names its next trunk and lists leaf page numbers. Read
 the graph through DBPAGE in the same pinned transaction as the pages being
 hashed. No byte-pattern inference or decoding of application columns is needed.
 Preserve page-1 freelist head/count and all trunk pages.
 
-Four 320-command scenarios passed with this extra rule, including later
+SQLite assigns no information to freelist leaf contents in either database;
+this rule is not specific to application tables. See the
+[SQLite freelist format](https://sqlite.org/fileformat.html#the_freelist).
+The leaf page numbers/types and all allocation metadata must still agree at
+the compared snapshot; only the unused leaf contents are substituted.
+
+Four 320-command DB2 scenarios passed with this extra rule, including later
 reuse of differing pages. Do not broaden the mask to active-page slack or
-trunk bytes on this evidence. Assess the same issue for local DB1 page
-comparison separately; these preservation experiments focused on DB2.
+trunk bytes on this evidence. Extending the rule to local DB1 is an agreed
+implementation direction, not a completed DB1 preservation test. Validate it
+with unequal A/B/C restart counts, log retention/pruning, and free-page reuse.
 
 Classification must come from validated allocation metadata in the same pinned
 snapshot. Bounds/cycle/count checks alone are not proof that a damaged freelist
@@ -329,9 +340,11 @@ includes freelist consistency and multiply-used/missing regions, and can support
 local validation. Such checks do not prove that structurally valid application
 values are correct. Donor trust comes from the agreed local DB1 and two-member
 DB2 fault model. If the target
-cannot expose usable pages or classification metadata, use full-copy recovery
-rather than requiring differential repair to handle every damaged structure.
-Define an efficient validation/repair path before treating this rule as
+cannot expose usable pages or classification metadata, the eventual remote
+repair path uses full-copy recovery rather than requiring differential repair
+to handle every damaged structure. The initial local DB1 implementation instead
+fails startup and closes on these errors; it does not implement that fallback.
+Define an efficient validation/repair path before treating the full protocol as
 production-ready.
 
 Alternatives tested: zeroing free leaves before COMMIT preserved the original
@@ -428,6 +441,9 @@ WAL mode and FULL. This fits the existing transactional adoption flow and avoids
 coordinating filesystem replacement and all three connection lifetimes solely
 to preserve identical page-1 counters. SQLite manages the destination's WAL and
 transaction commit/rollback; counter differences are handled by canonicalization.
+Use the same page-1 and validated free-leaf normalization rules as DB2, with no
+DB2 ownership-page substitution. Unequal Proc restart/connection counts must
+not require matching raw counters or unused free-leaf contents.
 
 Preferred startup/reconciliation sequence:
 
@@ -439,8 +455,9 @@ Preferred startup/reconciliation sequence:
    generation. Verify both supporting snapshots carry that same startup token.
 3. Install the selected donor image through `sqlite_dbpage`, including exact
    page-count growth or truncation, and commit. Use valid source page bytes for
-   local copying; the counter mask defines comparison/encoding, not a requirement
-   to store zero counters in the live database. No logical row replay is involved.
+   local copying; validated free leaves may use the canonical zero page. The
+   counter mask defines comparison/encoding, not a requirement to store zero
+   counters in the live database. No logical row replay is involved.
 4. Refresh affected SQLite schema/prepared-statement state and application log
    caches. Verify the committed canonical image and ownership, then complete
    receipt reconciliation consistently. Require matching complete canonical
@@ -459,6 +476,13 @@ need tests against the pinned SQLite build. If refreshing the destination safely
 requires reopening it, allow that without requiring A/B/C to share identical
 connection lifetimes.
 
+For the first implementation, require all three DB1 copies to open and expose
+the pages and metadata needed for validation/comparison. Any open/read failure,
+unusable classification metadata, or absence of an agreeing source pair aborts
+startup and closes the node with an error. Do not skip an unreadable participant,
+delete/recreate a damaged database, or add a remote donor/full-copy fallback in
+this stage. The later leader-assisted recovery design remains separate.
+
 Current startup `stateDigest()` compares election state, metadata, and log head;
 it does not certify every retained log row or page. It is insufficient by itself
 to authorize a complete physical donor image. Do not combine unrelated pages
@@ -467,9 +491,9 @@ from different checkpoint snapshots.
 Current Gate requires all three outgoing results to agree. Two-of-three source
 selection for local reconciliation does not silently change Gate into a
 two-of-three outgoing-RPC mechanism. Repair the outlier, then use the established
-matching-output path. Normalize page 1 in both the local manifests and the actual
-DB1 donation RPC payloads, so allowed counter differences cannot break Gate
-agreement.
+matching-output path. Normalize page 1 and validated free leaves in both the
+local manifests and the eventual DB1 donation RPC payloads, so allowed local
+byte differences cannot break Gate agreement.
 
 The target verifies the received canonical DB1 bytes against the donated manifest.
 Installation and fresh generation claims can change its headers; do not require
@@ -568,10 +592,21 @@ The agreed initial policy is a **per-follower `replCancelled` boolean** in leade
 heartbeats, reflecting that follower's cancelled replication state. The flag
 means that this leader has abandoned ordinary replication to the recipient.
 On `true` from its accepted current leader/term, the follower durably installs a
-repair-required fence and enters the repair path. Ordinary timeouts/retries do
-not by themselves set this flag. Stale or rejected-leader heartbeats must not
+`REPAIR_NO_REPL` fence and automatically shuts down after the DB1 transaction
+persisting that fence commits. This is a local repair decision; it does not
+wait for another SYNC or quorum vote. Ordinary timeouts/retries do not by
+themselves set this flag. Stale or rejected-leader heartbeats must not
 trigger the transition. A later `false` or leadership change does not clear an
 already durable repair fence.
+
+All three repair reasons have the same intended terminal behavior: persist the
+fence, then close normal operation. `REPAIR_OUTSIDE` already uses the terminal
+path; `REPAIR_NO_QUORUM` will use it after its committed SYNC is durably applied;
+the new `REPAIR_NO_REPL` uses it after accepting the cancellation notification
+and durably recording the local fence. No final outbound RPC drain is required.
+Normal startup and supervisor restarts must not restore participation while
+any of these fences remains. Until repair-only startup is implemented, the node
+stays offline awaiting recovery.
 
 Current heartbeats continue even when data replication is cancelled, making
 them the notification path. Add the boolean to the existing head/term/commit
@@ -595,10 +630,12 @@ the leader advances and prunes far enough before the retry. Exact defaults and
 tuning remain to be chosen; the accepted policy does not depend on that case
 being impossible.
 
-Wire validation, durable fencing, and its shutdown handoff belong to the
-upcoming lifecycle implementation. The repair/rejoin transition must reset the
-leader's cancelled state and replication cursor, and prevent delayed pre-repair
-cancellation notifications from fencing an already repaired incarnation again.
+Wire validation, the new persisted/public repair code, and automatic shutdown
+belong to the initial `replCancelled` implementation. Define and test the
+commit-before-close boundary with Apply in flight. The later repair/rejoin
+transition must reset the leader's cancelled state and replication cursor, and
+prevent delayed pre-repair cancellation notifications from fencing an already
+repaired incarnation again.
 
 ## Repair-only startup and completion
 
@@ -872,11 +909,16 @@ patchset/changeset application.
   detection of latent page corruption, and concurrent scrub/repair snapshots.
 - Verify minority repair and eventual rejoin without the existing
   cancelled-replication failure.
-- Test per-follower `replCancelled` heartbeats and durable fencing for both
+- Test per-follower `replCancelled` heartbeats, durable `REPAIR_NO_REPL` fencing,
+  and automatic shutdown after the fence transaction commits, for both
   genuinely unavailable history and the accepted lost-ACK/stale-cursor case
   where the follower's data already matches. Verify ordinary retries do not
   fence, stale leader/term notifications are ignored, and `false` does not clear
-  a durable fence. Exercise generous retention settings with rapid leader
+  a durable fence. Verify restart/supervision cannot restore normal participation,
+  including cancellation while Apply is in flight, and shutdown does not require
+  final outgoing RPCs. Cover cancellation before the first applied entry too:
+  initial metadata must allow and preserve `REPAIR_NO_REPL`. Exercise generous
+  retention settings with rapid leader
   progress during a lost-ACK timeout; do not assume multiple ACK losses are
   necessary. Verify rejoin resets cancellation/cursors and delayed pre-repair
   notifications cannot cause an immediate repair loop.
@@ -886,28 +928,17 @@ patchset/changeset application.
   initially do not know the SYNC committed. Test fence persistence across restart;
   do not shut down on the early client error or an uncommitted SYNC.
 
-## Suggested implementation order
+## Later online-repair work
 
-The current next step is the storage experiment pass described above; settling
-the full repair lifecycle and interruption protocol follows that pass. The list
-below remains the broader implementation direction.
+The agreed near-term implementation order is recorded in the final section
+below. After those stages, define shared checkpoint capture and snapshot
+lifetime, repair-only startup and leader discovery, grouped DB2 verification
+and leader-only transfer, crash-safe installation, and completion/rejoin.
+Retention must cover the pinned snapshot's age through transfer, installation,
+and catch-up; copying alone does not establish that rejoining is safe. Keep
+explicit choose-one-member recovery from no-quorum state as separate future work.
 
-1. Add the pinned Nix runtime and startup/CI capability probes for DBPAGE and
-   session capture, retaining WAL/FULL.
-2. Extend the DB2 ownership prototype with the agreed free-page rule, typed
-   multi-page group hashes, and application/maintenance constraints. Test the
-   corruption cases and establish the required page-view equality rules before
-   treating page hashes as authority.
-3. Implement transactional local DB1 page reconciliation and complete-image
-   verification.
-4. Define shared checkpoint capture, snapshot lifetime, and repair-only startup.
-5. Implement grouped DB2 verification and leader-only transfer, then crash-safe
-   installation and the explicit completion/rejoin path.
-6. Add periodic scrub commands and integrate their outcomes with repair.
-7. Change no-quorum shutdown behavior with durable-fence and successor-election
-   tests. Keep explicit choose-one-member recovery as separate future work.
-
-These stages are a working order, not permission to skip unresolved invariants.
+The near-term stages do not remove the unresolved remote-repair invariants.
 As APIs change, update adjacent TypeScript declarations and consumer tests per
 [test/types/README.md](test/types/README.md), as well as the function notes in
 `doc/` and the operator repair documentation.
@@ -925,3 +956,89 @@ rollback Apply contract, matching quorum configuration, and retention cancelling
 replication across donor-copy repair. Consult those notes before treating them
 as new findings. The plan records the intended future behavior; it does not
 claim those issues or online repair have already been implemented.
+
+## Agreed initial implementation sequence
+
+Implement the following in this order, with focused tests and documentation for
+each stage. These are steps toward online repair, not an implementation of the
+remote repair protocol. Until that protocol exists, repair-required nodes stop
+normal participation and remain fenced; they do not automatically discover a
+donor, download images, or rejoin. Backwards compatibility remains out of scope.
+
+1. **Close after durable application of a no-quorum SYNC.** Reuse the existing
+   SYNC append, Raft commit, and DB1 apply path. Close only after the transaction
+   persisting `REPAIR_NO_QUORUM` and its applied checkpoint commits, including
+   when a successor leader or follower applies the decision. Do not close on
+   the early client error, an uncommitted SYNC, or a mere loss of connectivity.
+   No final outbound RPC drain is required. Persisted no-quorum fences must also
+   prevent normal startup; supervision must not restore Raft participation by
+   restarting the node. Test commit-before-close, restart persistence, and the
+   ordinary 2-of-3 and 3-of-5 successor-election progression with final outputs
+   suppressed. Keep unsupported quorum configurations and explicit recovery
+   subject to the limitations in the no-quorum section above.
+
+2. **Introduce the pinned Nix Node runtime.** Keep `node:sqlite` and enable
+   `SQLITE_ENABLE_DBPAGE_VTAB` while retaining `SQLITE_ENABLE_SESSION` and
+   `SQLITE_ENABLE_PREUPDATE_HOOK`. Pin the runtime/dependencies and document how
+   development and CI use it. Verify the actual Node binding with disposable
+   DBPAGE reads, committed writes, rollback, growth/truncation, and reopening
+   under WAL/FULL; compile-option checks alone are insufficient. Verify public
+   session/patchset capture and the existing MonsterFt tests under this runtime.
+   Resolve any defensive-mode restriction on the dedicated installer connection.
+   Do not introduce patchset/changeset application or a better-sqlite3 migration.
+
+3. **Implement local DB1 reconciliation through DBPAGE.** Replace logical row
+   copying and summary-only donor selection with complete canonical page-manifest
+   agreement by two local Procs, transactional installation into the outlier,
+   and complete-image verification. Preserve the common startup generation,
+   generation guards, and DB2 receipt reconciliation. Use the tested attached
+   controller installation approach as the candidate, with exact page-count
+   handling, final truncation, cache refresh/reopen, and WAL/FULL throughout.
+   DB1 uses the two page-1 counter masks and full-zero validated freelist leaves;
+   it does not mask its generation or require a separate ownership table.
+   Verify agreement after receipt reconciliation and subsequent ordered inputs.
+   Cover each outlier, corruption away from the log head, unequal A/B/C restart
+   counts and WAL checkpoint schedules, log growth/pruning and free-page reuse,
+   growth/truncation during replacement, and interrupted transactions. These
+   tests must establish DB1 preservation rather than assuming the DB2 results
+   prove it. All three DB1 copies must open and be readable/validatable for this
+   stage: otherwise fail startup and close with an error. No damaged-file
+   deletion/recreation, unreadable-copy bypass, or remote recovery path yet.
+   Remote DB1 donation RPCs remain later work.
+
+4. **Implement `replCancelled`, `REPAIR_NO_REPL`, and automatic shutdown.** Add
+   the per-follower boolean and accept it only from the current accepted
+   leader/term.
+   A true flag persists `REPAIR_NO_REPL` in DB1, then automatically closes normal
+   operation after the fence transaction commits, without waiting for final RPCs.
+   Add the new repair code to public exports/types and persisted-state validation.
+   Normal startup and supervision must respect the durable fence; false or a
+   subsequent leadership change must not erase it. Keep the existing append
+   timeout and retry behavior. Test ordinary retry versus actual
+   cancellation, stale notifications, and the accepted lost-ACK/stale-cursor case.
+   Define and test the shutdown boundary when Apply is in flight, including a
+   DB2 receipt committing near the DB1 fence; restart must preserve the fence
+   and must not accidentally execute pending work or resume Raft. Integrate
+   component/supervisor teardown without depending on online repair or rejoin.
+
+5. **Move DB2 generation into the dedicated ownership table/page.** Integrate
+   the tested singleton design into startup and Apply, preserving transactional
+   generation checks and stale-owner exclusion. Resolve/validate its root from
+   each relevant snapshot and use the agreed canonical template for comparisons.
+   Test unequal member restart/claim counts, receipt-width changes, stale-owner
+   races, and continued canonical equality on the pinned runtime. Keep DB1's
+   shared local generation in its existing metadata. Fresh schemas are acceptable;
+   do not add migration machinery.
+
+6. **Implement committed DB2 scrub commands without online repair.** Use the
+   standalone read-only command design, the same typed multi-page hash format,
+   and deterministic selection of the same pages at the same command boundary.
+   Read within Apply's current transaction before the scrub's own receipt is
+   written. Integrate the hash result with ordinary outcome/SYNC agreement so
+   minority disagreement fences the affected node and no outcome quorum follows
+   the shutdown behavior from stage 1. Choose explicit frequency, pages-per-scrub,
+   and coverage/progress settings during this stage; avoid self-triggered scrub
+   loops. Test growth/truncation, unequal restarts, ownership/free-leaf
+   normalization, damaged page/type detection, and coverage across leadership
+   changes. Scrubbing detects and fences; automatic page transfer and recovery
+   remain later work.
