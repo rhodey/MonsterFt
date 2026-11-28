@@ -149,7 +149,8 @@ function writeDb1Image(controller, image, schema='repair') {
     insert.run(page.pgno, page.type === HEADER ? page.raw : page.canonical, schema)
   }
   // A later DBPAGE write would cancel this pending truncation.
-  insert.run(image.pageCount + 1, null, schema)
+  // At SQLite's maximum page count no larger recipient exists, and N+1 is illegal.
+  if (image.pageCount < 0xfffffffe) { insert.run(image.pageCount + 1, null, schema) }
   // DBPAGE reads are bounded by the B-tree's original page count until commit.
   // Verify the visible donor range while rollback is possible; the caller must
   // verify the complete image after reopening, including any newly grown pages.
