@@ -411,15 +411,26 @@ class MonsterEngine extends RaftEngine {
       throw failure('Apply reply has no matching request', Err.MONSTER_ILLEGAL)
     }
     const receipt = sql.validateReceipt(reply.receipt)
-    if (receipt.seq !== pending.seq || !utilm.asBuffer(receipt.entry_hash).equals(pending.hash) ||
-        !utilm.isOutcomes(reply.outcomes, pending.count) ||
-        (receipt.seq === 0n && !utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES)))) {
-      throw failure('Apply reply does not match execution', Err.MONSTER_CORRUPT)
+    if (receipt.seq === 0n && !utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES))) {
+      throw failure('Apply setup receipt digest is not zero', Err.MONSTER_CORRUPT)
+    }
+    if (receipt.seq !== pending.seq) {
+      throw failure('Apply receipt sequence does not match execution', Err.MONSTER_ILLEGAL)
+    }
+    if (!utilm.asBuffer(receipt.entry_hash).equals(pending.hash)) {
+      throw failure('Apply receipt entry hash does not match execution', Err.MONSTER_ILLEGAL)
+    }
+    util.validate(utilm.monsterSchemas.outcomes, reply.outcomes, 'Apply outcomes', Err.RPC_ILLEGAL)
+    if (reply.outcomes.length !== pending.count) {
+      throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
     }
     sql.copyApplyInto(this.store.db, receipt)
     if (pending.scrub) {
+      if (reply.outcomes[0][0] !== 0) {
+        throw failure('scrub result is illegal', Err.MONSTER_ILLEGAL)
+      }
       const result = util.validate(utilm.scrubResultSchema, reply.outcomes[0][1],
-        'scrub result', Err.MONSTER_CORRUPT)
+        'scrub result', Err.RPC_ILLEGAL)
       this.cacheScrubPageCount(result.pageCount)
     }
     this.appliedSeq = receipt.seq

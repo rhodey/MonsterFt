@@ -1,6 +1,7 @@
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
+import { readDatabase, readState } from '../src/storage.js'
 import { isFwdCmdAck } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
@@ -75,6 +76,58 @@ test('Apply completions distinguish malformed ticks from pending execution misma
         t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} preserves fatal handling`)
       }
       t.deepEqual(f.state().meta, before, `${name}: protocol receipt remains unchanged`)
+    } finally { f.close() }
+  }
+  t.end()
+})
+
+test('Apply completion errors distinguish corrupt receipts, malformed outcomes and execution mismatches', (t) => {
+  for (const {
+    name, setup = false, receipt: fields = {}, outcomes = [[0, 'ok']], code, message,
+  } of [
+    { name: 'malformed receipt hash', receipt: { entry_hash: Buffer.alloc(15) },
+      code: Err.MONSTER_CORRUPT },
+    { name: 'nonzero setup digest', setup: true, receipt: { local_digest: digest }, outcomes: [],
+      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+    { name: 'corrupt setup digest before sequence mismatch', receipt: { seq: 0n },
+      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+    { name: 'different receipt sequence', receipt: { seq: 2n },
+      code: Err.MONSTER_ILLEGAL, message: 'Apply receipt sequence does not match execution' },
+    { name: 'different receipt entry hash', receipt: { entry_hash: Buffer.alloc(16, 8) },
+      code: Err.MONSTER_ILLEGAL, message: 'Apply receipt entry hash does not match execution' },
+    { name: 'missing outcomes', outcomes: null, code: Err.RPC_ILLEGAL },
+    { name: 'non-array outcomes', outcomes: {}, code: Err.RPC_ILLEGAL },
+    { name: 'malformed fulfilled outcome', outcomes: [[0]], code: Err.RPC_ILLEGAL },
+    { name: 'malformed rejected outcome', outcomes: [[1, 'failed']], code: Err.RPC_ILLEGAL },
+    { name: 'too few outcomes', outcomes: [], code: Err.MONSTER_ILLEGAL,
+      message: 'Apply outcome count does not match execution' },
+    { name: 'too many outcomes', outcomes: [[0, 'ok'], [0, 'extra']], code: Err.MONSTER_ILLEGAL,
+      message: 'Apply outcome count does not match execution' },
+  ]) {
+    const f = protocol()
+    try {
+      if (!setup) f.setup()
+      const committed = f.rpc(append(setup ? { data: [record()], commitSeq: 0n } : {
+        seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n,
+      }))
+      const execute = messages(committed, 'execute', 'apply')[0]
+      const metadata = () => f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
+      const before = metadata()
+      const published = []
+      f.onSend = (proc, reply) => published.push({ role: proc.role, reply })
+      const reply = {
+        type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
+        receipt: { seq: execute.seq, entry_hash: execute.entryHash,
+          local_digest: setup ? Buffer.alloc(16) : digest, ...fields },
+        outcomes,
+      }
+      f.input('apply_result', { reply })
+      t.deepEqual(published, [], `${name}: no Proc publishes the failed input`)
+      for (const proc of f.procs) {
+        t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} reports the expected code`)
+        if (message) t.equal(proc._fatalError?.message, message, `${name}: ${proc.role} identifies the failure`)
+      }
+      t.deepEqual(metadata(), before, `${name}: all DB1 metadata remains unchanged`)
     } finally { f.close() }
   }
   t.end()
