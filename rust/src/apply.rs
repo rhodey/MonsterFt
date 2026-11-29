@@ -185,7 +185,7 @@ impl<C: ApplyCallback> Apply<C> {
                 .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply is not open"))?;
             storage::check_generation(
                 db,
-                "monsterft_meta_apply",
+                "monsterft_generation",
                 self.seed.as_ref().ok_or_else(|| {
                     Error::new(Code::MonsterIllegal, "Apply has not received hello")
                 })?,
@@ -247,7 +247,7 @@ impl<C: ApplyCallback> Apply<C> {
             .as_ref()
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply is not open"))?;
         db.prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
-        storage::check_generation(db, "monsterft_meta_apply", self.seed.as_ref().unwrap())?;
+        storage::check_generation(db, "monsterft_generation", self.seed.as_ref().unwrap())?;
         let previous = storage::read_apply(db)?;
         if request.seq <= previous.seq || (previous.seq == -1 && request.seq != 0) {
             return Err(Error::new(

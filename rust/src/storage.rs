@@ -1,8 +1,9 @@
 //! Local database ownership, startup majority evidence, and Apply checkpoints.
 
 use crate::{
-    dbpage::{Db1Image, read_db1_image, write_db1_image},
+    dbpage::{PageImage, read_db1_image, write_db1_image},
     error::{Code, Error, Result},
+    generation::{create_generation, read_generation},
     log::{
         Election, LogRow, SqliteLog, row_error, stored_row, valid_nonnegative, validate_election,
         validate_row,
@@ -167,7 +168,7 @@ struct Captured {
 
 struct DonorSnapshot {
     db: Connection,
-    image: Db1Image,
+    image: PageImage,
 }
 
 pub struct ProtocolStore {
@@ -282,10 +283,10 @@ fn stored_generation(bytes: Vec<u8>, name: &str) -> Result<Digest> {
 }
 
 pub fn read_apply(db: &Connection) -> Result<Receipt> {
+    read_generation(db, "main")?;
     require_table(db, "monsterft_meta_apply", Code::MonsterCorrupt)?;
-    let mut statement = db.prepare_cached(
-        "SELECT id,generation,seq,entry_hash,local_digest FROM monsterft_meta_apply",
-    )?;
+    let mut statement =
+        db.prepare_cached("SELECT id,seq,entry_hash,local_digest FROM monsterft_meta_apply")?;
     let mut rows = statement.query([])?;
     let row = rows
         .next()?
@@ -293,21 +294,19 @@ pub fn read_apply(db: &Connection) -> Result<Receipt> {
     let fields = (|| -> rusqlite::Result<_> {
         Ok((
             row.get::<_, i64>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?,
             row.get::<_, Option<Vec<u8>>>(3)?,
-            row.get::<_, Option<Vec<u8>>>(4)?,
         ))
     })()
     .map_err(|e| row_error(e, Code::MonsterCorrupt, "apply receipt"))?;
     if fields.0 != 1 || rows.next()?.is_some() {
         return Err(corrupt("apply meta row is missing or not singleton"));
     }
-    stored_generation(fields.1, "DB2")?;
     let receipt = Receipt {
-        seq: fields.2,
-        entry_hash: digest_column(fields.3, "apply receipt entry hash")?,
-        local_digest: digest_column(fields.4, "apply receipt local digest")?,
+        seq: fields.1,
+        entry_hash: digest_column(fields.2, "apply receipt entry hash")?,
+        local_digest: digest_column(fields.3, "apply receipt local digest")?,
     };
     receipt.validate()?;
     Ok(receipt)
@@ -487,9 +486,11 @@ pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
             } else {
                 let receipt = read_apply(db)?;
                 pristine &= receipt.seq == -1
-                    && tables
-                        .iter()
-                        .all(|(name, kind)| kind == "table" && name == "monsterft_meta_apply");
+                    && tables.iter().all(|(name, kind)| {
+                        kind == "table"
+                            && ["monsterft_generation", "monsterft_meta_apply"]
+                                .contains(&name.as_str())
+                    });
             }
             Ok(())
         })?;
@@ -504,13 +505,17 @@ pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
 
 pub fn create_apply(db: &Connection, generation: &Digest) -> Result<()> {
     validate_generation(generation)?;
+    create_generation(db, generation)?;
     db.execute_batch("CREATE TABLE monsterft_meta_apply (
-        id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16),
+        id INTEGER PRIMARY KEY CHECK(id=1),
         seq INTEGER NOT NULL, entry_hash BLOB, local_digest BLOB,
         CHECK((seq=-1 AND entry_hash IS NULL AND local_digest IS NULL) OR
             (seq>=0 AND entry_hash IS NOT NULL AND length(entry_hash)=16 AND local_digest IS NOT NULL AND length(local_digest)=16))
     ) STRICT;")?;
-    db.execute("INSERT INTO monsterft_meta_apply(id,generation,seq,entry_hash,local_digest) VALUES(1,?,-1,NULL,NULL)", [generation.as_slice()])?;
+    db.execute(
+        "INSERT INTO monsterft_meta_apply(id,seq,entry_hash,local_digest) VALUES(1,-1,NULL,NULL)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -535,9 +540,9 @@ fn generation_queries(table: &str) -> Result<(&'static str, &'static str, &'stat
             "UPDATE monsterft_meta SET generation=? WHERE id=1",
             "DB1",
         )),
-        "monsterft_meta_apply" => Ok((
-            "SELECT generation FROM monsterft_meta_apply WHERE id=1",
-            "UPDATE monsterft_meta_apply SET generation=? WHERE id=1",
+        "monsterft_generation" => Ok((
+            "SELECT generation FROM monsterft_generation WHERE id=1",
+            "UPDATE monsterft_generation SET generation=? WHERE id=1",
             "DB2",
         )),
         _ => Err(Error::new(
@@ -603,7 +608,7 @@ pub fn open_apply_database(base: &Path, generation: &Digest) -> Result<Connectio
         create_apply(&db, generation)?;
     }
     read_apply(&db)?;
-    claim_generation(&db, "monsterft_meta_apply", generation)?;
+    claim_generation(&db, "monsterft_generation", generation)?;
     db.execute_batch("COMMIT")?;
     Ok(db)
 }
@@ -854,7 +859,7 @@ impl ProtocolStore {
                 })
                 .ok_or_else(|| corrupt("DB1 states have no majority"))?;
             let receipt = read_database(&self.paths.apply, |db| {
-                check_generation(db, "monsterft_meta_apply", &generation)?;
+                check_generation(db, "monsterft_generation", &generation)?;
                 read_apply(db)
             })?;
             let selected_digest = readers[winner].image.digest;

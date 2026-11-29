@@ -436,6 +436,71 @@ async fn generation_and_tick_fences_precede_application_work() {
     new.close().unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn active_apply_transaction_blocks_generation_takeover_until_its_receipt_commits() {
+    use monsterft::storage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let entered = Rc::new(tokio::sync::Notify::new());
+    let release = Rc::new(tokio::sync::Notify::new());
+    let callback_entered = entered.clone();
+    let callback_release = release.clone();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let callback_calls = calls.clone();
+    let callback = apply_async(
+        async move |db: &Connection, command: Option<&[u8]>, ctx: &ApplyContext| {
+            callback_calls.borrow_mut().push(ctx.seq);
+            if command.is_none() {
+                return setup(db);
+            }
+            assert_eq!(ctx.seq, 1, "stale generation must not reenter the callback");
+            db.execute("UPDATE counter SET value=1", [])?;
+            assert!(!db.is_autocommit());
+            callback_entered.notify_one();
+            callback_release.notified().await;
+            Ok(Value::Nil)
+        },
+    );
+    let mut old = Apply::new("one", &path, callback).unwrap();
+    old.hello([1; 16]).unwrap();
+    old.open().unwrap();
+    old.ready().unwrap();
+    old.execute(request(0, &[])).await.unwrap();
+    let paths = storage::database_paths(&path).unwrap();
+    let (result, ()) = tokio::join!(old.execute(request(1, &[b"once"])), async {
+        entered.notified().await;
+        let error = storage::open_apply_database(&path, &[2; 16]).unwrap_err();
+        assert_eq!(error.code, Some(Code::SqliteError));
+        assert_eq!(error.sql_code, Some(5));
+        assert_eq!(
+            storage::read_database(&paths.apply, storage::read_apply)
+                .unwrap()
+                .seq,
+            0
+        );
+        release.notify_one();
+    });
+    let committed = result.unwrap().receipt;
+    assert_eq!(committed.seq, 1);
+    let replacement = storage::open_apply_database(&path, &[3; 16]).unwrap();
+    assert_eq!(storage::read_apply(&replacement).unwrap(), committed);
+    assert_eq!(
+        old.execute(request(2, &[b"must not run"]))
+            .await
+            .unwrap_err()
+            .code,
+        Some(Code::GenerationDiff)
+    );
+    assert_eq!(*calls.borrow(), [0, 1]);
+    assert_eq!(
+        replacement
+            .query_row("SELECT value FROM counter", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
 #[test]
 fn outcome_encoding_and_digest_exclude_only_shared_stack() {
     use monsterft::{protocol::digest_cmd, wire};

@@ -1,4 +1,4 @@
-use monsterft::error;
+use monsterft::{error, generation};
 
 // Include the implementation so boundary fixtures can supply a sparse stream to
 // the private installer without adding a public API solely for fault injection.
@@ -18,8 +18,8 @@ mod dbpage {
             "PRAGMA page_size={page_size}; PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;
              PRAGMA secure_delete=OFF;
-             CREATE TABLE ownership(id INTEGER PRIMARY KEY, generation BLOB NOT NULL);
-             INSERT INTO ownership VALUES(1,zeroblob(16));
+             CREATE TABLE generation(id INTEGER PRIMARY KEY, generation BLOB NOT NULL);
+             INSERT INTO generation VALUES(1,zeroblob(16));
              CREATE TABLE {table}(id INTEGER PRIMARY KEY,value BLOB);
              CREATE INDEX item_size ON {table}(length(value));
              CREATE TABLE scratch(value BLOB); BEGIN IMMEDIATE;"
@@ -57,14 +57,14 @@ mod dbpage {
         db
     }
 
-    fn image(db: &Connection) -> Db1Image {
+    fn image(db: &Connection) -> PageImage {
         db.execute_batch("BEGIN").unwrap();
         let image = read_db1_image(db, "main").unwrap();
         db.execute_batch("ROLLBACK").unwrap();
         image
     }
 
-    fn collected(db: &Connection) -> (Db1Image, Vec<Db1Page>) {
+    fn collected(db: &Connection) -> (PageImage, Vec<Page>) {
         db.execute_batch("BEGIN").unwrap();
         let image = read_db1_image(db, "main").unwrap();
         let pages = image
@@ -76,7 +76,7 @@ mod dbpage {
         (image, pages)
     }
 
-    fn ordinary_page(db: &Connection, pgno: u32, schema: &str) -> Db1Page {
+    fn ordinary_page(db: &Connection, pgno: u32, schema: &str) -> Page {
         let raw: Vec<u8> = db
             .query_row(
                 "SELECT data FROM main.sqlite_dbpage WHERE schema=? AND pgno=?",
@@ -88,7 +88,7 @@ mod dbpage {
         if pgno == 1 {
             mask_header(&mut canonical);
         }
-        Db1Page {
+        Page {
             pgno,
             kind: if pgno == 1 { HEADER } else { ORDINARY },
             raw,
@@ -181,13 +181,18 @@ mod dbpage {
         );
         reader.execute_batch("BEGIN").unwrap();
         let before = read_db1_image(&reader, "main").unwrap();
+        assert_eq!(
+            read_db2_image(&reader, "main").unwrap_err().code,
+            Some(Code::MonsterCorrupt),
+            "DB2 normalization requires its dedicated generation table"
+        );
         let pages = before
             .pages(&reader)
             .unwrap()
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert_eq!(pages.len(), before.page_count as usize);
-        let mut encoded = DOMAIN.to_vec();
+        let mut encoded = DB1_DOMAIN.to_vec();
         encoded.extend_from_slice(&before.page_size.to_be_bytes());
         encoded.extend_from_slice(&before.page_count.to_be_bytes());
         for (i, page) in pages.iter().enumerate() {
@@ -262,7 +267,7 @@ mod dbpage {
         let changed_header = image(&changed);
         assert_ne!(changed_header.digest, before.digest);
         changed
-            .execute("UPDATE ownership SET generation=?", [vec![9u8; 16]])
+            .execute("UPDATE generation SET generation=?", [vec![9u8; 16]])
             .unwrap();
         assert_ne!(image(&changed).digest, changed_header.digest);
     }
@@ -792,7 +797,7 @@ mod dbpage {
                     } else {
                         vec![0; size as usize]
                     };
-                    Ok(Db1Page {
+                    Ok(Page {
                         pgno,
                         kind: ORDINARY,
                         canonical: raw.clone(),

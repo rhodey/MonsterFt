@@ -181,12 +181,131 @@ fn replacement_generation_stops_old_owners_and_does_not_change_state_digest() {
     );
     let replacement_apply = storage::open_apply_database(&locals.base, &[2; 16]).unwrap();
     assert_eq!(
-        storage::check_generation(&locals.apply, "monsterft_meta_apply", &[1; 16])
+        storage::check_generation(&locals.apply, "monsterft_generation", &[1; 16])
             .unwrap_err()
             .code,
         Some(Code::GenerationDiff)
     );
-    storage::check_generation(&replacement_apply, "monsterft_meta_apply", &[2; 16]).unwrap();
+    storage::check_generation(&replacement_apply, "monsterft_generation", &[2; 16]).unwrap();
+}
+
+#[test]
+fn db2_generation_is_separate_from_receipts_and_claims_preserve_shared_state() {
+    let locals = Locals::new();
+    let columns = locals
+        .apply
+        .prepare("PRAGMA table_info(monsterft_meta_apply)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(columns, ["id", "seq", "entry_hash", "local_digest"]);
+    let receipt = locals.receipt(0, 1, b"setup", [7; 16]);
+    let before = storage::receipt_digest(&receipt).unwrap();
+    let db1_generations = locals
+        .stores
+        .iter()
+        .map(|store| {
+            store
+                .db()
+                .unwrap()
+                .query_row("SELECT generation FROM monsterft_meta", [], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let replacement = storage::open_apply_database(&locals.base, &[9; 16]).unwrap();
+    assert_eq!(storage::read_apply(&replacement).unwrap(), receipt);
+    assert_eq!(
+        storage::receipt_digest(&storage::read_apply(&replacement).unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(
+        replacement
+            .query_row("SELECT generation FROM monsterft_generation", [], |r| r
+                .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        [9; 16]
+    );
+    for (store, generation) in locals.stores.iter().zip(db1_generations) {
+        assert_eq!(
+            store
+                .db()
+                .unwrap()
+                .query_row("SELECT generation FROM monsterft_meta", [], |r| r
+                    .get::<_, Vec<u8>>(0))
+                .unwrap(),
+            generation
+        );
+    }
+}
+
+#[test]
+fn invalid_db2_generation_rejects_startup_without_reseeding_established_state() {
+    for damage in [
+        "ALTER TABLE monsterft_generation DROP COLUMN generation",
+        "DROP TABLE monsterft_generation",
+        "DELETE FROM monsterft_generation",
+        "UPDATE monsterft_generation SET generation=zeroblob(16)",
+        "PRAGMA ignore_check_constraints=ON; UPDATE monsterft_generation SET generation=zeroblob(15)",
+        "CREATE INDEX generation_copy ON monsterft_generation(generation)",
+    ] {
+        let mut locals = Locals::new();
+        locals
+            .apply
+            .execute_batch("CREATE TABLE items(value TEXT); INSERT INTO items VALUES('preserved')")
+            .unwrap();
+        locals.apply.execute_batch(damage).unwrap();
+        for store in &mut locals.stores {
+            store.close().unwrap();
+        }
+        locals.apply.close().unwrap();
+        let paths = storage::database_paths(&locals.base).unwrap();
+        let before = std::fs::read(&paths.apply).unwrap();
+        assert_eq!(
+            storage::open_apply_database(&locals.base, &[2; 16])
+                .unwrap_err()
+                .code,
+            Some(Code::MonsterCorrupt),
+            "{damage}"
+        );
+        assert_eq!(std::fs::read(&paths.apply).unwrap(), before, "{damage}");
+    }
+}
+
+#[test]
+fn db2_pristine_initialization_requires_both_generation_and_receipt_tables() {
+    for missing in [
+        None,
+        Some("monsterft_generation"),
+        Some("monsterft_meta_apply"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("db");
+        let paths = storage::database_paths(&base).unwrap();
+        let db = Connection::open(&paths.apply).unwrap();
+        storage::create_apply(&db, &[1; 16]).unwrap();
+        if let Some(table) = missing {
+            db.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+        }
+        db.close().unwrap();
+        let mut first = ProtocolStore::new(ProcRole::A, &base, 2).unwrap();
+        if missing.is_some() {
+            assert_eq!(
+                first.open(&[1; 16]).unwrap_err().code,
+                Some(Code::MonsterCorrupt)
+            );
+            assert!(
+                !paths.proc_a.exists(),
+                "missing metadata is not treated as empty initialization"
+            );
+        } else {
+            first.open(&[1; 16]).unwrap();
+            first.close().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -562,8 +681,8 @@ fn certification_clears_fences_and_repairs_outlier_offline() {
             db.execute_batch("BEGIN IMMEDIATE").unwrap();
             storage::copy_apply_into(db, &receipt).unwrap();
             db.execute(
-                "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
-                [repair],
+                "UPDATE monsterft_meta SET repair_state=?,generation=? WHERE id=1",
+                params![repair, [store.role.index() as u8 + 1; 16].as_slice()],
             )
             .unwrap();
             db.execute_batch("COMMIT").unwrap();
@@ -579,6 +698,13 @@ fn certification_clears_fences_and_repairs_outlier_offline() {
         for store in &mut locals.stores {
             store.close().unwrap();
         }
+        locals
+            .apply
+            .execute(
+                "UPDATE monsterft_generation SET generation=?",
+                [[4u8; 16].as_slice()],
+            )
+            .unwrap();
         locals.apply.close().unwrap();
         assert_eq!(monsterft::certify::certify(&locals.base, false).unwrap(), 0);
         let paths = storage::database_paths(&locals.base).unwrap();
@@ -586,10 +712,17 @@ fn certification_clears_fences_and_repairs_outlier_offline() {
             storage::read_database(paths.proc(role), |db| {
                 assert_eq!(storage::read_meta(db)?.repair_state, 0);
                 assert_eq!(storage::read_state(db)?.head.unwrap().entry, b"setup");
+                storage::check_generation(db, "monsterft_meta", &[role.index() as u8 + 1; 16])?;
                 Ok(())
             })
             .unwrap();
         }
+        storage::read_database(&paths.apply, |db| {
+            storage::check_generation(db, "monsterft_generation", &[4; 16])?;
+            assert_eq!(storage::read_apply(db)?, receipt);
+            Ok(())
+        })
+        .unwrap();
     }
 }
 

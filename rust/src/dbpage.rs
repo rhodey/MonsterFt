@@ -1,11 +1,14 @@
 use crate::error::{Code, Error, Result};
+use crate::generation::{canonical_generation_page, read_generation};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use xxhash_rust::xxh3::Xxh3;
 
 const ORDINARY: u8 = 0;
 const HEADER: u8 = 1;
-const FREE_LEAF: u8 = 3; // Type 2 is reserved for DB2's ownership-page substitution.
-const DOMAIN: &[u8] = b"monsterft:db1:canonical:v1\0";
+const GENERATION: u8 = 2;
+const FREE_LEAF: u8 = 3;
+const DB1_DOMAIN: &[u8] = b"monsterft:db1:canonical:v1\0";
+const DB2_DOMAIN: &[u8] = b"monsterft:db2:canonical:v1\0";
 const MAGIC: &[u8] = b"SQLite format 3\0";
 const MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 
@@ -14,14 +17,17 @@ fn quoted(schema: &str) -> String {
 }
 
 fn corrupt(message: impl std::fmt::Display) -> Error {
-    Error::new(Code::MonsterCorrupt, format!("DB1 page image: {message}"))
+    Error::new(
+        Code::MonsterCorrupt,
+        format!("database page image: {message}"),
+    )
 }
 
 fn require_transaction(db: &Connection) -> Result<()> {
     if db.is_autocommit() {
         return Err(Error::new(
             Code::MonsterIllegal,
-            "DB1 page operation requires a transaction",
+            "database page operation requires a transaction",
         ));
     }
     Ok(())
@@ -96,7 +102,7 @@ fn mask_header(bytes: &mut [u8]) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Db1Page {
+pub struct Page {
     pub pgno: u32,
     pub kind: u8,
     pub raw: Vec<u8>,
@@ -106,24 +112,25 @@ pub struct Db1Page {
 // The image retains classification bits, not page contents. The caller keeps
 // the same donor transaction open for hashing and every pages() pass.
 #[derive(Debug)]
-pub struct Db1Image {
+pub struct PageImage {
     pub page_size: u32,
     pub page_count: u32,
     pub digest: [u8; 16],
     schema: String,
     leaves: Vec<u8>,
+    generation_page: Option<(u32, Vec<u8>)>,
 }
 
-pub struct Db1Pages<'a> {
-    image: &'a Db1Image,
+pub struct Pages<'a> {
+    image: &'a PageImage,
     read: Statement<'a>,
     next: u32,
 }
 
-impl Db1Image {
-    pub fn pages<'a>(&'a self, db: &'a Connection) -> Result<Db1Pages<'a>> {
+impl PageImage {
+    pub fn pages<'a>(&'a self, db: &'a Connection) -> Result<Pages<'a>> {
         require_transaction(db)?;
-        Ok(Db1Pages {
+        Ok(Pages {
             image: self,
             read: db
                 .prepare("SELECT data FROM main.sqlite_dbpage WHERE schema = ? AND pgno = ?")?,
@@ -132,8 +139,8 @@ impl Db1Image {
     }
 }
 
-impl Iterator for Db1Pages<'_> {
-    type Item = Result<Db1Page>;
+impl Iterator for Pages<'_> {
+    type Item = Result<Page>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next > self.image.page_count {
@@ -157,12 +164,19 @@ impl Iterator for Db1Pages<'_> {
             let mut bytes = raw.clone();
             mask_header(&mut bytes);
             (HEADER, bytes)
+        } else if let Some((_, template)) = self
+            .image
+            .generation_page
+            .as_ref()
+            .filter(|(root, _)| *root == pgno)
+        {
+            (GENERATION, template.clone())
         } else if self.image.leaves[((pgno - 1) >> 3) as usize] & (1 << ((pgno - 1) & 7)) != 0 {
             (FREE_LEAF, vec![0; self.image.page_size as usize])
         } else {
             (ORDINARY, raw.clone())
         };
-        Some(Ok(Db1Page {
+        Some(Ok(Page {
             pgno,
             kind,
             raw,
@@ -171,9 +185,9 @@ impl Iterator for Db1Pages<'_> {
     }
 }
 
-fn image_digest(image: &Db1Image, db: &Connection) -> Result<[u8; 16]> {
+fn image_digest(domain: &[u8], image: &PageImage, db: &Connection) -> Result<[u8; 16]> {
     let mut hash = Xxh3::new();
-    hash.update(DOMAIN);
+    hash.update(domain);
     hash.update(&image.page_size.to_be_bytes());
     hash.update(&image.page_count.to_be_bytes());
     for page in image.pages(db)? {
@@ -185,7 +199,7 @@ fn image_digest(image: &Db1Image, db: &Connection) -> Result<[u8; 16]> {
     Ok(hash.digest128().to_be_bytes())
 }
 
-pub fn read_db1_image(db: &Connection, schema: &str) -> Result<Db1Image> {
+fn read_image(db: &Connection, schema: &str, db2: bool) -> Result<PageImage> {
     require_transaction(db)?;
     let name = quoted(schema);
     let page_size: i64 = db.query_row(&format!("PRAGMA {name}.page_size"), [], |row| row.get(0))?;
@@ -232,24 +246,47 @@ pub fn read_db1_image(db: &Connection, schema: &str) -> Result<Db1Image> {
             checks.join("; ")
         )));
     }
-    let mut image = Db1Image {
+    let generation_page = if db2 {
+        let generation = read_generation(db, schema)?;
+        if generation.root <= 1 || generation.root > i64::from(page_count) {
+            return Err(corrupt("generation root is outside the image"));
+        }
+        let root = generation.root as u32;
+        let template = canonical_generation_page(
+            &read_page(&mut read, schema, root, page_size)?,
+            &generation.generation,
+        )?;
+        Some((root, template))
+    } else {
+        None
+    };
+    let mut image = PageImage {
         page_size,
         page_count,
         digest: [0; 16],
         schema: schema.to_owned(),
         leaves,
+        generation_page,
     };
-    image.digest = image_digest(&image, db)?;
+    image.digest = image_digest(if db2 { DB2_DOMAIN } else { DB1_DOMAIN }, &image, db)?;
     Ok(image)
 }
 
+pub fn read_db1_image(db: &Connection, schema: &str) -> Result<PageImage> {
+    read_image(db, schema, false)
+}
+
+pub fn read_db2_image(db: &Connection, schema: &str) -> Result<PageImage> {
+    read_image(db, schema, true)
+}
+
 // Use an in-memory main database controlling an attached recipient. The caller
-// checks ownership before these writes, commits immediately after them, and
+// checks generation before these writes, commits immediately after them, and
 // closes/reopens the recipient before interpreting its new schema through SQL.
 pub fn write_db1_image(
     controller: &Connection,
     donor: &Connection,
-    image: &Db1Image,
+    image: &PageImage,
     schema: &str,
 ) -> Result<()> {
     write_image(
@@ -261,7 +298,7 @@ pub fn write_db1_image(
     )
 }
 
-fn write_image<I: Iterator<Item = Result<Db1Page>>>(
+fn write_image<I: Iterator<Item = Result<Page>>>(
     controller: &Connection,
     page_size: u32,
     page_count: u32,

@@ -10,6 +10,7 @@ pub mod dbpage;
 pub mod diagnostics;
 pub mod error;
 pub mod executor;
+pub mod generation;
 pub mod log;
 pub mod protocol;
 pub mod random;
