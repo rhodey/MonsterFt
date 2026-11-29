@@ -659,7 +659,7 @@ test('remote decode and envelope failures complete ordered inputs and still run 
       }
       const heartbeat = wire.encodeFrame({ to: 'a', message: {
         from: 'b', type: 'append', cid: 'next-heartbeat', term: 2n,
-        seqP: -1n, termP: -1n, commitSeq: -1n,
+        seqP: -1n, termP: -1n, commitSeq: -1n, replCancelled: false,
       } })
       const continued = f.procs.map((proc, i) => {
         const reply = f.input(i, 'cluster_message', { frame: heartbeat, timems })

@@ -10,13 +10,14 @@ const metaFields = z.looseObject({
   pending_cmd_seq: util.schemas.nonnegativeSeq.nullable(),
 })
 const initialMetaSchema = metaFields.extend({
-  applied_seq: z.literal(-1n), repair_state: z.literal(BigInt(Err.REPAIR_NONE)),
+  applied_seq: z.literal(-1n),
+  repair_state: z.literal([BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_REPL)]),
   applied_entry_hash: z.null(), applied_local_digest: z.null(),
 })
 const appliedMetaSchema = metaFields.extend({
   applied_seq: util.schemas.nonnegativeSeq,
   repair_state: z.literal([
-    BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_QUORUM), BigInt(Err.REPAIR_OUTSIDE),
+    BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_QUORUM), BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_NO_REPL),
   ]),
   applied_entry_hash: util.schemas.digest, applied_local_digest: util.schemas.digest,
 })
@@ -98,7 +99,7 @@ function createMeta(db1, generation) {
       generation BLOB NOT NULL CHECK (length(generation) = 16),
       applied_seq INTEGER NOT NULL,
       applied_entry_hash BLOB,
-      repair_state INTEGER NOT NULL CHECK (repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_QUORUM}, ${Err.REPAIR_OUTSIDE})),
+      repair_state INTEGER NOT NULL CHECK (repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_QUORUM}, ${Err.REPAIR_OUTSIDE}, ${Err.REPAIR_NO_REPL})),
       pending_cmd_seq INTEGER,
       applied_local_digest BLOB,
       CHECK (
@@ -166,7 +167,7 @@ function copyApplyInto(db1, receipt) {
       SET applied_seq = ?, applied_entry_hash = ?,
           pending_cmd_seq = ?, applied_local_digest = ?
       WHERE id = 1 AND applied_seq = ? AND pending_cmd_seq IS NULL
-        AND repair_state = ${Err.REPAIR_NONE}
+        AND repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_REPL})
     `).run(
       receipt.seq,
       receipt.entry_hash,
@@ -195,7 +196,9 @@ function reconcileReceipt(db1, receipt) {
     if (meta.pending_cmd_seq !== null) {
       corrupt('apply receipt is ahead of DB1 checkpoint while a CMD is pending')
     }
-    if (meta.repair_state !== BigInt(Err.REPAIR_NONE)) {
+    // Cancellation can fence DB1 while an already-dispatched Apply commits DB2.
+    // Import that receipt without changing the durable repair reason.
+    if (meta.repair_state !== BigInt(Err.REPAIR_NONE) && meta.repair_state !== BigInt(Err.REPAIR_NO_REPL)) {
       corrupt('apply receipt is ahead of DB1 checkpoint while a repair fence is set')
     }
     verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')

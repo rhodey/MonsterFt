@@ -56,7 +56,10 @@ const raftSchemas = {
     type: z.literal('append'), cid: schemas.cid, term: schemas.term,
     termP: schemas.seq, seqP: schemas.seq, commitSeq: schemas.seq,
     data: z.array(z.looseObject({ term: schemas.term, entry: schemas.buffer })).min(1).optional(),
-  }),
+    replCancelled: z.boolean().optional(),
+  }).refine((msg) => msg.data === undefined
+    ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
+  { path: ['replCancelled'] }),
 }
 
 // The native addon requires Buffers. Preserve the exact view without copying.

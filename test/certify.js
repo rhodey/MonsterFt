@@ -73,7 +73,7 @@ function fixture() {
 }
 
 test('certify clears fences on all DB1 copies and leaves DB2 unchanged', (t) => {
-  for (const repair of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
+  for (const repair of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE, Err.REPAIR_NO_REPL]) {
     const f = fixture().setup().finish(repair)
     try {
       f.close()

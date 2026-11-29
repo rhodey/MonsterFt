@@ -42,7 +42,7 @@ test('public components are explicitly wired and preserve command APIs', async (
     t.equal(api.MonsterFt, undefined, 'automatic component wrapper is not exported')
     t.equal(api.RaftNode, undefined, 'standalone RaftNode is not exported')
     t.deepEqual(Object.fromEntries(Object.entries(api.ErrorCodes).filter(([name]) => name.startsWith('REPAIR_'))), {
-      REPAIR_NO_QUORUM: 10_019, REPAIR_OUTSIDE: 10_020,
+      REPAIR_NO_QUORUM: 10_019, REPAIR_OUTSIDE: 10_020, REPAIR_NO_REPL: 10_030,
     }, 'public repair constants share their persisted values without aliases')
     await Promise.all([...nodes.values()].map(({ gate }) => gate.open()))
     await Promise.all([...nodes.values()].map(({ gate }) => gate.awaitLeader(true)))

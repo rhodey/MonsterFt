@@ -172,7 +172,8 @@ class MonsterProc extends EventEmitter {
     }, () => {
       this.engine.change()
       const error = this.engine.fatalError
-      if (error?.code === Err.REPAIR_OUTSIDE || error?.code === Err.REPAIR_NO_QUORUM) {
+      if (error?.code === Err.REPAIR_OUTSIDE || error?.code === Err.REPAIR_NO_QUORUM ||
+          error?.code === Err.REPAIR_NO_REPL) {
         repairError = error
         this.output('gate', { type: 'fence', code: error.code })
       }

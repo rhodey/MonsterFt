@@ -75,7 +75,8 @@ function fixture() {
 
 const append = (overrides = {}) => ({
   type: 'append', cid: 'replication', term: 1n,
-  seqP: -1n, termP: -1n, commitSeq: -1n, ...overrides,
+  seqP: -1n, termP: -1n, commitSeq: -1n,
+  ...(overrides.data === undefined ? { replCancelled: false } : {}), ...overrides,
 })
 const record = (term, payload) => ({ term, entry: Buffer.from(payload) })
 const response = (f, reply, cid) => f.outputs(reply).find(({ message }) => message.cid === cid)?.message

@@ -4,8 +4,24 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, ErrorWithCode, wrapError } from '../src/error.js'
+import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, REPAIR_NO_REPL, ErrorWithCode, wrapError } from '../src/error.js'
+import { ErrorCodes } from '../src/index.js'
 import { normalizeKeepOptions } from '../src/utilm.js'
+import { encodeFrame, decodeFrame, errorToWire, errorFromWire } from '../src/wire.js'
+
+test('cancelled replication repair errors survive the public and wire boundaries', (t) => {
+  t.equal(ErrorCodes.REPAIR_NO_REPL, REPAIR_NO_REPL)
+  t.equal(REPAIR_NO_REPL, 10030)
+  t.ok(Object.isFrozen(ErrorCodes))
+  const error = new ErrorWithCode('repair required', ErrorCodes.REPAIR_NO_REPL)
+  const message = decodeFrame(encodeFrame(errorToWire(error, false)))
+  t.deepEqual(message, { message: 'repair required', code: REPAIR_NO_REPL, sqlCode: null })
+  const received = errorFromWire(message)
+  t.ok(received instanceof ErrorWithCode)
+  t.equal(received.code, ErrorCodes.REPAIR_NO_REPL)
+  t.equal(received.message, error.message)
+  t.end()
+})
 
 test('uncaught Apply failures keep their original header and callback frame', (t) => {
   const helper = new URL('./helper.js', import.meta.url).href

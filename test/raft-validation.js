@@ -6,7 +6,7 @@ import * as Err from '../src/error.js'
 const max = 9_223_372_036_854_775_807n
 const append = (fields = {}) => ({
   type: 'append', cid: 'page', term: 1n, termP: -1n, seqP: -1n,
-  commitSeq: -1n, ...fields,
+  commitSeq: -1n, ...(fields.data === undefined ? { replCancelled: false } : {}), ...fields,
 })
 
 test('protocol schema validation preserves original objects and byte views', (t) => {
@@ -22,6 +22,14 @@ test('protocol schema validation preserves original objects and byte views', (t)
   t.ok(raftSchemas.append.validate(append()), 'heartbeat needs no data field')
   t.ok(raftSchemas.append.validate(append({ data: undefined })), 'undefined remains a heartbeat')
   t.notOk(raftSchemas.append.validate(append({ data: [] })), 'empty records are not a heartbeat')
+  for (const replCancelled of [undefined, null, 0, 1, 'true']) {
+    t.notOk(raftSchemas.append.validate(append({ replCancelled })), 'heartbeat requires a boolean cancellation flag')
+  }
+  t.ok(raftSchemas.append.validate(append({ replCancelled: true })), 'true cancellation is valid on a heartbeat')
+  for (const replCancelled of [false, true]) {
+    t.notOk(raftSchemas.append.validate(append({ data: [{ term: 0n, entry: payload }], replCancelled })),
+      'data pages do not carry cancellation notifications')
+  }
   t.ok(schemas.bytes.validate(new Uint8Array([1])))
   t.notOk(schemas.buffer.validate(new Uint8Array([1])), 'Buffer-only fields are not broadened')
   t.end()

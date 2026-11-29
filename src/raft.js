@@ -82,6 +82,7 @@ class RaftEngine {
   }
   applyReady() {}
   leaderChanged() {}
+  replicationCancelled() {}
 
   entry(seq) {
     if (seq < 0n || seq > this.log.seq || seq < this.log.begin) { return null }
@@ -308,6 +309,7 @@ class RaftEngine {
     const term = this.term
     const msg = {
       type: 'append', term, seqP: this.seq, termP: this.log.term, commitSeq: this.commitSeq,
+      replCancelled: state.cancelled,
     }
     // Heartbeats continue while data replication waits, retries, or is cancelled.
     const onReply = (err, reply) => {
@@ -435,6 +437,7 @@ class RaftEngine {
     this.advanceTerm(term, from)
     if (this.state !== FOLLOWER || this.leader !== from) { this.follower(from) }
     this.resetElection()
+    if (msg.replCancelled) { this.replicationCancelled(); return }
     let matched = this.seq === seqP && this.log.term === termP
     if (data !== undefined) {
       if (!matched) {

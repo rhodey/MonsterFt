@@ -517,6 +517,43 @@ test('Supervisor restarts a fatal Gate without mirroring its diagnostic', async 
   t.end()
 })
 
+test('Supervisor force-stops an agreed NO_REPL fence and cannot reopen fenced startup', async (t) => {
+  const h = harness({
+    local(run, to, message, reply) {
+      if (message.type !== 'append' && !(run.number > 0 && message.type === 'start')) { return }
+      const outputs = [wire.encodePayload({
+        to: 'gate', message: { type: 'fence', code: Err.REPAIR_NO_REPL },
+      })]
+      reply(to, { type: 'ack', cid: message.cid, tickCount: message.tickCount,
+        outputs: completionOutputs(to, outputs) })
+      return true
+    },
+  })
+  try {
+    await h.supervisor.open()
+    const first = h.runs[0]
+    const error = await first.gate.append(Buffer.from('cancelled replication')).catch((err) => err)
+    t.equal(error.code, Err.REPAIR_NO_REPL)
+    await until(() => h.runs.length > 1 && h.runs[1].cleaned === 1,
+      'fenced replacement rejected and cleaned up')
+    for (const run of h.runs.slice(0, 2)) {
+      t.equal(run.diagnostics.at(-1).code, Err.REPAIR_NO_REPL)
+      t.notOk(run.requests.some(({ message }) => message.type === 'close'),
+        'automatic repair shutdown takes the forceful path without close RPCs')
+      t.ok([...run.children.values()].every((child) => child.signalCode === 'SIGKILL'),
+        'all child owners are killed before cleanup finishes')
+      t.equal(run.stopped, 1)
+      t.equal(run.cleaned, 1)
+      t.ok(run.exitedAtCleanup)
+    }
+    t.equal(h.opens.length, 1, 'fenced replacement never becomes an open node')
+    t.notOk(h.runs[1].requests.some(({ message }) => message.type === 'append'),
+      'supervision does not replay the interrupted command')
+    t.deepEqual(h.errors, [], 'Gate owns the repair diagnostic')
+  } finally { await h.supervisor.close() }
+  t.end()
+})
+
 test('a corrupt remote frame does not restart Supervisor or reap healthy owners', async (t) => {
   const h = harness()
   try {

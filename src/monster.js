@@ -40,7 +40,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   repairError(state = this.repairState) {
-    if (state !== Err.REPAIR_NO_QUORUM && state !== Err.REPAIR_OUTSIDE) {
+    if (state !== Err.REPAIR_NO_QUORUM && state !== Err.REPAIR_OUTSIDE && state !== Err.REPAIR_NO_REPL) {
       throw failure('repair state is illegal', Err.MONSTER_ILLEGAL)
     }
     return failure('repair required', state)
@@ -112,6 +112,12 @@ class MonsterEngine extends RaftEngine {
     this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
     this.repairState = Err.REPAIR_OUTSIDE
     this.follower()
+    this.fatal(this.repairError())
+  }
+
+  replicationCancelled() {
+    this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_REPL} WHERE id = 1`, [], 'write repair')
+    this.repairState = Err.REPAIR_NO_REPL
     this.fatal(this.repairError())
   }
 

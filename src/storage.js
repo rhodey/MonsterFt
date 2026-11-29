@@ -134,8 +134,8 @@ function checkLocals(paths) {
         const state = readState(db)
         pristine = pristine && state.head === null &&
           state.election.term === 0n && state.election.votedFor === null &&
-          state.meta.applied_seq === -1n && tables.every((row) =>
-            row.type === 'table' && TABLES.includes(row.name))
+          state.meta.applied_seq === -1n && state.meta.repair_state === BigInt(Err.REPAIR_NONE) &&
+          tables.every((row) => row.type === 'table' && TABLES.includes(row.name))
       }
     })
   }

@@ -31,6 +31,7 @@ const LOCAL_DIVERGENCE = 10_026 // todo: new name
 const FRAME_CORRUPT = 10_027
 const GENERATION_DIFF = 10_028
 const SUPERVISOR_ERROR = 10_029
+const REPAIR_NO_REPL = 10_030
 
 const REPAIR_NONE = 0
 
@@ -65,6 +66,7 @@ const ErrorCodes = Object.freeze({
   FRAME_CORRUPT,
   GENERATION_DIFF,
   SUPERVISOR_ERROR,
+  REPAIR_NO_REPL,
 })
 
 class ErrorWithCode extends Error {
@@ -139,4 +141,5 @@ export {
   FRAME_CORRUPT,
   GENERATION_DIFF,
   SUPERVISOR_ERROR,
+  REPAIR_NO_REPL,
 }

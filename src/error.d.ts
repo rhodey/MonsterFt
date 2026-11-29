@@ -28,6 +28,7 @@ export const LOCAL_DIVERGENCE: 10026
 export const FRAME_CORRUPT: 10027
 export const GENERATION_DIFF: 10028
 export const SUPERVISOR_ERROR: 10029
+export const REPAIR_NO_REPL: 10030
 export const REPAIR_NONE: 0
 
 export const ErrorCodes: Readonly<{
@@ -61,6 +62,7 @@ export const ErrorCodes: Readonly<{
   FRAME_CORRUPT: typeof FRAME_CORRUPT
   GENERATION_DIFF: typeof GENERATION_DIFF
   SUPERVISOR_ERROR: typeof SUPERVISOR_ERROR
+  REPAIR_NO_REPL: typeof REPAIR_NO_REPL
 }>
 
 export type ErrorCode = typeof ErrorCodes[keyof typeof ErrorCodes]

@@ -301,6 +301,8 @@ const error = new ErrorWithCode('application failed', 42, null)
 new ErrorWithCode('message only')
 expect<number | null>(error.code)
 expect<ErrorCode>(ErrorCodes.REPAIR_NO_QUORUM)
+expect<ErrorCode>(ErrorCodes.REPAIR_NO_REPL)
+expect<10030>(ErrorCodes.REPAIR_NO_REPL)
 // @ts-expect-error ErrorCodes is frozen.
 ErrorCodes.NOT_LEADER = 0
 // @ts-expect-error Runtime classes stay values, but FrameSocket is only a root-level type export.
