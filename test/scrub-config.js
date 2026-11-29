@@ -15,15 +15,26 @@ const execute = (entry=command()) => ({
   tickCount: 2n, entryHash: Buffer.alloc(16),
 })
 
-test('scrub configuration supports command, time, and combined intervals', (t) => {
-  t.equal(utilm.normalizeScrubOptions({}), null, 'scrubbing is disabled when no setting is provided')
+test('scrub configuration defaults to enabled and supports either interval', (t) => {
+  const defaults = { pages: 1024, intervalCmd: 100n, intervalMs: 30_000 }
+  t.deepEqual(utilm.normalizeScrubOptions({}), defaults, 'omitted settings enable both default intervals')
+  t.deepEqual(utilm.normalizeScrubOptions({
+    scrubPages: undefined, scrubIntervalCmd: undefined, scrubIntervalMs: undefined,
+  }), defaults, 'explicit undefined settings also use defaults')
   for (const [options, expected] of [
-    [{ scrubPages: 16, scrubIntervalCmd: 100 }, { pages: 16, intervalCmd: 100n, intervalMs: null }],
-    [{ scrubPages: 16, scrubIntervalMs: 1000 }, { pages: 16, intervalCmd: null, intervalMs: 1000 }],
+    [{}, defaults],
+    [{ scrubPages: 16 }, { ...defaults, pages: 16 }],
+    [{ scrubIntervalCmd: 200 }, { ...defaults, intervalCmd: 200n }],
+    [{ scrubIntervalMs: 1000 }, { ...defaults, intervalMs: 1000 }],
+    [{ scrubPages: 16, scrubIntervalCmd: 100, scrubIntervalMs: 0 },
+      { pages: 16, intervalCmd: 100n, intervalMs: null }],
+    [{ scrubPages: 16, scrubIntervalCmd: 0, scrubIntervalMs: 1000 },
+      { pages: 16, intervalCmd: null, intervalMs: 1000 }],
     [{ scrubPages: 16, scrubIntervalCmd: 100, scrubIntervalMs: 1000 },
       { pages: 16, intervalCmd: 100n, intervalMs: 1000 }],
   ]) {
-    const f = protocol(options)
+    t.deepEqual(utilm.normalizeScrubOptions(options), expected, 'partial settings preserve the other defaults')
+    const f = protocol({ scrubPages: undefined, ...options })
     try {
       t.deepEqual(f.proc.engine.scrub, expected, 'MonsterProc passes configuration to the protocol')
       t.equal(f.proc.engine.scrubPageCount,
@@ -31,24 +42,40 @@ test('scrub configuration supports command, time, and combined intervals', (t) =
     } finally { f.close() }
   }
   t.deepEqual(utilm.normalizeScrubOptions({ scrubPages: 0xfffffffe, scrubIntervalCmd: Number.MAX_SAFE_INTEGER }),
-    { pages: 0xfffffffe, intervalCmd: BigInt(Number.MAX_SAFE_INTEGER), intervalMs: null },
+    { pages: 0xfffffffe, intervalCmd: BigInt(Number.MAX_SAFE_INTEGER), intervalMs: 30_000 },
     'largest supported page count and exact command interval are accepted')
   t.end()
 })
 
-test('scrub configuration rejects incomplete settings and unusable budgets', (t) => {
+test('zero scrub pages disables scheduling and ignores both intervals', (t) => {
+  for (const intervals of [
+    {}, { scrubIntervalCmd: 100, scrubIntervalMs: 30_000 },
+    { scrubIntervalCmd: 0, scrubIntervalMs: 0 },
+    { scrubIntervalCmd: -1, scrubIntervalMs: null },
+  ]) {
+    t.equal(utilm.normalizeScrubOptions({ scrubPages: 0, ...intervals }), null,
+      'the zero page budget disables both triggers regardless of their settings')
+  }
+  const f = protocol({ scrubPages: 0, scrubIntervalCmd: 100, scrubIntervalMs: 30_000 })
+  try {
+    t.equal(f.proc.engine.scrub, null, 'Proc receives disabled scheduling')
+  } finally { f.close() }
+  t.end()
+})
+
+test('scrub configuration rejects unusable budgets and two disabled intervals', (t) => {
   for (const options of [
-    { scrubPages: 16 }, { scrubIntervalCmd: 100 }, { scrubIntervalMs: 1000 },
+    { scrubPages: 16, scrubIntervalCmd: 0, scrubIntervalMs: 0 },
     { scrubPages: 0xffffffff, scrubIntervalCmd: 1 },
     ...['scrubPages', 'scrubIntervalCmd', 'scrubIntervalMs'].flatMap((name) =>
-      [0, -1, 0.5, Number.MAX_SAFE_INTEGER + 1, Infinity, null, '100', 100n].map((value) =>
+      [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, null, false, '100', 100n].map((value) =>
         ({ scrubPages: 16, scrubIntervalCmd: 100, [name]: value }))),
   ]) {
     t.throws(() => utilm.normalizeScrubOptions(options), illegal(Err.ARGUMENT_ILLEGAL),
       'configuration requires a positive page budget and at least one positive interval')
   }
-  t.throws(() => protocol({ scrubPages: 16 }), illegal(Err.ARGUMENT_ILLEGAL),
-    'incomplete options fail real Proc startup')
+  t.throws(() => protocol({ scrubPages: 16, scrubIntervalCmd: 0, scrubIntervalMs: 0 }),
+    illegal(Err.ARGUMENT_ILLEGAL), 'two disabled intervals fail real Proc startup when scrubbing is enabled')
   t.end()
 })
 

@@ -50,7 +50,10 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
           const reply = decodeFrame(frame)
           sent.push({ role, reply })
           f.onSend?.(proc, reply)
-        }, base, { electionTimeout: 150, appendTimeout: 500, localTimeout: 60_000, ...opts })
+        }, base, {
+          electionTimeout: 150, appendTimeout: 500, localTimeout: 60_000,
+          scrubPages: 0, keepTarget: 0, ...opts,
+        })
         for (const type of ['warn', 'error']) {
           proc.on(type, (error) => diagnostics.push({ role, type, error }))
         }

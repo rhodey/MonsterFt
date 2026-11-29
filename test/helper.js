@@ -49,6 +49,7 @@ function cluster(options = {}) {
   const settings = {
     electionTimeout: 500, appendTimeout: 1_000,
     tickInterval: 10, localTimeout: 2_000, applyTimeout: 3_000,
+    scrubPages: 0, keepTarget: 0,
     ...options.opts,
   }
 

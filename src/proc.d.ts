@@ -17,14 +17,15 @@ export interface ProcOptions {
   rpcMaxBytes?: number
   /** Entries per SQLite iteration step; defaults to 1,024. */
   iterStepSize?: number
-  /** Retention entry counts: provide both, with 2 <= keepTarget < keepTrigger. */
+  /** Retained entries after pruning; defaults to 100,000. Zero disables retention and ignores keepTrigger. */
   keepTarget?: number
+  /** Prune at this entry count; defaults to 102,000. Must exceed an enabled keepTarget, which must be >= 2. */
   keepTrigger?: number
-  /** Pages selected by one committed DB2 scrub; requires at least one scrub interval. */
+  /** Pages per DB2 scrub; defaults to 1,024. Zero disables scrubbing and ignores both intervals. */
   scrubPages?: number
-  /** Completed application CMD batches between scrubs; excludes internal commands. */
+  /** Application CMD batches between scrubs; defaults to 100. Zero disables this trigger. */
   scrubIntervalCmd?: number
-  /** Milliseconds between scrubs; a newly elected leader may scrub earlier. */
+  /** Milliseconds between scrubs; defaults to 30,000. Zero disables this trigger. A new leader may scrub earlier. */
   scrubIntervalMs?: number
 }
 

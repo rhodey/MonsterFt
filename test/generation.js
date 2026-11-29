@@ -35,7 +35,7 @@ function fixture(callback = null) {
       }
       for (const role of roles) {
         components[role] = new MonsterProc(role, 'a', ['a', 'b', 'c'], send(role), base, {
-          electionTimeout: 100, localTimeout: 60_000,
+          electionTimeout: 100, localTimeout: 60_000, scrubPages: 0,
         })
       }
       components.apply = new MonsterApply('a', send('apply'), base,

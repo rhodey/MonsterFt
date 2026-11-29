@@ -14,7 +14,7 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   const procs = ['procA', 'procB', 'procC'].map((role) => {
     const proc = new MonsterProc(role, id, nodes, (to, frame) => {
       replies.push(wire.decodeFrame(frame))
-    }, base, { electionTimeout: 150, appendTimeout: 1000, localTimeout: 10_000 })
+    }, base, { electionTimeout: 150, appendTimeout: 1000, localTimeout: 10_000, scrubPages: 0 })
     proc.on('error', () => {})
     return proc
   })

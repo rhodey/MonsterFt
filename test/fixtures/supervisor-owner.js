@@ -16,7 +16,7 @@ const diagnostics = (kind) => (err) => fs.appendFileSync(`${base}.diagnostics`,
   })}\n`)
 const opts = {
   electionTimeout: 300, appendTimeout: 2_000,
-  localTimeout: 3_000,
+  localTimeout: 3_000, scrubPages: 0,
 }
 const component = role === 'apply'
   ? new MonsterApply(id, localSend, base,

@@ -112,7 +112,7 @@ class MonsterEngine extends RaftEngine {
 
   protocolFailure(leaderCommand, err) {
     if (this.leaderCommand !== leaderCommand) { return }
-    if (leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
+    if (leaderCommand.request?.scrub || leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
     this.reply(leaderCommand.request, err)
     if (this.state === LEADER && this.term === leaderCommand.term) { this.follower() }
   }

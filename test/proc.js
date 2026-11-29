@@ -37,7 +37,7 @@ function fixture(opts={}) {
     const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], (to, frame) => {
       if (to !== 'gate') { throw new Error('unexpected destination') }
       replies[i].push(wire.decodeFrame(frame))
-    }, base, opts)
+    }, base, { scrubPages: 0, ...opts })
     for (const type of ['error', 'fatal', 'warn', 'close']) {
       proc.on(type, (value) => events[i].push({ type, value }))
     }

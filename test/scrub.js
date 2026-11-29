@@ -26,9 +26,39 @@ const waitProgress = async (c, check) => {
   await c.settled()
 }
 
+test('default options enable scrubbing and retention through normal cluster startup', async (t) => {
+  const c = cluster({ opts: { scrubPages: undefined, keepTarget: undefined } })
+  try {
+    await c.open()
+    await until(() => [...c.nodes.values()].every((node) => scrubEntries(node).length === 1),
+      'default startup scrub on every member')
+    await c.settled()
+    for (const node of c.nodes.values()) {
+      for (const role of roles) {
+        t.deepEqual(node[role].engine.scrub,
+          { pages: 1024, intervalCmd: 100n, intervalMs: 30_000 }, 'Proc uses the default scrub schedule')
+        t.deepEqual(node[role].engine.keep,
+          { target: 100_000n, trigger: 102_000n }, 'Proc enables default retention')
+      }
+      t.equal(c.calls.filter((call) => call.id === node.gate.id && call.seq > 0n).length, 0,
+        'the initial internal scrub does not call the application')
+    }
+    const leader = c.leader()
+    t.equal((await leader.append(command('default command')))[1], 'default command',
+      'application commands still complete with both features enabled')
+    await waitProgress(c, (row) => row.scrub_cmd_count === 1n)
+    await Promise.all(Array.from({ length: 99 }, (_, index) => leader.append(command(`default-${index}`))))
+    await until(() => [...c.nodes.values()].every((node) => scrubEntries(node).length === 2),
+      'default command interval scrub on every member')
+    await waitProgress(c, (row) => row.scrub_cmd_count === 0n)
+    t.equal(c.errors.length, 0)
+  } finally { await c.close() }
+  t.end()
+})
+
 test('scrub command cadence counts application batches, including rejected batches', async (t) => {
   const c = cluster({
-    opts: { scrubPages: 1, scrubIntervalCmd: 2 },
+    opts: { scrubPages: 1, scrubIntervalCmd: 2, scrubIntervalMs: 0 },
     apply(id, db, data, term, seq) {
       if (seq === 0n) {
         db.exec('CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB NOT NULL) STRICT')
@@ -69,7 +99,7 @@ test('scrub command cadence counts application batches, including rejected batch
 
 test('scrub cycles keep their boundary while DB2 grows and use refreshed size on wrap', async (t) => {
   const c = cluster({
-    opts: { scrubPages: 1, scrubIntervalCmd: 1 },
+    opts: { scrubPages: 1, scrubIntervalCmd: 1, scrubIntervalMs: 0 },
     apply(id, db, data, term, seq) {
       if (seq === 0n) {
         db.exec('CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB NOT NULL) STRICT')
@@ -110,7 +140,7 @@ test('scrub cycles keep their boundary while DB2 grows and use refreshed size on
 })
 
 test('a busy application queue cannot postpone a due scrub', async (t) => {
-  const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 2 } })
+  const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 2, scrubIntervalMs: 0 } })
   try {
     await c.open()
     const leader = c.leader()
@@ -129,7 +159,9 @@ test('a busy application queue cannot postpone a due scrub', async (t) => {
 })
 
 test('scrub progress survives pruning, whole-cluster restart, and leadership replacement', async (t) => {
-  const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 3, keepTarget: 2, keepTrigger: 5 } })
+  const c = cluster({ opts: {
+    scrubPages: 1, scrubIntervalCmd: 3, scrubIntervalMs: 0, keepTarget: 2, keepTrigger: 5,
+  } })
   try {
     await c.open()
     for (let i = 0; i < 5; i++) { await c.leader().append(command(`before-${i}`)) }
@@ -171,7 +203,7 @@ test('scrub progress survives pruning, whole-cluster restart, and leadership rep
 })
 
 test('timer scrubs cover an idle database without application callbacks', async (t) => {
-  const c = cluster({ opts: { scrubPages: 1, scrubIntervalMs: 200 } })
+  const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 200 } })
   try {
     await c.open()
     const id = c.leader().id
@@ -184,7 +216,7 @@ test('timer scrubs cover an idle database without application callbacks', async 
 })
 
 test('timer-enabled successor scrubs early and continues the durable cycle', async (t) => {
-  const c = cluster({ opts: { scrubPages: 1, scrubIntervalMs: 60_000 } })
+  const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000 } })
   try {
     await c.open()
     await waitProgress(c, (row) => row.scrub_next_page === 2n)
@@ -282,7 +314,7 @@ test('drain waits for a pending scrub decision and cancels future timer scrubs',
 })
 
 test('scrub resumes a simulated stale cycle beyond DB2 current page count and wraps', async (t) => {
-  const c = cluster({ opts: { scrubPages: 2, scrubIntervalCmd: 1 } })
+  const c = cluster({ opts: { scrubPages: 2, scrubIntervalCmd: 1, scrubIntervalMs: 0 } })
   try {
     await c.open()
     const pages = pageCount(c.nodes.get(c.leader().id).apply.db)
@@ -328,7 +360,7 @@ test('a lost scrub completion recovers its pending decision without re-reading t
   let heldReply = null
   const requests = []
   const c = cluster({
-    opts: { scrubPages: 1, scrubIntervalCmd: 1 },
+    opts: { scrubPages: 1, scrubIntervalCmd: 1, scrubIntervalMs: 0 },
     local({ id, from, to, frame }) {
       const decoded = decodeFrame(frame)
       const message = decoded.to === 'apply' ? decoded.message : decoded
@@ -376,7 +408,7 @@ test('a lost scrub completion recovers its pending decision without re-reading t
 
 for (const damaged of ['follower', 'leader', 'all']) {
   test(`scrub detects latent page disagreement on ${damaged} and coordinates repair shutdown`, async (t) => {
-    const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 1 } })
+    const c = cluster({ opts: { scrubPages: 1, scrubIntervalCmd: 1, scrubIntervalMs: 0 } })
     try {
       await c.open()
       const leader = c.leader()

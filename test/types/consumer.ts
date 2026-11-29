@@ -137,6 +137,12 @@ const procOptions: ProcOptions = {
   keepTarget: 100, keepTrigger: 200,
   scrubPages: 256, scrubIntervalCmd: 1000, scrubIntervalMs: 60_000,
 }
+const disabledMaintenance: ProcOptions = { keepTarget: 0, scrubPages: 0 }
+const commandOnlyScrub: ProcOptions = { scrubIntervalMs: 0 }
+const timerOnlyScrub: ProcOptions = { scrubIntervalCmd: 0 }
+expect<ProcOptions>(disabledMaintenance)
+expect<ProcOptions>(commandOnlyScrub)
+expect<ProcOptions>(timerOnlyScrub)
 // @ts-expect-error Scrub page counts are numbers.
 const invalidScrubPages: ProcOptions = { scrubPages: '256' }
 // @ts-expect-error Scrub intervals are numbers.

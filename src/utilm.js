@@ -184,25 +184,18 @@ const digestCmd = (term, seq, patchset, outcomes) =>
   hash(pack([term, seq, patchset, outcomesWire(outcomes, false)]))
 
 const normalizeKeepOptions = (opts) => {
-  const names = ['keepTarget', 'keepTrigger']
-  const supplied = names.filter((name) => opts[name] !== undefined)
-  if (supplied.length === 0) { return null }
-  if (supplied.length !== names.length) {
-    throw new Err.ErrorWithCode(
-      'keepTarget and keepTrigger must be supplied together',
-      Err.ARGUMENT_ILLEGAL,
-    )
-  }
-  for (const name of names) {
-    if (!Number.isSafeInteger(opts[name])) {
+  const { keepTarget = 100_000, keepTrigger = 102_000 } = opts
+  if (keepTarget === 0) { return null }
+  for (const [name, value] of Object.entries({ keepTarget, keepTrigger })) {
+    if (!Number.isSafeInteger(value)) {
       throw new Err.ErrorWithCode(
         `${name} must be a safe integer`,
         Err.ARGUMENT_ILLEGAL,
       )
     }
   }
-  const target = BigInt(opts.keepTarget)
-  const trigger = BigInt(opts.keepTrigger)
+  const target = BigInt(keepTarget)
+  const trigger = BigInt(keepTrigger)
   if (target < 2n) {
     throw new Err.ErrorWithCode(
       'keepTarget must be >= 2',
@@ -218,26 +211,23 @@ const normalizeKeepOptions = (opts) => {
   return { target, trigger }
 }
 
-// todo: agree to enabled by default and defaults
 const normalizeScrubOptions = (opts) => {
-  const names = ['scrubPages', 'scrubIntervalCmd', 'scrubIntervalMs']
-  const supplied = names.filter((name) => opts[name] !== undefined)
-  if (supplied.length === 0) { return null }
-  for (const name of supplied) {
-    if (!Number.isSafeInteger(opts[name]) || opts[name] < 1) {
-      throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  const { scrubPages = 1_024, scrubIntervalCmd = 100, scrubIntervalMs = 30_000 } = opts
+  if (scrubPages === 0) { return null }
+  for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Err.ErrorWithCode(`${name} must be a nonnegative safe integer`, Err.ARGUMENT_ILLEGAL)
     }
   }
-  if (opts.scrubPages === undefined || opts.scrubPages > 0xfffffffe ||
-      (opts.scrubIntervalCmd === undefined && opts.scrubIntervalMs === undefined)) {
+  if (scrubPages > 0xfffffffe || (scrubIntervalCmd === 0 && scrubIntervalMs === 0)) {
     throw new Err.ErrorWithCode(
       'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
     )
   }
   return {
-    pages: opts.scrubPages,
-    intervalCmd: opts.scrubIntervalCmd === undefined ? null : BigInt(opts.scrubIntervalCmd),
-    intervalMs: opts.scrubIntervalMs ?? null,
+    pages: scrubPages,
+    intervalCmd: scrubIntervalCmd === 0 ? null : BigInt(scrubIntervalCmd),
+    intervalMs: scrubIntervalMs === 0 ? null : scrubIntervalMs,
   }
 }
 
