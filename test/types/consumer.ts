@@ -303,6 +303,10 @@ expect<number | null>(error.code)
 expect<ErrorCode>(ErrorCodes.REPAIR_NO_QUORUM)
 expect<ErrorCode>(ErrorCodes.REPAIR_NO_REPL)
 expect<10030>(ErrorCodes.REPAIR_NO_REPL)
+expect<ErrorCode>(ErrorCodes.LOCAL_DISAGREE)
+expect<10026>(ErrorCodes.LOCAL_DISAGREE)
+// @ts-expect-error renamed error code
+ErrorCodes.LOCAL_DIVERGENCE
 // @ts-expect-error ErrorCodes is frozen.
 ErrorCodes.NOT_LEADER = 0
 // @ts-expect-error Runtime classes stay values, but FrameSocket is only a root-level type export.

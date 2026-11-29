@@ -207,7 +207,7 @@ async fn reconciled_page_disagreement_blocks_apply_ready_and_protocol_start() {
                         assert!(h.local.try_recv().is_err());
                     }
                 }
-                assert_eq!(opening.await.unwrap_err().code, Some(Code::LocalDivergence));
+                assert_eq!(opening.await.unwrap_err().code, Some(Code::LocalDisagree));
                 assert_eq!(
                     h.errors.recv().await.unwrap().message,
                     "reconciled DB1 pages disagree"
@@ -334,7 +334,7 @@ async fn retained_donor_adoption_reaches_the_barrier_before_a_changed_owner_is_r
                     }
                 }
             };
-            assert_eq!(error.code, Some(Code::LocalDivergence));
+            assert_eq!(error.code, Some(Code::LocalDisagree));
             assert!(phases.iter().any(|request| matches!(request, StartupRequest::Reconcile { .. })));
             assert!(!phases.iter().any(|request| matches!(request, StartupRequest::Ready { .. })));
             assert!(h.local.try_recv().is_err());
@@ -410,7 +410,11 @@ fn fence(code: Code) -> Bytes {
 async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
     LocalSet::new()
         .run_until(async {
-            for code in [Code::RepairNoQuorum, Code::RepairOutside] {
+            for code in [
+                Code::RepairNoQuorum,
+                Code::RepairOutside,
+                Code::RepairNoRepl,
+            ] {
                 for reverse in [false, true] {
                     let mut h = Harness::new();
                     let observed = Rc::new(RefCell::new(Vec::new()));
@@ -492,7 +496,11 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
 async fn repair_fence_rejects_startup_after_three_completions() {
     LocalSet::new()
         .run_until(async {
-            for code in [Code::RepairNoQuorum, Code::RepairOutside] {
+            for code in [
+                Code::RepairNoQuorum,
+                Code::RepairOutside,
+                Code::RepairNoRepl,
+            ] {
                 let mut h = Harness::new();
                 let driver = h.start();
                 let opening = h.gate.open();
@@ -535,7 +543,7 @@ async fn repair_code_agreement_precedes_release_and_validation_occurs_when_routi
                     h.complete(&to, &input, outputs(&payloads, &to));
                 }
                 let expected = if disagreement {
-                    Code::LocalDivergence
+                    Code::LocalDisagree
                 } else {
                     Code::RpcIllegal
                 };
@@ -628,7 +636,7 @@ async fn full_output_list_agreement_precedes_any_release() {
             }
             assert_eq!(
                 h.errors.recv().await.unwrap().code,
-                Some(Code::LocalDivergence)
+                Some(Code::LocalDisagree)
             );
             assert!(h.remote.try_recv().is_err());
             assert!(h.local.try_recv().is_err());

@@ -411,6 +411,7 @@ pub fn append(
         seq_p,
         term_p,
         commit_seq,
+        repl_cancelled: data.is_none().then_some(false),
         data,
     }
 }

@@ -448,6 +448,208 @@ fn liveness_options() -> Options {
     }
 }
 
+fn cancellation(term: i64) -> Rpc {
+    let mut message = append(term, -1, -1, -1, None);
+    if let Rpc::Append { repl_cancelled, .. } = &mut message {
+        *repl_cancelled = Some(true);
+    }
+    message
+}
+
+#[test]
+fn cancellation_rejects_stale_terms_and_malformed_messages_before_leader_adoption() {
+    let mut f = Protocol::new(Options::default());
+    f.setup();
+    let before = f.snapshot();
+    let status = f.status.clone();
+    let stale = f.rpc("b", cancellation(0));
+    assert!(matches!(&rpcs(&stale, "b")[0], Rpc::Err { error, .. }
+        if error.code == Some(Code::TermDiff)));
+    for data in [None, Some(vec![noop(1)])] {
+        for flag in [
+            None,
+            Some(monsterft::Value::Nil),
+            Some(1.into()),
+            Some("true".into()),
+            Some(false.into()),
+            Some(true.into()),
+        ] {
+            if (data.is_some() && flag.is_none())
+                || (data.is_none() && matches!(flag, Some(monsterft::Value::Boolean(_))))
+            {
+                continue;
+            }
+            let mut message: monsterft::Value = monsterft::wire::decode_payload(
+                &monsterft::wire::encode_payload(&RpcEnvelope {
+                    from: "c".into(),
+                    rpc: append(9, -1, -1, -1, data.clone()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let monsterft::Value::Map(fields) = &mut message else {
+                unreachable!()
+            };
+            fields.retain(|(key, _)| key.as_str() != Some("replCancelled"));
+            if let Some(flag) = flag {
+                fields.push(("replCancelled".into(), flag));
+            }
+            let out = f.input(Input::ClusterMessage {
+                frame: monsterft::wire::encode_frame(&monsterft::protocol::Envelope {
+                    to: "a".into(),
+                    message,
+                })
+                .unwrap(),
+            });
+            assert!(matches!(&rpcs(&out, "c")[0], Rpc::Err { error, .. }
+                if error.code == Some(Code::RpcIllegal)));
+            assert_eq!(f.snapshot(), before);
+            assert_eq!(f.status, status);
+            assert!(f.procs.iter().all(|proc| !proc.is_stopped()));
+        }
+    }
+    let out = f.rpc("c", cancellation(2));
+    assert_fence(&out, Code::RepairNoRepl);
+    let status = f.status.as_ref().unwrap();
+    assert_eq!(status.term, 2);
+    assert_eq!(status.leader.as_deref(), Some("c"));
+    for (state, _) in f.snapshot() {
+        assert_eq!(state.meta.repair_state, storage::REPAIR_NO_REPL);
+    }
+}
+
+#[test]
+fn same_term_cancellation_follows_ordinary_leader_adoption_in_every_state() {
+    for state in ["fresh follower", "candidate", "follower", "leader"] {
+        let mut f = Protocol::new(Options::default());
+        match state {
+            "candidate" => {
+                f.tick(10_000);
+            }
+            "follower" => f.setup(),
+            "leader" => {
+                let elected = f.elect();
+                let ready = f.rpc("b", ack(&page(&elected, "b", true)));
+                f.complete(executes(&ready).remove(0));
+            }
+            _ => {}
+        }
+        let term = f.status.as_ref().unwrap().term;
+        let out = f.rpc("c", cancellation(term));
+        assert_fence(&out, Code::RepairNoRepl);
+        let status = f.status.as_ref().unwrap();
+        assert_eq!(status.state, State::Follower, "{state}");
+        assert_eq!(status.leader.as_deref(), Some("c"));
+        assert_eq!(status.term, term);
+        for (stored, _) in f.snapshot() {
+            assert_eq!(stored.meta.repair_state, storage::REPAIR_NO_REPL);
+        }
+    }
+}
+
+#[test]
+fn heartbeats_report_each_followers_cancellation_without_marking_ordinary_retries() {
+    for terminal in [false, true] {
+        let mut f = Protocol::new(liveness_options());
+        let elected = f.elect();
+        let data = page(&elected, "b", true);
+        f.clock = 10_040;
+        f.rpc(
+            "b",
+            Rpc::Err {
+                cid: data.cid().unwrap().into(),
+                term: 1,
+                error: Error::new(
+                    if terminal {
+                        Code::ReplForgot
+                    } else {
+                        Code::RpcIllegal
+                    },
+                    "replication rejected",
+                ),
+                log_seq: None,
+            },
+        );
+        let out = f.tick(10_045);
+        for (peer, expected) in [("b", terminal), ("c", false)] {
+            assert!(matches!(page(&out, peer, false), Rpc::Append {
+                repl_cancelled: Some(cancelled), ..
+            } if cancelled == expected));
+        }
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert!(
+            f.snapshot()
+                .iter()
+                .all(|(state, _)| state.meta.repair_state == storage::REPAIR_NONE)
+        );
+    }
+}
+
+#[test]
+fn lost_page_ack_can_fence_a_caught_up_follower_after_retention_prunes_the_retry() {
+    let options = Options {
+        keep: Some(Retention {
+            target: 2,
+            trigger: 5,
+        }),
+        election_timeout: 1000,
+        append_timeout: 100,
+        ..Default::default()
+    };
+    let mut a = Protocol::new(options.clone());
+    let mut b = Protocol::with_members(options.clone(), "b", &["a", "b", "c"]);
+    let mut c = Protocol::with_members(options, "c", &["a", "b", "c"]);
+    a.setup();
+    for follower in [&mut b, &mut c] {
+        let out = follower.rpc("a", append(1, -1, -1, 0, Some(vec![noop(1)])));
+        follower.complete(executes(&out).remove(0));
+    }
+    a.rpc("b", append(1, 0, 1, 0, Some(vec![noop(1); 3])));
+    let elected = a.elect();
+    let rejected = b.rpc("a", page(&elected, "b", true));
+    let retransmit = a.rpc("b", rpcs(&rejected, "a").remove(0));
+    let lost = b.rpc("a", page(&retransmit, "b", true));
+    assert!(matches!(rpcs(&lost, "a")[0], Rpc::Ack { .. }));
+    let rejected = c.rpc("a", page(&elected, "c", true));
+    let retransmit = a.rpc("c", rpcs(&rejected, "a").remove(0));
+    let confirmed = c.rpc("a", page(&retransmit, "c", true));
+    let committed = a.rpc("c", rpcs(&confirmed, "a").remove(0));
+    b.rpc("a", page(&committed, "b", false));
+    c.rpc("a", page(&committed, "c", false));
+    let expected = a.snapshot()[0].1.clone();
+    assert_eq!(expected.first().unwrap().seq, 3);
+    for f in [&a, &b, &c] {
+        assert_eq!(f.snapshot()[0].0.meta.applied_seq, 4);
+        assert_eq!(f.snapshot()[0].1, expected);
+    }
+    a.tick(10_100);
+    a.tick(10_200);
+    let notified = a.tick(10_300);
+    let message = page(&notified, "b", false);
+    assert!(matches!(
+        &message,
+        Rpc::Append {
+            repl_cancelled: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        page(&notified, "c", false),
+        Rpc::Append {
+            repl_cancelled: Some(false),
+            ..
+        }
+    ));
+    let fenced = b.rpc("a", message);
+    assert_fence(&fenced, Code::RepairNoRepl);
+    assert_eq!(
+        b.snapshot()[0].1,
+        expected,
+        "the cancellation policy fences even matching history"
+    );
+    assert_eq!(a.status.as_ref().unwrap().state, State::Leader);
+}
+
 #[test]
 fn heartbeat_restores_live_quorum_and_commits_an_already_acknowledged_command() {
     let mut f = Protocol::with_members(liveness_options(), "a", &["a", "b", "c", "d", "e"]);

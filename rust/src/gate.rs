@@ -746,7 +746,7 @@ impl GateRunner {
                 if self.captures.len() != 3 || !self.captures.iter().all(|c| c == &self.captures[0])
                 {
                     return Err(Error::new(
-                        Code::LocalDivergence,
+                        Code::LocalDisagree,
                         "startup selections disagree",
                     ));
                 }
@@ -760,7 +760,7 @@ impl GateRunner {
                     .all(|state| state == &self.reconciled[0])
                 {
                     return Err(Error::new(
-                        Code::LocalDivergence,
+                        Code::LocalDisagree,
                         "reconciled DB1 pages disagree",
                     ));
                 }
@@ -1048,7 +1048,7 @@ impl GateRunner {
         let flight = self.current.take().unwrap();
         let [a, b, c] = flight.outputs.map(Option::unwrap);
         if a.len() != b.len() || a.len() != c.len() {
-            return Err(Error::new(Code::LocalDivergence, "Proc outputs disagree"));
+            return Err(Error::new(Code::LocalDisagree, "Proc outputs disagree"));
         }
         let mut hashes = Vec::with_capacity(a.len());
         for ((payload, b), c) in a.iter().zip(&b).zip(&c) {
@@ -1056,7 +1056,7 @@ impl GateRunner {
             hash[..8].copy_from_slice(b);
             hash[8..].copy_from_slice(c);
             if wire::checksum(payload) != hash {
-                return Err(Error::new(Code::LocalDivergence, "Proc outputs disagree"));
+                return Err(Error::new(Code::LocalDisagree, "Proc outputs disagree"));
             }
             hashes.push(hash);
         }
@@ -1101,7 +1101,10 @@ impl GateRunner {
         } else if envelope.to == "gate" {
             if kind == "fence" {
                 let GateNotice::Fence { code } = local::decode_value(envelope.message)?;
-                if !matches!(code, Code::RepairNoQuorum | Code::RepairOutside) {
+                if !matches!(
+                    code,
+                    Code::RepairNoQuorum | Code::RepairOutside | Code::RepairNoRepl
+                ) {
                     return Err(Error::new(Code::RpcIllegal, "repair fence code is illegal"));
                 }
                 Err(Error::new(code, "repair required"))

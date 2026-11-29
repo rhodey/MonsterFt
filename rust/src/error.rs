@@ -31,10 +31,11 @@ pub enum Code {
     MonsterCorrupt,
     LocalTimeout,
     ApplyTimeout,
-    LocalDivergence,
+    LocalDisagree,
     FrameCorrupt,
     GenerationDiff,
     SupervisorError,
+    RepairNoRepl,
     Other(i64),
 }
 
@@ -71,10 +72,11 @@ impl Code {
             Self::MonsterCorrupt => 10_023,
             Self::LocalTimeout => 10_024,
             Self::ApplyTimeout => 10_025,
-            Self::LocalDivergence => 10_026,
+            Self::LocalDisagree => 10_026,
             Self::FrameCorrupt => 10_027,
             Self::GenerationDiff => 10_028,
             Self::SupervisorError => 10_029,
+            Self::RepairNoRepl => 10_030,
             Self::Other(number) => number,
         }
     }
@@ -109,10 +111,11 @@ impl From<i64> for Code {
             10_023 => Self::MonsterCorrupt,
             10_024 => Self::LocalTimeout,
             10_025 => Self::ApplyTimeout,
-            10_026 => Self::LocalDivergence,
+            10_026 => Self::LocalDisagree,
             10_027 => Self::FrameCorrupt,
             10_028 => Self::GenerationDiff,
             10_029 => Self::SupervisorError,
+            10_030 => Self::RepairNoRepl,
             number => Self::Other(number),
         }
     }

@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, REPAIR_NO_REPL, ErrorWithCode, wrapError } from '../src/error.js'
+import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, REPAIR_NO_REPL, LOCAL_DISAGREE, ErrorWithCode, wrapError } from '../src/error.js'
 import { ErrorCodes } from '../src/index.js'
 import { normalizeKeepOptions } from '../src/utilm.js'
 import { encodeFrame, decodeFrame, errorToWire, errorFromWire } from '../src/wire.js'
@@ -12,6 +12,9 @@ import { encodeFrame, decodeFrame, errorToWire, errorFromWire } from '../src/wir
 test('cancelled replication repair errors survive the public and wire boundaries', (t) => {
   t.equal(ErrorCodes.REPAIR_NO_REPL, REPAIR_NO_REPL)
   t.equal(REPAIR_NO_REPL, 10030)
+  t.equal(ErrorCodes.LOCAL_DISAGREE, LOCAL_DISAGREE)
+  t.equal(LOCAL_DISAGREE, 10026)
+  t.notOk(Object.hasOwn(ErrorCodes, 'LOCAL_DIVERGENCE'))
   t.ok(Object.isFrozen(ErrorCodes))
   const error = new ErrorWithCode('repair required', ErrorCodes.REPAIR_NO_REPL)
   const message = decodeFrame(encodeFrame(errorToWire(error, false)))

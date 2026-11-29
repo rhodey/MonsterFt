@@ -374,14 +374,14 @@ class Gate extends EventEmitter {
         this._request(to, input, this.localTimeout, frame)))
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       if (a.outputs.length !== b.outputs.length || a.outputs.length !== c.outputs.length) {
-        throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DIVERGENCE)
+        throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DISAGREE)
       }
       // Check the complete list before releasing any output. The outgoing
       // checksum comes only from B and C, never from Gate's comparison hash.
       const hashes = a.outputs.map((payload, i) => {
         const hash = Buffer.concat([b.outputs[i], c.outputs[i]])
         if (!wire.checksum(payload).equals(hash)) {
-          throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DIVERGENCE)
+          throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DISAGREE)
         }
         return hash
       })
@@ -471,12 +471,12 @@ class Gate extends EventEmitter {
       const captured = await this._startupRequest('capture')
       const selections = captured.map((reply) => wire.encodePayload(reply.selection))
       if (!selections.every((selection) => selection.equals(selections[0]))) {
-        throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DIVERGENCE)
+        throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DISAGREE)
       }
       await this._startupRequest('adopt')
       const reconciled = await this._startupRequest('reconcile')
       if (!reconciled.every((reply) => reply.state.equals(reconciled[0].state))) {
-        throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DIVERGENCE)
+        throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DISAGREE)
       }
       await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }

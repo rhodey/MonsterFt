@@ -114,6 +114,10 @@ name = "protocol"
 path = "test/protocol.rs"
 
 [[test]]
+name = "repair_no_repl"
+path = "test/repair_no_repl.rs"
+
+[[test]]
 name = "example3"
 path = "test/example3.rs"
 

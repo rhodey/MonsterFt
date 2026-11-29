@@ -144,7 +144,7 @@ test('Gate checks fence agreement before release and validates its code when rou
   const prefix = wire.encodePayload({ to: 'b', message: { type: 'append', cid: 'ordinary-output' } })
   const cases = [
     ['invalid repair code', fence(Err.SQLITE_ERROR), Err.RPC_ILLEGAL, 1],
-    ['repair code disagreement', fence(), Err.LOCAL_DIVERGENCE, 0],
+    ['repair code disagreement', fence(), Err.LOCAL_DISAGREE, 0],
   ]
   for (const [name, notice, code, sentCount] of cases) {
     const h = harness({ local({ to, message, complete }) {
@@ -655,8 +655,8 @@ test('Gate waits for A before comparing the independent checksum halves', async 
     t.deepEqual(h.errors, [], 'different halves alone cannot be compared')
     t.ok(h.gate.isOpen)
     releaseA()
-    t.equal((await pending).code, Err.LOCAL_DIVERGENCE)
-    t.equal(h.errors[0].code, Err.LOCAL_DIVERGENCE)
+    t.equal((await pending).code, Err.LOCAL_DISAGREE)
+    t.equal(h.errors[0].code, Err.LOCAL_DISAGREE)
     t.notOk(h.gate.isOpen)
   } finally { await h.gate.close() }
   t.end()
@@ -671,7 +671,7 @@ test('Gate rejects different output counts and preserves received error stacks',
     },
   })
   await h.gate.open()
-  await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.LOCAL_DIVERGENCE })
+  await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.LOCAL_DISAGREE })
   await h.gate.close()
   const second = harness({ outputs: (input) => input.type === 'append'
     ? [client(input, [[1, 'apply failed', Err.APPLY_ERROR, null, 'original application stack']])] : [] })
@@ -1230,7 +1230,7 @@ test('Gate rejects differing startup selections before adoption', async (t) => {
       return true
     },
   })
-  await assert.rejects(h.gate.open(), { code: Err.LOCAL_DIVERGENCE })
+  await assert.rejects(h.gate.open(), { code: Err.LOCAL_DISAGREE })
   t.notOk(h.requests.some((r) => r.message.type === 'adopt'), 'no DB is changed by adoption')
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 0,
     'failed open leaves owner cleanup to the caller')
@@ -1251,7 +1251,7 @@ test('Gate requires matching complete DB1 images after receipt reconciliation', 
     } })
     try {
       await assert.rejects(h.gate.open(), {
-        code: malformed ? Err.RPC_ILLEGAL : Err.LOCAL_DIVERGENCE,
+        code: malformed ? Err.RPC_ILLEGAL : Err.LOCAL_DISAGREE,
       })
       t.notOk(h.requests.some(({ message }) => message.type === 'ready' || message.type === 'start'),
         'no Apply readiness or protocol execution precedes image agreement')
@@ -1580,7 +1580,7 @@ test('Gate does not release A/C outputs after synchronous A/B disagreement', asy
     },
   })
   await h.gate.open()
-  await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DIVERGENCE })
+  await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DISAGREE })
   t.equal(h.sent.length, 0, 'first disagreement prevents later matching evidence from releasing outputs')
   await h.gate.close()
   t.end()
@@ -1619,8 +1619,8 @@ test('Gate checks every output before releasing a matching prefix of the list', 
     h.gate.on('change', () => { changed = true })
     try {
       await h.gate.open()
-      await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DIVERGENCE })
-      t.equal(h.errors[0].code, Err.LOCAL_DIVERGENCE, `${mode}: disagreement is terminal`)
+      await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DISAGREE })
+      t.equal(h.errors[0].code, Err.LOCAL_DISAGREE, `${mode}: disagreement is terminal`)
       t.equal(h.sent.length, 0, 'matching earlier remote output is not released')
       t.notOk(h.requests.some(({ message }) => message.type === 'execute'), 'earlier Apply request is withheld')
       t.notOk(changed, 'earlier event is withheld')

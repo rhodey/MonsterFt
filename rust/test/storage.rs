@@ -343,6 +343,147 @@ fn committed_apply_receipt_imports_after_interrupted_proc_progress() {
 }
 
 #[test]
+fn cancellation_fence_survives_setup_and_command_receipt_import() {
+    for seq in [0, 1] {
+        let mut locals = Locals::new();
+        locals.append_all(1, b"setup");
+        locals.append_all(1, b"command");
+        let db = locals.stores[0].db().unwrap();
+        if seq == 1 {
+            storage::copy_apply_into(
+                db,
+                &Receipt {
+                    seq: 0,
+                    entry_hash: Some(storage::digest_entry(1, b"setup")),
+                    local_digest: Some([0; 16]),
+                },
+            )
+            .unwrap();
+        }
+        db.execute(
+            "UPDATE monsterft_meta SET repair_state=?",
+            [storage::REPAIR_NO_REPL],
+        )
+        .unwrap();
+        assert_eq!(
+            storage::read_meta(db).unwrap().repair_state,
+            storage::REPAIR_NO_REPL
+        );
+        let receipt = Receipt {
+            seq,
+            entry_hash: Some(storage::digest_entry(
+                1,
+                if seq == 0 { b"setup" } else { b"command" },
+            )),
+            local_digest: Some([7; 16]),
+        };
+        let meta = storage::reconcile_receipt(db, &receipt).unwrap();
+        assert_eq!(meta.applied_seq, seq);
+        assert_eq!(meta.pending_cmd_seq, (seq > 0).then_some(seq));
+        assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL);
+        assert_eq!(storage::reconcile_receipt(db, &receipt).unwrap(), meta);
+    }
+}
+
+#[test]
+fn cancellation_fence_preserves_receipt_identity_gap_and_pending_checks() {
+    for fault in ["hash", "gap", "missing", "pending", "no quorum", "outside"] {
+        let mut locals = Locals::new();
+        locals.append_all(1, b"setup");
+        locals.append_all(1, b"command");
+        let db = locals.stores[0].db().unwrap();
+        storage::copy_apply_into(
+            db,
+            &Receipt {
+                seq: 0,
+                entry_hash: Some(storage::digest_entry(1, b"setup")),
+                local_digest: Some([0; 16]),
+            },
+        )
+        .unwrap();
+        let repair = match fault {
+            "no quorum" => storage::REPAIR_NO_QUORUM,
+            "outside" => storage::REPAIR_OUTSIDE,
+            _ => storage::REPAIR_NO_REPL,
+        };
+        db.execute("UPDATE monsterft_meta SET repair_state=?", [repair])
+            .unwrap();
+        if fault == "pending" {
+            db.execute("UPDATE monsterft_meta SET pending_cmd_seq=0", [])
+                .unwrap();
+        }
+        if fault == "missing" {
+            db.execute("DELETE FROM raft_log WHERE seq=1", []).unwrap();
+        }
+        let receipt = Receipt {
+            seq: if fault == "gap" { 2 } else { 1 },
+            entry_hash: Some(if fault == "hash" {
+                [9; 16]
+            } else {
+                storage::digest_entry(1, b"command")
+            }),
+            local_digest: Some([7; 16]),
+        };
+        let before = storage::read_meta(db).unwrap();
+        assert_eq!(
+            storage::reconcile_receipt(db, &receipt).unwrap_err().code,
+            Some(Code::MonsterCorrupt),
+            "{fault}"
+        );
+        assert_eq!(storage::read_meta(db).unwrap(), before, "{fault}");
+    }
+}
+
+#[test]
+fn an_initial_cancellation_fence_is_not_pristine_partial_initialization() {
+    for damaged in [vec![0], vec![1], vec![2], vec![3], vec![1, 2]] {
+        for empty_schema in [false, true] {
+            let mut locals = Locals::new();
+            for store in &mut locals.stores {
+                store
+                    .db()
+                    .unwrap()
+                    .execute(
+                        "UPDATE monsterft_meta SET repair_state=?",
+                        [storage::REPAIR_NO_REPL],
+                    )
+                    .unwrap();
+                store.close().unwrap();
+            }
+            locals.apply.close().unwrap();
+            let paths = storage::database_paths(&locals.base).unwrap();
+            let files = [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply];
+            for &index in &damaged {
+                std::fs::remove_file(files[index]).unwrap();
+                if empty_schema {
+                    let db = Connection::open(files[index]).unwrap();
+                    db.execute_batch("PRAGMA user_version=1").unwrap();
+                    db.close().unwrap();
+                }
+            }
+            let before: Vec<_> = files.iter().map(|path| std::fs::read(path).ok()).collect();
+            assert_eq!(
+                storage::check_locals(&paths).unwrap_err().code,
+                Some(Code::MonsterCorrupt)
+            );
+            for (index, path) in files.iter().enumerate() {
+                assert_eq!(std::fs::read(path).ok(), before[index]);
+                if index < 3 && !damaged.contains(&index) {
+                    storage::read_database(path, |db| {
+                        let state = storage::read_state(db)?;
+                        assert_eq!(state.meta.repair_state, storage::REPAIR_NO_REPL);
+                        assert_eq!(state.meta.applied_seq, -1);
+                        assert_eq!(state.election.term, 0);
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn receipt_reconciliation_rejects_skips_and_relevant_corrupt_entries() {
     let mut locals = Locals::new();
     locals.append_all(1, b"setup");
@@ -408,41 +549,47 @@ fn receipt_cannot_go_backwards_or_be_written_outside_a_transaction() {
 
 #[test]
 fn certification_clears_fences_and_repairs_outlier_offline() {
-    let mut locals = Locals::new();
-    locals.append_all(1, b"setup");
-    let receipt = locals.receipt(0, 1, b"setup", [3; 16]);
-    for store in &mut locals.stores {
-        let db = store.db().unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        storage::copy_apply_into(db, &receipt).unwrap();
-        db.execute(
-            "UPDATE monsterft_meta SET repair_state=10020 WHERE id=1",
-            [],
-        )
-        .unwrap();
-        db.execute_batch("COMMIT").unwrap();
-    }
-    locals.stores[0]
-        .db()
-        .unwrap()
-        .execute(
-            "UPDATE raft_log SET entry=? WHERE seq=0",
-            [b"outlier".as_slice()],
-        )
-        .unwrap();
-    for store in &mut locals.stores {
-        store.close().unwrap();
-    }
-    locals.apply.close().unwrap();
-    assert_eq!(monsterft::certify::certify(&locals.base, false).unwrap(), 0);
-    let paths = storage::database_paths(&locals.base).unwrap();
-    for role in ProcRole::ALL {
-        storage::read_database(paths.proc(role), |db| {
-            assert_eq!(storage::read_meta(db)?.repair_state, 0);
-            assert_eq!(storage::read_state(db)?.head.unwrap().entry, b"setup");
-            Ok(())
-        })
-        .unwrap();
+    for repair in [
+        storage::REPAIR_NO_QUORUM,
+        storage::REPAIR_OUTSIDE,
+        storage::REPAIR_NO_REPL,
+    ] {
+        let mut locals = Locals::new();
+        locals.append_all(1, b"setup");
+        let receipt = locals.receipt(0, 1, b"setup", [3; 16]);
+        for store in &mut locals.stores {
+            let db = store.db().unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            storage::copy_apply_into(db, &receipt).unwrap();
+            db.execute(
+                "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
+                [repair],
+            )
+            .unwrap();
+            db.execute_batch("COMMIT").unwrap();
+        }
+        locals.stores[0]
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE raft_log SET entry=? WHERE seq=0",
+                [b"outlier".as_slice()],
+            )
+            .unwrap();
+        for store in &mut locals.stores {
+            store.close().unwrap();
+        }
+        locals.apply.close().unwrap();
+        assert_eq!(monsterft::certify::certify(&locals.base, false).unwrap(), 0);
+        let paths = storage::database_paths(&locals.base).unwrap();
+        for role in ProcRole::ALL {
+            storage::read_database(paths.proc(role), |db| {
+                assert_eq!(storage::read_meta(db)?.repair_state, 0);
+                assert_eq!(storage::read_state(db)?.head.unwrap().entry, b"setup");
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }
 

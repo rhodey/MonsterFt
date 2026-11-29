@@ -398,7 +398,11 @@ fn failed_transport_restarts_without_forwarding_its_diagnostic() {
 #[test]
 fn repair_agreement_stops_supervision_only_after_the_third_completion() {
     run(async {
-        for code in [Code::RepairNoQuorum, Code::RepairOutside] {
+        for code in [
+            Code::RepairNoQuorum,
+            Code::RepairOutside,
+            Code::RepairNoRepl,
+        ] {
             for starting in [false, true] {
                 let record = Rc::new(Run::default());
                 if starting {
@@ -455,6 +459,14 @@ fn repair_agreement_stops_supervision_only_after_the_third_completion() {
                 assert_eq!(record.stops.get(), 1);
                 assert_eq!(record.live_children_at_stop.get(), 4);
                 assert!(record.children.borrow().values().all(|c| c.has_exited()));
+                assert!(
+                    record
+                        .requests
+                        .borrow()
+                        .iter()
+                        .all(|r| !r.ends_with("/close")),
+                    "repair shutdown uses the fast path without owner close requests"
+                );
                 if let Some(operation) = operation {
                     assert_eq!(operation.await.unwrap_err().code, Some(code));
                 }

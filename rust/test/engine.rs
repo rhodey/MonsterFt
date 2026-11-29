@@ -976,6 +976,7 @@ fn follower_cannot_replace_a_committed_entry() -> Result<()> {
             term_p: 1,
             seq_p: 0,
             commit_seq: 2,
+            repl_cancelled: None,
             data: Some(vec![monsterft::log::LogEntry {
                 term: 1,
                 entry: vec![99],

@@ -38,6 +38,7 @@ fn append(seq_p: i64, commit_seq: i64, entries: Option<Vec<Vec<u8>>>) -> Bytes {
                 term_p: 1,
                 seq_p,
                 commit_seq,
+                repl_cancelled: entries.is_none().then_some(false),
                 data: entries.map(|entries| {
                     entries
                         .into_iter()

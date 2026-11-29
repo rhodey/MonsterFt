@@ -15,25 +15,49 @@ struct LocalProcs {
     _temp: tempfile::TempDir,
     procs: Vec<Proc>,
     replies: Vec<Replies>,
+    fence_publications: Rc<RefCell<Vec<(ProcRole, storage::Meta)>>>,
     _apply: rusqlite::Connection,
 }
 
 impl LocalProcs {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::open(tempfile::tempdir().unwrap(), [1; 16])
+    }
+
+    fn open(temp: tempfile::TempDir, seed: [u8; 16]) -> Self {
         let base = temp.path().join("db");
         let mut procs = Vec::new();
         let mut replies = Vec::new();
+        let fence_publications = Rc::new(RefCell::new(Vec::new()));
+        let paths = storage::database_paths(&base).unwrap();
         for role in ProcRole::ALL {
             let captured = Rc::new(RefCell::new(Vec::new()));
             let sent = captured.clone();
+            let published = fence_publications.clone();
+            let path = paths.proc(role).to_owned();
             let mut proc = Proc::new(
                 role,
                 "a",
                 vec!["a".into(), "b".into(), "c".into()],
                 Box::new(move |to, frame| {
                     assert_eq!(to, "gate");
-                    sent.borrow_mut().push(wire::decode_frame(&frame)?);
+                    let reply = wire::decode_frame(&frame)?;
+                    if matches!(
+                        reply,
+                        LocalReply::Ack {
+                            outputs: Some(_),
+                            ..
+                        }
+                    ) {
+                        storage::read_database(&path, |db| {
+                            let meta = storage::read_meta(db)?;
+                            if meta.repair_state == storage::REPAIR_NO_REPL {
+                                published.borrow_mut().push((role, meta));
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    sent.borrow_mut().push(reply);
                     Ok(())
                 }),
                 &base,
@@ -43,7 +67,7 @@ impl LocalProcs {
             proc.on_receive(
                 wire::encode_frame(&StartupRequest::Hello {
                     cid: "hello".into(),
-                    seed: [1; 16],
+                    seed,
                 })
                 .unwrap(),
                 "gate",
@@ -56,7 +80,7 @@ impl LocalProcs {
             procs.push(proc);
             replies.push(captured);
         }
-        let apply = storage::open_apply_database(&base, &[1; 16]).unwrap();
+        let apply = storage::open_apply_database(&base, &seed).unwrap();
         for request in [
             StartupRequest::Capture {
                 cid: "capture".into(),
@@ -87,8 +111,18 @@ impl LocalProcs {
             _temp: temp,
             procs,
             replies,
+            fence_publications,
             _apply: apply,
         }
+    }
+
+    fn reopen(mut self) -> Self {
+        for proc in &mut self.procs {
+            proc.close().unwrap();
+        }
+        self.procs.clear();
+        self._apply.close().unwrap();
+        Self::open(self._temp, [2; 16])
     }
 }
 
@@ -345,10 +379,190 @@ fn append_input(previous: i64, commit: i64, entries: Vec<monsterft::log::LogEntr
                     seq_p: previous,
                     commit_seq: commit,
                     data: Some(entries),
+                    repl_cancelled: None,
                 },
             },
         })
         .unwrap(),
+    }
+}
+
+fn cancellation_input(term: i64) -> Input {
+    use monsterft::{
+        protocol::Envelope,
+        rpc::{Rpc, RpcEnvelope},
+    };
+    Input::ClusterMessage {
+        frame: wire::encode_frame(&Envelope {
+            to: "a".into(),
+            message: RpcEnvelope {
+                from: "b".into(),
+                rpc: Rpc::Append {
+                    cid: "cancel".into(),
+                    term,
+                    term_p: -1,
+                    seq_p: -1,
+                    commit_seq: -1,
+                    data: None,
+                    repl_cancelled: Some(true),
+                },
+            },
+        })
+        .unwrap(),
+    }
+}
+
+fn assert_cancellation_completion(locals: &LocalProcs, tick: i64) {
+    use monsterft::{protocol::Envelope, rpc::GateNotice};
+    let outputs: Vec<_> = locals
+        .replies
+        .iter()
+        .map(|replies| {
+            let replies = replies.borrow();
+            let LocalReply::Ack {
+                tick_count: Some(seen_tick),
+                outputs: Some(outputs),
+                ..
+            } = replies.last().unwrap()
+            else {
+                panic!("cancellation completion missing");
+            };
+            assert_eq!(*seen_tick, tick);
+            outputs.clone()
+        })
+        .collect();
+    let fence: Envelope<GateNotice> = wire::decode_payload(outputs[0].last().unwrap()).unwrap();
+    assert_eq!(fence.to, "gate");
+    assert!(matches!(
+        fence.message,
+        GateNotice::Fence {
+            code: Code::RepairNoRepl
+        }
+    ));
+    assert_eq!(outputs[0].len(), outputs[1].len());
+    assert_eq!(outputs[0].len(), outputs[2].len());
+    for (index, payload) in outputs[0].iter().enumerate() {
+        let hash = wire::checksum(payload);
+        assert_eq!(outputs[1][index].as_ref(), &hash[..8]);
+        assert_eq!(outputs[2][index].as_ref(), &hash[8..]);
+    }
+}
+
+#[test]
+fn cancellation_commits_before_publication_before_setup_and_remains_fenced_on_restart() {
+    let mut locals = LocalProcs::new();
+    let diagnostics = Rc::new(RefCell::new(Vec::new()));
+    for proc in &mut locals.procs {
+        let seen = diagnostics.clone();
+        proc.diagnostics
+            .on_error(move |error| seen.borrow_mut().push(error.code));
+    }
+    deliver(&mut locals, 2, cancellation_input(0));
+    assert_cancellation_completion(&locals, 2);
+    assert_eq!(
+        locals.fence_publications.borrow().len(),
+        3,
+        "each separate reader observes COMMIT before the completion is sent"
+    );
+    for (role, meta) in locals.fence_publications.borrow().iter() {
+        assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL, "{role:?}");
+        assert_eq!(meta.applied_seq, -1);
+    }
+    assert_eq!(*diagnostics.borrow(), vec![Some(Code::RepairNoRepl); 3]);
+    let states: Vec<_> = locals
+        .procs
+        .iter()
+        .map(|proc| {
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
+            assert!(proc.store.db().unwrap().is_autocommit());
+            assert!(proc.watchdog_deadline().is_some());
+            storage::read_state(proc.store.db().unwrap()).unwrap()
+        })
+        .collect();
+    let counts: Vec<_> = locals
+        .replies
+        .iter()
+        .map(|replies| replies.borrow().len())
+        .collect();
+    deliver(
+        &mut locals,
+        3,
+        append_input(
+            -1,
+            0,
+            vec![monsterft::log::LogEntry {
+                term: 1,
+                entry: vec![],
+            }],
+        ),
+    );
+    for (index, proc) in locals.procs.iter().enumerate() {
+        assert_eq!(proc.tick_count, 2);
+        assert_eq!(locals.replies[index].borrow().len(), counts[index]);
+        assert_eq!(
+            storage::read_state(proc.store.db().unwrap()).unwrap(),
+            states[index]
+        );
+    }
+    let deadline = locals.procs[0].watchdog_deadline().unwrap();
+    locals.procs[0].check_watchdog(deadline - Duration::from_millis(1));
+    assert!(locals.procs[0].is_open());
+    locals.procs[0].check_watchdog(deadline);
+    assert_eq!(
+        locals.procs[0].fatal_error().unwrap().code,
+        Some(Code::LocalTimeout)
+    );
+    let mut locals = locals.reopen();
+    assert_cancellation_completion(&locals, 1);
+    for proc in &mut locals.procs {
+        assert_eq!(
+            proc.store.load().unwrap().repair_state,
+            storage::REPAIR_NO_REPL
+        );
+        assert_eq!(proc.store.load().unwrap().applied_seq, -1);
+        proc.on_receive(
+            wire::encode_frame(&StartupRequest::Close {
+                cid: "cleanup".into(),
+            })
+            .unwrap(),
+            "gate",
+        );
+        assert!(proc.is_stopped());
+        assert!(proc.store.db().is_err());
+        assert!(proc.fatal_error().is_none());
+    }
+}
+
+#[test]
+fn failed_cancellation_fence_rolls_back_without_publishing_completion() {
+    let mut locals = LocalProcs::new();
+    let before: Vec<_> = locals
+        .replies
+        .iter()
+        .map(|replies| replies.borrow().len())
+        .collect();
+    for proc in &locals.procs {
+        proc.store.db().unwrap().execute_batch("CREATE TRIGGER fail_fence BEFORE UPDATE OF repair_state ON monsterft_meta BEGIN SELECT RAISE(ABORT,'failed cancellation fence'); END").unwrap();
+    }
+    deliver(&mut locals, 2, cancellation_input(1));
+    assert!(locals.fence_publications.borrow().is_empty());
+    for (index, proc) in locals.procs.iter().enumerate() {
+        assert!(proc.is_stopped());
+        assert!(!proc.is_open());
+        assert_eq!(proc.fatal_error().unwrap().code, Some(Code::SqliteError));
+        assert_eq!(locals.replies[index].borrow().len(), before[index]);
+        storage::read_database(&proc.store.log.path, |db| {
+            let state = storage::read_state(db)?;
+            assert_eq!(state.meta.repair_state, storage::REPAIR_NONE);
+            assert_eq!(
+                state.election.term, 0,
+                "leader adoption rolls back with the failed fence"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 }
 

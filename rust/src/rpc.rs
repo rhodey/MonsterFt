@@ -35,6 +35,12 @@ pub enum Rpc {
         commit_seq: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Vec<LogEntry>>,
+        #[serde(
+            rename = "replCancelled",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        repl_cancelled: Option<bool>,
     },
     Ack {
         cid: String,
@@ -78,6 +84,18 @@ pub enum Rpc {
 
 impl Rpc {
     pub fn parse(value: Value) -> Result<Self> {
+        if field(&value, "type").and_then(Value::as_str) == Some("append")
+            && if field(&value, "data").is_none() {
+                !matches!(field(&value, "replCancelled"), Some(Value::Boolean(_)))
+            } else {
+                field(&value, "replCancelled").is_some()
+            }
+        {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "append cancellation flag is illegal",
+            ));
+        }
         let binary = |v: &Value| matches!(v, Value::Binary(_));
         let valid_binary = match field(&value, "type").and_then(Value::as_str) {
             Some("append") => field(&value, "data").is_none_or(|data| {
@@ -116,6 +134,7 @@ impl Rpc {
                 seq_p,
                 commit_seq,
                 data,
+                ..
             } => {
                 !cid.is_empty()
                     && *term >= 0

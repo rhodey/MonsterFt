@@ -4,7 +4,7 @@ use crate::{
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
-    storage::{self, REPAIR_NO_QUORUM, REPAIR_NONE, REPAIR_OUTSIDE},
+    storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
 };
 use bytes::Bytes;
@@ -119,6 +119,17 @@ impl Engine {
         if self.state == State::Leader && self.term == term {
             self.follower(ctx, None, true)?;
         }
+        Ok(())
+    }
+    pub(crate) fn replication_cancelled(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        self.write_one(
+            ctx,
+            "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
+            [REPAIR_NO_REPL],
+            "write repair",
+        )?;
+        self.repair_state = REPAIR_NO_REPL;
+        self.fatal(ctx, self.repair_error(None));
         Ok(())
     }
     fn fence_leader(&mut self, ctx: &mut Context<'_>) -> Result<()> {

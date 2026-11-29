@@ -43,7 +43,10 @@ async fn run() -> Result<()> {
     proc.diagnostics.on_error(move |error| {
         eprintln!("{id}/procB: {error}");
 
-        if matches!(error.code, Some(Code::RepairNoQuorum | Code::RepairOutside)) {
+        if matches!(
+            error.code,
+            Some(Code::RepairNoQuorum | Code::RepairOutside | Code::RepairNoRepl)
+        ) {
             // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
             if !repair_exit_scheduled {
                 repair_exit_scheduled = true;

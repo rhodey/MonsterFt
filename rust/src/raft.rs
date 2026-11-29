@@ -374,6 +374,7 @@ impl Engine {
             term_p: ctx.store.log.term,
             commit_seq: self.commit_seq,
             data: None,
+            repl_cancelled: Some(self.replication[to].cancelled),
         };
         let kind = RequestKind::Heartbeat {
             to: to.into(),
@@ -494,6 +495,7 @@ impl Engine {
             term_p: previous.map_or(-1, |r| r.term),
             commit_seq: self.commit_seq,
             data: Some(data),
+            repl_cancelled: None,
         };
         let kind = RequestKind::Replication {
             to: to.into(),
@@ -703,6 +705,7 @@ impl Engine {
         seq_p: i64,
         commit_seq: i64,
         data: Option<Vec<LogEntry>>,
+        repl_cancelled: Option<bool>,
     ) -> Result<()> {
         if term < self.term {
             self.rpc_error(
@@ -719,6 +722,9 @@ impl Engine {
             self.follower(ctx, Some(from.clone()), true)?;
         }
         self.reset_election(ctx)?;
+        if repl_cancelled == Some(true) {
+            return self.replication_cancelled(ctx);
+        }
         let mut matched = ctx.store.log.seq == seq_p && ctx.store.log.term == term_p;
         let count = data.as_ref().map_or(0, Vec::len) as i64;
         if let Some(data) = data {
@@ -900,7 +906,18 @@ impl Engine {
                 seq_p,
                 commit_seq,
                 data,
-            } => self.append_request(ctx, from, cid, term, term_p, seq_p, commit_seq, data)?,
+                repl_cancelled,
+            } => self.append_request(
+                ctx,
+                from,
+                cid,
+                term,
+                term_p,
+                seq_p,
+                commit_seq,
+                data,
+                repl_cancelled,
+            )?,
             message => self.receive_monster(ctx, from, message)?,
         }
         Ok(())

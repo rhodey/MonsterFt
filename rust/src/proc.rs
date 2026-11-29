@@ -363,7 +363,12 @@ impl Proc {
         let repair_code = fatal_error
             .as_ref()
             .and_then(|error| error.code)
-            .filter(|code| matches!(code, Code::RepairOutside | Code::RepairNoQuorum));
+            .filter(|code| {
+                matches!(
+                    code,
+                    Code::RepairOutside | Code::RepairNoQuorum | Code::RepairNoRepl
+                )
+            });
         if let Some(code) = repair_code {
             outputs.push(Output {
                 to: "gate".into(),

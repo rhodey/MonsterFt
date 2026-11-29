@@ -213,7 +213,7 @@ test('Supervisor restarts four owners and imports a committed Apply receipt with
       'transport disconnection does not replay completed work')
     t.equal(afterDisconnect.filter((seq) => seq === receipt.seq.toString()).length, 1)
     t.notOk(c.errors.some(({ error }) =>
-      [Err.MONSTER_CORRUPT, Err.LOCAL_DIVERGENCE].includes(error.code)))
+      [Err.MONSTER_CORRUPT, Err.LOCAL_DISAGREE].includes(error.code)))
   } finally { await c.close() }
   t.end()
 })

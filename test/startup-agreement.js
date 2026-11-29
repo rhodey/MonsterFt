@@ -135,7 +135,7 @@ for (const delayed of [false, true]) {
       try {
         const failure = await first.gate.open().then(() => null, (error) => error)
         t.ok(changed, `${outlier}: one previously matching copy changed after capture`)
-        t.equal(failure?.code, Err.LOCAL_DIVERGENCE, 'final page disagreement prevents startup completion')
+        t.equal(failure?.code, Err.LOCAL_DISAGREE, 'final page disagreement prevents startup completion')
         t.ok(roles.every((role) => first[role].store._adopted),
           'each owner follows its captured copy or keep decision')
         t.ok(phases.includes('reconcile'), 'startup reaches the final agreement phase')
