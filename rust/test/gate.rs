@@ -103,6 +103,7 @@ impl Harness {
             state: None,
             receipt: None,
             outcomes: None,
+            page_count: None,
         };
         self.gate
             .on_receive(wire::encode_frame(&reply).unwrap(), Some(to))
@@ -166,7 +167,10 @@ impl Harness {
 fn startup_reply(kind: &str, cid: &str) -> LocalReply {
     let mut reply = LocalReply::ack(cid);
     if let LocalReply::Ack {
-        selection, state, ..
+        selection,
+        state,
+        page_count,
+        ..
     } = &mut reply
     {
         if kind == "capture" {
@@ -177,6 +181,8 @@ fn startup_reply(kind: &str, cid: &str) -> LocalReply {
             });
         } else if kind == "reconcile" {
             *state = Some([3; 16]);
+        } else if kind == "ready" {
+            *page_count = Some(4);
         }
     }
     reply
@@ -1287,6 +1293,76 @@ async fn accepted_stop_is_immediate_and_preserves_existing_fatal_error() {
             h.close().await;
             assert_eq!(h.gate.wait_stopped().await, error);
             driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn apply_ready_page_count_is_forwarded_to_all_ordered_starts() {
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            let opening = h.gate.open();
+            let requests = h.start_requests().await;
+            for (to, input) in requests {
+                assert!(matches!(input.input, Input::Start { page_count: 4 }));
+                h.complete(&to, &input, vec![]);
+            }
+            opening.await.unwrap();
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn apply_ready_rejects_missing_or_unsupported_page_counts_before_start() {
+    LocalSet::new()
+        .run_until(async {
+            for page_count in [None, Some(0), Some(u32::MAX)] {
+                let mut h = Harness::new();
+                let driver = h.start();
+                let opening = h.gate.open();
+                loop {
+                    let (to, frame) = h.local.recv().await.unwrap();
+                    let value: Value = wire::decode_frame(&frame).unwrap();
+                    let fields = value.as_map().unwrap();
+                    let field = |name: &str| {
+                        fields
+                            .iter()
+                            .find(|(key, _)| key.as_str() == Some(name))
+                            .unwrap()
+                            .1
+                            .as_str()
+                            .unwrap()
+                    };
+                    let kind = field("type");
+                    let mut reply = startup_reply(kind, field("cid"));
+                    if kind == "ready" {
+                        assert_eq!(to, "apply");
+                        if let LocalReply::Ack {
+                            page_count: count, ..
+                        } = &mut reply
+                        {
+                            *count = page_count;
+                        }
+                    }
+                    h.gate
+                        .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                        .unwrap();
+                    if kind == "ready" {
+                        break;
+                    }
+                }
+                assert_eq!(opening.await.unwrap_err().code, Some(Code::RpcIllegal));
+                assert!(
+                    h.local.try_recv().is_err(),
+                    "invalid count cannot reach Proc start"
+                );
+                h.close().await;
+                driver.abort();
+            }
         })
         .await;
 }

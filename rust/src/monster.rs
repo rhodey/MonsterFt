@@ -2,7 +2,9 @@
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
+    protocol::{
+        ApplyCompletion, Entry, Event, Execute, Hash, Outcome, ScrubRange, ScrubResult, State,
+    },
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
@@ -90,11 +92,12 @@ impl Engine {
         ctx.store.log.read_head()?;
         Ok(())
     }
-    pub(crate) fn start(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+    pub(crate) fn start(&mut self, ctx: &mut Context<'_>, page_count: u32) -> Result<()> {
         if self.repair_state != REPAIR_NONE {
             self.fatal(ctx, self.repair_error(None));
             return Ok(());
         }
+        self.cache_scrub_page_count(ctx, page_count)?;
         self.prune(ctx)?;
         self.reset_election(ctx)
     }
@@ -108,7 +111,11 @@ impl Engine {
             return Ok(());
         }
         let mut command = self.leader_command.take().expect("identity checked");
-        if command.request.as_ref().is_none_or(|r| r.replied) {
+        if command
+            .request
+            .as_ref()
+            .is_none_or(|r| r.scrub.is_some() || r.replied)
+        {
             self.warn(ctx, error.clone());
         }
         if let Some(request) = &mut command.request {
@@ -161,6 +168,10 @@ impl Engine {
     }
     pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: String) -> Result<()> {
         self.draining = true;
+        if let Some(timer) = self.scrub_timer.take() {
+            ctx.executor.cancel(timer);
+        }
+        self.scrub_due = false;
         self.drain_requests.push(client_id);
         while let Some(mut request) = self.commands.pop_front() {
             self.reply(
@@ -183,9 +194,13 @@ impl Engine {
         entry: Option<Entry>,
     ) -> Result<()> {
         let cid = self.random.cid();
-        let (items, match_index) = match entry {
-            Some(Entry::Cmd { items, match_index }) => (Some(items), Some(match_index)),
-            None => (None, None),
+        let (items, match_index, scrub) = match entry {
+            Some(Entry::Cmd {
+                items,
+                match_index,
+                scrub,
+            }) => (Some(items), Some(match_index), scrub),
+            None => (None, None, None),
             _ => return Err(Error::new(Code::MonsterIllegal, "Apply entry is not CMD")),
         };
         // Reports belong to this execution, including any received before Apply finishes.
@@ -195,7 +210,12 @@ impl Engine {
             seq,
             hash,
             tick_count: ctx.tick_count,
-            count: items.as_ref().map_or(0, Vec::len),
+            count: if scrub.is_some() {
+                1
+            } else {
+                items.as_ref().map_or(0, Vec::len)
+            },
+            scrub,
         });
         ctx.outputs.push(Output {
             to: "apply".into(),
@@ -208,10 +228,72 @@ impl Engine {
                     entry_hash: hash,
                     items,
                     match_index,
+                    scrub,
                 },
             }),
         });
         Ok(())
+    }
+    fn cache_scrub_page_count(&mut self, ctx: &Context<'_>, page_count: u32) -> Result<()> {
+        self.write_one(
+            ctx,
+            "UPDATE monsterft_meta SET scrub_page_count=? WHERE id=1",
+            [page_count],
+            "cache scrub page count",
+        )?;
+        self.scrub_page_count = i64::from(page_count);
+        Ok(())
+    }
+    fn restart_scrub_timer(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if let Some(timer) = self.scrub_timer.take() {
+            ctx.executor.cancel(timer);
+        }
+        self.scrub_due = false;
+        if self.state == State::Leader
+            && !self.draining
+            && let Some(scrub) = self.opts.scrub.filter(|scrub| scrub.interval_ms > 0)
+        {
+            self.scrub_timer = Some(ctx.executor.after(scrub.interval_ms, Task::ScrubDue, 0)?);
+        }
+        Ok(())
+    }
+    fn next_command(&mut self, completing: Option<PendingCommand>) -> Option<CommandRequest> {
+        if self.draining {
+            return None;
+        }
+        // decide() can append the next CMD together with a not-yet-applied SYNC.
+        let count = i128::from(self.scrub_cmd_count)
+            + i128::from(
+                completing
+                    .as_ref()
+                    .is_some_and(|command| command.scrub.is_none()),
+            );
+        if let Some(scrub) = self.opts.scrub
+            && completing
+                .as_ref()
+                .is_none_or(|command| command.scrub.is_none())
+            && (self.scrub_due
+                || (scrub.interval_cmd > 0 && count >= i128::from(scrub.interval_cmd)))
+        {
+            let cycle_end = if self.scrub_cycle_end == 0 {
+                self.scrub_page_count
+            } else {
+                self.scrub_cycle_end
+            };
+            let start = self.scrub_next_page;
+            return Some(CommandRequest {
+                to: String::new(),
+                call_id: String::new(),
+                items: Vec::new(),
+                replied: false,
+                scrub: Some(ScrubRange {
+                    start: start as u32,
+                    count: i64::from(scrub.pages).min(cycle_end - start + 1) as u32,
+                    cycle_end: cycle_end as u32,
+                }),
+            });
+        }
+        self.commands.pop_front()
     }
     fn sync_agrees(&self, entry: &Entry, digest: &Hash) -> bool {
         let Entry::Sync {
@@ -258,7 +340,32 @@ impl Engine {
         } else {
             REPAIR_OUTSIDE
         };
-        self.write_one(ctx,"UPDATE monsterft_meta SET pending_cmd_seq=NULL, applied_seq=?, applied_entry_hash=?, repair_state=? WHERE id=1 AND pending_cmd_seq=?",params![seq,hash.as_slice(),repair,cmd_seq],"write CMD decision")?;
+        if repair == REPAIR_NONE {
+            if let Some(scrub) = command.scrub {
+                let next = i64::from(scrub.start) + i64::from(scrub.count);
+                self.scrub_next_page = if next > i64::from(scrub.cycle_end) {
+                    1
+                } else {
+                    next
+                };
+                self.scrub_cycle_end = if next > i64::from(scrub.cycle_end) {
+                    0
+                } else {
+                    i64::from(scrub.cycle_end)
+                };
+                self.scrub_cmd_count = 0;
+                self.restart_scrub_timer(ctx)?;
+            } else {
+                self.scrub_cmd_count = self.scrub_cmd_count.checked_add(1).ok_or_else(|| {
+                    Error::new(Code::MonsterIllegal, "scrub command count overflow")
+                })?;
+            }
+        }
+        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,
+            applied_seq=?, applied_entry_hash=?, repair_state=?,
+            scrub_next_page=?, scrub_cycle_end=?, scrub_cmd_count=? WHERE id=1 AND pending_cmd_seq=?",
+            params![seq, hash.as_slice(), repair, self.scrub_next_page,
+                self.scrub_cycle_end, self.scrub_cmd_count, cmd_seq], "write CMD decision")?;
         self.pending_command = None;
         self.applied_seq = seq;
         self.repair_state = repair;
@@ -337,6 +444,7 @@ impl Engine {
         entries.push(wire::encode_payload(&Entry::Cmd {
             items: request.items.clone(),
             match_index,
+            scrub: request.scrub,
         })?);
         self.leader_command = Some(LeaderCommand {
             id,
@@ -429,11 +537,8 @@ impl Engine {
         if has_quorum && !agrees {
             return self.fence_leader(ctx);
         }
-        if agrees
-            && !self.draining
-            && let Some(request) = self.commands.pop_front()
-        {
-            return self.append_command(ctx, request, Some(sync));
+        if agrees && let Some(command) = self.next_command(self.pending_command.clone()) {
+            return self.append_command(ctx, command, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();
         command.phase = Phase::Sync;
@@ -500,6 +605,11 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn leader_changed(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if let Some(timer) = self.scrub_timer.take() {
+            ctx.executor.cancel(timer);
+        }
+        self.scrub_due = self.state == State::Leader
+            && self.opts.scrub.is_some_and(|scrub| scrub.interval_ms > 0);
         if self.state != State::Leader
             || self
                 .leader_command
@@ -577,8 +687,8 @@ impl Engine {
         if self.finish_drain(ctx) {
             return Ok(());
         }
-        if let Some(request) = self.commands.pop_front() {
-            self.append_command(ctx, request, None)?;
+        if let Some(command) = self.next_command(None) {
+            self.append_command(ctx, command, None)?;
         }
         Ok(())
     }
@@ -647,17 +757,40 @@ impl Engine {
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply reply has no matching request"))?
             .clone();
         reply.receipt.validate()?;
-        if reply.receipt.seq != pending.seq
-            || reply.receipt.entry_hash != Some(pending.hash)
-            || reply.outcomes.len() != pending.count
-            || (reply.receipt.seq == 0 && reply.receipt.local_digest != Some([0; 16]))
-        {
+        if reply.receipt.seq == 0 && reply.receipt.local_digest != Some([0; 16]) {
             return Err(Error::new(
                 Code::MonsterCorrupt,
-                "Apply reply does not match execution",
+                "Apply setup receipt digest is not zero",
+            ));
+        }
+        if reply.receipt.seq != pending.seq {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply receipt sequence does not match execution",
+            ));
+        }
+        if reply.receipt.entry_hash != Some(pending.hash) {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply receipt entry hash does not match execution",
+            ));
+        }
+        if reply.outcomes.len() != pending.count {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply outcome count does not match execution",
             ));
         }
         storage::copy_apply_into(ctx.store.db()?, &reply.receipt)?;
+        if pending.scrub.is_some() {
+            let Outcome::Fulfilled(value) = &reply.outcomes[0] else {
+                return Err(Error::new(Code::MonsterIllegal, "scrub result is illegal"));
+            };
+            let result: ScrubResult = rmpv::ext::from_value(value.clone())
+                .map_err(|error| Error::new(Code::RpcIllegal, format!("scrub result: {error}")))?;
+            result.validate()?;
+            self.cache_scrub_page_count(ctx, result.page_count)?;
+        }
         self.applied_seq = reply.receipt.seq;
         self.pending_apply = None;
         if reply.receipt.seq > 0 {
@@ -665,6 +798,7 @@ impl Engine {
             self.pending_command = Some(PendingCommand {
                 seq: reply.receipt.seq,
                 digest,
+                scrub: pending.scrub,
             });
             if let Some(command) = self
                 .leader_command
@@ -678,7 +812,11 @@ impl Engine {
                 Event::Cmd {
                     status: self.status(ctx),
                     cmd_seq: reply.receipt.seq,
-                    cmd_count: pending.count,
+                    cmd_count: if pending.scrub.is_some() {
+                        0
+                    } else {
+                        pending.count
+                    },
                 },
             );
             self.announce_outcome(ctx);
@@ -697,6 +835,7 @@ impl Engine {
             call_id: client_id,
             items,
             replied: false,
+            scrub: None,
         };
         let validation = self.available().and_then(|()| {
             if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
@@ -749,6 +888,7 @@ impl Engine {
                     call_id: cid,
                     items,
                     replied: false,
+                    scrub: None,
                 };
                 let validation =
                     if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {

@@ -234,7 +234,9 @@ impl Proc {
     fn prepare_input(&self, input: &OrderedInput) -> Result<(Task, Option<Error>)> {
         input.validate()?;
         let task = match &input.input {
-            Input::Start => Task::Start,
+            Input::Start { page_count } => Task::Start {
+                page_count: *page_count,
+            },
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
                 client_id: client_id.clone(),
@@ -291,7 +293,7 @@ impl Proc {
                 "Proc startup step is illegal",
             ));
         }
-        let starting = matches!(input.input, Input::Start);
+        let starting = matches!(input.input, Input::Start { .. });
         if self.startup.is_some() && !starting {
             return Err(Error::new(
                 Code::MonsterIllegal,
@@ -410,6 +412,7 @@ impl Proc {
             state: None,
             receipt: None,
             outcomes: None,
+            page_count: None,
         });
         // Local diagnostics can call user code only after committing and attempting ACK.
         for diagnostic in diagnostics {

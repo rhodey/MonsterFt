@@ -66,6 +66,18 @@ name = "generation_pages"
 path = "test/generation_pages.rs"
 
 [[test]]
+name = "scrub_pages"
+path = "test/scrub_pages.rs"
+
+[[test]]
+name = "scrub_storage"
+path = "test/scrub_storage.rs"
+
+[[test]]
+name = "scrub"
+path = "test/scrub.rs"
+
+[[test]]
 name = "proc"
 path = "test/proc.rs"
 

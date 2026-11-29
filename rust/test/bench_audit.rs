@@ -12,6 +12,7 @@ use monsterft::{
 
 fn cmd() -> Vec<u8> {
     wire::encode_payload(&Entry::Cmd {
+        scrub: None,
         match_index: vec![0, 0, 0],
         items: vec![Bytes::from_static(b"increment")],
     })

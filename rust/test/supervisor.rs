@@ -113,6 +113,7 @@ fn setup(
                 state: None,
                 receipt: None,
                 outcomes: None,
+                page_count: None,
             }
         } else if let Some(tick) = field(&value, "tickCount").and_then(Value::as_i64) {
             let mut outputs = Vec::new();
@@ -167,11 +168,18 @@ fn setup(
                 state: None,
                 receipt: None,
                 outcomes: None,
+                page_count: None,
             }
         } else if kind == "reconcile" {
             let mut reply = LocalReply::ack(cid);
             if let LocalReply::Ack { state, .. } = &mut reply {
                 *state = Some([0; 16]);
+            }
+            reply
+        } else if kind == "ready" {
+            let mut reply = LocalReply::ack(cid);
+            if let LocalReply::Ack { page_count, .. } = &mut reply {
+                *page_count = Some(4);
             }
             reply
         } else {

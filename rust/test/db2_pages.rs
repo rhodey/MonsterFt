@@ -158,6 +158,7 @@ impl Member {
             .as_mut()
             .unwrap()
             .execute(Execute {
+                scrub: None,
                 cid: format!("execute-{}", self.tick),
                 tick_count: self.tick,
                 term: 7,

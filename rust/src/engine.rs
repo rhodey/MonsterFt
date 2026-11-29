@@ -5,7 +5,9 @@ use crate::{
     error::{Code, Error, Result},
     executor::{Executor, TimerId},
     log::LogRow,
-    protocol::{self, ApplyCompletion, CommandResult, Hash, Outcome, State, Status},
+    protocol::{
+        self, ApplyCompletion, CommandResult, Entry, Hash, Outcome, ScrubRange, State, Status,
+    },
     random::Random,
     rpc::{ClientReply, Diagnostic, Output, OutputMessage, Rpc, RpcEnvelope},
     storage::ProtocolStore,
@@ -21,11 +23,35 @@ pub struct Options {
     pub rpc_max_bytes: usize,
     pub quorum: Option<usize>,
     pub keep: Option<Retention>,
+    pub scrub: Option<Scrub>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
     pub target: i64,
     pub trigger: i64,
+}
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            target: 100_000,
+            trigger: 102_000,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Scrub {
+    pub pages: u32,
+    pub interval_cmd: u64,
+    pub interval_ms: u64,
+}
+impl Default for Scrub {
+    fn default() -> Self {
+        Self {
+            pages: 1024,
+            interval_cmd: 100,
+            interval_ms: 30_000,
+        }
+    }
 }
 impl Default for Options {
     fn default() -> Self {
@@ -35,7 +61,8 @@ impl Default for Options {
             rpc_max: 1024,
             rpc_max_bytes: 67_108_864,
             quorum: None,
-            keep: None,
+            keep: Some(Retention::default()),
+            scrub: Some(Scrub::default()),
         }
     }
 }
@@ -61,11 +88,23 @@ impl Options {
         }
         if self
             .keep
-            .is_some_and(|k| k.target < 2 || k.target >= k.trigger)
+            .is_some_and(|k| k.target != 0 && (k.target < 2 || k.target >= k.trigger))
         {
             return Err(Error::new(
                 Code::ArgumentIllegal,
                 "keepTarget must be >= 2 and < keepTrigger",
+            ));
+        }
+        if self.scrub.is_some_and(|s| {
+            s.pages != 0
+                && (s.pages > 0xffff_fffe
+                    || s.interval_cmd > i64::MAX as u64
+                    || s.interval_ms > i64::MAX as u64
+                    || (s.interval_cmd == 0 && s.interval_ms == 0))
+        }) {
+            return Err(Error::new(
+                Code::ArgumentIllegal,
+                "scrub requires pages <= 4294967294 and at least one valid interval",
             ));
         }
         Ok(())
@@ -82,7 +121,9 @@ pub struct Context<'a> {
 
 #[derive(Clone, Debug)]
 pub enum Task {
-    Start,
+    Start {
+        page_count: u32,
+    },
     Tick,
     Receive {
         from: String,
@@ -102,6 +143,7 @@ pub enum Task {
     PumpLeader,
     Decide,
     AskOutcomes,
+    ScrubDue,
     RetryNoop {
         term: i64,
     },
@@ -168,6 +210,7 @@ pub struct CommandRequest {
     pub(crate) call_id: String,
     pub(crate) items: Vec<Bytes>,
     pub(crate) replied: bool,
+    pub(crate) scrub: Option<ScrubRange>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct AppendWaiter {
@@ -206,6 +249,7 @@ pub(crate) struct LeaderCommand {
 pub(crate) struct PendingCommand {
     pub seq: i64,
     pub digest: Hash,
+    pub scrub: Option<ScrubRange>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -214,6 +258,7 @@ pub(crate) struct PendingApply {
     pub hash: Hash,
     pub tick_count: i64,
     pub count: usize,
+    pub scrub: Option<ScrubRange>,
 }
 
 pub struct Engine {
@@ -246,6 +291,12 @@ pub struct Engine {
     pub(crate) commands: VecDeque<CommandRequest>,
     pub(crate) leader_command: Option<LeaderCommand>,
     pub(crate) report_timer: Option<TimerId>,
+    pub(crate) scrub_next_page: i64,
+    pub(crate) scrub_cycle_end: i64,
+    pub(crate) scrub_cmd_count: i64,
+    pub(crate) scrub_page_count: i64,
+    pub(crate) scrub_timer: Option<TimerId>,
+    pub(crate) scrub_due: bool,
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<String>,
     pub(crate) fatal_error: Option<Error>,
@@ -256,10 +307,12 @@ impl Engine {
         id: String,
         nodes: Vec<String>,
         seed: [u8; 16],
-        opts: Options,
+        mut opts: Options,
         store: &ProtocolStore,
     ) -> Result<Self> {
         opts.validate()?;
+        opts.keep = opts.keep.filter(|keep| keep.target != 0);
+        opts.scrub = opts.scrub.filter(|scrub| scrub.pages != 0);
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
         let meta = store.load()?;
         let commit_seq = meta.applied_seq;
@@ -270,13 +323,33 @@ impl Engine {
                 .log
                 .range(commit_seq, commit_seq, 1)?
                 .first()
-                .ok_or_else(|| Error::new(Code::LogCorrupt, "applied entry is missing"))?
+                .ok_or_else(|| Error::new(Code::MonsterCorrupt, "applied entry is missing"))?
                 .term
         };
-        let pending_command = meta.pending_cmd_seq.map(|seq| PendingCommand {
-            seq,
-            digest: meta.applied_local_digest.expect("validated metadata"),
-        });
+        let pending_command = meta
+            .pending_cmd_seq
+            .map(|seq| -> Result<PendingCommand> {
+                let record = store
+                    .log
+                    .range(seq, seq, 1)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        Error::new(Code::MonsterCorrupt, "pending CMD entry is missing")
+                    })?;
+                let entry: Entry = crate::wire::decode_payload(&record.entry)
+                    .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
+                let scrub = match entry {
+                    Entry::Cmd { scrub, .. } => scrub,
+                    _ => None,
+                };
+                Ok(PendingCommand {
+                    seq,
+                    digest: meta.applied_local_digest.expect("validated metadata"),
+                    scrub,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             id,
             nodes,
@@ -307,6 +380,12 @@ impl Engine {
             commands: VecDeque::new(),
             leader_command: None,
             report_timer: None,
+            scrub_next_page: meta.scrub_next_page,
+            scrub_cycle_end: meta.scrub_cycle_end,
+            scrub_cmd_count: meta.scrub_cmd_count,
+            scrub_page_count: meta.scrub_page_count,
+            scrub_timer: None,
+            scrub_due: false,
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
@@ -426,7 +505,7 @@ impl Engine {
         seq: i64,
         outcomes: Option<Vec<Outcome>>,
     ) {
-        if request.replied {
+        if request.scrub.is_some() || request.replied {
             return;
         }
         request.replied = true;
@@ -480,7 +559,7 @@ impl Engine {
             return Ok(());
         }
         match task {
-            Task::Start => self.start(ctx),
+            Task::Start { page_count } => self.start(ctx, page_count),
             Task::Tick => Ok(()),
             Task::Receive { from, message } => self.receive(ctx, from, message),
             Task::Submit { client_id, items } => self.submit(ctx, client_id, items),
@@ -500,6 +579,11 @@ impl Engine {
             Task::AskOutcomes => {
                 self.ask_outcomes(ctx);
                 Ok(())
+            }
+            Task::ScrubDue => {
+                self.scrub_timer = None;
+                self.scrub_due = true;
+                self.pump_leader(ctx)
             }
             Task::RetryNoop { term } => {
                 if self.state == State::Leader && self.term == term {

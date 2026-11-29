@@ -64,7 +64,10 @@ impl StartupRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Input {
-    Start,
+    Start {
+        #[serde(rename = "pageCount")]
+        page_count: u32,
+    },
     Tick,
     ClusterMessage {
         #[serde(deserialize_with = "crate::binary::bytes")]
@@ -102,6 +105,9 @@ impl OrderedInput {
             ));
         }
         match &self.input {
+            Input::Start { page_count } if !(1..=0xffff_fffe).contains(page_count) => Err(
+                Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"),
+            ),
             Input::Append { client_id, items } if client_id.is_empty() || items.is_empty() => Err(
                 Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
             ),
@@ -139,6 +145,8 @@ pub enum LocalReply {
         receipt: Option<Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcomes: Option<Vec<crate::protocol::Outcome>>,
+        #[serde(rename = "pageCount", default, skip_serializing_if = "Option::is_none")]
+        page_count: Option<u32>,
     },
     Err {
         cid: String,
@@ -156,6 +164,7 @@ impl LocalReply {
             state: None,
             receipt: None,
             outcomes: None,
+            page_count: None,
         }
     }
     pub fn cid(&self) -> &str {
@@ -172,6 +181,7 @@ impl LocalReply {
             state: None,
             receipt: Some(completion.receipt),
             outcomes: Some(completion.outcomes),
+            page_count: None,
         }
     }
 }

@@ -47,6 +47,21 @@ impl Cluster {
         Self::with_fault(path, Rc::new(Cell::new(0)))
     }
     fn with_fault(path: &Path, fault: Rc<Cell<u8>>) -> Self {
+        Self::with_options(
+            path,
+            fault,
+            monsterft::engine::Options {
+                keep: None,
+                scrub: None,
+                ..Default::default()
+            },
+        )
+    }
+    fn with_options(
+        path: &Path,
+        fault: Rc<Cell<u8>>,
+        protocol: monsterft::engine::Options,
+    ) -> Self {
         let ids = vec!["1".to_owned(), "2".to_owned(), "3".to_owned()];
         let routes: Routes = Rc::new(RefCell::new(BTreeMap::new()));
         let errors = Rc::new(RefCell::new(Vec::new()));
@@ -121,6 +136,7 @@ impl Cluster {
                 let send: SendFrame = Box::new(move |_, frame| tx.on_receive(frame, Some(from)));
                 let mut opts = Options {
                     local_timeout: LOCAL_TIMEOUT,
+                    protocol: protocol.clone(),
                     ..Default::default()
                 };
                 opts.protocol.append_timeout = 10_000;
@@ -247,6 +263,119 @@ impl Cluster {
             driver.abort();
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn default_scrub_runs_through_gate_and_apply_without_calling_the_application() {
+    LocalSet::new().run_until(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = Cluster::with_options(dir.path(), Rc::new(Cell::new(0)), Default::default());
+        cluster.open().await;
+        cluster.wait_synced(1).await;
+        for id in ["1", "2", "3"] {
+            let db = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
+            assert_eq!(db.query_row("SELECT n FROM counter", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+            for role in ["a", "b", "c"] {
+                let db = Connection::open(dir.path().join(format!("{id}1{role}"))).unwrap();
+                let bytes: Vec<u8> = db.query_row("SELECT entry FROM raft_log WHERE seq=1", [], |row| row.get(0)).unwrap();
+                assert!(matches!(monsterft::wire::decode_payload::<monsterft::protocol::Entry>(&bytes).unwrap(),
+                    monsterft::protocol::Entry::Cmd { scrub: Some(_), items, .. } if items.is_empty()));
+                assert_eq!(storage::read_meta(&db).unwrap().scrub_cmd_count, 0);
+            }
+        }
+        let (seq, value) = cluster.gates[0].append(Bytes::from_static(b"ordinary")).await.unwrap();
+        assert_eq!(value, 1.into());
+        cluster.wait_synced(seq).await;
+        cluster.close().await;
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn actual_scrub_hash_disagreement_uses_the_existing_repair_fences() {
+    LocalSet::new()
+        .run_until(async {
+            for no_quorum in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let cluster = Cluster::with_options(
+                    dir.path(),
+                    Rc::new(Cell::new(0)),
+                    monsterft::engine::Options {
+                        scrub: Some(monsterft::engine::Scrub {
+                            interval_cmd: 0,
+                            interval_ms: 200,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+                cluster.open().await;
+                cluster.wait_synced(1).await;
+                let follower = cluster
+                    .gates
+                    .iter()
+                    .find(|gate| gate.status().state == monsterft::protocol::State::Follower)
+                    .unwrap()
+                    .id()
+                    .to_owned();
+                for id in ["1", "2", "3"] {
+                    if no_quorum || id == follower {
+                        let db = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
+                        db.execute("UPDATE counter SET n=?", [id.parse::<i64>().unwrap()])
+                            .unwrap();
+                    }
+                }
+                timeout(WAIT_TIMEOUT, async {
+                    while if no_quorum {
+                        cluster.gates.iter().filter(|gate| !gate.is_open()).count() < 2
+                    } else {
+                        cluster
+                            .gates
+                            .iter()
+                            .find(|gate| gate.id() == follower)
+                            .unwrap()
+                            .is_open()
+                    } {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let expected = if no_quorum {
+                    storage::REPAIR_NO_QUORUM
+                } else {
+                    storage::REPAIR_OUTSIDE
+                };
+                for gate in &cluster.gates {
+                    if !gate.is_open() {
+                        for role in ["a", "b", "c"] {
+                            let db =
+                                Connection::open(dir.path().join(format!("{}1{role}", gate.id())))
+                                    .unwrap();
+                            assert_eq!(storage::read_meta(&db).unwrap().repair_state, expected);
+                        }
+                    } else if !no_quorum {
+                        let db =
+                            Connection::open(dir.path().join(format!("{}2", gate.id()))).unwrap();
+                        assert_eq!(
+                            db.query_row("SELECT n FROM counter", [], |row| row.get::<_, i64>(0))
+                                .unwrap(),
+                            0
+                        );
+                    }
+                }
+                assert!(!cluster.errors.borrow().is_empty());
+                assert!(
+                    cluster
+                        .errors
+                        .borrow()
+                        .iter()
+                        .all(|error| error.code == Some(Code::from_number(expected)))
+                );
+                cluster.errors.borrow_mut().clear();
+                cluster.close().await;
+            }
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]

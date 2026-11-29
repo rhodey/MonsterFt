@@ -153,7 +153,13 @@ impl Protocol {
                 assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
             }
         }
-        let out = self.try_input(Input::Start);
+        let page_count = self
+            .apply
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let out = self.try_input(Input::Start { page_count });
         if let Some(out) = &out {
             assert!(
                 executes(out).is_empty(),
@@ -381,6 +387,7 @@ pub fn command() -> LogEntry {
         entry: wire::encode_payload(&Entry::Cmd {
             match_index: vec![0; 3],
             items: vec![Bytes::from_static(b"next")],
+            scrub: None,
         })
         .unwrap(),
     }

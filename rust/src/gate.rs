@@ -721,6 +721,7 @@ impl GateRunner {
         from: &str,
         selection: Option<Capture>,
         state: Option<Digest>,
+        page_count: Option<u32>,
     ) -> Result<()> {
         if self.stage == Stage::Capture {
             self.captures
@@ -767,9 +768,14 @@ impl GateRunner {
                 self.startup(Stage::Ready, &["apply"])
             }
             Stage::Ready => {
+                let page_count = page_count
+                    .filter(|count| (1..=0xffff_fffe).contains(count))
+                    .ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
+                    })?;
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
-                self.queue.push_front(Input::Start);
+                self.queue.push_front(Input::Start { page_count });
                 Ok(())
             }
             _ => Err(Error::new(
@@ -1004,6 +1010,7 @@ impl GateRunner {
                 state,
                 receipt,
                 outcomes,
+                page_count,
             } => match purpose {
                 Purpose::Hello => {
                     self.hello_done.insert(from);
@@ -1012,7 +1019,7 @@ impl GateRunner {
                     }
                     Ok(())
                 }
-                Purpose::Startup => self.startup_reply(&from, selection, state),
+                Purpose::Startup => self.startup_reply(&from, selection, state, page_count),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
                 Purpose::Apply(_) => {
                     let reply = ApplyCompletion {
@@ -1066,7 +1073,7 @@ impl GateRunner {
             }
             self.release(payload, hash)?;
         }
-        if matches!(flight.input.input, Input::Start) && !self.stopped() {
+        if matches!(flight.input.input, Input::Start { .. }) && !self.stopped() {
             self.stage = Stage::Running;
             self.next_tick = Some(Instant::now() + self.options.tick_interval);
             settle(&mut self.open_waiters, Ok(()));

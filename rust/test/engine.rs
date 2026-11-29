@@ -12,6 +12,52 @@ use monsterft::{
 use std::collections::{BTreeMap, VecDeque};
 use tempfile::TempDir;
 
+fn options() -> Options {
+    Options {
+        keep: None,
+        scrub: None,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> Result<()> {
+    for (rows, code, message) in [
+        ("", Code::MonsterCorrupt, "applied entry is missing"),
+        (
+            "INSERT INTO raft_log VALUES(2,1,x'')",
+            Code::MonsterCorrupt,
+            "pending CMD entry is missing",
+        ),
+        (
+            "INSERT INTO raft_log VALUES(2,-1,x'')",
+            Code::LogCorrupt,
+            "stored log term must be >= 0",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
+        store.open(&[1; 16])?;
+        store.db()?.execute_batch(
+            "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                applied_local_digest=zeroblob(16), pending_cmd_seq=1",
+        )?;
+        store.db()?.execute_batch(rows)?;
+        let error = Engine::new(
+            "a".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            [1; 16],
+            options(),
+            &store,
+        )
+        .err()
+        .expect("invalid persisted state must reject startup");
+        assert_eq!(error.code, Some(code));
+        assert_eq!(error.message, message);
+    }
+    Ok(())
+}
+
 struct Node {
     engine: Engine,
     store: ProtocolStore,
@@ -128,7 +174,7 @@ impl Cluster {
     }
     fn start(&mut self) -> Result<()> {
         for id in self.nodes.keys().cloned().collect::<Vec<_>>() {
-            self.input(&id, Task::Start)?;
+            self.input(&id, Task::Start { page_count: 3 })?;
         }
         self.input("1", Task::Election)?;
         self.pump()?;
@@ -258,7 +304,7 @@ impl Cluster {
 fn queued_fifo_batches_pair_sync_and_cmd_and_keep_events_ordered() -> Result<()> {
     let mut c = Cluster::new(Options {
         election_timeout: 100,
-        ..Default::default()
+        ..options()
     })?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
@@ -316,7 +362,7 @@ fn queued_fifo_batches_pair_sync_and_cmd_and_keep_events_ordered() -> Result<()>
 fn forwarded_commands_and_replication_limits_preserve_pair_semantics() -> Result<()> {
     let mut c = Cluster::new(Options {
         rpc_max: 1,
-        ..Default::default()
+        ..options()
     })?;
     c.start()?;
     c.submit("2", "forwarded", &[b"a"])?;
@@ -334,7 +380,7 @@ fn forwarded_commands_and_replication_limits_preserve_pair_semantics() -> Result
 
 #[test]
 fn drain_rejects_backlog_and_finishes_standalone_sync() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
     c.submit("1", "b", &[b"b"])?;
@@ -379,7 +425,7 @@ fn drain_rejects_backlog_and_finishes_standalone_sync() -> Result<()> {
 
 #[test]
 fn dissenting_follower_commits_fence_and_stops_before_next_cmd() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.digest_mode = 1;
     c.submit("1", "a", &[b"a"])?;
@@ -401,7 +447,7 @@ fn dissenting_follower_commits_fence_and_stops_before_next_cmd() -> Result<()> {
 #[test]
 fn no_quorum_and_dissenting_leader_are_terminal_repair_decisions() -> Result<()> {
     for mode in [2, 3] {
-        let mut c = Cluster::new(Options::default())?;
+        let mut c = Cluster::new(options())?;
         c.start()?;
         c.digest_mode = mode;
         c.submit("1", "a", &[b"a"])?;
@@ -435,7 +481,7 @@ fn no_quorum_and_dissenting_leader_are_terminal_repair_decisions() -> Result<()>
 
 #[test]
 fn early_no_quorum_result_does_not_close_before_sync_commits() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.digest_mode = 2;
     c.submit("1", "impossible", &[b"a"])?;
@@ -476,7 +522,7 @@ fn early_no_quorum_result_does_not_close_before_sync_commits() -> Result<()> {
 #[test]
 fn no_quorum_successor_elections_fence_majority_without_final_commit_notifications() -> Result<()> {
     for count in [3, 5] {
-        let mut c = Cluster::with_members(Options::default(), count)?;
+        let mut c = Cluster::with_members(options(), count)?;
         c.start()?;
         c.digest_mode = 2;
         c.drop_final_commits = true;
@@ -548,7 +594,7 @@ fn no_quorum_successor_elections_fence_majority_without_final_commit_notificatio
 
 #[test]
 fn malformed_votes_appends_and_acks_do_not_advance_terms() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     let term = c.nodes["1"].engine.term;
     let value = Value::Map(vec![
@@ -593,7 +639,7 @@ fn malformed_votes_appends_and_acks_do_not_advance_terms() -> Result<()> {
 
 #[test]
 fn apply_identity_is_bound_to_captured_execution_tick() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
     while !c
@@ -646,7 +692,7 @@ fn apply_identity_is_bound_to_captured_execution_tick() -> Result<()> {
 
 #[test]
 fn early_outcomes_decide_without_queries_when_leader_apply_finishes() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.submit("1", "slow-leader", &[b"a"])?;
     let mut held = None;
@@ -713,7 +759,7 @@ fn early_outcomes_decide_without_queries_when_leader_apply_finishes() -> Result<
 #[test]
 fn local_and_forwarded_commands_need_no_queries_when_announcements_arrive() -> Result<()> {
     for caller in ["1", "2"] {
-        let mut c = Cluster::new(Options::default())?;
+        let mut c = Cluster::new(options())?;
         c.start()?;
         for client in ["first", "second"] {
             c.submit(caller, client, &[b"a"])?;
@@ -738,7 +784,7 @@ fn local_and_forwarded_commands_need_no_queries_when_announcements_arrive() -> R
 
 #[test]
 fn lost_announcements_query_only_missing_reports_on_the_existing_retry() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.digest_mode = 1; // Node 3 disagrees, so node 2's missing report is needed.
     c.submit("1", "retry", &[b"a"])?;
@@ -789,7 +835,7 @@ fn lost_announcements_query_only_missing_reports_on_the_existing_retry() -> Resu
 #[test]
 fn inherited_commands_query_immediately_after_restart_or_leadership_change() -> Result<()> {
     for restart in [false, true] {
-        let mut c = Cluster::new(Options::default())?;
+        let mut c = Cluster::new(options())?;
         c.start()?;
         c.submit("1", "inherited", &[b"a"])?;
         assert_eq!(c.pump_without_outcomes_from(&["2", "3"])?, 2);
@@ -800,11 +846,11 @@ fn inherited_commands_query_immediately_after_restart_or_leadership_change() -> 
                 "1".into(),
                 vec!["1".into(), "2".into(), "3".into()],
                 [1; 16],
-                Options::default(),
+                options(),
                 &node.store,
             )?;
             node.executor = Executor::new();
-            c.input("1", Task::Start)?;
+            c.input("1", Task::Start { page_count: 3 })?;
             "1"
         } else {
             "2"
@@ -846,7 +892,7 @@ fn retention_does_not_prune_between_pending_cmd_and_sync() -> Result<()> {
             target: 2,
             trigger: 5,
         }),
-        ..Default::default()
+        ..options()
     })?;
     c.start()?;
     for round in 0..5 {
@@ -863,7 +909,7 @@ fn retention_does_not_prune_between_pending_cmd_and_sync() -> Result<()> {
 
 #[test]
 fn failed_pair_insertion_rolls_back_both_entries_and_caller_output() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.nodes["1"].store.db()?.execute_batch("CREATE TRIGGER fail_pair BEFORE INSERT ON raft_log WHEN NEW.seq=3 BEGIN SELECT RAISE(ABORT,'injected pair failure'); END;")?;
     c.submit("1", "a", &[b"a"])?;
@@ -886,7 +932,7 @@ fn failed_pair_insertion_rolls_back_both_entries_and_caller_output() -> Result<(
 
 #[test]
 fn leadership_loss_settles_old_command_once_and_stale_replies_do_not_revive_it() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
     c.submit("1", "b", &[b"b"])?;
@@ -920,7 +966,7 @@ fn leadership_loss_settles_old_command_once_and_stale_replies_do_not_revive_it()
 
 #[test]
 fn malformed_correlated_ack_does_not_settle_request_or_advance_term() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
     let cid = c
@@ -963,7 +1009,7 @@ fn malformed_correlated_ack_does_not_settle_request_or_advance_term() -> Result<
 
 #[test]
 fn follower_cannot_replace_a_committed_entry() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
     c.pump()?;
@@ -1000,7 +1046,7 @@ fn follower_cannot_replace_a_committed_entry() -> Result<()> {
 
 #[test]
 fn repeated_final_status_does_not_emit_change_and_candidates_have_no_followers() -> Result<()> {
-    let mut c = Cluster::new(Options::default())?;
+    let mut c = Cluster::new(options())?;
     c.start()?;
     assert!(
         c.nodes["1"]
@@ -1023,7 +1069,7 @@ fn repeated_final_status_does_not_emit_change_and_candidates_have_no_followers()
 fn fractional_derived_deadlines_round_up_instead_of_firing_early() -> Result<()> {
     let mut c = Cluster::new(Options {
         election_timeout: 11,
-        ..Default::default()
+        ..options()
     })?;
     c.start()?;
     c.history.clear();
@@ -1051,7 +1097,7 @@ fn fractional_derived_deadlines_round_up_instead_of_firing_early() -> Result<()>
         )));
     let mut c = Cluster::new(Options {
         election_timeout: 101,
-        ..Default::default()
+        ..options()
     })?;
     c.start()?;
     c.submit("1", "a", &[b"a"])?;
@@ -1117,7 +1163,7 @@ impl DelayedNetwork {
         let mut cluster = Cluster::new(Options {
             election_timeout: 10_000,
             append_timeout: 10_000,
-            ..Default::default()
+            ..options()
         })?;
         cluster.start()?;
         cluster.history.clear();

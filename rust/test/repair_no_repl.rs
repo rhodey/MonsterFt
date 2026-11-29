@@ -291,6 +291,7 @@ async fn race(seq: i64, boundary: Boundary) {
     if seq == 1 {
         until(|| node.meta(ProcRole::A).applied_seq == 0).await;
         let cmd = Entry::Cmd {
+            scrub: None,
             items: vec![Bytes::from_static(b"once")],
             match_index: vec![0; 3],
         };

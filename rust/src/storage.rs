@@ -106,6 +106,10 @@ pub struct Meta {
     pub pending_cmd_seq: Option<i64>,
     #[serde(with = "optional_digest")]
     pub applied_local_digest: Option<Digest>,
+    pub scrub_next_page: i64,
+    pub scrub_cycle_end: i64,
+    pub scrub_cmd_count: i64,
+    pub scrub_page_count: i64,
 }
 
 impl Meta {
@@ -126,7 +130,12 @@ impl Meta {
                 ]
                 .contains(&self.repair_state)
         };
-        if !valid {
+        if !valid
+            || !(1..=0xffff_fffe).contains(&self.scrub_next_page)
+            || !(0..=0xffff_fffe).contains(&self.scrub_cycle_end)
+            || self.scrub_cmd_count < 0
+            || !(0..=0xffff_fffe).contains(&self.scrub_page_count)
+        {
             return Err(corrupt("DB1 meta is illegal"));
         }
         if self
@@ -314,7 +323,7 @@ pub fn read_apply(db: &Connection) -> Result<Receipt> {
 
 pub fn read_meta(db: &Connection) -> Result<Meta> {
     require_table(db, "monsterft_meta", Code::MonsterCorrupt)?;
-    let mut statement = db.prepare("SELECT id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest FROM monsterft_meta")?;
+    let mut statement = db.prepare("SELECT id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count FROM monsterft_meta")?;
     let mut rows = statement.query([])?;
     let row = rows
         .next()?
@@ -328,6 +337,10 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
             row.get::<_, i64>(4)?,
             row.get::<_, Option<i64>>(5)?,
             row.get::<_, Option<Vec<u8>>>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+            row.get::<_, i64>(10)?,
         ))
     })()
     .map_err(|e| row_error(e, Code::MonsterCorrupt, "DB1 meta"))?;
@@ -341,6 +354,10 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
         repair_state: fields.4,
         pending_cmd_seq: fields.5,
         applied_local_digest: digest_column(fields.6, "applied local digest")?,
+        scrub_next_page: fields.7,
+        scrub_cycle_end: fields.8,
+        scrub_cmd_count: fields.9,
+        scrub_page_count: fields.10,
     };
     meta.validate()?;
     Ok(meta)
@@ -442,6 +459,10 @@ pub fn state_digest(state: &State) -> Result<Digest> {
             .pending_cmd_seq
             .map_or(rmpv::Value::Nil, Into::into),
         binary(state.meta.applied_local_digest),
+        state.meta.scrub_next_page.into(),
+        state.meta.scrub_cycle_end.into(),
+        state.meta.scrub_cmd_count.into(),
+        state.meta.scrub_page_count.into(),
         head,
     ];
     Ok(checksum(&encode_payload(&rmpv::Value::Array(fields))?))
@@ -480,6 +501,10 @@ pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
                     && state.election.voted_for.is_none()
                     && state.meta.applied_seq == -1
                     && state.meta.repair_state == REPAIR_NONE
+                    && state.meta.scrub_next_page == 1
+                    && state.meta.scrub_cycle_end == 0
+                    && state.meta.scrub_cmd_count == 0
+                    && state.meta.scrub_page_count == 0
                     && tables
                         .iter()
                         .all(|(name, kind)| kind == "table" && TABLES.contains(&name.as_str()));
@@ -525,11 +550,15 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
         id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16),
         applied_seq INTEGER NOT NULL, applied_entry_hash BLOB,
         repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10030)), pending_cmd_seq INTEGER, applied_local_digest BLOB,
+        scrub_next_page INTEGER NOT NULL CHECK(scrub_next_page BETWEEN 1 AND 4294967294),
+        scrub_cycle_end INTEGER NOT NULL CHECK(scrub_cycle_end BETWEEN 0 AND 4294967294),
+        scrub_cmd_count INTEGER NOT NULL CHECK(scrub_cmd_count>=0),
+        scrub_page_count INTEGER NOT NULL CHECK(scrub_page_count BETWEEN 0 AND 4294967294),
         CHECK((applied_seq=-1 AND applied_entry_hash IS NULL AND applied_local_digest IS NULL) OR
             (applied_seq>=0 AND applied_entry_hash IS NOT NULL AND length(applied_entry_hash)=16 AND applied_local_digest IS NOT NULL AND length(applied_local_digest)=16)),
         CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq))
     ) STRICT;")?;
-    db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest) VALUES(1,?,-1,NULL,0,NULL,NULL)", [generation.as_slice()])?;
+    db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count) VALUES(1,?,-1,NULL,0,NULL,NULL,1,0,0,0)", [generation.as_slice()])?;
     Ok(())
 }
 
@@ -764,8 +793,8 @@ pub fn copy_db1_into(db: &Connection, donor: &Connection, donor_digest: &Digest)
     )?;
     // Generation belongs to the destination owner, not the donor's protocol state.
     let meta = state.meta;
-    let changed = db.execute("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,repair_state=?,pending_cmd_seq=?,applied_local_digest=? WHERE id=1",
-        params![meta.applied_seq,meta.applied_entry_hash.as_ref().map(|h|h.as_slice()),meta.repair_state,meta.pending_cmd_seq,meta.applied_local_digest.as_ref().map(|h|h.as_slice())])?;
+    let changed = db.execute("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,repair_state=?,pending_cmd_seq=?,applied_local_digest=?,scrub_next_page=?,scrub_cycle_end=?,scrub_cmd_count=?,scrub_page_count=? WHERE id=1",
+        params![meta.applied_seq,meta.applied_entry_hash.as_ref().map(|h|h.as_slice()),meta.repair_state,meta.pending_cmd_seq,meta.applied_local_digest.as_ref().map(|h|h.as_slice()),meta.scrub_next_page,meta.scrub_cycle_end,meta.scrub_cmd_count,meta.scrub_page_count])?;
     if changed != 1 {
         return Err(corrupt("meta row is missing"));
     }

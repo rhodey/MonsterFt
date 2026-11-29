@@ -1,4 +1,4 @@
-use monsterft::{error, generation};
+use monsterft::{error, generation, protocol};
 
 // Include the implementation so boundary fixtures can supply a sparse stream to
 // the private installer without adding a public API solely for fault injection.
@@ -185,6 +185,21 @@ mod dbpage {
             read_db2_image(&reader, "main").unwrap_err().code,
             Some(Code::MonsterCorrupt),
             "DB2 normalization requires its dedicated generation table"
+        );
+        assert_eq!(
+            read_db2_range(
+                &reader,
+                &ScrubRange {
+                    start: 1,
+                    count: 1,
+                    cycle_end: before.page_count,
+                },
+                "main",
+            )
+            .unwrap_err()
+            .code,
+            Some(Code::MonsterCorrupt),
+            "DB2 range normalization requires its dedicated generation table"
         );
         let pages = before
             .pages(&reader)

@@ -2,9 +2,9 @@ use bytes::Bytes;
 use monsterft::{
     Value,
     error::{Code, Error},
-    local::{LocalReply, StartupRequest},
+    local::{Input, LocalReply, OrderedInput, StartupRequest},
     log::LogEntry,
-    protocol::{self, Entry, Execute, Outcome},
+    protocol::{self, Entry, Execute, Outcome, ScrubRange, ScrubResult},
     storage::Receipt,
     wire,
 };
@@ -77,6 +77,7 @@ fn binary_vectors_and_hashes_accept_both_wire_and_owned_value_paths() {
         entry_hash: [31; 16],
         items: Some(vec![Bytes::from_static(b"command")]),
         match_index: Some(vec![1, 1, 1]),
+        scrub: None,
     };
     let data = wire::encode_payload(&execute).unwrap();
     assert_eq!(wire::decode_payload::<Execute>(&data).unwrap(), execute);
@@ -175,4 +176,186 @@ fn reconciled_state_is_encoded_as_a_binary_hash() {
     ] {
         assert!(matches!(decoded, LocalReply::Ack { state: Some(state), .. } if state == [7; 16]));
     }
+}
+
+#[test]
+fn scrub_commands_encode_standalone_ranges_and_binary_results() {
+    let nodes = vec!["a".into(), "b".into(), "c".into()];
+    for range in [
+        ScrubRange {
+            start: 1,
+            count: 1,
+            cycle_end: 1,
+        },
+        ScrubRange {
+            start: 17,
+            count: 16,
+            cycle_end: 100,
+        },
+        ScrubRange {
+            start: 97,
+            count: 4,
+            cycle_end: 100,
+        },
+        ScrubRange {
+            start: 0xffff_fffe,
+            count: 1,
+            cycle_end: 0xffff_fffe,
+        },
+    ] {
+        let entry = Entry::Cmd {
+            items: vec![],
+            match_index: vec![0; 3],
+            scrub: Some(range),
+        };
+        entry.validate(&nodes, 2, 1).unwrap();
+        let encoded = wire::encode_payload(&entry).unwrap();
+        assert_eq!(wire::decode_payload::<Entry>(&encoded).unwrap(), entry);
+        let execute = Execute {
+            cid: "scrub".into(),
+            tick_count: 1,
+            term: 1,
+            seq: 1,
+            entry_hash: [1; 16],
+            items: Some(vec![]),
+            match_index: Some(vec![0; 3]),
+            scrub: Some(range),
+        };
+        execute.validate().unwrap();
+        assert_eq!(
+            wire::decode_frame::<Execute>(&wire::encode_frame(&execute).unwrap()).unwrap(),
+            execute
+        );
+        let mut mixed = execute.clone();
+        mixed.items = Some(vec![Bytes::from_static(b"application")]);
+        assert_eq!(mixed.validate().unwrap_err().code, Some(Code::RpcIllegal));
+        let mixed = Entry::Cmd {
+            items: mixed.items.unwrap(),
+            match_index: vec![0; 3],
+            scrub: Some(range),
+        };
+        assert_eq!(
+            mixed.validate(&nodes, 2, 1).unwrap_err().code,
+            Some(Code::MonsterCorrupt)
+        );
+    }
+    for range in [
+        ScrubRange {
+            start: 0,
+            count: 1,
+            cycle_end: 100,
+        },
+        ScrubRange {
+            start: 1,
+            count: 0,
+            cycle_end: 100,
+        },
+        ScrubRange {
+            start: 97,
+            count: 5,
+            cycle_end: 100,
+        },
+        ScrubRange {
+            start: 101,
+            count: 1,
+            cycle_end: 100,
+        },
+        ScrubRange {
+            start: 1,
+            count: 1,
+            cycle_end: u32::MAX,
+        },
+    ] {
+        let entry = Entry::Cmd {
+            items: vec![],
+            match_index: vec![0; 3],
+            scrub: Some(range),
+        };
+        assert_eq!(
+            entry.validate(&nodes, 2, 1).unwrap_err().code,
+            Some(Code::MonsterCorrupt)
+        );
+        let execute = Execute {
+            cid: "scrub".into(),
+            tick_count: 1,
+            term: 1,
+            seq: 1,
+            entry_hash: [1; 16],
+            items: Some(vec![]),
+            match_index: Some(vec![0; 3]),
+            scrub: Some(range),
+        };
+        assert_eq!(execute.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    }
+    let empty = Entry::Cmd {
+        items: vec![],
+        match_index: vec![0; 3],
+        scrub: None,
+    };
+    assert_eq!(
+        empty.validate(&nodes, 2, 1).unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+    let result = ScrubResult {
+        page_count: 100,
+        digest: [7; 16],
+    };
+    result.validate().unwrap();
+    let encoded = wire::encode_payload(&result).unwrap();
+    let value: Value = wire::decode_payload(&encoded).unwrap();
+    assert!(
+        value
+            .as_map()
+            .unwrap()
+            .contains(&("digest".into(), Value::Binary(vec![7; 16])))
+    );
+    assert_eq!(
+        wire::decode_payload::<ScrubResult>(&encoded).unwrap(),
+        result
+    );
+    assert_eq!(rmpv::ext::from_value::<ScrubResult>(value).unwrap(), result);
+    for page_count in [0, u32::MAX] {
+        assert_eq!(
+            ScrubResult {
+                page_count,
+                digest: [0; 16]
+            }
+            .validate()
+            .unwrap_err()
+            .code,
+            Some(Code::RpcIllegal)
+        );
+    }
+}
+
+#[test]
+fn ordered_start_requires_a_supported_page_count() {
+    for page_count in [1, 4, 0xffff_fffe] {
+        let start = OrderedInput {
+            cid: "start".into(),
+            tick_count: 1,
+            timems: 0,
+            input: Input::Start { page_count },
+        };
+        let decoded: OrderedInput =
+            wire::decode_frame(&wire::encode_frame(&start).unwrap()).unwrap();
+        decoded.validate().unwrap();
+        assert!(matches!(decoded.input, Input::Start { page_count: count } if count == page_count));
+    }
+    for page_count in [0, u32::MAX] {
+        let start = OrderedInput {
+            cid: "start".into(),
+            tick_count: 1,
+            timems: 0,
+            input: Input::Start { page_count },
+        };
+        assert_eq!(start.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    }
+    let missing = Value::Map(vec![
+        ("type".into(), "start".into()),
+        ("cid".into(), "start".into()),
+        ("tickCount".into(), 1.into()),
+        ("timems".into(), 0.into()),
+    ]);
+    assert!(wire::decode_frame::<OrderedInput>(&wire::encode_frame(&missing).unwrap()).is_err());
 }

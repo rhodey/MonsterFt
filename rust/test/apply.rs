@@ -21,6 +21,7 @@ fn request(seq: i64, items: &[&[u8]]) -> Execute {
             Some(items.iter().map(|x| Bytes::copy_from_slice(x)).collect())
         },
         match_index: if seq == 0 { None } else { Some(vec![-1; 3]) },
+        scrub: None,
     }
 }
 fn initialize_locals(path: &std::path::Path) {
@@ -348,7 +349,20 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
             })
             .await
             .unwrap();
-            assert_eq!(replies.recv().await.unwrap().cid(), request.cid());
+            let reply = replies.recv().await.unwrap();
+            assert_eq!(reply.cid(), request.cid());
+            if matches!(request, StartupRequest::Ready { .. }) {
+                assert!(
+                    matches!(
+                        reply,
+                        LocalReply::Ack {
+                            page_count: Some(3),
+                            ..
+                        }
+                    ),
+                    "ready carries the initialized DB2 page count"
+                );
+            }
         }
         tx.send(Received {
             from: "gate".into(),
@@ -402,6 +416,76 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_the_application() {
+    use monsterft::{
+        dbpage::read_db2_range,
+        protocol::{ScrubRange, ScrubResult, digest_cmd},
+        storage,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let observed = calls.clone();
+    let callback = apply_sync(
+        move |db: &Connection, command: Option<&[u8]>, context: &ApplyContext| {
+            observed.borrow_mut().push(context.seq);
+            if command.is_none() {
+                return setup(db);
+            }
+            db.execute("UPDATE counter SET value=value+1", [])?;
+            Ok(Value::Nil)
+        },
+    );
+    let mut apply = Apply::new("one", &path, callback).unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+    let db = Connection::open(storage::database_paths(&path).unwrap().apply).unwrap();
+    let page_count = db
+        .query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))
+        .unwrap();
+    let range = ScrubRange {
+        start: 1,
+        count: page_count,
+        cycle_end: page_count,
+    };
+    db.execute_batch("BEGIN").unwrap();
+    let expected = read_db2_range(&db, &range, "main").unwrap();
+    let mut scrub = request(1, &[]);
+    scrub.scrub = Some(range);
+    let completion = apply.execute(scrub).await.unwrap();
+    let [Outcome::Fulfilled(result)] = completion.outcomes.as_slice() else {
+        panic!("scrub returns one successful outcome");
+    };
+    let result: ScrubResult = rmpv::ext::from_value(result.clone()).unwrap();
+    assert_eq!(result, expected);
+    assert_eq!(calls.borrow().as_slice(), &[0]);
+    assert_eq!(
+        completion.receipt.local_digest,
+        Some(digest_cmd(1, 1, &[], &completion.outcomes).unwrap())
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(storage::read_apply(&db).unwrap(), completion.receipt);
+    db.execute_batch("BEGIN").unwrap();
+    assert_ne!(
+        read_db2_range(&db, &range, "main").unwrap().digest,
+        expected.digest,
+        "the committed scrub receipt was written after its page hash"
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    apply.execute(request(2, &[b"application"])).await.unwrap();
+    assert_eq!(calls.borrow().as_slice(), &[0, 2]);
+    assert_eq!(
+        db.query_row("SELECT value FROM counter", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    apply.close().unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]

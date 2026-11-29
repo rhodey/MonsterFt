@@ -1,6 +1,7 @@
 //! The sole DB2 writer. Application changes and their receipt commit together.
 use crate::{
     Value,
+    dbpage::read_db2_range,
     diagnostics::{Diagnostics, StopHandle, panic_error},
     error::{Code, Error, Result},
     local::{self, LocalReply, Received, SendFrame, StartupRequest},
@@ -270,6 +271,11 @@ impl<C: ApplyCallback> Apply<C> {
         } else {
             let mut session = Session::new(db)?;
             session.attach::<&str>(None)?;
+            if let Some(range) = &request.scrub {
+                outcomes.push(Outcome::Fulfilled(result_value(read_db2_range(
+                    db, range, "main",
+                )?)?));
+            }
             for (index, command) in request.items.as_ref().unwrap().iter().enumerate() {
                 check_transaction(db, &self.stop)?;
                 context.index = index;
@@ -411,6 +417,7 @@ impl<C: ApplyCallback> Apply<C> {
                 Request::Startup(request) => {
                     let cid = request.cid().to_owned();
                     let close = matches!(request, StartupRequest::Close { .. });
+                    let ready = matches!(request, StartupRequest::Ready { .. });
                     let result = match request {
                         StartupRequest::Hello { seed, .. } => self.hello(seed),
                         StartupRequest::Open { .. } => self.open(),
@@ -422,7 +429,25 @@ impl<C: ApplyCallback> Apply<C> {
                     };
                     match result {
                         Ok(()) => {
-                            if let Err(error) = send_reply(&mut send, LocalReply::ack(cid)) {
+                            let mut reply = LocalReply::ack(cid);
+                            if ready {
+                                match self.db.as_ref().unwrap().query_row(
+                                    "PRAGMA page_count",
+                                    [],
+                                    |row| row.get::<_, u32>(0),
+                                ) {
+                                    Ok(count) => {
+                                        if let LocalReply::Ack { page_count, .. } = &mut reply {
+                                            *page_count = Some(count);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let _ = self.fail::<()>(error.into());
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Err(error) = send_reply(&mut send, reply) {
                                 let _ = self.fail::<()>(error);
                             }
                         }

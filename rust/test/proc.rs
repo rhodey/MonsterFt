@@ -61,7 +61,13 @@ impl LocalProcs {
                     Ok(())
                 }),
                 &base,
-                Options::default(),
+                Options {
+                    protocol: monsterft::engine::Options {
+                        scrub: None,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
             )
             .unwrap();
             proc.on_receive(
@@ -101,7 +107,11 @@ impl LocalProcs {
             cid: "start".into(),
             tick_count: 1,
             timems: 1,
-            input: Input::Start,
+            input: Input::Start {
+                page_count: apply
+                    .query_row("PRAGMA page_count", [], |row| row.get(0))
+                    .unwrap(),
+            },
         };
         for proc in &mut procs {
             proc.on_receive(wire::encode_frame(&input).unwrap(), "gate");
@@ -211,6 +221,94 @@ fn local_checksum_failure_stops_before_error_then_close() {
     assert!(proc.is_stopped());
     assert_eq!(*events.borrow(), vec!["error", "close"]);
     assert_eq!(locals.replies[0].borrow().len(), before);
+}
+
+#[test]
+fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{ApplyCompletion, Outcome},
+    };
+
+    for outcomes in [
+        Value::Nil,
+        Value::Array(vec![Value::Nil]),
+        Value::Array(vec![Value::Array(vec![0.into()])]),
+        Value::Array(vec![Value::Array(vec![2.into(), "value".into()])]),
+        Value::Array(vec![Value::Array(vec![
+            1.into(),
+            7.into(),
+            Value::Nil,
+            Value::Nil,
+        ])]),
+    ] {
+        let mut locals = LocalProcs::new();
+        deliver(
+            &mut locals,
+            2,
+            append_input(
+                -1,
+                1,
+                vec![
+                    LogEntry {
+                        term: 1,
+                        entry: Vec::new(),
+                    },
+                    command_entry(),
+                ],
+            ),
+        );
+        let setup = latest_execute(&locals);
+        finish_execute(&mut locals, 3, setup);
+        let command = latest_execute(&locals);
+        let input = OrderedInput {
+            cid: "malformed-apply-outcomes".into(),
+            tick_count: 4,
+            timems: 4,
+            input: Input::ApplyResult {
+                reply: ApplyCompletion {
+                    cid: command.cid,
+                    tick_count: command.tick_count,
+                    receipt: storage::Receipt {
+                        seq: command.seq,
+                        entry_hash: Some(command.entry_hash),
+                        local_digest: Some([1; 16]),
+                    },
+                    outcomes: vec![Outcome::Fulfilled("ok".into())],
+                },
+            },
+        };
+        let mut value: Value = wire::decode_frame(&wire::encode_frame(&input).unwrap()).unwrap();
+        let Value::Map(fields) = &mut value else {
+            unreachable!()
+        };
+        let reply = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == Some("reply"))
+            .unwrap();
+        let Value::Map(fields) = &mut reply.1 else {
+            unreachable!()
+        };
+        let field = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == Some("outcomes"))
+            .unwrap();
+        field.1 = outcomes;
+        let frame = wire::encode_frame(&value).unwrap();
+        for (index, proc) in locals.procs.iter_mut().enumerate() {
+            let before = storage::read_state(proc.store.db().unwrap()).unwrap();
+            let count = locals.replies[index].borrow().len();
+            proc.on_receive(frame.clone(), "gate");
+            assert!(proc.is_stopped());
+            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RpcIllegal));
+            assert_eq!(locals.replies[index].borrow().len(), count);
+            assert_eq!(proc.tick_count, 3, "malformed input never executes");
+            assert_eq!(
+                storage::read_database(&proc.store.log.path, storage::read_state).unwrap(),
+                before
+            );
+        }
+    }
 }
 
 #[test]
@@ -572,6 +670,7 @@ fn command_entry() -> monsterft::log::LogEntry {
         entry: wire::encode_payload(&monsterft::protocol::Entry::Cmd {
             match_index: vec![-1; 3],
             items: vec![Bytes::from_static(b"command")],
+            scrub: None,
         })
         .unwrap(),
     }

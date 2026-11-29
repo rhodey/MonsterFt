@@ -1,5 +1,6 @@
 use crate::error::{Code, Error, Result};
 use crate::generation::{canonical_generation_page, read_generation};
+use crate::protocol::{ScrubRange, ScrubResult};
 use rusqlite::{Connection, OptionalExtension, Statement, params};
 use xxhash_rust::xxh3::Xxh3;
 
@@ -7,8 +8,10 @@ const ORDINARY: u8 = 0;
 const HEADER: u8 = 1;
 const GENERATION: u8 = 2;
 const FREE_LEAF: u8 = 3;
+const MISSING: u8 = 4;
 const DB1_DOMAIN: &[u8] = b"monsterft:db1:canonical:v1\0";
 const DB2_DOMAIN: &[u8] = b"monsterft:db2:canonical:v1\0";
+const SCRUB_DOMAIN: &[u8] = b"monsterft:db2:scrub:v1\0";
 const MAGIC: &[u8] = b"SQLite format 3\0";
 const MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 
@@ -278,6 +281,85 @@ pub fn read_db1_image(db: &Connection, schema: &str) -> Result<PageImage> {
 
 pub fn read_db2_image(db: &Connection, schema: &str) -> Result<PageImage> {
     read_image(db, schema, true)
+}
+
+// Scrubs read only their selected pages plus schema, generation and freelist
+// metadata. The caller keeps its Apply transaction open until hashing finishes.
+pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Result<ScrubResult> {
+    require_transaction(db)?;
+    let name = quoted(schema);
+    let page_size: i64 = db.query_row(&format!("PRAGMA {name}.page_size"), [], |row| row.get(0))?;
+    let page_count: i64 =
+        db.query_row(&format!("PRAGMA {name}.page_count"), [], |row| row.get(0))?;
+    if !(512..=65536).contains(&page_size)
+        || (page_size & (page_size - 1)) != 0
+        || !(1..=i64::from(MAX_PAGE_COUNT)).contains(&page_count)
+    {
+        return Err(corrupt("invalid page size or count"));
+    }
+    let page_size = page_size as u32;
+    let page_count = page_count as u32;
+    let mut read =
+        db.prepare("SELECT data FROM main.sqlite_dbpage WHERE schema = ? AND pgno = ?")?;
+    let mut header = read_page(&mut read, schema, 1, page_size)?;
+    let encoded_size = u16::from_be_bytes(header[16..18].try_into().unwrap());
+    let header_size = if encoded_size == 1 {
+        65536
+    } else {
+        u32::from(encoded_size)
+    };
+    if &header[..16] != MAGIC || header_size != page_size || header[20] != 0 {
+        return Err(corrupt(
+            "unsupported database header or reserved page bytes",
+        ));
+    }
+    let leaves = free_leaves(&header, page_count, |pgno| {
+        read_page(&mut read, schema, pgno, page_size)
+    })?;
+    let generation = read_generation(db, schema)?;
+    if generation.root <= 1 || generation.root > i64::from(page_count) {
+        return Err(corrupt("generation root is outside the image"));
+    }
+    let root = generation.root as u32;
+    let template = canonical_generation_page(
+        &read_page(&mut read, schema, root, page_size)?,
+        &generation.generation,
+    )?;
+    let mut hash = Xxh3::new();
+    hash.update(SCRUB_DOMAIN);
+    for dimension in [
+        page_size,
+        page_count,
+        range.start,
+        range.count,
+        range.cycle_end,
+    ] {
+        hash.update(&dimension.to_be_bytes());
+    }
+    mask_header(&mut header);
+    let zero = vec![0; page_size as usize];
+    for pgno in range.start..range.start + range.count {
+        let raw;
+        let (kind, canonical) = if pgno > page_count {
+            (MISSING, zero.as_slice())
+        } else if pgno == 1 {
+            (HEADER, header.as_slice())
+        } else if pgno == root {
+            (GENERATION, template.as_slice())
+        } else if leaves[((pgno - 1) >> 3) as usize] & (1 << ((pgno - 1) & 7)) != 0 {
+            (FREE_LEAF, zero.as_slice())
+        } else {
+            raw = read_page(&mut read, schema, pgno, page_size)?;
+            (ORDINARY, raw.as_slice())
+        };
+        hash.update(&pgno.to_be_bytes());
+        hash.update(&[kind]);
+        hash.update(canonical);
+    }
+    Ok(ScrubResult {
+        page_count,
+        digest: hash.digest128().to_be_bytes(),
+    })
 }
 
 // Use an in-memory main database controlling an attached recipient. The caller
