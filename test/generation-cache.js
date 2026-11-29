@@ -35,6 +35,7 @@ function fixture() {
     input(index, type) {
       return this.request(index, {
         type, tickCount: procs[index].tickCount + 1n,
+        ...(type === 'start' ? { pageCount: 3 } : {}),
         timems: procs[index].executor.timems,
       })
     },

@@ -65,6 +65,7 @@ function fixture(opts={}) {
     input(i, type, fields={}) {
       return this.request(i, {
         type, tickCount: procs[i].tickCount + 1n,
+        ...(type === 'start' ? { pageCount: 3 } : {}),
         timems: procs[i].executor.timems, ...fields,
       })
     },
@@ -196,9 +197,9 @@ test('Proc completes startup before synchronous ACK delivery can reenter', (t) =
     try {
       const proc = f.procs[0]
       const start = proc.engine.start.bind(proc.engine)
-      proc.engine.start = () => {
+      proc.engine.start = (pageCount) => {
         t.notOk(proc.isOpen, 'reconciliation alone does not expose runtime')
-        start()
+        start(pageCount)
         proc.log.election(4n, 'b')
       }
       const send = proc._localSend

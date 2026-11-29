@@ -26,8 +26,16 @@ class MonsterEngine extends RaftEngine {
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
+      scrub: utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry).scrub ?? null,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
+    this.scrub = utilm.normalizeScrubOptions(this.opts)
+    this.scrubNextPage = Number(meta.scrub_next_page)
+    this.scrubCycleEnd = Number(meta.scrub_cycle_end)
+    this.scrubCmdCount = meta.scrub_cmd_count
+    this.scrubPageCount = Number(meta.scrub_page_count)
+    this.scrubTimer = null
+    this.scrubDue = false
     this.pendingApply = null
     this.reports = new Map()
     this.commands = []
@@ -85,14 +93,15 @@ class MonsterEngine extends RaftEngine {
     }
   }
 
-  start() {
+  start(pageCount) {
     if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
+    this.cacheScrubPageCount(pageCount)
     this.prune()
     super.start()
   }
 
   reply(request, err, cmdSeq, outcomes) {
-    if (!request || request.replied) { return }
+    if (!request || request.scrub || request.replied) { return }
     request.replied = true
     const message = err ? {
       type: 'err', term: this.term, ...errorToWire(err, false),
@@ -129,6 +138,9 @@ class MonsterEngine extends RaftEngine {
 
   drain(clientId) {
     this.draining = true
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = false
     this.drainRequests.push(clientId)
     for (const request of this.commands.splice(0)) { this.reply(request, failure('commands are draining', Err.DRAINING)) }
     this.finishDrain()
@@ -138,11 +150,49 @@ class MonsterEngine extends RaftEngine {
     const cid = this.random.cid()
     // Reports belong to this execution, including any received before Apply finishes.
     this.reports.clear()
-    this.pendingApply = { cid, seq, hash, tickCount: this.tickCount, count: entry?.items.length ?? 0 }
+    this.pendingApply = {
+      cid, seq, hash, tickCount: this.tickCount,
+      count: entry?.scrub ? 1 : entry?.items.length ?? 0, scrub: entry?.scrub ?? null,
+    }
     this.output('apply', {
       type: 'execute', cid, tickCount: this.tickCount, term: record.term, seq,
       entryHash: hash, items: entry?.items ?? null, matchIndex: entry?.matchIndex ?? null,
+      ...(entry?.scrub ? { scrub: entry.scrub } : {}),
     })
+  }
+
+  cacheScrubPageCount(pageCount) {
+    this.writeOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1',
+      [pageCount], 'cache scrub page count')
+    this.scrubPageCount = pageCount
+  }
+
+  restartScrubTimer() {
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = false
+    if (this.state === LEADER && !this.draining && this.scrub && this.scrub.intervalMs !== null) {
+      this.scrubTimer = this.executor.after(this.scrub.intervalMs, () => {
+        this.scrubTimer = null
+        this.scrubDue = true
+        this.pumpLeader()
+      })
+    }
+  }
+
+  nextCommand(completing = null) {
+    if (this.draining) { return null }
+    // decide() can append the next CMD together with a not-yet-applied SYNC.
+    const count = this.scrubCmdCount + (completing && !completing.scrub ? 1n : 0n)
+    if (this.scrub && !completing?.scrub && (this.scrubDue ||
+        (this.scrub.intervalCmd !== null && count >= this.scrub.intervalCmd))) {
+      const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
+      const start = this.scrubNextPage
+      return { items: [], scrub: {
+        start, count: Math.min(this.scrub.pages, cycleEnd - start + 1), cycleEnd,
+      } }
+    }
+    return this.commands.shift() ?? null
   }
 
   syncAgrees(entry, digest) {
@@ -160,9 +210,20 @@ class MonsterEngine extends RaftEngine {
     }
     const repair = !entry.quorum ? Err.REPAIR_NO_QUORUM :
       this.syncAgrees(entry, command.localDigest) ? Err.REPAIR_NONE : Err.REPAIR_OUTSIDE
+    if (repair === Err.REPAIR_NONE) {
+      if (command.scrub) {
+        const next = command.scrub.start + command.scrub.count
+        this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
+        this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
+        this.scrubCmdCount = 0n
+        this.restartScrubTimer()
+      } else { this.scrubCmdCount++ }
+    }
     this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
-      applied_seq = ?, applied_entry_hash = ?, repair_state = ?
-      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair, entry.cmdSeq], 'write CMD decision')
+      applied_seq = ?, applied_entry_hash = ?, repair_state = ?,
+      scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?
+      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair,
+      this.scrubNextPage, this.scrubCycleEnd, this.scrubCmdCount, entry.cmdSeq], 'write CMD decision')
     this.pendingCommand = null
     this.appliedSeq = seq
     this.repairState = repair
@@ -191,7 +252,9 @@ class MonsterEngine extends RaftEngine {
     this.leaderCommand = leaderCommand
     const previousSeq = this.seq + BigInt(entries.length)
     const matchIndex = this.nodes.map((id) => id === this.id ? previousSeq : this.replication.get(id)?.matchIndex ?? -1n)
-    entries.push(pack({ type: 'cmd', items: request.items, matchIndex }))
+    entries.push(pack({ type: 'cmd', items: request.items, matchIndex,
+      ...(request.scrub ? { scrub: request.scrub } : {}),
+    }))
     leaderCommand.cmdSeq = this.appendEntries(entries, (err) => {
       if (err) { this.protocolFailure(leaderCommand, err) }
       else { this.pumpLeader() }
@@ -228,8 +291,9 @@ class MonsterEngine extends RaftEngine {
       agrees ? null : this.repairError(sync.quorum ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_QUORUM),
       leaderCommand.cmdSeq, leaderCommand.outcomes)
     if (sync.quorum && !agrees) { this.fenceLeader(); return }
-    if (agrees && !this.draining && this.commands.length > 0) {
-      this.appendCommand(this.commands.shift(), sync)
+    const next = agrees ? this.nextCommand(this.pendingCommand) : null
+    if (next) {
+      this.appendCommand(next, sync)
       return
     }
     leaderCommand.phase = PHASE_SYNC
@@ -260,6 +324,9 @@ class MonsterEngine extends RaftEngine {
 
   leaderChanged() {
     if (!this.commands) { return }
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = this.state === LEADER && this.scrub !== null && this.scrub.intervalMs !== null
     if (this.state !== LEADER || this.leaderCommand && this.leaderCommand.term !== this.term) {
       const err = failure('node not leader', Err.NOT_LEADER)
       this.executor.cancel(this.reportTimer)
@@ -298,9 +365,9 @@ class MonsterEngine extends RaftEngine {
       return
     }
     if (this.finishDrain()) { return }
-    const request = this.commands.shift()
-    if (!request) { return }
-    this.appendCommand(request)
+    const command = this.nextCommand()
+    if (!command) { return }
+    this.appendCommand(command)
   }
 
   applyReady() {
@@ -350,12 +417,19 @@ class MonsterEngine extends RaftEngine {
       throw failure('Apply reply does not match execution', Err.MONSTER_CORRUPT)
     }
     sql.copyApplyInto(this.store.db, receipt)
+    if (pending.scrub) {
+      const result = util.validate(utilm.scrubResultSchema, reply.outcomes[0][1],
+        'scrub result', Err.MONSTER_CORRUPT)
+      this.cacheScrubPageCount(result.pageCount)
+    }
     this.appliedSeq = receipt.seq
     this.pendingApply = null
     if (receipt.seq > 0n) {
-      this.pendingCommand = { cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest) }
+      this.pendingCommand = {
+        cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
+      }
       if (this.leaderCommand?.cmdSeq === receipt.seq) { this.leaderCommand.outcomes = reply.outcomes }
-      this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.count })
+      this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub ? 0 : pending.count })
       this.announceOutcome()
     }
     this.prune()

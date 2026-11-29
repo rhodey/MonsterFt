@@ -48,7 +48,7 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   const heartbeat = (reply, to = 'b') => outputs(reply)
     .find((output) => output.to === to && output.message.type === 'append' &&
       output.message.data === undefined)?.message
-  input('start')
+  input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
   return {
     proc, input, rpc, outputs, page, heartbeat,
     elect() {

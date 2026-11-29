@@ -24,6 +24,7 @@ export interface ChangeEvent {
 export interface CmdEvent {
   type: 'cmd'
   cmdSeq: bigint
+  /** Application items in the CMD; zero denotes an internal scrub. */
   cmdCount: number
 }
 

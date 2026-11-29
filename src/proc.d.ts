@@ -20,6 +20,12 @@ export interface ProcOptions {
   /** Retention entry counts: provide both, with 2 <= keepTarget < keepTrigger. */
   keepTarget?: number
   keepTrigger?: number
+  /** Pages selected by one committed DB2 scrub; requires at least one scrub interval. */
+  scrubPages?: number
+  /** Completed application CMD batches between scrubs; excludes internal commands. */
+  scrubIntervalCmd?: number
+  /** Milliseconds between scrubs; a newly elected leader may scrub earlier. */
+  scrubIntervalMs?: number
 }
 
 export class MonsterProc extends EventEmitter<DiagnosticEvents> {

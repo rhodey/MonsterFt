@@ -135,7 +135,12 @@ const procOptions: ProcOptions = {
   localTimeout: 1000, electionTimeout: 1500, appendTimeout: 1500, quorum: 2,
   rpcMax: 1024, rpcMaxBytes: 1024 * 1024, iterStepSize: 64,
   keepTarget: 100, keepTrigger: 200,
+  scrubPages: 256, scrubIntervalCmd: 1000, scrubIntervalMs: 60_000,
 }
+// @ts-expect-error Scrub page counts are numbers.
+const invalidScrubPages: ProcOptions = { scrubPages: '256' }
+// @ts-expect-error Scrub intervals are numbers.
+const invalidScrubInterval: ProcOptions = { scrubIntervalMs: 60n }
 const role: ProcRole = 'procA'
 const proc = new MonsterProc(role, 'a', nodes, send, '/tmp/a', () => procOptions)
 expect<ProcRole>(proc.role)

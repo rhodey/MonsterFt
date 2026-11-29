@@ -7,6 +7,7 @@ import {
 import { openApplyDatabase } from './storage.js'
 import { readApply, checkGeneration } from './utils.js'
 import { decodeFrame, encodeFrame, errorToWire } from './wire.js'
+import { readDb2Range } from './dbpage.js'
 
 const noop = () => {}
 
@@ -144,6 +145,9 @@ class MonsterApply extends EventEmitter {
       const session = db.createSession({ db: 'main' })
       let patchset = null
       try {
+        if (msg.scrub) {
+          outcomes.push({ status: 'fulfilled', result: readDb2Range(db, msg.scrub) })
+        }
         for (let index = 0; index < msg.items.length; index++) {
           this._throwIfStopped()
           db.exec('SAVEPOINT monsterft_item')
@@ -236,7 +240,7 @@ class MonsterApply extends EventEmitter {
         }
         checkGeneration(this.db, 'monsterft_generation', this._seed)
         this._ready = true
-        this._ack(msg)
+        this._ack(msg, { pageCount: Number(this.db.prepare('PRAGMA page_count').get().page_count) })
         return
       }
       if (!this._ready) {

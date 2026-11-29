@@ -51,6 +51,8 @@ function harness(options = {}) {
         })
       } else if (message.type === 'reconcile') {
         reply(to, { type: 'ack', cid: message.cid, state: Buffer.alloc(16) })
+      } else if (message.type === 'ready') {
+        reply(to, { type: 'ack', cid: message.cid, pageCount: 4 })
       } else if (isInputType(message.type)) {
         let outputs = []
         if (message.type === 'append') {

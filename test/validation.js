@@ -16,7 +16,7 @@ const execute = (fields = {}) => ({
 })
 
 const orderedRequests = () => [
-  input('start'), input('tick'),
+  input('start', { pageCount: 4 }), input('tick'),
   input('append', { clientId: 'public', items: [Buffer.from('item')] }),
   input('drain', { clientId: 'draining' }),
   input('cluster_message', { frame: wire.encodeFrame({

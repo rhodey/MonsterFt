@@ -9,6 +9,10 @@ const generationSchema = z.custom((value) => value instanceof Uint8Array &&
 const metaFields = z.looseObject({
   generation: generationSchema,
   pending_cmd_seq: util.schemas.nonnegativeSeq.nullable(),
+  scrub_next_page: z.bigint().min(1n).max(0xfffffffen),
+  scrub_cycle_end: z.bigint().min(0n).max(0xfffffffen),
+  scrub_cmd_count: util.schemas.nonnegativeSeq,
+  scrub_page_count: z.bigint().min(0n).max(0xfffffffen),
 })
 const initialMetaSchema = metaFields.extend({
   applied_seq: z.literal(-1n),
@@ -103,6 +107,10 @@ function createMeta(db1, generation) {
       repair_state INTEGER NOT NULL CHECK (repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_QUORUM}, ${Err.REPAIR_OUTSIDE}, ${Err.REPAIR_NO_REPL})),
       pending_cmd_seq INTEGER,
       applied_local_digest BLOB,
+      scrub_next_page INTEGER NOT NULL CHECK (scrub_next_page BETWEEN 1 AND 4294967294),
+      scrub_cycle_end INTEGER NOT NULL CHECK (scrub_cycle_end BETWEEN 0 AND 4294967294),
+      scrub_cmd_count INTEGER NOT NULL CHECK (scrub_cmd_count >= 0),
+      scrub_page_count INTEGER NOT NULL CHECK (scrub_page_count BETWEEN 0 AND 4294967294),
       CHECK (
         (applied_seq = -1 AND applied_entry_hash IS NULL AND
          applied_local_digest IS NULL) OR
@@ -117,8 +125,9 @@ function createMeta(db1, generation) {
   db1.prepare(`
     INSERT INTO monsterft_meta
       (id, generation, applied_seq, applied_entry_hash, repair_state,
-       pending_cmd_seq, applied_local_digest)
-    VALUES (1, ?, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL)
+       pending_cmd_seq, applied_local_digest, scrub_next_page, scrub_cycle_end,
+       scrub_cmd_count, scrub_page_count)
+    VALUES (1, ?, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, 1, 0, 0, 0)
   `).run(generation)
 }
 
@@ -145,7 +154,8 @@ function readMeta(db1) {
   if (table?.type !== 'table') { corrupt('meta table is missing') }
   const rows = db1.prepare(`
     SELECT id, generation, applied_seq, applied_entry_hash, repair_state,
-           pending_cmd_seq, applied_local_digest
+           pending_cmd_seq, applied_local_digest, scrub_next_page, scrub_cycle_end,
+           scrub_cmd_count, scrub_page_count
     FROM monsterft_meta
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {

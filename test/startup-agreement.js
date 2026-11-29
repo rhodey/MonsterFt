@@ -115,6 +115,7 @@ for (const delayed of [false, true]) {
         (db) => stateDigest(readState(db))))
       const before = snapshot()
       const target = roles.find((role) => role !== outlier)
+      const majority = readDatabase(paths[target], readState)
       let changed = false
       const phases = []
       const first = localNode(base, {
@@ -154,8 +155,11 @@ for (const delayed of [false, true]) {
         t.ok(roles.every((role) => second[role].log.elec.term === 5n &&
           second[role].log.elec.votedFor === 'b'), 'fresh startup retains the original majority vote')
         const recovered = snapshot()
-        t.ok(recovered.every((digest) => digest.equals(before[roles.indexOf(target)])),
-          'every recovered DB1 matches the original majority')
+        const expected = stateDigest({ ...majority, meta: {
+          ...majority.meta, scrub_page_count: second.apply.db.prepare('PRAGMA page_count').get().page_count,
+        } })
+        t.ok(recovered.every((digest) => digest.equals(expected)),
+          'every recovered DB1 matches the original majority plus the startup size hint')
         t.deepEqual(second.errors, [], 'replacement startup has no errors')
         t.equal(second.calls.length, 0, 'reconciliation does not invoke Apply')
       } finally {

@@ -159,7 +159,7 @@ class MonsterProc extends EventEmitter {
     let repairError = null
     this.executor.run(message.timems, () => {
       switch (message.type) {
-        case 'start': this.engine.start(); break
+        case 'start': this.engine.start(message.pageCount); break
         case 'cluster_message':
           if (warning) { this.engine.warn(warning) }
           else { this.engine.receive(clusterMessage.from, clusterMessage) }

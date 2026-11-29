@@ -49,6 +49,8 @@ function harness(options = {}) {
       })
     } else if (message.type === 'reconcile') {
       reply(to, { type: 'ack', cid: message.cid, state: Buffer.alloc(16) })
+    } else if (message.type === 'ready') {
+      reply(to, { type: 'ack', cid: message.cid, pageCount: 4 })
     } else if (isInputType(message.type)) {
       complete(to, message, options.outputs?.(message) ?? [])
     } else {
@@ -1738,7 +1740,7 @@ test('Gate validates complete event status before changing public properties', a
 test('Gate validates event-specific fields before delivery', async (t) => {
   const messages = [
     { type: 'commit' }, { type: 'commit', seq: -1n },
-    { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: 0 },
+    { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: -1 },
     { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [] },
     { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [] },
   ]

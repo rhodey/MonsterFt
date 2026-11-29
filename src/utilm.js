@@ -30,9 +30,20 @@ const commandResultSchema = z.looseObject({
   cmdSeq: schemas.nonnegativeSeq, results: outcomesSchema,
 })
 const matchIndexSchema = z.array(schemas.seq)
-const cmdSchema = z.looseObject({
+const pageCountSchema = z.number().int().min(1).max(0xfffffffe)
+const scrubSchema = z.object({
+  start: pageCountSchema, count: pageCountSchema, cycleEnd: pageCountSchema,
+}).refine((range) => range.start + range.count - 1 <= range.cycleEnd)
+const cmdFieldsSchema = z.looseObject({
   type: z.literal('cmd'), matchIndex: matchIndexSchema,
-  items: z.array(schemas.bytes).min(1),
+})
+const cmdSchema = z.union([
+  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).min(1), scrub: z.undefined().optional() }),
+  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: scrubSchema }),
+])
+const scrubResultSchema = z.object({
+  pageCount: pageCountSchema,
+  digest: schemas.digest,
 })
 const nodeIdsSchema = z.array(schemas.cid)
 const syncFieldsSchema = z.looseObject({
@@ -52,12 +63,17 @@ const setupSchema = executeSchema.extend({
 })
 const executeCmdSchema = executeSchema.extend({
   items: z.array(schemas.buffer).min(1), matchIndex: matchIndexSchema,
+  scrub: z.undefined().optional(),
+})
+const executeScrubSchema = executeSchema.extend({
+  items: z.array(schemas.buffer).length(0), matchIndex: matchIndexSchema,
+  scrub: scrubSchema,
 })
 const inputSchema = requestSchema.extend({
   tickCount: schemas.tickCount, timems: schemas.timems,
 })
 const inputSchemas = {
-  start: inputSchema, tick: inputSchema,
+  start: inputSchema.extend({ pageCount: pageCountSchema }), tick: inputSchema,
   cluster_message: inputSchema.extend({ frame: schemas.buffer }),
   append: inputSchema.extend({
     clientId: schemas.cid, items: z.array(schemas.buffer).min(1),
@@ -89,7 +105,7 @@ const eventSchema = z.looseObject({
 const eventSchemas = {
   change: eventSchema,
   commit: eventSchema.extend({ seq: schemas.nonnegativeSeq }),
-  cmd: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, cmdCount: z.number().int().min(1) }),
+  cmd: eventSchema.extend({ cmdSeq: schemas.nonnegativeSeq, cmdCount: z.number().int().min(0) }),
   sync: eventSchema.extend({
     cmdSeq: schemas.nonnegativeSeq, syncSeq: schemas.nonnegativeSeq,
     quorum: z.boolean(), agree: nodeIdsSchema, disagree: nodeIdsSchema,
@@ -201,6 +217,30 @@ const normalizeKeepOptions = (opts) => {
   }
   return { target, trigger }
 }
+
+// todo: agree to enabled by default and defaults
+const normalizeScrubOptions = (opts) => {
+  const names = ['scrubPages', 'scrubIntervalCmd', 'scrubIntervalMs']
+  const supplied = names.filter((name) => opts[name] !== undefined)
+  if (supplied.length === 0) { return null }
+  for (const name of supplied) {
+    if (!Number.isSafeInteger(opts[name]) || opts[name] < 1) {
+      throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  if (opts.scrubPages === undefined || opts.scrubPages > 0xfffffffe ||
+      (opts.scrubIntervalCmd === undefined && opts.scrubIntervalMs === undefined)) {
+    throw new Err.ErrorWithCode(
+      'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
+    )
+  }
+  return {
+    pages: opts.scrubPages,
+    intervalCmd: opts.scrubIntervalCmd === undefined ? null : BigInt(opts.scrubIntervalCmd),
+    intervalMs: opts.scrubIntervalMs ?? null,
+  }
+}
+
 const validateAckErr = (message) => validate(ackErrSchema, message, 'local ack_err')
 const validateClientAckErr = (message) => validate(clientAckErrSchema, message, 'client ack_err')
 
@@ -226,7 +266,7 @@ const validateRequest = (message, owner) => {
 
 function validateExecute(message) {
   const setup = message?.seq === 0n
-  validate(setup ? setupSchema : executeCmdSchema,
+  validate(setup ? setupSchema : message?.scrub === undefined ? executeCmdSchema : executeScrubSchema,
     message, setup ? 'Apply setup' : 'Apply command')
   if (!setup && !message.matchIndex.every((seq) => seq < message.seq)) {
     fail('Apply command matchIndex is illegal')
@@ -251,6 +291,8 @@ function validateLocalAckErr(message, request, role) {
     validate(captureSchema, message, 'capture ACK')
   } else if (request.type === 'reconcile') {
     validate(reconciledSchema, message, 'reconcile ACK')
+  } else if (request.type === 'ready') {
+    validate(pageCountSchema, message.pageCount, 'Apply ready page count')
   }
   if ((procInput || request.type === 'execute') &&
       message.tickCount !== request.tickCount) {
@@ -372,5 +414,6 @@ export {
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,
   isFwdCmdMsg, isFwdCmdAck, isOutcomeTuple, isOutcomes,
-  normalizeKeepOptions,
+  normalizeKeepOptions, normalizeScrubOptions,
+  scrubResultSchema,
 }

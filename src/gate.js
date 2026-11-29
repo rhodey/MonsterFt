@@ -478,11 +478,11 @@ class Gate extends EventEmitter {
       if (!reconciled.every((reply) => reply.state.equals(reconciled[0].state))) {
         throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DISAGREE)
       }
-      await this._startupRequest('ready', ['apply'])
+      const [ready] = await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       this._open = true
       await new Promise((resolve, reject) => {
-        this._queue.unshift({ input: { type: 'start' }, resolve, reject })
+        this._queue.unshift({ input: { type: 'start', pageCount: ready.pageCount }, resolve, reject })
         this._schedulePump()
       })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }

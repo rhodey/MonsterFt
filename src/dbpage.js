@@ -7,9 +7,11 @@ const ORDINARY = 0
 const HEADER = 1
 const GENERATION = 2
 const FREE_LEAF = 3
+const MISSING = 4
 const DOMAINS = {
   db1: Buffer.from('monsterft:db1:canonical:v1\0'),
   db2: Buffer.from('monsterft:db2:canonical:v1\0'),
+  scrub: Buffer.from('monsterft:db2:scrub:v1\0'),
 }
 const MAGIC = Buffer.from('SQLite format 3\0')
 const quoted = (schema) => `"${schema.replaceAll('"', '""')}"`
@@ -145,6 +147,75 @@ function readImage(db, schema, kind) {
 function readDb1Image(db, schema='main') { return readImage(db, schema, 'db1') }
 function readDb2Image(db, schema='main') { return readImage(db, schema, 'db2') }
 
+// Scrubs read only their selected pages plus schema, generation and freelist
+// metadata. The caller supplies the committed range and keeps its Apply
+// transaction open until hashing finishes.
+function readDb2Range(db, { start, count, cycleEnd }, schema='main') {
+  requireTransaction(db)
+  const name = quoted(schema)
+  const pageSize = Number(scalar(db, `PRAGMA ${name}.page_size`))
+  const pageCount = Number(scalar(db, `PRAGMA ${name}.page_count`))
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0 ||
+      !Number.isInteger(pageCount) || pageCount < 1 || pageCount > 0xfffffffe) {
+    corrupt('invalid page size or count')
+  }
+  const read = db.prepare('SELECT data FROM main.sqlite_dbpage WHERE schema = ? AND pgno = ?')
+  const readPage = (pgno) => {
+    const data = read.get(schema, pgno)?.data
+    if (data?.byteLength !== pageSize) { corrupt(`page ${pgno} is missing or incorrectly sized`) }
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+  }
+  const header = readPage(1)
+  const encodedSize = header.readUInt16BE(16)
+  if (!header.subarray(0, 16).equals(MAGIC) ||
+      (encodedSize === 1 ? 65536 : encodedSize) !== pageSize || header[20] !== 0) {
+    corrupt('unsupported database header or reserved page bytes')
+  }
+  const leaves = freeLeaves(header, pageCount, readPage)
+  const generationPage = readGeneration(db, schema)
+  if (!Number.isInteger(generationPage.root) || generationPage.root <= 1 || generationPage.root > pageCount) {
+    corrupt('generation root is outside the image')
+  }
+  const template = canonicalGenerationPage(readPage(generationPage.root), generationPage.generation)
+  const hash = new XXHash128(Buffer.alloc(8))
+  hash.update(DOMAINS.scrub)
+  const dimensions = Buffer.alloc(20)
+  dimensions.writeUInt32BE(pageSize)
+  dimensions.writeUInt32BE(pageCount, 4)
+  dimensions.writeUInt32BE(start, 8)
+  dimensions.writeUInt32BE(count, 12)
+  dimensions.writeUInt32BE(cycleEnd, 16)
+  hash.update(dimensions)
+  const zero = Buffer.alloc(pageSize)
+  const identity = Buffer.alloc(5)
+  for (let pgno = start; pgno < start + count; pgno++) {
+    let type = ORDINARY
+    let canonical
+    if (pgno > pageCount) {
+      type = MISSING
+      canonical = zero
+    } else if (pgno === 1) {
+      type = HEADER
+      canonical = Buffer.from(header)
+      canonical.fill(0, 24, 28)
+      canonical.fill(0, 92, 96)
+    } else if (pgno === generationPage.root) {
+      type = GENERATION
+      canonical = template
+    } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
+      type = FREE_LEAF
+      canonical = zero
+    } else {
+      canonical = readPage(pgno)
+    }
+    identity.writeUInt32BE(pgno)
+    identity[4] = type
+    hash.update(identity)
+    hash.update(canonical)
+  }
+  return { pageCount, digest: hash.digest() }
+}
+
 // Use an in-memory main database controlling an attached recipient. The caller
 // checks generation before these writes, commits immediately after them, and
 // closes/reopens the recipient before interpreting its new schema through SQL.
@@ -190,4 +261,4 @@ function writeDb1Image(controller, image, schema='repair') {
   }
 }
 
-export { readDb1Image, readDb2Image, writeDb1Image }
+export { readDb1Image, readDb2Image, readDb2Range, writeDb1Image }
