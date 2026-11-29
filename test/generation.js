@@ -262,7 +262,7 @@ for (const claimed of roles) {
       restore()
       if (claimed === 'procC') {
         fenced(t, next, 'procC', reply, 'recipient generation changed')
-        t.equal(writes, 0, 'recipient ownership is checked before any page writes')
+        t.equal(writes, 0, 'recipient generation is checked before any page writes')
         t.deepEqual(f.snapshot(), before, 'stale recipient copies no donor contents')
       } else {
         t.equal(reply?.type, 'ack', 'the still-owned recipient installs its captured image')
@@ -276,7 +276,7 @@ for (const claimed of roles) {
         'adoption does not overwrite the database claimed by the newer owner')
       t.deepEqual(readDatabase(f.paths[claimed], (db) => Buffer.from(db.prepare(
         'SELECT generation FROM monsterft_meta WHERE id = 1').get().generation)), newer.seed,
-      'the newer ownership token remains intact')
+      'the newer generation remains intact')
       t.notOk(donorDb.isOpen, 'the captured donor reader is released on either outcome')
     } finally { restore(); await f.close() }
     t.end()

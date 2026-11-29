@@ -234,7 +234,7 @@ class MonsterApply extends EventEmitter {
         if (this.db === null || this._ready) {
           throw new Err.ErrorWithCode('Apply startup is illegal', Err.MONSTER_ILLEGAL)
         }
-        checkGeneration(this.db, 'monsterft_meta_apply', this._seed)
+        checkGeneration(this.db, 'monsterft_generation', this._seed)
         this._ready = true
         this._ack(msg)
         return
@@ -252,7 +252,7 @@ class MonsterApply extends EventEmitter {
       // Hold the generation check, receipt read, and callback in one write
       // transaction so a replacement cannot claim DB2 during execution.
       this.db.exec('BEGIN IMMEDIATE')
-      checkGeneration(this.db, 'monsterft_meta_apply', this._seed)
+      checkGeneration(this.db, 'monsterft_generation', this._seed)
       const previous = readApply(this.db)
       if (msg.seq <= previous.seq || (previous.seq === -1n && msg.seq !== 0n)) {
         throw new Err.ErrorWithCode('Apply sequence is not advancing', Err.MONSTER_ILLEGAL)

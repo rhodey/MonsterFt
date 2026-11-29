@@ -1,21 +1,26 @@
 import xxhash from 'xxhash-addon'
 import * as Err from './error.js'
+import { readGeneration, canonicalGenerationPage } from './generation.js'
 
 const { XXHash128 } = xxhash
 const ORDINARY = 0
 const HEADER = 1
-const FREE_LEAF = 3 // Type 2 is reserved for DB2's ownership-page substitution.
-const DOMAIN = Buffer.from('monsterft:db1:canonical:v1\0')
+const GENERATION = 2
+const FREE_LEAF = 3
+const DOMAINS = {
+  db1: Buffer.from('monsterft:db1:canonical:v1\0'),
+  db2: Buffer.from('monsterft:db2:canonical:v1\0'),
+}
 const MAGIC = Buffer.from('SQLite format 3\0')
 const quoted = (schema) => `"${schema.replaceAll('"', '""')}"`
 const scalar = (db, statement) => Object.values(db.prepare(statement).get())[0]
 const corrupt = (message) => {
-  throw new Err.ErrorWithCode(`DB1 page image: ${message}`, Err.MONSTER_CORRUPT)
+  throw new Err.ErrorWithCode(`database page image: ${message}`, Err.MONSTER_CORRUPT)
 }
 
 function requireTransaction(db) {
   if (!db.isTransaction) {
-    throw new Err.ErrorWithCode('DB1 page operation requires a transaction', Err.MONSTER_ILLEGAL)
+    throw new Err.ErrorWithCode('database page operation requires a transaction', Err.MONSTER_ILLEGAL)
   }
 }
 
@@ -51,9 +56,9 @@ function freeLeaves(header, pageCount, readPage) {
   return leaves
 }
 
-function imageDigest(pageSize, pageCount, pages) {
+function imageDigest(domain, pageSize, pageCount, pages) {
   const hash = new XXHash128(Buffer.alloc(8))
-  hash.update(DOMAIN)
+  hash.update(domain)
   const dimensions = Buffer.alloc(8)
   dimensions.writeUInt32BE(pageSize, 0)
   dimensions.writeUInt32BE(pageCount, 4)
@@ -71,7 +76,7 @@ function imageDigest(pageSize, pageCount, pages) {
 // The caller keeps the same transaction open for hashing and every pages() pass.
 // The image retains classification bits, not page contents; copying and readback
 // reread the pinned donor snapshot.
-function readDb1Image(db, schema='main') {
+function readImage(db, schema, kind) {
   requireTransaction(db)
   const name = quoted(schema)
   const pageSize = Number(scalar(db, `PRAGMA ${name}.page_size`))
@@ -104,6 +109,14 @@ function readDb1Image(db, schema='main') {
   if (checks.length !== 1 || Object.values(checks[0])[0] !== 'ok') {
     corrupt(`integrity_check failed: ${checks.map((row) => Object.values(row)[0]).join('; ')}`)
   }
+  const generationPage = kind === 'db2' ? readGeneration(db, schema) : null
+  let template = null
+  if (generationPage !== null) {
+    if (!Number.isInteger(generationPage.root) || generationPage.root <= 1 || generationPage.root > pageCount) {
+      corrupt('generation root is outside the image')
+    }
+    template = canonicalGenerationPage(readPage(generationPage.root), generationPage.generation)
+  }
   const zero = Buffer.alloc(pageSize)
   function* pages() {
     requireTransaction(db)
@@ -116,6 +129,9 @@ function readDb1Image(db, schema='main') {
         canonical = Buffer.from(raw)
         canonical.fill(0, 24, 28)
         canonical.fill(0, 92, 96)
+      } else if (pgno === generationPage?.root) {
+        type = GENERATION
+        canonical = template
       } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
         type = FREE_LEAF
         canonical = zero
@@ -123,11 +139,14 @@ function readDb1Image(db, schema='main') {
       yield { pgno, type, raw, canonical }
     }
   }
-  return { pageSize, pageCount, pages, digest: imageDigest(pageSize, pageCount, pages()) }
+  return { pageSize, pageCount, pages, digest: imageDigest(DOMAINS[kind], pageSize, pageCount, pages()) }
 }
 
+function readDb1Image(db, schema='main') { return readImage(db, schema, 'db1') }
+function readDb2Image(db, schema='main') { return readImage(db, schema, 'db2') }
+
 // Use an in-memory main database controlling an attached recipient. The caller
-// checks ownership before these writes, commits immediately after them, and
+// checks generation before these writes, commits immediately after them, and
 // closes/reopens the recipient before interpreting its new schema through SQL.
 function writeDb1Image(controller, image, schema='repair') {
   requireTransaction(controller)
@@ -171,4 +190,4 @@ function writeDb1Image(controller, image, schema='repair') {
   }
 }
 
-export { readDb1Image, writeDb1Image }
+export { readDb1Image, readDb2Image, writeDb1Image }

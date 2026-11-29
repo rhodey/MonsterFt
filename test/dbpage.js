@@ -25,8 +25,8 @@ function fixture() {
       db.exec(`PRAGMA page_size=${pageSize}; PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;
         PRAGMA secure_delete=OFF;
-        CREATE TABLE ownership(id INTEGER PRIMARY KEY, generation BLOB NOT NULL);
-        INSERT INTO ownership VALUES(1,zeroblob(16));
+        CREATE TABLE generation(id INTEGER PRIMARY KEY, generation BLOB NOT NULL);
+        INSERT INTO generation VALUES(1,zeroblob(16));
         CREATE TABLE ${table}(id INTEGER PRIMARY KEY, value BLOB);
         CREATE INDEX item_size ON ${table}(length(value));
         CREATE TABLE scratch(value BLOB); BEGIN IMMEDIATE;`)
@@ -177,7 +177,7 @@ test('DB1 canonicalization masks only both header counters and complete validate
     changed.exec('PRAGMA user_version=19')
     t.notDeepEqual(image(changed).digest, before.digest, 'an unmasked header field still changes agreement')
     const generationBefore = image(changed)
-    changed.prepare('UPDATE ownership SET generation=?').run(Buffer.alloc(16, 9))
+    changed.prepare('UPDATE generation SET generation=?').run(Buffer.alloc(16, 9))
     t.notDeepEqual(image(changed).digest, generationBefore.digest, 'DB1 generation is fully compared')
   } finally { f.cleanup() }
   t.end()

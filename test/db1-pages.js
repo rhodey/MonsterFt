@@ -325,7 +325,7 @@ test('DB1 equality survives unequal generation claims, common restarts, and WAL 
     f.reconcile()
     const current = f.images()
     agreement(t, current, 'a fresh common generation remains equal')
-    t.notOk(current[0].digest.equals(old), 'DB1 ownership generation participates in page agreement')
+    t.notOk(current[0].digest.equals(old), 'DB1 generation participates in page agreement')
     for (const store of f.stores) { walFull(t, store) }
   } finally { f.cleanup() }
   t.end()

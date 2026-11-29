@@ -129,7 +129,7 @@ function checkLocals(paths) {
       if (role === 'apply') {
         const receipt = sql.readApply(db)
         pristine = pristine && receipt.seq === -1n && tables.every((row) =>
-          row.type === 'table' && row.name === 'monsterft_meta_apply')
+          row.type === 'table' && ['monsterft_generation', 'monsterft_meta_apply'].includes(row.name))
       } else {
         const state = readState(db)
         pristine = pristine && state.head === null &&
@@ -158,7 +158,7 @@ function openApplyDatabase(base, generation) {
     db.exec('BEGIN IMMEDIATE')
     if (schema(db).length === 0) { sql.createApply(db, generation) }
     sql.readApply(db)
-    sql.claimGeneration(db, 'monsterft_meta_apply', generation)
+    sql.claimGeneration(db, 'monsterft_generation', generation)
     db.exec('COMMIT')
     return db
   } catch (err) {
@@ -188,7 +188,7 @@ function copyDb1Into(db1, donor, donorDigest) {
     INSERT INTO raft_election (id, current_term, voted_for) VALUES (1, ?, ?)
   `).run(state.election.term, state.election.votedFor)
   const meta = state.meta
-  // Ownership is local to this file, not part of the donor's protocol state.
+  // Generation is local to this file, not part of the donor's protocol state.
   const result = db1.prepare(`
     UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?,
       repair_state = ?, pending_cmd_seq = ?, applied_local_digest = ?
@@ -280,7 +280,7 @@ class ProtocolStore {
         digests.filter((peerDigest) => candidateDigest.equals(peerDigest)).length >= 2)
       if (winner < 0) { corrupt('DB1 states have no majority') }
       const receipt = readDatabase(this.paths.apply, (db2) => {
-        sql.checkGeneration(db2, 'monsterft_meta_apply', this._generation)
+        sql.checkGeneration(db2, 'monsterft_generation', this._generation)
         return sql.readApply(db2)
       })
       const selectedDigest = digests[winner]

@@ -14,7 +14,7 @@ import * as Err from '../src/error.js'
 const seed = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
 const nextSeed = Buffer.alloc(16, 9)
 const roles = ['procA', 'procB', 'procC']
-const tables = { procA: 'monsterft_meta', apply: 'monsterft_meta_apply' }
+const tables = { procA: 'monsterft_meta', apply: 'monsterft_generation' }
 
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-generation-meta-'))
@@ -40,6 +40,7 @@ function fixture() {
       return readDatabase(paths[role], (db) => ({
         schema: db.prepare('SELECT sql FROM sqlite_schema ORDER BY name').all(),
         meta: db.prepare(`SELECT * FROM ${tables[role]}`).all(),
+        ...(role === 'apply' ? { receipt: db.prepare('SELECT * FROM monsterft_meta_apply').all() } : {}),
         data: db.prepare(role === 'apply' ? 'SELECT * FROM items' : 'SELECT * FROM raft_log').all(),
       }))
     },
@@ -60,6 +61,9 @@ test('generation bytes are stored separately from protocol meta and Apply receip
     const receipt = readDatabase(f.paths.apply, readApply)
     t.notOk(Object.hasOwn(meta, 'generation'), 'protocol meta omits generation')
     t.notOk(Object.hasOwn(receipt, 'generation'), 'Apply receipt omits generation')
+    t.notOk(readDatabase(f.paths.apply, (db) => db.prepare(
+      'PRAGMA table_info(monsterft_meta_apply)').all().some((row) => row.name === 'generation')),
+    'DB2 receipt table no longer stores local generation')
     const digest = receiptDigest(receipt)
     f.reopen('procA')
     f.reopen('apply')
@@ -78,7 +82,9 @@ test('missing generation columns reject reopening without changing established s
       const db = new DatabaseSync(f.paths[role])
       try { db.exec(`ALTER TABLE ${tables[role]} DROP COLUMN generation`) } finally { db.close() }
       const before = f.snapshot(role)
-      t.throws(() => f.reopen(role), /generation/, `${role}: missing column rejects startup`)
+      t.throws(() => f.reopen(role),
+        (err) => role === 'apply' ? err.code === Err.MONSTER_CORRUPT : /generation/.test(err.message),
+        `${role}: missing column rejects startup`)
       t.deepEqual(f.snapshot(role), before, `${role}: no replacement schema or state mutation`)
     } finally { f.close() }
   }

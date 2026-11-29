@@ -10,7 +10,6 @@ import * as Err from '../src/error.js'
 
 const roles = ['procA', 'procB', 'procC']
 const seed = Buffer.alloc(16, 1)
-const table = (role) => role === 'apply' ? 'monsterft_meta_apply' : 'monsterft_meta'
 
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-certify-generation-'))
@@ -23,7 +22,10 @@ function fixture() {
     base, paths, stores, db2,
     snapshot() {
       return Object.fromEntries(Object.entries(paths).map(([role, file]) => [role,
-        readDatabase(file, (db) => db.prepare(`SELECT * FROM ${table(role)}`).get()),
+        readDatabase(file, (db) => db.prepare(role === 'apply'
+          ? `SELECT generation, receipt.* FROM monsterft_generation,
+              monsterft_meta_apply AS receipt`
+          : 'SELECT * FROM monsterft_meta').get()),
       ]))
     },
     close() {
@@ -89,7 +91,7 @@ test('certify preserves each generation while adopting an outlier and clearing r
         .run(Buffer.alloc(16, i + 1))
     }
     f.stores[2].log.append({ term: 2n, entry: Buffer.from('outlier') })
-    f.db2.prepare('UPDATE monsterft_meta_apply SET generation = ?').run(Buffer.alloc(16, 4))
+    f.db2.prepare('UPDATE monsterft_generation SET generation = ?').run(Buffer.alloc(16, 4))
     f.close()
     const before = f.snapshot()
     t.equal(certify(f.base), 0n, 'different generations do not prevent protocol majority selection')

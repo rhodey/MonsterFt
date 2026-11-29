@@ -2,6 +2,7 @@ import { z } from 'zod'
 import * as Err from './error.js'
 import * as util from './util.js'
 import { digestEntry } from './utilm.js'
+import { createGeneration, readGeneration } from './generation.js'
 
 const generationSchema = z.custom((value) => value instanceof Uint8Array &&
   value.byteLength === 16 && value.some((byte) => byte !== 0))
@@ -72,10 +73,10 @@ function verifyEntry(db1, seq, hash, name='applied') {
 }
 
 function createApply(db2, generation) {
+  createGeneration(db2, generation)
   db2.exec(`
     CREATE TABLE monsterft_meta_apply (
       id INTEGER PRIMARY KEY CHECK (id = 1),
-      generation BLOB NOT NULL CHECK (length(generation) = 16),
       seq INTEGER NOT NULL,
       entry_hash BLOB,
       local_digest BLOB,
@@ -87,9 +88,9 @@ function createApply(db2, generation) {
     ) STRICT;
   `)
   db2.prepare(`
-    INSERT INTO monsterft_meta_apply (id, generation, seq, entry_hash, local_digest)
-    VALUES (1, ?, -1, NULL, NULL)
-  `).run(generation)
+    INSERT INTO monsterft_meta_apply (id, seq, entry_hash, local_digest)
+    VALUES (1, -1, NULL, NULL)
+  `).run()
 }
 
 function createMeta(db1, generation) {
@@ -122,18 +123,18 @@ function createMeta(db1, generation) {
 }
 
 function readApply(db2) {
+  readGeneration(db2)
   const table = db2.prepare(`
     SELECT type FROM sqlite_schema WHERE name = 'monsterft_meta_apply'
   `).get()
   if (table?.type !== 'table') { corrupt('apply meta table is missing') }
   const rows = db2.prepare(`
-    SELECT id, generation, seq, entry_hash, local_digest FROM monsterft_meta_apply
+    SELECT id, seq, entry_hash, local_digest FROM monsterft_meta_apply
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
     corrupt('apply meta row is missing or not singleton')
   }
-  const { id, generation, ...receipt } = rows[0]
-  util.validate(generationSchema, generation, 'DB2 generation', Err.MONSTER_CORRUPT)
+  const { id, ...receipt } = rows[0]
   return validateReceipt(receipt)
 }
 
