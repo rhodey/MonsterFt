@@ -169,10 +169,17 @@ After all normal writers stop, hash the target's DB2 in fixed groups. Keep its
 image unchanged until installation. DB1 does not need a cross-member comparison
 inventory because it is always fully replaced.
 
-If either database cannot open or the target's allocation/schema metadata cannot
-be classified reliably, request full DB1 and DB2 replacement. A readable but
-unusable inventory must not prevent recovery. Do not require an unhealthy target
-to pass integrity checking before it may request help.
+Unreadable target DB1, including all three local copies, does not force full DB2
+replacement. DB2's inventory uses its own pages and metadata, independently of
+target DB1 or an old DB1/DB2 receipt match. Use partial DB2 replacement whenever
+that inventory is usable and the recipient supports compatible installation.
+
+If DB2 cannot open, its required pages cannot be read, its allocation/schema
+metadata cannot be classified reliably, or it requires a fresh compatible
+recipient, fully replace DB2. DB1 is fully replaced in either case. An unusable
+inventory must not prevent recovery; do not require an unhealthy target to pass
+integrity checking before it may request help. Post-install pairing checks use
+the newly donated DB1.
 
 Ask every member for its current leader and term. Treat these responses as
 discovery hints; admission and the new committed repair entry below establish
@@ -614,6 +621,8 @@ Required protocol tests include:
 - Broken target classification, unreadable databases, incompatible auto-vacuum
   headers, growing/shrinking images, normalized page 1, generation replacement,
   freelist leaves, and continuation of deterministic writes after installation.
+  Include all three target DB1 copies unreadable while usable DB2 receives only
+  differing groups, and unusable DB2 inventory falling back to full replacement.
   Verify the full DB1 donation before changing generation, then local A/B/C
   agreement and DB1/DB2 pairing after the fresh generation claims.
 - Transfer-completion metadata and post-reopen validation: DB1 whole-image

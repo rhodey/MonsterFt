@@ -55,9 +55,9 @@ The target is already outside Raft at first contact; no separate shutdown-proof
 RPC is needed. It cannot vote, campaign, acknowledge normal replication, or serve
 application commands. DB1 needs no target inventory because it is fully replaced.
 
-If either database cannot open, or target metadata cannot classify pages reliably,
-request full DB1 and DB2 replacement. Bad local metadata cannot prevent requesting
-help. Discovery responses are hints; leader admission establishes the session.
+Unreadable DB1 does not force full DB2 replacement. Use partial DB2 when its own
+inventory is usable and installation compatible; otherwise fully replace DB2.
+Discovery responses are hints; leader admission establishes the session.
 
 The leader admits one target at a time and returns busy for another. It starts
 its own deadline on admission. Retries resume the same attempt without extending
