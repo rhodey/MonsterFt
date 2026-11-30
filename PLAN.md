@@ -122,14 +122,12 @@ all voters use it when hashing. Their own repairPages defaults do not silently
 change the requested grouping. Each endpoint still uses its own repairTimeout
 budget.
 
-Only the target and leader need repair-specific timers. The leader explicitly
-releases followers' readers on completion, cancellation, or expiry. Make release
-idempotent and retry it until acknowledged. Advertise the active repair identity,
-or its absence, in ordinary heartbeats so losing one release message cannot
-retain a reader indefinitely. Followers also release on term change, known
-leader loss/change, their own transition into an election, or local shutdown.
-This uses existing liveness mechanisms rather than a separate follower repair
-timer. Long hashing work must yield so those mechanisms can run.
+Only the target and leader need repair deadlines. Explicit release uses the
+retry policy below; ordinary Raft heartbeats need no repair-session metadata.
+Followers also release on observed term change, known leader loss/change, their
+own transition into an election, or local shutdown. This uses existing liveness
+mechanisms rather than a separate follower repair timer. Long hashing work must
+yield so those mechanisms can run.
 
 An interrupted or expired target remains fenced. A later attempt starts with a
 new identity and a new deadline after cleanup; it cannot renew old snapshots.
@@ -158,10 +156,40 @@ Restore ordinary state on repair abort/timeout too if still leader. Leadership
 changes already discard and rebuild replication state normally. Cleanup and
 duplicate ready notifications must not reset progress after it has been restored.
 
-The ready notification uses acknowledged/retried completion delivery, so one lost
-message cannot leave replication held indefinitely; donor timeout also releases
-the hold. Do not wait for a data-append ACK before restoring replication. That
-ACK is only the trigger for the optional subsequent repair command.
+The ready notification uses the explicit retry policy below; donor timeout also
+releases the replication hold. Do not wait for a data-append ACK before restoring
+replication. That ACK only triggers the optional subsequent repair command.
+
+## Ready notification and reader-release retries
+
+These two operations share a small, explicit policy, not an assumed universal
+RPC retry mechanism. Send immediately and keep one request in flight per peer
+and logical operation. Use existing appendTimeout as the response timeout;
+after timeout, wait existing retryms = max(2, electionTimeout * 0.1) before
+retrying. Current defaults mean a 1,500 ms response timeout followed by a 150 ms
+delay. Each retry gets a fresh request CID and retains the same repair attempt
+and boundary. Duplicate operations complete idempotently.
+
+For activation-ready, stop retrying on ACK, observed leader/term change,
+shutdown or a new fence, or a terminal response that the old donor no longer
+owns the attempt. The target remains in normal Raft operation while notifying;
+stopping these retries cannot undo activation. The donor processes readiness
+once, restoring replication and starting reader release; duplicate readiness
+notifications must not reset replication progress. Its ready ACK need not wait
+for every follower's release ACK.
+
+For reader release, send on completion, cancellation, or expiry. Retry each
+follower until ACK, leadership loss, term change, or local shutdown. Expiry of
+repairTimeout starts cleanup and must not stop release retries. Followers that
+have not yet observed the leader's term change still release when they enter
+their own election or otherwise learn the leader has changed.
+
+A release ACK means the matching reader is closed and pending creation/work
+for that attempt is retired, not merely that cleanup was queued. Remember that
+retirement even if release arrives before a delayed pin request or application
+of repair_begin. Late work must not create or reopen that attempt's reader after
+the ACK. Release remains idempotent and cannot affect a newer attempt's reader.
+These rules provide cleanup without adding active-session fields to heartbeats.
 
 ## Inventory, discovery, and RPC work
 
@@ -242,10 +270,17 @@ Do not open maintenance writers on healthy followers. Only read connections
 are needed there. Snapshot cancellation does not alter their live databases.
 
 Normal command agreement and scrubbing remain enabled after the brief barrier.
-If either detects another fault and fences a participant during copying, the
-session can fail and restart with the new leader. Deferring the planned next
-repair does not suppress existing fault detection or guarantee uninterrupted
-availability through additional failures.
+A newly fenced nonleader stops immediately, but its repair admission waits on
+the leader's busy response. Its fence does not automatically interrupt the
+current repair. Continue while the donor remains leader and the required
+snapshot agreement and winning bytes are available.
+
+With five nodes and quorum three, the three remaining normal members may still
+supply everything needed. With three nodes, loss of the other healthy follower
+prevents obtaining missing quorum votes. Already-completed votes remain useful,
+but ordinary Raft quorum-loss step-down can cancel repair before repairTimeout.
+Explicitly impossible agreement can fail early; missing replies may wait within
+the deadline. A leader fence or observed leadership loss cancels unfinished work.
 
 ## DB1 election state and old messages
 
@@ -473,9 +508,10 @@ and normal command processing. The installed state is at S; existing replication
 and CMD/SYNC replay catch it up. Do not add a restricted catch-up state, a final
 command-selection pause, or a required repair_complete entry before rejoin.
 
-Notify the donor that activation has completed, retrying until acknowledged.
-It restores ordinary replication and releases pinned snapshots. Neither snapshot
-release nor rejoin waits for the target to reach the live head or for an optional
+Notify the donor that activation has completed using the ready-notification
+retry policy and stop conditions above. It restores ordinary replication and
+releases pinned snapshots. Neither snapshot release nor rejoin waits for the
+target to reach the live head or for an optional
 follow-up CMD to commit. A lost ready reply or donor timeout cannot undo local
 activation, reopen repair writers, or reinstall the databases. Donor expiry may
 still release its readers and replication hold. Startup follows the durable
@@ -551,7 +587,8 @@ DB2-only in-place repair path for these later nodes.
   unsuccessful repair RPC into a new cluster-wide REPAIR_NO_QUORUM CMD/SYNC.
   The existing ordinary command no-quorum behavior remains unchanged.
 - If normal operation fences another member during transfer, ordinary safety
-  checks take precedence. The repair may need to abort and rediscover a leader.
+  checks take precedence. A nonleader fence does not automatically abort repair;
+  leader loss or insufficient snapshot agreement/bytes can prevent completion.
 - A delayed same-term replCancelled=true heartbeat may unnecessarily fence an
   already-repaired target. Retention expiry, including after lost replication
   ACKs, can also force another repair. These accepted availability limits do not
@@ -562,16 +599,18 @@ DB2-only in-place repair path for these later nodes.
 
 ## Implementation and validation sequence
 
-Implement Node.js first for review, then the matching Rust behavior. Keep public
-declarations and consumer tests aligned with new options and lifecycle hooks.
+Implement and test Node.js first, then pause for the user's review. Wait for the
+user to approve continuing before beginning the matching Rust implementation.
+Keep public declarations and consumer tests aligned with new options and
+lifecycle hooks.
 
 1. Add repair configuration, Gate/Supervisor repair-only lifecycle, callback,
    durable interruption marker, and vote replies echoing candidate termP/seqP.
    Test vetoes, unreadable startup, forced owner cleanup, and rejection of votes
    whose echoed log coordinates differ from the candidate's current request.
 2. Add fresh repair boundaries, pinned readers, session admission, asynchronous
-   work replies, fixed deadlines, and reliable release. Test continued writes,
-   lost release messages, delayed work, term changes, and leader step-down.
+   work replies, fixed deadlines, and explicit ready/release retries. Test
+   continued writes, lost messages, delayed work, and leadership/term changes.
 3. Add streaming target inventories, all-group voting, follower-byte relay,
    partial/full donation, and attached-target installation. Exercise both local
    Proc agreement and actual framed RPC paths.
@@ -579,8 +618,9 @@ declarations and consumer tests aligned with new options and lifecycle hooks.
    activation into normal Raft, and the optional one-node repair_complete CMD.
    Preserve the existing send contract. Remove certify's public API, CLI,
    exports, and obsolete tests when the replacement is ready.
-5. Port the reviewed implementation and tests to Rust without expanding scope
-   or adding guards beyond the agreed Node.js behavior.
+5. Pause for the user's review of the Node.js implementation and tests. Only
+   after approval, port them to Rust without expanding scope or adding guards
+   beyond the agreed Node.js behavior.
 
 Required protocol tests include:
 
@@ -603,6 +643,15 @@ Required protocol tests include:
   the admitted repair, deletion of old request IDs, ready-message loss/duplicates,
   timeout/abort cleanup, leader changes, and normal backtracking without an
   S-specific cursor. Old ACKs cannot advance restored replication.
+- Ready/release timing and stop conditions: one in-flight request per operation
+  and peer, fresh CIDs on timeout retries, idempotent handling, and termination
+  on the specified ACK/lifecycle/terminal responses. Repair expiry starts release
+  retries; it does not cancel them. Followers release on their own election too.
+  Deliver release before pin work or repair_begin application and verify no
+  reader opens afterward. Late releases cannot close a newer attempt's reader.
+- A second nonleader fence during five-node repair does not automatically abort
+  it. Test missing versus already-completed page votes, losing a needed byte
+  provider, and three-node quorum-loss step-down before the repair deadline.
 - Delayed same-term replCancelled heartbeats may cause the accepted extra fence;
   verify the resulting repair requires a new stopped-target attempt and fresh
   repair_begin. Late same-attempt pages, completion messages, and timers cannot

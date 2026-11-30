@@ -84,8 +84,8 @@ through S, with no speculative suffix. Healthy members then resume normal writes
 and scrubs while keeping the readers open. Every hash and donated page comes from
 those pinned views. This is not coordinated SQLite WAL checkpointing.
 
-Normal fault detection remains active. Another fence during copying can interrupt
-repair and require a new leader/session; repair does not suppress those checks.
+Another nonleader fence does not automatically interrupt repair; its repair waits
+for admission. Continue while the donor is leader and needed votes/bytes are available.
 
 ## 3. Vote on DB2 and send replacement groups
 
@@ -163,13 +163,13 @@ This activation ends the target's repair deadline. Ordinary replication catches
 up from the installed state; there is no restricted catch-up state, final write
 pause, completion-entry prerequisite, or second full scan after catch-up.
 
-Notify the leader that activation completed, with normal RPC ACK/retry handling.
-It recreates ordinary replication state at its current head + 1, with unknown
-match progress; existing backtracking finds the target's position. Duplicate
-notifications must not reset progress again. Abort/timeout cleanup also restores
-the entry if still leader; leadership changes rebuild replication normally.
-Release pinned readers without waiting for catch-up or repair_complete. Lost
-ready ACKs or timeouts never undo activation or authorize old installation work.
+Report activation using the retry policy below. Stop on ACK, observed leader/term
+change, shutdown/new fence, or a terminal reply that it no longer owns the attempt.
+It restores fresh replication at its current head + 1 with unknown match progress;
+backtracking finds the target. Duplicates must not reset progress. Abort/timeout
+also restores the entry if still leader; leadership changes rebuild normally.
+Release readers without waiting for catch-up or repair_complete. The target stays
+in normal Raft; lost ready ACKs/timeouts never undo activation or permit old writes.
 
 ## 6. Schedule one additional repair
 
@@ -213,22 +213,22 @@ this design, but permanent protocol and crash tests remain required.
 
 ## Cleanup and implementation
 
-Only target and leader have repair timers. The leader releases followers' readers
-on completion, cancellation, or expiry, retries release until acknowledged, and
-advertises active session identity/absence in heartbeats. Followers also release
-on term/leader changes, election, or shutdown. Keep existing watchdog behavior.
+Ready/release RPCs send immediately, one in flight per peer/operation. Use
+appendTimeout; on timeout wait retryms (defaults 1,500 ms + 150 ms). Each retry gets a
+fresh CID for the same attempt. Release retries stop on ACK, leadership loss,
+term change, or shutdown. Repair expiry starts release; it does not stop retries.
+A release ACK confirms reader closure and retirement of pending creation; late
+work cannot reopen it. Followers release on term/leader changes, election, or shutdown.
+No repair-session heartbeat fields or follower repair timers; keep watchdogs.
 
-Bind work to target, attempt, leader, term, and snapshot. Slow local/remote work
-ACKs acceptance quickly and reports completion separately. Hash in bounded steps;
-stream pages with backpressure/checksums rather than keeping DB images in RAM.
-Failures leave incomplete targets fenced; later attempts get fresh identities.
+Bind work to target, attempt, leader, term, and snapshot. Slow work ACKs acceptance
+quickly, then reports completion. Hash in steps and stream with backpressure and
+checksums. Incomplete targets stay fenced; later attempts get fresh identities.
 
-Implement Node.js first, then matching Rust: lifecycle/marker/vote echoes,
-snapshots/RPCs, voting/installation, normal rejoin, and optional follow-up fencing.
+Implement/test Node.js first; pause for user review and approval before starting Rust.
 Remove offline certify when replaced; align public types and consumer tests.
 Require deterministic intermediate mutations and ANALYZE instead of PRAGMA optimize.
-Test delayed messages, leadership changes, interrupted installs/activation, quorum,
-damaged files, retention, and 10 GiB transfer/WAL/memory behavior; see [PLAN.md](PLAN.md).
+The full implementation and protocol/10 GiB validation agenda is in [PLAN.md](PLAN.md).
 
 ## Limitations
 
