@@ -20,12 +20,16 @@ can be considered ready.
 - If the leader loses a group vote, it fetches that group's winning bytes from
   an agreeing follower and relays them to the target. It does not repair itself
   during this attempt.
-- Record at most one additional node for a subsequent repair. Start that repair
-  through an internal CMD after the initiating target has rejoined.
+- Select at most one additional node for an opportunistic subsequent repair.
+  Schedule its internal CMD after a fresh successful data-append ACK from the
+  initiating target, which has already rejoined normal Raft operation.
 - Keep WAL and synchronous=FULL. Transfer pages, never apply changesets or
   patchsets. Continue to require deterministic application execution and matching
   operational SQLite/runtime settings. No compatibility migration or new
   cluster-wide configuration agreement mechanism is planned.
+- Keep the existing send/receive contract. Do not require TCP-like delivery or
+  add a replication-incarnation wire protocol. Retain the vote-coordinate echoes
+  and the active repair handler's protection against late installation work.
 - Remove the old public offline certify operation when the online path replaces
   it. Choosing an arbitrary source after cluster-wide loss of trustworthy quorum
   remains outside automatic repair; removing certify does not introduce that
@@ -87,7 +91,8 @@ The target progresses through:
 
 ```text
 fenced -> owners stopped -> callback -> inventory/discovery -> admitted
-       -> snapshot/votes -> install -> catch-up -> completion -> normal operation
+       -> snapshot/votes -> install/validate -> durable activation
+       -> normal Raft operation, including ordinary replication catch-up
 ```
 
 Use the existing Gate-coordinated shutdown for REPAIR_OUTSIDE, REPAIR_NO_REPL,
@@ -103,8 +108,9 @@ It must not start elections, vote, acknowledge normal replication, or accept
 application commands.
 
 Start the target's deadline before inventory hashing and leader discovery. It
-covers admission, hashing, transfer, installation, validation, catch-up, and
-activation. Retries and redirects within the attempt do not reset it.
+covers admission, hashing, transfer, installation, validation, and durable
+activation. Ordinary replication catch-up follows activation and is outside
+this repair deadline. Retries and redirects within the attempt do not reset it.
 
 The leader starts its own deadline when it first admits the request. Repeated
 requests for that attempt resume or acknowledge existing work without extending
@@ -128,7 +134,34 @@ timer. Long hashing work must yield so those mechanisms can run.
 An interrupted or expired target remains fenced. A later attempt starts with a
 new identity and a new deadline after cleanup; it cannot renew old snapshots.
 Supervisor retry delay can separate attempts. There is no durable per-page
-resume bitmap in the first version.
+resume bitmap in the first version. After durable activation, expiry cannot
+return that attempt to installation or undo normal participation.
+
+## Hold replication during the admitted repair
+
+On admission, before appending repair_begin, cancel the target's pending append
+and heartbeat requests and their timers, remove their request IDs, cancel its
+retry timer, and remove its entry from the leader's replication map. Old ACKs
+then have no request to complete. The target has already stopped normal Raft;
+this volatile leader cleanup does not depend on the durable installation marker.
+
+Keep that map entry absent while the admitted repair runs. Existing replication
+and heartbeat loops skip it, and commitment calculations treat its missing
+progress as unknown. There are no normal replication retries that can set
+replCancelled again during this interval. Repair RPCs continue independently.
+
+When the installed, validated, and activated target reports ready, recreate
+ordinary fresh replication state: nextIndex at the leader's current head plus
+one, matchIndex unknown, and cancellation clear. Existing REPL_BACKTRACK replies
+carry logSeq hints to find the target's position; no special start at S is needed.
+Restore ordinary state on repair abort/timeout too if still leader. Leadership
+changes already discard and rebuild replication state normally. Cleanup and
+duplicate ready notifications must not reset progress after it has been restored.
+
+The ready notification uses acknowledged/retried completion delivery, so one lost
+message cannot leave replication held indefinitely; donor timeout also releases
+the hold. Do not wait for a data-append ACK before restoring replication. That
+ACK is only the trigger for the optional subsequent repair command.
 
 ## Inventory, discovery, and RPC work
 
@@ -149,6 +182,14 @@ Identify a session by target, fresh attempt identity, leader, leader term, and
 the committed repair boundary once established. Bind every work request, result,
 and page stream to that session. Late messages from another attempt cannot
 resume installation or release a newer reader.
+
+Only the active repair handler owns maintenance writers and accepts matching
+page work. A correct identity alone does not authorize writes after that handler
+has retired. Before normal startup, finish or cancel all outstanding write work,
+close the writers, cancel the repair timer, and retire the handler as part of
+durable activation. Late messages or callbacks cannot create a new writer or
+restart that attempt. This needs no per-page durable tracking or database read
+for each RPC; ordinary Raft processing never opens repair writers.
 
 Slow work uses a quick acceptance ACK followed by a separate completion result.
 Acceptance does not mean hashes are ready or pages are installed. Apply the same
@@ -237,13 +278,15 @@ specific schedules listed below before relying on it. The underlying election
 and log-freshness rules are in the [Raft paper](https://raft.github.io/raft.pdf),
 especially Figure 2 and sections 5.2 and 5.4.
 
-Separately, bind resumed replication to the target's new repair incarnation.
-On rejoin the leader discards its old requests, retries, match/next state, and
-replCancelled flag for that target, then establishes the new replication session.
-The target rejects append/heartbeat traffic addressed to its old incarnation.
-This covers delayed same-term replCancelled=true heartbeats; clearing a leader
-boolean or flushing a particular transport queue does not cover delayed wire
-messages. A new leader establishes a fresh session through the same handshake.
+Replication-map cleanup removes old request IDs, so their late ACKs cannot
+advance new replication. Ordinary append requests retain existing term and log
+checks. Do not introduce recipient-generation fields or stronger transport
+requirements. Accepted limitation: an already-sent same-term replCancelled=true
+heartbeat can arrive after repair and cause an unnecessary REPAIR_NO_REPL fence.
+Clearing leader state cannot recall that frame. Any resulting repair is a new
+stopped-target attempt with a fresh repair_begin; it cannot revive the old
+installation handler. This availability limitation does not remove the vote
+echoes or the prohibition on writes from a completed repair attempt.
 
 ## Canonical groups and quorum decisions
 
@@ -322,7 +365,7 @@ size, and complete ordered vector of winning group hashes, including groups
 that needed no replacement. Bind it to the same repair session and boundary as
 the page transfers. No additional whole-DB2 digest is required. This message
 finishes donation; it does not declare installation, validation, or activation
-complete and is distinct from the later Raft repair_complete entry. At the
+complete and is distinct from the optional later repair_complete CMD. At the
 default 10 GiB example, the vector is about 160 KiB before framing.
 
 In a three-node cluster the two non-target members must agree on every group.
@@ -351,7 +394,8 @@ transfer completion alone does not mean those checks have passed.
 Before replacing anything, durably record repair-in-progress outside the DB1
 and DB2 files being replaced. Startup checks it before normal ownership claims
 or reconciliation. It identifies the attempt and installed boundary when known;
-it is not an election-state journal.
+it is not an election-state journal. This marker precedes file replacement but
+does not need to precede admission or the leader's replication-map cleanup.
 
 Use the demonstrated maintenance connection: an in-memory main database with
 the recipient attached, writing through main.sqlite_dbpage with the recipient
@@ -398,8 +442,8 @@ allows this comparison with the fresh token. These are full local read/hash
 checks even for a small repair. They compare with the quorum-selected snapshot,
 which can differ from the leader's own DB2 when it relays winning follower pages.
 No new quorum vote or comparison with the donor's advancing live database is
-needed. Finish these checks before restricted catch-up; final activation after
-catch-up uses the completed receipt confirmation, not another full image scan.
+needed. Finish these checks before durable activation and normal Raft rejoin.
+Ordinary replication then catches up; no second full image scan is required.
 
 The quorum-selected DB2 receipt must match the donated leader DB1's completed
 command/checkpoint state. Relaying a winning DB2 group does not authorize inventing
@@ -412,53 +456,32 @@ remains; support for those DB2 schemas is not introduced here. See the existing
 limitations in [doc/DBPAGE.md](doc/DBPAGE.md) and installation evidence in
 [doc/DB2-PAGE-EQUALITY.md](doc/DB2-PAGE-EQUALITY.md).
 
-## Catch-up, activation, and retained history
+## Activate and rejoin normal Raft
 
-An installed snapshot is not yet a completed repair. Keep the node in a restricted
-catch-up mode: receive retained Raft entries and execute normal CMD/SYNC replay,
-but do not campaign, vote, serve commands, or contribute to quorum decisions.
-Never apply patchsets. Repair progress replies must not count as ordinary Raft
-replication acknowledgments while the node remains excluded.
+After the entire DB1/DB2 pair is installed, reopened, validated, and durable,
+retire the repair writers and handler and durably remove the repair marker.
+Marker removal is activation and ends the target's repair deadline. Resume full
+normal Raft operation immediately: voting, elections, ordinary replication ACKs,
+and normal command processing. The installed state is at S; existing replication
+and CMD/SYNC replay catch it up. Do not add a restricted catch-up state, a final
+command-selection pause, or a required repair_complete entry before rejoin.
 
-Use the new replication session and initialize progress from proved boundary S,
-not from the old leader replication cursor. The leader must still have the
-required suffix and predecessor available. If retention has advanced past what
-the target needs, fail and begin a later repair at a fresh boundary; do not
-immediately expose the target to another normal REPAIR_NO_REPL shutdown loop.
-The first version does not pin retained history indefinitely for repair.
+Notify the donor that activation has completed, retrying until acknowledged.
+It restores ordinary replication and releases pinned snapshots. Neither snapshot
+release nor rejoin waits for the target to reach the live head or for an optional
+follow-up CMD to commit. A lost ready reply or donor timeout cannot undo local
+activation, reopen repair writers, or reinstall the databases. Donor expiry may
+still release its readers and replication hold. Startup follows the durable
+repair marker; absence after successful activation permits normal startup.
 
-Catch up through an explicitly chosen completed command boundary. Briefly stop
-selecting new application/scrub CMDs for final activation, finish the current
-CMD/SYNC, and obtain the target's applied checkpoint/receipt confirmation. This
-gives completion a definite boundary while avoiding a pause for the full copy.
+Retention must cover both transfer/validation and subsequent normal catch-up.
+There is no indefinite retention pin. If the required predecessor or suffix has
+already been pruned, normal replCancelled/REPAIR_NO_REPL behavior can fence the
+node again. It then needs a new attempt at a fresh repair boundary. Large enough
+retention and adequate catch-up throughput are operating requirements, not a
+guarantee supplied by repairTimeout.
 
-Commit a `repair_complete` control entry, excluding the target from its commit
-quorum, containing the session, repaired node, completion boundary, and at most
-one next repair node. Persist its effect in DB1, including any pending nomination.
-Have the target receive and apply this entry before authorizing normal operation.
-Clear its durable repair marker only after the validated database pair and this
-completion state are durable. Obtain a ready acknowledgment from the activated
-target, release snapshots, and resume command scheduling.
-
-Durable marker removal is the target's activation point and ends its repair
-deadline. Once activated, a timeout or lost ready acknowledgment must not undo
-activation or reinstall its databases. A donor timeout can still release readers
-and resolve completion by query. Conversely, committing repair_complete alone
-authorizes activation; it does not prove the target has activated or is ready.
-
-A lost completion reply is not a reason to reinstall over a node already running
-normally. Resolve it by querying durable completion/session state. A successor
-leader can recover committed completion and a pending nomination from DB1. If
-completion never committed, the still-restricted target can restart repair and
-the all-group vote will rediscover disagreements. A term/leader change invalidates
-uncompleted snapshot sessions; it does not erase committed completion records.
-
-Do not begin the next planned fence until the repaired node is currently ready
-and enough members excluding the nominated node can still provide the configured
-quorum. Readiness is checked again after leadership changes. This avoids treating
-the last page ACK as proof that another member can safely be taken offline.
-
-## One subsequent repair at a time
+## Opportunistic subsequent repair
 
 Among members whose completed reports disagree with the selected DB2 image,
 choose the first node in the existing sorted node-ID order, excluding the current
@@ -466,16 +489,29 @@ target. Include the leader itself if it disagrees. The choice is among actual
 reports received before the decision closes, not a promise that an unavailable
 lower-ID member has been examined. Page-count disagreement also qualifies.
 
-The nomination can remain volatile during transfer. Persist the single choice
-with repair_complete before activating the target. This avoids a durable queue
-of every disagreeing member. A later repair votes on every group again and can
-discover the next outlier, subject to the same quorum and availability limits.
+Keep that single nomination volatile. After the first fresh successful data-append
+ACK from the rejoined target, queue one opportunistic internal repair_complete
+CMD containing only the next target's node ID. A heartbeat ACK does not qualify;
+it can succeed without matching the follower's log. The data-append ACK must
+belong to a new request, not a deleted pre-repair request ID.
 
-After completion and readiness, append an internal repair-target CMD containing
-the nominated node ID and nomination identity. Apply produces one fixed outcome:
-1 on that node, 0 on all others. It invokes no user callback and does no page
-hashing. It otherwise uses the ordinary CMD receipt, outcome, and SYNC mechanism.
-Do not count it as an application CMD batch for scrub frequency.
+If no next target was identified, omit repair_complete. There is no required
+pairing with repair_begin. It carries no repaired-node ID or repair-session
+identity because it does not authorize rejoin or persist repair completion.
+Its own Raft entry supplies command identity and ordering. There is no separate
+completion control entry or durable pending-nomination queue.
+
+Apply returns 1 on the nominated node and 0 elsewhere. It invokes no user
+callback and does no page hashing; normal receipt, outcome, and SYNC processing
+produces the fence. Do not count it as an application CMD batch for scrubbing.
+
+Ordinary outcome agreement supplies the waiting before the next fence. A data
+ACK proves log replication, not Apply completion, but the quorum of zero outcomes
+requires enough non-nominated nodes to execute this CMD. In five nodes, those
+three may or may not include the repaired node. No separate readiness state or
+timer is needed. A successful three-node page vote cannot discover another
+outlier because both non-target members must agree; hypothetically, a three-node
+fence CMD would require zero outcomes from both non-nominated members.
 
 The result intentionally places the nominated node outside the agreeing outcome
 quorum, using REPAIR_OUTSIDE and the existing Gate-coordinated shutdown. If the
@@ -483,11 +519,14 @@ nominated node is the leader, current behavior fences it in decide() before
 appending SYNC. The successor finishes the inherited pending CMD/SYNC before
 admitting a repair snapshot. Do not require that departing leader to finish SYNC.
 
-Consume the nomination through committed CMD processing, not when an RPC is
-sent. Existing pending-command recovery handles a crash between CMD and SYNC.
-An already-completed newer repair of the nominated node cancels an older pending
-nomination. The nominated node's next donated snapshot must be after this CMD's
-completed SYNC, so catch-up cannot replay that same instruction into a fresh fence.
+Discard an unsent nomination on leadership change or a superseding repair. An
+opportunistic append is not guaranteed to commit, and its nomination may be lost;
+later scrub or repair can rediscover disagreement. Once appended, do not submit
+the same nomination independently again after a timeout: timeout does not prove
+noncommitment. Committed CMD processing and existing pending-command recovery
+handle crashes between CMD and SYNC. The next repair_begin still drains prior
+CMD/SYNC, and the nominated node's donated snapshot must follow this CMD's
+completed SYNC so replay cannot fence the newly repaired node again.
 
 The nominated node then becomes the sole target of another full protocol cycle,
 including leader DB1 donation and partial/full DB2 repair. There is no separate
@@ -496,8 +535,9 @@ DB2-only in-place repair path for these later nodes.
 ## Failure behavior
 
 - Timeout, leadership loss, or term change cancels unfinished work and releases
-  readers and any temporary command-selection pause. Partial installation remains
-  protected by the durable repair marker.
+  readers, the leader's replication hold, and any temporary command-selection
+  pause. Partial installation remains protected by the durable repair marker;
+  an already-activated target continues normal operation.
 - An unavailable or vetoed target remains fenced. Other members continue normal
   operation if ordinary quorum permits it.
 - If DB2 voting cannot produce a quorum image, fail this repair. Do not turn an
@@ -505,6 +545,10 @@ DB2-only in-place repair path for these later nodes.
   The existing ordinary command no-quorum behavior remains unchanged.
 - If normal operation fences another member during transfer, ordinary safety
   checks take precedence. The repair may need to abort and rediscover a leader.
+- A delayed same-term replCancelled=true heartbeat may unnecessarily fence an
+  already-repaired target. Retention expiry, including after lost replication
+  ACKs, can also force another repair. These accepted availability limits do not
+  permit reusing the completed installation attempt.
 - In a cluster already shut down by REPAIR_NO_QUORUM, there may be no leader or
   eligible quorum to answer discovery. Remain fenced; arbitrary donor selection
   and cluster-wide disaster recovery are outside this version.
@@ -524,9 +568,10 @@ declarations and consumer tests aligned with new options and lifecycle hooks.
 3. Add streaming target inventories, all-group voting, follower-byte relay,
    partial/full donation, and attached-target installation. Exercise both local
    Proc agreement and actual framed RPC paths.
-4. Add restricted catch-up, incarnation-aware replication restart, committed
-   completion, activation, and the one-node follow-up CMD. Remove certify's
-   public API, CLI, exports, and obsolete tests when the replacement is ready.
+4. Add replication-map removal/restoration, active-writer retirement, durable
+   activation into normal Raft, and the optional one-node repair_complete CMD.
+   Preserve the existing send contract. Remove certify's public API, CLI,
+   exports, and obsolete tests when the replacement is ready.
 5. Port the reviewed implementation and tests to Rust without expanding scope
    or adding guards beyond the agreed Node.js behavior.
 
@@ -547,15 +592,25 @@ Required protocol tests include:
   replies. Include delayed requests, reordered replies, and repeated leadership
   changes in model/simulation testing of the recovery argument, not just the
   ordinary happy path.
-- Delayed pre-repair replCancelled heartbeats, stale replication ACKs, and new
-  leader handshake after repair. No old frame may fence or advance the new run.
+- Replication-map hold and ordinary restart: no append/heartbeat retries during
+  the admitted repair, deletion of old request IDs, ready-message loss/duplicates,
+  timeout/abort cleanup, leader changes, and normal backtracking without an
+  S-specific cursor. Old ACKs cannot advance restored replication.
+- Delayed same-term replCancelled heartbeats may cause the accepted extra fence;
+  verify the resulting repair requires a new stopped-target attempt and fresh
+  repair_begin. Late same-attempt pages, completion messages, and timers cannot
+  reopen writers or reinstall after activation. Keep transport assumptions unchanged.
 - Crashes before/after every DB2/DB1 commit, generation claim, reopen validation,
-  completion commit, marker removal, and activation ACK. No mixed database pair
-  may enter normal operation, and lost replies must not duplicate a follow-up
-  fence or reinstall over a successfully rejoined node.
-- Leader nominated next: the first target is available before leader shutdown,
-  the successor resolves CMD/SYNC, and the next snapshot cannot replay the same
-  nomination. Also test two additional outliers repaired across successive cycles.
+  writer retirement, marker removal, and ready ACK. No mixed database pair may
+  enter normal operation. Test immediate normal voting/replication from S without
+  a later completion entry, and lost replies after successful activation.
+- Optional repair_complete: omit when no nominee, trigger only from a fresh
+  successful data-append ACK, and use only the next target ID. Test outcome-quorum
+  waiting, leadership loss before append, timeout followed by eventual commitment,
+  and ordinary recovery of an inherited pending CMD without duplicate submission.
+- Leader nominated next: ordinary outcome quorum precedes leader shutdown, the
+  successor resolves CMD/SYNC, and the next snapshot cannot replay the same
+  nomination. Also test additional outliers repaired across successive cycles.
 - Broken target classification, unreadable databases, incompatible auto-vacuum
   headers, growing/shrinking images, normalized page 1, generation replacement,
   freelist leaves, and continuation of deterministic writes after installation.
