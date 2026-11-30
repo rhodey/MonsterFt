@@ -111,9 +111,15 @@ disagreement list must explicitly confirm complete successful checking.
 
 Send all differing/missing groups, or every group for full replacement. Relay
 follower bytes when necessary, checking them against the winning hash. The target
-checks received page numbers, types, and bytes directly, using the supplied types
-rather than its damaged metadata. Write every supplied page; do not skip apparent
-no-ops. Truncate any excess target tail. No extra final quorum-manifest vote is needed.
+checks received page numbers, types, and bytes against the supplied winning group
+hash, using the supplied types rather than its damaged metadata. Write every
+supplied page; do not skip apparent no-ops. Truncate any excess target tail.
+
+The leader's DB2 transfer-completion message supplies the winning page count,
+group size, and complete ordered vector of quorum-winning group hashes, including
+unchanged groups, for this session/boundary. No extra whole-DB2 hash or final
+quorum-manifest vote is needed. Transfer completion does not mean validation or
+activation has completed; it is separate from the later Raft repair_complete.
 
 With three nodes, both non-target members must agree on every group. With five,
 three of the remaining four can agree and identify an outlier. An all-member
@@ -122,23 +128,34 @@ exceptions are deferred beyond the near term.
 
 ## 4. Install and validate the database pair
 
+As the leader streams its pinned DB1 pages, each donor Proc accumulates one
+whole-image canonical digest in page-number order. The leader sends the page
+count and digest in a DB1 transfer-completion message for this session/boundary,
+through ordinary local A/B/C output agreement. No separate donor hash pass,
+full-image buffer, or cross-member DB1 vote is needed.
+
 Before replacement, persist a repair marker outside DB1/DB2. Startup checks it
 before normal reconciliation. It protects the entire DB2 plus three-DB1 install,
 whose separate SQLite commits are not atomic as a set.
 
 Use the tested in-memory-main connection with the recipient attached, streaming
 DBPAGE writes in one transaction per database. Keep WAL/FULL. Truncation must be
-last; skip SQLite's reserved lock-byte page. Close/reopen before complete checks
-and normal SQL. PLAN retains the detailed page-size, header, growth, and cache rules.
+last; receive transfer-completion metadata before truncation/commit. Skip SQLite's
+reserved lock-byte page. Close/reopen before complete checks and normal SQL.
+PLAN retains the detailed page-size, header, growth, and cache rules.
 
 Unopenable or incompatible files use fresh recipients with matching page size
 and auto-vacuum mode. Handle old main/WAL/SHM files only after old owners stop and
 the marker is durable; overwriting page 1 does not reset cached auto-vacuum mode.
 
-Verify each full DB1 against the donor's canonical image before changing generation.
-Then claim fresh local generations and verify A/B/C agreement. Check DB2 against
-the winning hashes and validate database integrity. Its receipt must match the
-donated DB1's completed command state. An incompatible pair cannot activate.
+After reopen, verify each full DB1's page count and digest against DB1 transfer
+completion before changing generation. Then claim fresh local generations and
+verify A/B/C agreement. Reclassify installed DB2, check its page count, and hash
+every group, including unchanged groups, against DB2 transfer completion. Also
+check integrity and receipt compatibility with donated DB1. These full local
+checks precede restricted catch-up and use the selected snapshot hashes; the
+leader's live DB2 may have advanced or disagree. No second full scan is required
+after catch-up. An incompatible pair cannot activate.
 
 ## 5. Catch up and activate
 

@@ -308,20 +308,43 @@ where its own bytes win and fetches other groups from an agreeing follower's
 same pinned snapshot. Verify fetched bytes against the selected group digest
 before relaying them. The target communicates only with the leader for donation.
 
-Replacement payloads include page numbers, normalization types, and canonical
-bytes. The target checks these tuples against the selected digest without
-reclassifying them through its damaged metadata. It writes every supplied page
-except SQLite's unwritable reserved page. Do not add target-side no-op skipping.
+Replacement payloads include the winning group digest, page numbers,
+normalization types, and canonical bytes. The target checks these tuples against
+the selected digest without reclassifying them through its damaged metadata.
+It writes every supplied page except SQLite's unwritable reserved page.
+Do not add target-side no-op skipping.
 
 There is no extra final round asking a quorum to endorse a complete manifest.
 All-group voting already supplies the winning hashes; retain that compact vector
-for transfer and final local verification.
+for transfer and final local verification. The leader sends a DB2
+transfer-completion message containing the quorum-selected page count, group
+size, and complete ordered vector of winning group hashes, including groups
+that needed no replacement. Bind it to the same repair session and boundary as
+the page transfers. No additional whole-DB2 digest is required. This message
+finishes donation; it does not declare installation, validation, or activation
+complete and is distinct from the later Raft repair_complete entry. At the
+default 10 GiB example, the vector is about 160 KiB before framing.
 
 In a three-node cluster the two non-target members must agree on every group.
 If they disagree, no winner exists. In five nodes, three of the remaining four
 can agree and identify an additional outlier. A configuration whose quorum
 requires every member cannot complete repair with the target excluded. Serial
 repair does not eliminate these availability limits.
+
+## DB1 transfer and completion digest
+
+Stream the full DB1 from the leader's pinned canonical page view at S. Each
+donor Proc accumulates one whole-image digest in canonical page-number order
+while streaming, including the dimensions, page numbers, normalization types,
+and canonical bytes used by the existing DB1 image digest. This needs neither
+a separate donor hashing pass nor a database-sized buffer.
+
+The leader sends the expected page count and digest in a DB1 transfer-completion
+message bound to the repair session and boundary. The page outputs and this
+message pass through ordinary local Proc A/B/C output agreement. Other cluster
+members do not vote on DB1, and DB1 needs no group-hash inventory. The target
+retains this digest for post-install verification of each of its three copies;
+transfer completion alone does not mean those checks have passed.
 
 ## Installation and validation
 
@@ -334,7 +357,8 @@ Use the demonstrated maintenance connection: an in-memory main database with
 the recipient attached, writing through main.sqlite_dbpage with the recipient
 schema selected explicitly. Keep WAL and synchronous=FULL. Stream into one
 transaction per database, not one commit per group. Healthy donors never take
-this write path.
+this write path. Receive each database's transfer-completion metadata before
+its final truncation and commit.
 
 Replace DB2 and each of the target's three DB1 copies while the marker remains
 set. These are separate commits; the marker prevents a partly replaced set from
@@ -363,14 +387,24 @@ with the repair marker already durable. Matching auto-vacuum modes, not a blanke
 requirement for NONE, are the existing tested direction.
 
 After reopen, verify each donated DB1's page count and complete canonical digest
-against the leader's pinned image, before changing generation. Then claim the
-fresh local generation and verify target A/B/C agreement. Verify the complete
-canonical DB2 group vector and database integrity; its generation substitution
-allows this comparison with the fresh token. The quorum-selected DB2 receipt
-must match the donated leader DB1's completed command/checkpoint state. Relaying
-a winning DB2 group does not authorize inventing different DB1 metadata. If this
-pair is incompatible, abort rather than activate it; the current leader cannot
-supply this repair pair.
+against the values in DB1 transfer completion, before changing generation. Then
+claim the fresh local generation and verify target A/B/C agreement.
+
+For DB2, use the reopened installed database's metadata to classify its pages,
+verify its total page count, and recompute every canonical group hash, including
+groups that received no writes. Compare the complete ordered vector against
+DB2 transfer completion and check database integrity. Generation substitution
+allows this comparison with the fresh token. These are full local read/hash
+checks even for a small repair. They compare with the quorum-selected snapshot,
+which can differ from the leader's own DB2 when it relays winning follower pages.
+No new quorum vote or comparison with the donor's advancing live database is
+needed. Finish these checks before restricted catch-up; final activation after
+catch-up uses the completed receipt confirmation, not another full image scan.
+
+The quorum-selected DB2 receipt must match the donated leader DB1's completed
+command/checkpoint state. Relaying a winning DB2 group does not authorize inventing
+different DB1 metadata. If this pair is incompatible, abort rather than activate
+it; the current leader cannot supply this repair pair.
 
 Normal CHECK constraints are supported. The existing limitation on separate
 validation connections needing application-defined SQL function registrations
@@ -527,6 +561,9 @@ Required protocol tests include:
   freelist leaves, and continuation of deterministic writes after installation.
   Verify the full DB1 donation before changing generation, then local A/B/C
   agreement and DB1/DB2 pairing after the fresh generation claims.
+- Transfer-completion metadata and post-reopen validation: DB1 whole-image
+  digest mismatches, DB2 page-count/group mismatches including unchanged groups,
+  and winning groups relayed from a follower whose bytes differ from the leader's.
 - Streaming memory use and a realistic 10 GiB full DB1/DB2 repair budget with
   normal writes continuing, WAL growth, sync=FULL, validation, and catch-up.
   Cover the reserved lock-byte page and retention expiry during transfer.
