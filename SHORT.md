@@ -45,9 +45,10 @@ Operators must size databases, retention, transfer, and catch-up capacity togeth
 
 ## 1. Stop, inspect, and contact the leader
 
-The existing repair fence shuts down normal operation through Gate. Supervisor
-must finish terminating and reaping the owners before repair starts. Unreadable
-DB1 or DB2 must also lead to repair-only startup rather than a normal restart loop.
+Runtime fences shut down through Gate. Startup failure to open any one DB1 copy
+or DB2 also enters repair, without needing a DB1 fence write. In either case,
+Supervisor finishes owner cleanup before consulting the optional beforeRepair.
+Disabled repair or callback veto/failure leaves the node stopped, not restarting.
 
 After callback approval, start the target's deadline, hash its unchanged DB2 in
 groups, and ask every member who the leader is. Send the inventory to that leader.
@@ -74,10 +75,12 @@ Briefly stop selecting new application/scrub CMDs and finish the current CMD/SYN
 Then create a new current-term `repair_begin` entry, after the target stopped,
 and commit it through a quorum excluding the target and its old ACKs.
 
-At that applied boundary S, participants pin DB1 and DB2 read transactions before
-applying later commands. DB2 has an associated completed receipt R, which may have
-a smaller sequence than S. Actually read the databases to establish snapshots;
-BEGIN alone is insufficient. All voting views must refer to this same boundary.
+Every eligible non-target member pins DB1 and DB2 when applying repair_begin at S,
+before later commands, even if the first quorum has already reported. DB2 has a
+completed receipt R, possibly earlier than S. Actually read to establish snapshots;
+BEGIN alone is insufficient. Reports must identify this same S/R and entry hashes.
+Do not wait for every member: a lagging member may replay to S, pin, then proceed.
+A member already past S without its reader cannot substitute a newer snapshot.
 
 The leader's DB1 donation includes the fresh entry and retained committed prefix
 through S, with no speculative suffix. Healthy members then resume normal writes
@@ -111,6 +114,9 @@ The leader asks all followers to compare against the inventory. First require
 quorum on S/R and their entry hashes, session, and page count, then on every group.
 Winning member sets may differ by group. Missing/error results never count as
 agreement; an empty difference list must confirm complete successful checking.
+The first quorum does not fix the voter set: if A/B/C agree and C fences, D can
+join with matching pinned context/count, letting A/B/D decide remaining groups.
+Completed C votes remain useful. Waiting for D never extends the repair deadline.
 
 Send all differing/missing groups, or every group for full replacement. Relay
 follower bytes when necessary, checking them against the winning hash. The target

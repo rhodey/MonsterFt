@@ -90,16 +90,21 @@ budget, not a guarantee that an arbitrary 10 GiB database repairs in that time.
 The target progresses through:
 
 ```text
-fenced -> owners stopped -> callback -> inventory/discovery -> admitted
-       -> snapshot/votes -> install/validate -> durable activation
+fenced or startup open failure -> owners stopped -> callback
+       -> inventory/discovery -> admitted -> snapshot/votes
+       -> install/validate -> durable activation
        -> normal Raft operation, including ordinary replication catch-up
 ```
 
 Use the existing Gate-coordinated shutdown for REPAIR_OUTSIDE, REPAIR_NO_REPL,
 and REPAIR_NO_QUORUM. Do not change Proc watchdog behavior. Normal close and
-cleanup remain possible. Startup failure caused by an unreadable DB1 or DB2
-also needs an explicit route into repair-only startup, instead of repeatedly
-attempting normal reconciliation.
+cleanup remain possible. Failure to open any one of the three local DB1 copies,
+or DB2, also enters the repair flow: stop the failed startup, finish owner cleanup,
+then consult beforeRepair if repair is enabled. Absence or true permits repair;
+disabled repair, a veto, or callback failure leaves the node stopped. Do not
+repeatedly retry normal startup or require all three DB1 copies to be unreadable.
+This entry path needs no successful write of a repair fence into an unreadable
+DB1. Readable DB2 remains eligible for partial replacement independently.
 
 Gate stopping is not proof that all owners have exited. With Supervisor, the
 callback and repair startup follow `_stopRun` termination, reaping, and cleanup.
@@ -253,12 +258,16 @@ simultaneous wall-clock reads or matching SQLite WAL checkpoints.
    is durable, and DB2 at its associated completed receipt R. There must be no
    unfinished application command. Actually read each database to establish
    the SQLite snapshot; BEGIN alone is insufficient.
-4. A participating member pins before applying later commands. Reports identify
-   S and its entry hash, R and its entry hash, the session, and DB2 page count.
-   A member that did not preserve this boundary cannot substitute a later view.
+4. Every eligible non-target member pins when it applies repair_begin, before
+   applying later commands, even if an initial quorum has already reported.
+   Pinning is not limited to the first agreeing members. Reports identify S and
+   its entry hash, R and its entry hash, the session, and DB2 page count. Retired
+   attempts cannot open readers, including through delayed entry application.
 5. Resume application and scrub CMDs once the required snapshots are pinned.
-   Hash and transfer from those readers while normal writes continue. Members
-   that join the vote late must still have pinned the original boundary.
+   Do not wait for every member. A lagging member can reach S through ordinary
+   replication/replay, pin there, then continue normal execution while hashing
+   that reader. A member already past S without a retained reader, including
+   after losing it on restart, cannot substitute a newer view for this attempt.
 
 The leader's DB1 donation contains the newly committed repair entry itself and
 the retained committed prefix through S. Capture it before appending later work
@@ -376,6 +385,16 @@ the configured quorum for every group within that image, using eligible members
 with that context and count. The agreeing member set may differ between groups.
 One member contributes one vote regardless of its three local Procs. The initial
 target contributes none. Never reduce quorum because a member is unavailable.
+
+The first quorum selects values, not a fixed voter cohort. For example, with A
+leading repair of E, A/B/C may first agree on context and page count. If C then
+fences, D can qualify using the same pinned S/R, entry hashes, and selected page
+count; A/B/D can then agree on unresolved groups. D may catch up to S and pin
+late as above. C's completed votes and established quorum decisions do not
+automatically disappear, but its closed reader cannot supply new work or bytes.
+Waiting for D never extends the original deadline. If the remaining votes and
+readers cannot complete the image, fail this attempt and use a new boundary on
+a later attempt; do not mix snapshots.
 
 This version excludes the target even when its readable DB2 receipt matches the
 voters' receipt. A conditional same-receipt voting exception is deferred beyond
@@ -624,6 +643,9 @@ lifecycle hooks.
 
 Required protocol tests include:
 
+- Startup open failure of each individual DB1 copy and of DB2 enters repair
+  after owner cleanup when enabled and allowed by beforeRepair. Cover disabled
+  repair, callback veto/failure, and no successful DB1 fence write being possible.
 - Three-node success and disagreement without quorum; five-node per-group
   quorum winners, a losing leader relaying bytes, different winning member sets,
   missing reports, page-count disagreement, and unsupported all-member quorum.
@@ -652,6 +674,9 @@ Required protocol tests include:
 - A second nonleader fence during five-node repair does not automatically abort
   it. Test missing versus already-completed page votes, losing a needed byte
   provider, and three-node quorum-loss step-down before the repair deadline.
+  Start with A/B/C context/count agreement, fence C, and admit D's matching
+  pinned view for A/B/D group votes. Cover D already pinned, D catching up to S,
+  and D past S without its reader; reject newer views and preserve the deadline.
 - Delayed same-term replCancelled heartbeats may cause the accepted extra fence;
   verify the resulting repair requires a new stopped-target attempt and fresh
   repair_begin. Late same-attempt pages, completion messages, and timers cannot
