@@ -26,6 +26,7 @@ mod monster;
 pub mod net;
 pub mod proc;
 mod raft;
+mod repair;
 pub mod rpc;
 mod startup;
 

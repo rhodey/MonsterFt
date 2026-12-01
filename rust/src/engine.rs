@@ -580,11 +580,7 @@ impl Engine {
                 self.ask_outcomes(ctx);
                 Ok(())
             }
-            Task::ScrubDue => {
-                self.scrub_timer = None;
-                self.scrub_due = true;
-                self.pump_leader(ctx)
-            }
+            Task::ScrubDue => self.scrub_due(ctx),
             Task::RetryNoop { term } => {
                 if self.state == State::Leader && self.term == term {
                     self.append_noop(ctx)?;

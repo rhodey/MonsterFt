@@ -1,0 +1,152 @@
+//! Scrub scheduling and progress layered on command execution.
+use crate::{
+    engine::{CommandRequest, Context, Engine, PendingCommand, Task},
+    error::{Code, Error, Result},
+    protocol::{ApplyCompletion, Hash, Outcome, ScrubRange, ScrubResult, State},
+    storage::{self, REPAIR_NONE},
+};
+use rusqlite::params;
+
+impl Engine {
+    pub(crate) fn cache_scrub_page_count(
+        &mut self,
+        ctx: &Context<'_>,
+        page_count: u32,
+    ) -> Result<()> {
+        self.write_one(
+            ctx,
+            "UPDATE monsterft_meta SET scrub_page_count=? WHERE id=1",
+            [page_count],
+            "cache scrub page count",
+        )?;
+        self.scrub_page_count = i64::from(page_count);
+        Ok(())
+    }
+
+    pub(crate) fn cancel_scrub_timer(&mut self, ctx: &mut Context<'_>) {
+        if let Some(timer) = self.scrub_timer.take() {
+            ctx.executor.cancel(timer);
+        }
+        self.scrub_due = false;
+    }
+
+    fn restart_scrub_timer(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        self.cancel_scrub_timer(ctx);
+        if self.state == State::Leader
+            && !self.draining
+            && let Some(scrub) = self.opts.scrub.filter(|scrub| scrub.interval_ms > 0)
+        {
+            self.scrub_timer = Some(ctx.executor.after(scrub.interval_ms, Task::ScrubDue, 0)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scrub_due(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        self.scrub_timer = None;
+        self.scrub_due = true;
+        self.pump_leader(ctx)
+    }
+
+    pub(crate) fn next_command(
+        &mut self,
+        completing: Option<PendingCommand>,
+    ) -> Option<CommandRequest> {
+        if self.draining {
+            return None;
+        }
+        // decide() can append the next CMD together with a not-yet-applied SYNC.
+        let count = i128::from(self.scrub_cmd_count)
+            + i128::from(
+                completing
+                    .as_ref()
+                    .is_some_and(|command| command.scrub.is_none()),
+            );
+        if let Some(scrub) = self.opts.scrub
+            && completing
+                .as_ref()
+                .is_none_or(|command| command.scrub.is_none())
+            && (self.scrub_due
+                || (scrub.interval_cmd > 0 && count >= i128::from(scrub.interval_cmd)))
+        {
+            let cycle_end = if self.scrub_cycle_end == 0 {
+                self.scrub_page_count
+            } else {
+                self.scrub_cycle_end
+            };
+            let start = self.scrub_next_page;
+            return Some(CommandRequest {
+                to: String::new(),
+                call_id: String::new(),
+                items: Vec::new(),
+                replied: false,
+                scrub: Some(ScrubRange {
+                    start: start as u32,
+                    count: i64::from(scrub.pages).min(cycle_end - start + 1) as u32,
+                    cycle_end: cycle_end as u32,
+                }),
+            });
+        }
+        self.commands.pop_front()
+    }
+
+    pub(crate) fn write_command_decision(
+        &mut self,
+        ctx: &mut Context<'_>,
+        command: PendingCommand,
+        seq: i64,
+        hash: Hash,
+        repair: i64,
+    ) -> Result<()> {
+        if repair == REPAIR_NONE {
+            if let Some(scrub) = command.scrub {
+                let next = i64::from(scrub.start) + i64::from(scrub.count);
+                self.scrub_next_page = if next > i64::from(scrub.cycle_end) {
+                    1
+                } else {
+                    next
+                };
+                self.scrub_cycle_end = if next > i64::from(scrub.cycle_end) {
+                    0
+                } else {
+                    i64::from(scrub.cycle_end)
+                };
+                self.scrub_cmd_count = 0;
+                self.restart_scrub_timer(ctx)?;
+            } else {
+                self.scrub_cmd_count = self.scrub_cmd_count.checked_add(1).ok_or_else(|| {
+                    Error::new(Code::MonsterIllegal, "scrub command count overflow")
+                })?;
+            }
+        }
+        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,
+            applied_seq=?, applied_entry_hash=?, repair_state=?,
+            scrub_next_page=?, scrub_cycle_end=?, scrub_cmd_count=? WHERE id=1 AND pending_cmd_seq=?",
+            params![seq, hash.as_slice(), repair, self.scrub_next_page,
+                self.scrub_cycle_end, self.scrub_cmd_count, command.seq], "write CMD decision")
+    }
+
+    pub(crate) fn scrub_leader_changed(&mut self, ctx: &mut Context<'_>) {
+        self.cancel_scrub_timer(ctx);
+        self.scrub_due = self.state == State::Leader
+            && self.opts.scrub.is_some_and(|scrub| scrub.interval_ms > 0);
+    }
+
+    pub(crate) fn record_apply(
+        &mut self,
+        ctx: &Context<'_>,
+        reply: &ApplyCompletion,
+        scrub: Option<ScrubRange>,
+    ) -> Result<()> {
+        storage::copy_apply_into(ctx.store.db()?, &reply.receipt)?;
+        if scrub.is_some() {
+            let Outcome::Fulfilled(value) = &reply.outcomes[0] else {
+                return Err(Error::new(Code::MonsterIllegal, "scrub result is illegal"));
+            };
+            let result: ScrubResult = rmpv::ext::from_value(value.clone())
+                .map_err(|error| Error::new(Code::RpcIllegal, format!("scrub result: {error}")))?;
+            result.validate()?;
+            self.cache_scrub_page_count(ctx, result.page_count)?;
+        }
+        Ok(())
+    }
+}
