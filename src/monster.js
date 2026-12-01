@@ -29,13 +29,6 @@ class MonsterEngine extends RaftEngine {
       scrub: utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry).scrub ?? null,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
-    this.scrub = utilm.normalizeScrubOptions(this.opts)
-    this.scrubNextPage = Number(meta.scrub_next_page)
-    this.scrubCycleEnd = Number(meta.scrub_cycle_end)
-    this.scrubCmdCount = meta.scrub_cmd_count
-    this.scrubPageCount = Number(meta.scrub_page_count)
-    this.scrubTimer = null
-    this.scrubDue = false
     this.pendingApply = null
     this.reports = new Map()
     this.commands = []
@@ -93,9 +86,8 @@ class MonsterEngine extends RaftEngine {
     }
   }
 
-  start(pageCount) {
+  start() {
     if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
-    this.cacheScrubPageCount(pageCount)
     this.prune()
     super.start()
   }
@@ -138,9 +130,6 @@ class MonsterEngine extends RaftEngine {
 
   drain(clientId) {
     this.draining = true
-    this.executor.cancel(this.scrubTimer)
-    this.scrubTimer = null
-    this.scrubDue = false
     this.drainRequests.push(clientId)
     for (const request of this.commands.splice(0)) { this.reply(request, failure('commands are draining', Err.DRAINING)) }
     this.finishDrain()
@@ -161,37 +150,8 @@ class MonsterEngine extends RaftEngine {
     })
   }
 
-  cacheScrubPageCount(pageCount) {
-    this.writeOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1',
-      [pageCount], 'cache scrub page count')
-    this.scrubPageCount = pageCount
-  }
-
-  restartScrubTimer() {
-    this.executor.cancel(this.scrubTimer)
-    this.scrubTimer = null
-    this.scrubDue = false
-    if (this.state === LEADER && !this.draining && this.scrub && this.scrub.intervalMs !== null) {
-      this.scrubTimer = this.executor.after(this.scrub.intervalMs, () => {
-        this.scrubTimer = null
-        this.scrubDue = true
-        this.pumpLeader()
-      })
-    }
-  }
-
-  nextCommand(completing = null) {
+  nextCommand() {
     if (this.draining) { return null }
-    // decide() can append the next CMD together with a not-yet-applied SYNC.
-    const count = this.scrubCmdCount + (completing && !completing.scrub ? 1n : 0n)
-    if (this.scrub && !completing?.scrub && (this.scrubDue ||
-        (this.scrub.intervalCmd !== null && count >= this.scrub.intervalCmd))) {
-      const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
-      const start = this.scrubNextPage
-      return { items: [], scrub: {
-        start, count: Math.min(this.scrub.pages, cycleEnd - start + 1), cycleEnd,
-      } }
-    }
     return this.commands.shift() ?? null
   }
 
@@ -202,6 +162,12 @@ class MonsterEngine extends RaftEngine {
     return utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
   }
 
+  writeCommandDecision(entry, seq, hash, repair) {
+    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
+      applied_seq = ?, applied_entry_hash = ?, repair_state = ?
+      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair, entry.cmdSeq], 'write CMD decision')
+  }
+
   applySync(entry, seq, hash) {
     const { agree, disagree } = utilm.validateSyncEntry(this, entry)
     const command = this.pendingCommand
@@ -210,20 +176,7 @@ class MonsterEngine extends RaftEngine {
     }
     const repair = !entry.quorum ? Err.REPAIR_NO_QUORUM :
       this.syncAgrees(entry, command.localDigest) ? Err.REPAIR_NONE : Err.REPAIR_OUTSIDE
-    if (repair === Err.REPAIR_NONE) {
-      if (command.scrub) {
-        const next = command.scrub.start + command.scrub.count
-        this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
-        this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
-        this.scrubCmdCount = 0n
-        this.restartScrubTimer()
-      } else { this.scrubCmdCount++ }
-    }
-    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
-      applied_seq = ?, applied_entry_hash = ?, repair_state = ?,
-      scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?
-      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair,
-      this.scrubNextPage, this.scrubCycleEnd, this.scrubCmdCount, entry.cmdSeq], 'write CMD decision')
+    this.writeCommandDecision(entry, seq, hash, repair)
     this.pendingCommand = null
     this.appliedSeq = seq
     this.repairState = repair
@@ -324,9 +277,6 @@ class MonsterEngine extends RaftEngine {
 
   leaderChanged() {
     if (!this.commands) { return }
-    this.executor.cancel(this.scrubTimer)
-    this.scrubTimer = null
-    this.scrubDue = this.state === LEADER && this.scrub !== null && this.scrub.intervalMs !== null
     if (this.state !== LEADER || this.leaderCommand && this.leaderCommand.term !== this.term) {
       const err = failure('node not leader', Err.NOT_LEADER)
       this.executor.cancel(this.reportTimer)
@@ -405,6 +355,10 @@ class MonsterEngine extends RaftEngine {
     this.finishDrain()
   }
 
+  recordApply(receipt, outcomes) {
+    sql.copyApplyInto(this.store.db, receipt)
+  }
+
   receiveApply(reply) {
     const pending = this.pendingApply
     if (!pending || reply.cid !== pending.cid || reply.tickCount !== pending.tickCount) {
@@ -424,15 +378,7 @@ class MonsterEngine extends RaftEngine {
     if (reply.outcomes.length !== pending.count) {
       throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
     }
-    sql.copyApplyInto(this.store.db, receipt)
-    if (pending.scrub) {
-      if (reply.outcomes[0][0] !== 0) {
-        throw failure('scrub result is illegal', Err.MONSTER_ILLEGAL)
-      }
-      const result = util.validate(utilm.scrubResultSchema, reply.outcomes[0][1],
-        'scrub result', Err.RPC_ILLEGAL)
-      this.cacheScrubPageCount(result.pageCount)
-    }
+    this.recordApply(receipt, reply.outcomes)
     this.appliedSeq = receipt.seq
     this.pendingApply = null
     if (receipt.seq > 0n) {

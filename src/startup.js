@@ -1,7 +1,7 @@
 import * as Err from './error.js'
 import { isInputType } from './utilm.js'
 import { Random } from './random.js'
-import { MonsterEngine } from './monster.js'
+import { RepairEngine } from './repair.js'
 
 const illegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
 
@@ -40,7 +40,7 @@ class ProcStartup {
     } else if (message.type === 'reconcile' && this.step === 'adopted') {
       proc.store.reconcile()
       const state = proc.store.pageDigest()
-      proc.engine = new MonsterEngine(proc, this.opts)
+      proc.engine = new RepairEngine(proc, this.opts)
       this.step = 'reconciled'
       proc._ack(message, { state })
     } else if (isInputType(message.type) && this.step === 'reconciled') {
