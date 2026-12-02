@@ -17,6 +17,7 @@ const equal = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 const contextKey = (report) => pack([
   report.receipt.seq, report.receipt.entry_hash, report.pageCount, report.pageSize, report.autoVacuum,
 ]).toString('hex')
+
 const groupBy = (items, key) => {
   const groups = new Map()
   for (const [id, value] of items) {
