@@ -23,10 +23,11 @@ class MonsterEngine extends RaftEngine {
   constructor(proc, opts = {}) {
     super(proc, opts)
     const meta = this.store.load()
+    const pendingEntry = meta.pending_cmd_seq === null ? null : utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry)
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
-      scrub: utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry).scrub ?? null,
+      scrub: pendingEntry.scrub ?? null, repairComplete: pendingEntry.repairComplete ?? null,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
     this.pendingApply = null
@@ -93,7 +94,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   reply(request, err, cmdSeq, outcomes) {
-    if (!request || request.scrub || request.replied) { return }
+    if (!request || request.scrub || request.repairComplete || request.replied) { return }
     request.replied = true
     const message = err ? {
       type: 'err', term: this.term, ...errorToWire(err, false),
@@ -104,7 +105,7 @@ class MonsterEngine extends RaftEngine {
 
   protocolFailure(leaderCommand, err) {
     if (this.leaderCommand !== leaderCommand) { return }
-    if (leaderCommand.request?.scrub || leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
+    if (leaderCommand.request?.scrub || leaderCommand.request?.repairComplete || leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
     this.reply(leaderCommand.request, err)
     if (this.state === LEADER && this.term === leaderCommand.term) { this.follower() }
   }
@@ -141,12 +142,14 @@ class MonsterEngine extends RaftEngine {
     this.reports.clear()
     this.pendingApply = {
       cid, seq, hash, tickCount: this.tickCount,
-      count: entry?.scrub ? 1 : entry?.items.length ?? 0, scrub: entry?.scrub ?? null,
+      count: entry?.scrub || entry?.repairComplete ? 1 : entry?.items.length ?? 0,
+      scrub: entry?.scrub ?? null, repairComplete: entry?.repairComplete ?? null,
     }
     this.output('apply', {
       type: 'execute', cid, tickCount: this.tickCount, term: record.term, seq,
       entryHash: hash, items: entry?.items ?? null, matchIndex: entry?.matchIndex ?? null,
       ...(entry?.scrub ? { scrub: entry.scrub } : {}),
+      ...(entry?.repairComplete ? { repairComplete: entry.repairComplete } : {}),
     })
   }
 
@@ -207,6 +210,7 @@ class MonsterEngine extends RaftEngine {
     const matchIndex = this.nodes.map((id) => id === this.id ? previousSeq : this.replication.get(id)?.matchIndex ?? -1n)
     entries.push(pack({ type: 'cmd', items: request.items, matchIndex,
       ...(request.scrub ? { scrub: request.scrub } : {}),
+      ...(request.repairComplete ? { repairComplete: request.repairComplete } : {}),
     }))
     leaderCommand.cmdSeq = this.appendEntries(entries, (err) => {
       if (err) { this.protocolFailure(leaderCommand, err) }
@@ -320,8 +324,11 @@ class MonsterEngine extends RaftEngine {
     this.appendCommand(command)
   }
 
-  applyReady() {
-    if (this.stopped || this.fatalError || this.pendingApply !== null) { return }
+  applyBlocked() { return false }
+  applyControl() { return false }
+
+  applyNextReady() {
+    if (this.stopped || this.fatalError || this.pendingApply !== null || this.applyBlocked()) { return }
     while (this.appliedSeq < this.commitSeq) {
       const seq = this.appliedSeq + 1n
       const record = this.entry(seq)
@@ -335,6 +342,7 @@ class MonsterEngine extends RaftEngine {
         this.advanceApplied(seq, hash)
       } else {
         const entry = utilm.decodeEntry(record.entry)
+        if (this.applyControl(record, seq, hash, entry)) { return }
         if (entry.type === 'cmd') {
           if (this.draining) { this.finishDrain(); return }
           if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
@@ -384,13 +392,14 @@ class MonsterEngine extends RaftEngine {
     if (receipt.seq > 0n) {
       this.pendingCommand = {
         cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
+        repairComplete: pending.repairComplete,
       }
       if (this.leaderCommand?.cmdSeq === receipt.seq) { this.leaderCommand.outcomes = reply.outcomes }
-      this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub ? 0 : pending.count })
+      this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub || pending.repairComplete ? 0 : pending.count })
       this.announceOutcome()
     }
     this.prune()
-    this.applyReady()
+    this.applyNextReady()
   }
 
   submit(clientId, items) {

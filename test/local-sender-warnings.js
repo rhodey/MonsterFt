@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { cluster, roles } from './helper.js'
 import { encodeFrame } from '../src/wire.js'
@@ -25,7 +26,7 @@ for (const localDelay of [0, 2]) {
       await c.open()
       await c.settled()
       const before = c.warnings.length
-      const wrongClose = encodeFrame({ type: 'close', cid: 'wrong-sender-close' })
+      const wrongClose = encodeFrame({ type: 'close', cid: rpcId('wrong-sender-close') })
       for (const role of owners) {
         await node[role].onReceive(wrongClose, 'a')
         t.ok(node[role].isOpen, `${role} does not process the wrong sender's close request`)
@@ -74,7 +75,7 @@ for (const role of owners) {
         })
         owner.on('close', () => { events.push('close') })
         const before = ownerSends
-        await owner.onReceive(encodeFrame({ type: 'close', cid: 'misrouted' }), 'a')
+        await owner.onReceive(encodeFrame({ type: 'close', cid: rpcId('misrouted') }), 'a')
         await owner.close()
         t.equal(ownerSends, before, 'warning handling sends no reply')
         t.notOk(owner.isOpen, 'listener stops the owner')

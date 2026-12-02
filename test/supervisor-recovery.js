@@ -85,6 +85,7 @@ async function processCluster(options = {}) {
           return deliver()
         }, {
           tickInterval: 5, localTimeout: 1_500, applyTimeout: 400,
+          beforeRepair: options.beforeRepair,
         })
         gate.on('error', (error) => {
           errors.push({ id, role: 'gate', error })
@@ -381,11 +382,12 @@ test('supervised Apply warnings keep their owners running', async (t) => {
   t.end()
 })
 
-test('supervised no-quorum shutdown preserves fences through replacement startup', async (t) => {
+test('supervised no-quorum shutdown preserves fences when online repair is declined', async (t) => {
   const completions = []
-  const closing = new Map()
+  const declined = new Set()
   const shutdowns = []
   const c = await processCluster({
+    beforeRepair({ id }) { declined.add(id); return false },
     receive({ id, role, frame, run }) {
       const message = decodeFrame(frame)
       if (roles.includes(role) && message.type === 'ack' && Array.isArray(message.outputs)) {
@@ -396,19 +398,15 @@ test('supervised no-quorum shutdown preserves fences through replacement startup
       if (error.code !== Err.REPAIR_NO_QUORUM) { return }
       shutdowns.push({ id, run, states: roles.map((role) =>
         read(`${run.base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state) })
-      // Allow one real replacement attempt, then stop its retry loop.
-      if (c.runs.get(id).length >= 2 && !closing.has(id)) {
-        closing.set(id, c.supervisors.get(id).close())
-      }
     },
   })
   try {
     await c.open()
     const impossible = await c.leader().append(Buffer.from('diverge')).catch((err) => err)
     t.equal(impossible.code, Err.REPAIR_NO_QUORUM, 'the early client error remains available')
-    await until(() => closing.size >= 2, 'a majority shuts down and fails replacement startup', 10_000)
-    await Promise.all(closing.values())
-    const fenced = c.ids.filter((id) => closing.has(id))
+    await until(() => declined.size >= 2 && [...declined].every((id) => c.supervisors.get(id).isStopped),
+      'a majority shuts down and declines online repair', 10_000)
+    const fenced = c.ids.filter((id) => declined.has(id))
     t.ok(fenced.length >= 2, 'successor elections carry the no-quorum fence to a majority')
     for (const id of fenced) {
       const base = path.join(c.directory, id)
@@ -419,7 +417,7 @@ test('supervised no-quorum shutdown preserves fences through replacement startup
       t.ok(repairs.every(({ role }) =>
         read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state === BigInt(Err.REPAIR_NO_QUORUM)),
       `${id}: each reporting Proc retains its durable fence`)
-      t.equal(runs.length, 2, `${id}: Supervisor attempted one replacement`)
+      t.equal(runs.length, 1, `${id}: declining repair prevents replacement`)
       for (const run of runs) {
         t.deepEqual(shutdowns.find((shutdown) => shutdown.run === run)?.states,
           Array(3).fill(BigInt(Err.REPAIR_NO_QUORUM)), `${id}: teardown observes three durable fences`)
@@ -430,7 +428,7 @@ test('supervised no-quorum shutdown preserves fences through replacement startup
             const { to, message } = decodePayload(output)
             return to === 'gate' && message.type === 'fence' && message.code === Err.REPAIR_NO_QUORUM
           }))
-        t.ok(completion, `${id}: original and replacement owners publish their fence completion`)
+        t.ok(completion, `${id}: owners publish their fence completion`)
         t.deepEqual(completions.filter((item) => item.run === run && item.message.cid === completion.message.cid)
           .map(({ role }) => role).sort(), [...roles], `${id}: all three completions authorize shutdown`)
       }
@@ -439,7 +437,7 @@ test('supervised no-quorum shutdown preserves fences through replacement startup
           const { to, message: event } = decodePayload(output)
           return to === 'gate' && event.type === 'sync' && !event.quorum
         })), `${id}: terminal SYNC retains its ordinary output`)
-      t.equal(c.supervisors.get(id).gate, null, `${id}: replacement cannot restore participation`)
+      t.equal(c.supervisors.get(id).gate, null, `${id}: declined repair cannot restore participation`)
     }
   } finally { await c.close() }
   t.end()

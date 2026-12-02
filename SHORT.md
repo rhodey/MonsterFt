@@ -118,11 +118,13 @@ The first quorum does not fix the voter set: if A/B/C agree and C fences, D can
 join with matching pinned context/count, letting A/B/D decide remaining groups.
 Completed C votes remain useful. Waiting for D never extends the repair deadline.
 
-Send all differing/missing groups, or every group for full replacement. Relay
-follower bytes when necessary, checking them against the winning hash. The target
-checks received page numbers, types, and bytes against the supplied winning group
-hash, using the supplied types rather than its damaged metadata. Write every
-supplied page; do not skip apparent no-ops. Truncate any excess target tail.
+Send all differing/missing groups, or every group for full replacement. Each
+group is one transfer unit; repairPages bounds its work, buffering, and RPC size.
+Use repairPages for DB1 transfer batches too. Relay follower bytes when needed.
+Keep normal RPC checksums and local Proc agreement, without hashing incoming
+groups at the leader or target. Write every supplied page and truncate any
+excess target tail. Commit and reopen before the full installed-image hash
+validation below; do not skip apparent no-op writes.
 
 The leader's DB2 transfer-completion message supplies the winning page count,
 group size, and complete ordered vector of quorum-winning group hashes, including
@@ -169,13 +171,13 @@ This activation ends the target's repair deadline. Ordinary replication catches
 up from the installed state; there is no restricted catch-up state, final write
 pause, completion-entry prerequisite, or second full scan after catch-up.
 
-Report activation using the retry policy below. Stop on ACK, observed leader/term
+Report activation with `repair_installed` using the retry policy below. Stop on ACK, observed leader/term
 change, shutdown/new fence, or a terminal reply that it no longer owns the attempt.
 It restores fresh replication at its current head + 1 with unknown match progress;
 backtracking finds the target. Duplicates must not reset progress. Abort/timeout
 also restores the entry if still leader; leadership changes rebuild normally.
 Release readers without waiting for catch-up or repair_complete. The target stays
-in normal Raft; lost ready ACKs/timeouts never undo activation or permit old writes.
+in normal Raft; lost installed ACKs/timeouts never undo activation or permit old writes.
 
 ## 6. Schedule one additional repair
 
@@ -219,7 +221,7 @@ this design, but permanent protocol and crash tests remain required.
 
 ## Cleanup and implementation
 
-Ready/release RPCs send immediately, one in flight per peer/operation. Use
+Installed/release RPCs send immediately, one in flight per peer/operation. Use
 appendTimeout; on timeout wait retryms (defaults 1,500 ms + 150 ms). Each retry gets a
 fresh CID for the same attempt. Release retries stop on ACK, leadership loss,
 term change, or shutdown. Repair expiry starts release; it does not stop retries.

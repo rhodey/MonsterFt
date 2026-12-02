@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -190,7 +191,7 @@ for (const seq of [0n, 1n]) {
           await until(() => node.applyReplies.length === 1, 'committed receipt with delayed ACK')
         }
         node.holdFence = true
-        node.rpc(append({ cid: 'cancel', seqP: seq, termP: 1n, commitSeq: seq, replCancelled: true }))
+        node.rpc(append({ cid: rpcId('cancel'), seqP: seq, termP: 1n, commitSeq: seq, replCancelled: true }))
         await until(() => node.fenceReplies.size === 3, 'all three durable fence completions')
         for (const [role, completion] of node.fenceReplies) {
           t.notOk(completion.inTransaction, `${role} sends its completion after COMMIT`)
@@ -208,7 +209,7 @@ for (const seq of [0n, 1n]) {
         t.equal(node.errors.find(({ role }) => role === 'gate').error.code, Err.REPAIR_NO_REPL)
         t.equal(node.errors.filter(({ role, error }) => roles.includes(role) &&
           error.code === Err.REPAIR_NO_REPL).length, 3, 'each Proc listener learns the repair reason')
-        t.notOk(node.remote.some(({ message }) => message.type === 'ack' && message.cid === 'cancel'),
+        t.notOk(node.remote.some(({ message }) => message.type === 'ack' && message.cid === rpcId('cancel')),
           'shutdown needs no cancellation ACK from the follower')
 
         if (boundary === 'rollback on close') {

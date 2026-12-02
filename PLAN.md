@@ -70,8 +70,9 @@ manage owners themselves must provide the same shutdown-completed boundary.
 
 At 4096 bytes per page, 256 pages is 1 MiB. A 10 GiB DB2 has 2,621,440 pages,
 10,240 groups, and 160 KiB of raw 16-byte group hashes before framing. Group
-size controls replacement amplification; it does not require a whole group to
-fit in one transport frame.
+size controls replacement amplification, per-group work, transfer buffering,
+and RPC size. Transfer each DB2 group as one unit without subdivision. Use
+repairPages for DB1 transfer batches as well.
 
 The existing keepTarget=100000 and keepTrigger=102000 defaults leave approximately
 82 minutes of retained history at ten application CMD batches per second plus
@@ -153,19 +154,19 @@ and heartbeat loops skip it, and commitment calculations treat its missing
 progress as unknown. There are no normal replication retries that can set
 replCancelled again during this interval. Repair RPCs continue independently.
 
-When the installed, validated, and activated target reports ready, recreate
+When the installed, validated, and activated target reports `repair_installed`, recreate
 ordinary fresh replication state: nextIndex at the leader's current head plus
 one, matchIndex unknown, and cancellation clear. Existing REPL_BACKTRACK replies
 carry logSeq hints to find the target's position; no special start at S is needed.
 Restore ordinary state on repair abort/timeout too if still leader. Leadership
 changes already discard and rebuild replication state normally. Cleanup and
-duplicate ready notifications must not reset progress after it has been restored.
+duplicate installed notifications must not reset progress after it has been restored.
 
-The ready notification uses the explicit retry policy below; donor timeout also
+The installed notification uses the explicit retry policy below; donor timeout also
 releases the replication hold. Do not wait for a data-append ACK before restoring
 replication. That ACK only triggers the optional subsequent repair command.
 
-## Ready notification and reader-release retries
+## Installed notification and reader-release retries
 
 These two operations share a small, explicit policy, not an assumed universal
 RPC retry mechanism. Send immediately and keep one request in flight per peer
@@ -175,12 +176,12 @@ retrying. Current defaults mean a 1,500 ms response timeout followed by a 150 ms
 delay. Each retry gets a fresh request CID and retains the same repair attempt
 and boundary. Duplicate operations complete idempotently.
 
-For activation-ready, stop retrying on ACK, observed leader/term change,
+For `repair_installed`, stop retrying on ACK, observed leader/term change,
 shutdown or a new fence, or a terminal response that the old donor no longer
 owns the attempt. The target remains in normal Raft operation while notifying;
-stopping these retries cannot undo activation. The donor processes readiness
-once, restoring replication and starting reader release; duplicate readiness
-notifications must not reset replication progress. Its ready ACK need not wait
+stopping these retries cannot undo activation. The donor processes the installed notification
+once, restoring replication and starting reader release; duplicate installed
+notifications must not reset replication progress. Its installed ACK need not wait
 for every follower's release ACK.
 
 For reader release, send on completion, cancellation, or expiry. Retry each
@@ -409,14 +410,15 @@ Compare the target inventory with the winning groups. Send each differing or
 missing group in full; truncate an excess target tail to the winning page count.
 If full replacement was requested, send every group. The leader serves groups
 where its own bytes win and fetches other groups from an agreeing follower's
-same pinned snapshot. Verify fetched bytes against the selected group digest
-before relaying them. The target communicates only with the leader for donation.
+same pinned snapshot. Each request and response transfers a complete group.
+The target communicates only with the leader for donation.
 
-Replacement payloads include the winning group digest, page numbers,
-normalization types, and canonical bytes. The target checks these tuples against
-the selected digest without reclassifying them through its damaged metadata.
-It writes every supplied page except SQLite's unwritable reserved page.
-Do not add target-side no-op skipping.
+Replacement payloads contain page numbers, normalization types, and canonical
+bytes. Keep normal RPC checksums and local Proc agreement, but do not hash
+incoming groups at either the relaying leader or the target. The target writes
+every supplied page except SQLite's unwritable reserved page, commits, then
+checks the installed canonical image against the winning hashes after reopening
+as described below. Do not add target-side no-op skipping.
 
 There is no extra final round asking a quorum to endorse a complete manifest.
 All-group voting already supplies the winning hashes; retain that compact vector
@@ -514,8 +516,7 @@ it; the current leader cannot supply this repair pair.
 Normal CHECK constraints are supported. The existing limitation on separate
 validation connections needing application-defined SQL function registrations
 remains; support for those DB2 schemas is not introduced here. See the existing
-limitations in [doc/DBPAGE.md](doc/DBPAGE.md) and installation evidence in
-[doc/DB2-PAGE-EQUALITY.md](doc/DB2-PAGE-EQUALITY.md).
+limitations in [doc/DBPAGE.md](doc/DBPAGE.md).
 
 ## Activate and rejoin normal Raft
 
@@ -527,11 +528,11 @@ and normal command processing. The installed state is at S; existing replication
 and CMD/SYNC replay catch it up. Do not add a restricted catch-up state, a final
 command-selection pause, or a required repair_complete entry before rejoin.
 
-Notify the donor that activation has completed using the ready-notification
+Notify the donor that activation has completed using the installed-notification
 retry policy and stop conditions above. It restores ordinary replication and
 releases pinned snapshots. Neither snapshot release nor rejoin waits for the
 target to reach the live head or for an optional
-follow-up CMD to commit. A lost ready reply or donor timeout cannot undo local
+follow-up CMD to commit. A lost installed reply or donor timeout cannot undo local
 activation, reopen repair writers, or reinstall the databases. Donor expiry may
 still release its readers and replication hold. Startup follows the durable
 repair marker; absence after successful activation permits normal startup.
@@ -628,7 +629,7 @@ lifecycle hooks.
    Test vetoes, unreadable startup, forced owner cleanup, and rejection of votes
    whose echoed log coordinates differ from the candidate's current request.
 2. Add fresh repair boundaries, pinned readers, session admission, asynchronous
-   work replies, fixed deadlines, and explicit ready/release retries. Test
+   work replies, fixed deadlines, and explicit installed/release retries. Test
    continued writes, lost messages, delayed work, and leadership/term changes.
 3. Add streaming target inventories, all-group voting, follower-byte relay,
    partial/full donation, and attached-target installation. Exercise both local
@@ -662,10 +663,10 @@ Required protocol tests include:
   changes in model/simulation testing of the recovery argument, not just the
   ordinary happy path.
 - Replication-map hold and ordinary restart: no append/heartbeat retries during
-  the admitted repair, deletion of old request IDs, ready-message loss/duplicates,
+  the admitted repair, deletion of old request IDs, installed-message loss/duplicates,
   timeout/abort cleanup, leader changes, and normal backtracking without an
   S-specific cursor. Old ACKs cannot advance restored replication.
-- Ready/release timing and stop conditions: one in-flight request per operation
+- Installed/release timing and stop conditions: one in-flight request per operation
   and peer, fresh CIDs on timeout retries, idempotent handling, and termination
   on the specified ACK/lifecycle/terminal responses. Repair expiry starts release
   retries; it does not cancel them. Followers release on their own election too.
@@ -682,7 +683,7 @@ Required protocol tests include:
   repair_begin. Late same-attempt pages, completion messages, and timers cannot
   reopen writers or reinstall after activation. Keep transport assumptions unchanged.
 - Crashes before/after every DB2/DB1 commit, generation claim, reopen validation,
-  writer retirement, marker removal, and ready ACK. No mixed database pair may
+  writer retirement, marker removal, and installed ACK. No mixed database pair may
   enter normal operation. Test immediate normal voting/replication from S without
   a later completion entry, and lost replies after successful activation.
 - Optional repair_complete: omit when no nominee, trigger only from a fresh
@@ -706,5 +707,5 @@ Required protocol tests include:
   normal writes continuing, WAL growth, sync=FULL, validation, and catch-up.
   Cover the reserved lock-byte page and retention expiry during transfer.
 
-Existing page experiments establish useful SQLite behavior, not completion of
-these RPC, lifecycle, election, and crash-recovery tests.
+Page-level regression tests alone do not replace these RPC, lifecycle,
+election, and crash-recovery tests.

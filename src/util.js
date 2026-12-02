@@ -8,7 +8,7 @@ const { XXHash128 } = xxhash
 const HASH_BYTES = 16
 const MAX_INT = 9_223_372_036_854_775_807n
 
-const isCid = (cid) => typeof cid === 'string' && cid.length > 0
+const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
 const isSeed = (seed) => Buffer.isBuffer(seed) && seed.length === 16 &&
@@ -19,7 +19,8 @@ const isRpc = (msg) => msg !== null && typeof msg === 'object' &&
   typeof msg.type === 'string'
 
 const schemas = {
-  cid: z.string().min(1),
+  id: z.string().min(1),
+  cid: z.string().min(32),
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
@@ -37,7 +38,7 @@ const logRecordSchema = z.looseObject({ term: schemas.term, entry: schemas.bytes
 const logSchemas = {
   record: logRecordSchema,
   row: logRecordSchema.extend({ seq: schemas.nonnegativeSeq }),
-  election: z.looseObject({ term: schemas.term, votedFor: schemas.cid.nullable() }),
+  election: z.looseObject({ term: schemas.term, votedFor: schemas.id.nullable() }),
 }
 
 const ack_err = z.looseObject({
@@ -51,6 +52,7 @@ const raftSchemas = {
   }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
+    termP: schemas.seq, seqP: schemas.seq,
   }),
   append: z.looseObject({
     type: z.literal('append'), cid: schemas.cid, term: schemas.term,
@@ -140,10 +142,14 @@ function firstIssue(issues) {
 function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
   if (schema.validate(value)) { return value }
   const issue = firstIssue(schema.safeParse(value).error.issues)
-  const path = issue.path.reduce((text, key) => typeof key === 'number'
-    ? `${text}[${key}]` : `${text}${text ? '.' : ''}${String(key)}`, '')
+  const path = issue.path.reduce((text, key) => {
+    if (typeof key === 'number') { return `${text}[${key}]` }
+    const separator = text ? '.' : ''
+    return `${text}${separator}${String(key)}`
+  }, '')
   const problem = code === Err.LOG_CORRUPT || code === Err.MONSTER_CORRUPT ? 'corrupt' : 'illegal'
-  throw new Err.ErrorWithCode(`${label}${path ? ` ${path}` : ''} is ${problem}`, code)
+  const location = path ? `${label} ${path}` : label
+  throw new Err.ErrorWithCode(`${location} is ${problem}`, code)
 }
 
 export {

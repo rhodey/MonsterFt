@@ -1,14 +1,19 @@
 import * as Err from './error.js'
-import { isInputType } from './utilm.js'
+import { isInputType, normalizeRepairOptions } from './utilm.js'
 import { Random } from './random.js'
-import { RepairEngine } from './repair.js'
+import { normalizeRaftOptions, raftRetryMs } from './raft.js'
+import { RepairEngine } from './repair/repair-engine.js'
 
 const illegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
 
 class ProcStartup {
-  constructor(proc, opts) {
+  constructor(proc, databasePath, opts) {
     this.proc = proc
-    this.opts = opts
+    this.opts = normalizeRaftOptions(opts)
+    this.repairSettings = {
+      databasePath, ...normalizeRepairOptions(this.opts),
+      appendTimeout: this.opts.appendTimeout, retryms: raftRetryMs(this.opts.electionTimeout),
+    }
     this.seed = null
     this.step = 'hello'
   }
@@ -20,7 +25,7 @@ class ProcStartup {
       if (this.step !== 'hello') { throw illegal('Proc received hello after startup') }
       // Hello can repeat until open, without advancing the shared generator.
       this.seed = message.seed
-      proc._ack(message)
+      proc._ack(message, { repair: this.repairSettings })
       return
     }
     if (this.seed === null) { throw illegal('Proc has not received hello') }

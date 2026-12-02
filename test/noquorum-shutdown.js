@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
@@ -105,13 +106,13 @@ for (const size of [3, 5]) {
         'the election no-op/setup is committed and applied everywhere')
 
       n.invoke('a', (member) => member.input('append', {
-        clientId: 'different-outcomes', items: [Buffer.from('one')],
+        clientId: rpcId('different-outcomes'), items: [Buffer.from('one')],
       }))
       n.drain(() => first.proc.log.seq === 2n)
       const sync = unpack(first.rows().find((row) => row.seq === 2n).entry)
       t.equal(sync.type, 'sync')
       t.equal(sync.quorum, false, 'distinct application outcomes produce the no-quorum SYNC')
-      t.equal(n.clients.find((reply) => reply.clientId === 'different-outcomes')?.code,
+      t.equal(n.clients.find((reply) => reply.clientId === rpcId('different-outcomes'))?.code,
         Err.REPAIR_NO_QUORUM, 'the client can learn the decision before SYNC commitment')
       t.equal(first.proc.engine.commitSeq, 1n, 'SYNC has not committed yet')
       t.ok([...n.members.values()].every((member) => member.procs.every((proc) => proc.isOpen)),

@@ -77,7 +77,9 @@ function harness(options = {}) {
     }
     gate = new Gate('a', ['a', 'b', 'c'], () => {}, localSend, {
       tickInterval: 10_000, localTimeout: 100, applyTimeout: 100,
+      ...options.gateOptions,
     })
+    if (options.repair) { gate.repair = (context) => options.repair(run, context) }
     gate.on('error', (error) => run.diagnostics.push(error))
     gate.on('close', () => { run.gateClosed += 1 })
     run.gate = gate
@@ -471,6 +473,68 @@ test('Supervisor graceful close releases real SQLite owners and reopens retained
   t.end()
 })
 
+test('real startup database failures reach Gate over IPC before coordinated owner shutdown', async (t) => {
+  const owner = new URL('./fixtures/supervisor-owner.js', import.meta.url)
+  for (const fault of ['DB1', 'DB2']) {
+    const directory = fs.mkdtempSync('/tmp/monsterft-startup-ipc-')
+    const base = path.join(directory, 'a')
+    const paths = databasePaths(base)
+    if (fault === 'DB1') { fs.writeFileSync(paths.procC, 'unreadable database') }
+    let children
+    let cleaned = false
+    let attempts = 0
+    let callbacks = 0
+    const errors = []
+    const supervisor = new Supervisor(async () => {
+      attempts += 1
+      const local = new UdxRouter(roles, { directory })
+      await local.open()
+      let gate
+      gate = new Gate('a', ['a', 'b', 'c'], () => {}, (to, frame) => {
+        if (fault === 'DB2' && to === 'apply' && wire.decodeFrame(frame).type === 'open') {
+          fs.writeFileSync(paths.apply, 'unreadable database')
+        }
+        return local.send(to, frame)
+      }, {
+        localTimeout: 3_000,
+        beforeRepair(context) {
+          callbacks += 1
+          t.equal(context.reason.code, Err.REPAIR_STARTUP, `${fault}: startup failure requests repair`)
+          t.ok(cleaned && [...children.values()].every(exited), `${fault}: callback follows confirmed owner cleanup`)
+          return false
+        },
+      })
+      gate.on('error', (error) => errors.push(error))
+      local.on('message', (role, frame) => gate.onReceive(frame, role))
+      return {
+        gate,
+        children: Object.fromEntries(roles.map((role) => [role, {
+          file: owner, args: [role, 'a', base, local.paths[role]],
+        }])),
+        ready: async (owners) => { children = owners; await local.ready() },
+        failed: local.failed,
+        stop: () => local.stop(),
+        cleanup: async () => { await local.close(); cleaned = true },
+      }
+    }, { restartDelay: 5, startupTimeout: 5_000 })
+    supervisor.on('error', (error) => errors.push(error))
+    try {
+      const failure = await supervisor.open().catch((error) => error)
+      t.equal(failure.code, Err.REPAIR_STARTUP)
+      t.ok(supervisor.isStopped)
+      t.equal(callbacks, 1, `${fault}: unreadable startup enters repair directly`)
+      t.equal(attempts, 1, 'the child exit does not turn repair into an ordinary restart')
+      t.ok([...children.values()].every((child) => child.signalCode === 'SIGKILL'),
+        'owners wait for Supervisor instead of exiting before their failure is delivered')
+      t.deepEqual(errors.map((error) => error.code), [Err.REPAIR_STARTUP], 'Gate owns the startup failure diagnostic')
+    } finally {
+      await supervisor.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  }
+  t.end()
+})
+
 test('Supervisor reaps the old group before restarting after a child exits', async (t) => {
   let stoppedBeforeReport = false
   const h = harness({
@@ -519,10 +583,18 @@ test('Supervisor restarts a fatal Gate without mirroring its diagnostic', async 
   t.end()
 })
 
-test('Supervisor force-stops an agreed NO_REPL fence and cannot reopen fenced startup', async (t) => {
+test('Supervisor force-stops an agreed NO_REPL fence and stays stopped when repair is disabled', async (t) => {
+  const directory = fs.mkdtempSync('/tmp/monsterft-disabled-repair-')
   const h = harness({
     local(run, to, message, reply) {
-      if (message.type !== 'append' && !(run.number > 0 && message.type === 'start')) { return }
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, { type: 'ack', cid: message.cid, repair: {
+          databasePath: path.join(directory, 'node'), repairPages: 0, repairTimeout: 0,
+          appendTimeout: 100, retryms: 150,
+        } })
+        return true
+      }
+      if (message.type !== 'append') { return }
       const outputs = [wire.encodePayload({
         to: 'gate', message: { type: 'fence', code: Err.REPAIR_NO_REPL },
       })]
@@ -536,9 +608,9 @@ test('Supervisor force-stops an agreed NO_REPL fence and cannot reopen fenced st
     const first = h.runs[0]
     const error = await first.gate.append(Buffer.from('cancelled replication')).catch((err) => err)
     t.equal(error.code, Err.REPAIR_NO_REPL)
-    await until(() => h.runs.length > 1 && h.runs[1].cleaned === 1,
-      'fenced replacement rejected and cleaned up')
-    for (const run of h.runs.slice(0, 2)) {
+    await until(() => h.supervisor.isStopped && first.cleaned === 1,
+      'fenced owners cleaned up without replacement')
+    for (const run of h.runs) {
       t.equal(run.diagnostics.at(-1).code, Err.REPAIR_NO_REPL)
       t.notOk(run.requests.some(({ message }) => message.type === 'close'),
         'automatic repair shutdown takes the forceful path without close RPCs')
@@ -548,11 +620,156 @@ test('Supervisor force-stops an agreed NO_REPL fence and cannot reopen fenced st
       t.equal(run.cleaned, 1)
       t.ok(run.exitedAtCleanup)
     }
-    t.equal(h.opens.length, 1, 'fenced replacement never becomes an open node')
-    t.notOk(h.runs[1].requests.some(({ message }) => message.type === 'append'),
-      'supervision does not replay the interrupted command')
+    t.equal(h.opens.length, 1)
+    t.equal(h.runs.length, 1, 'disabled repair prohibits normal restart of fenced databases')
     t.deepEqual(h.errors, [], 'Gate owns the repair diagnostic')
-  } finally { await h.supervisor.close() }
+  } finally {
+    await h.supervisor.close()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+  t.end()
+})
+
+for (const brokenRole of roles) {
+  test(`Supervisor asks beforeRepair after ${brokenRole} startup failure and owner cleanup`, async (t) => {
+    const directory = fs.mkdtempSync('/tmp/monsterft-startup-repair-')
+    let callbacks = 0
+    const h = harness({
+      gateOptions: {
+        beforeRepair(context) {
+          callbacks++
+          const run = h.runs[0]
+          t.equal(context.id, 'a')
+          t.equal(context.reason.code, Err.REPAIR_STARTUP)
+          t.equal(run.cleaned, 1, 'transport cleanup precedes operator approval')
+          t.ok([...run.children.values()].every(exited), 'every old owner has been reaped')
+          return false
+        },
+      },
+      local(run, to, message, reply) {
+        if (message.type === 'hello' && to !== 'apply') {
+          reply(to, { type: 'ack', cid: message.cid, repair: {
+            databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
+            appendTimeout: 100, retryms: 150,
+          } })
+          return true
+        }
+        if (message.type === 'open' && to === brokenRole) {
+          reply(to, { type: 'err', cid: message.cid,
+            message: 'database cannot open', code: Err.REPAIR_STARTUP })
+          return true
+        }
+      },
+    })
+    try {
+      const failure = await h.supervisor.open().catch((err) => err)
+      t.equal(failure.code, Err.REPAIR_STARTUP)
+      t.equal(callbacks, 1)
+      t.equal(h.supervisor.isStopped, true, 'a veto leaves the node stopped')
+      t.equal(h.runs.length, 1, 'unreadable startup does not loop through reconciliation')
+      t.equal(h.opens.length, 0)
+      t.notOk(h.runs[0].requests.some(({ message }) => message.type === 'capture'),
+        'repair admission needs no readable DB1 or persisted fence')
+    } finally {
+      await h.supervisor.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+    t.end()
+  })
+}
+
+test('Supervisor repairs on a fresh transport before launching replacement owners', async (t) => {
+  const directory = fs.mkdtempSync('/tmp/monsterft-supervised-repair-')
+  const repairing = deferred()
+  let repairStarted = false
+  let callbacks = 0
+  const h = harness({
+    gateOptions: { beforeRepair() { callbacks++; return true } },
+    async repair(run, context) {
+      repairStarted = true
+      t.equal(run.number, 1)
+      t.equal(run.children, null, 'the target is outside Raft with no replacement DB owners')
+      t.ok([...h.runs[0].children.values()].every(exited))
+      t.equal(h.runs[0].cleaned, 1)
+      t.equal(context.databasePath, path.join(directory, 'node'))
+      t.equal(context.repairPages, 256)
+      t.ok(context.deadline > Date.now())
+      await repairing.promise
+    },
+    local(run, to, message, reply) {
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, { type: 'ack', cid: message.cid, repair: {
+          databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
+          appendTimeout: 100, retryms: 150,
+        } })
+        return true
+      }
+      if (run.number === 0 && message.type === 'open' && to === 'procC') {
+        reply(to, { type: 'err', cid: message.cid,
+          message: 'DB1 cannot open', code: Err.REPAIR_STARTUP })
+        return true
+      }
+    },
+  })
+  try {
+    const opening = h.supervisor.open()
+    await until(() => repairStarted, 'repair-only transport startup')
+    t.equal(h.runs[1].requests.length, 0, 'repair mode has not started local database opening')
+    repairing.resolve()
+    await opening
+    t.equal(callbacks, 1)
+    t.equal(h.runs.length, 2)
+    t.equal(h.opens.length, 1, 'normal operation starts only after durable activation')
+    t.ok(h.runs[1].children)
+    t.ok(h.supervisor.gate.isOpen)
+  } finally {
+    repairing.resolve()
+    await h.supervisor.close()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+  t.end()
+})
+
+test('Supervisor awaits retired target work before transport cleanup', async (t) => {
+  const directory = fs.mkdtempSync('/tmp/monsterft-retired-repair-')
+  const retired = deferred()
+  let repairing = false
+  const h = harness({
+    async repair() { repairing = true; await retired.promise },
+    local(run, to, message, reply) {
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, { type: 'ack', cid: message.cid, repair: {
+          databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
+          appendTimeout: 100, retryms: 150,
+        } })
+        return true
+      }
+      if (run.number === 0 && message.type === 'open' && to === 'apply') {
+        reply(to, { type: 'err', cid: message.cid,
+          message: 'DB2 cannot open', code: Err.REPAIR_STARTUP })
+        return true
+      }
+    },
+  })
+  try {
+    const opening = h.supervisor.open().catch((error) => error)
+    await until(() => repairing, 'repair target startup')
+    const target = h.runs[1]
+    const closing = h.supervisor.close()
+    await pause(10)
+    t.equal(target.stopped, 1, 'transport stops while cancelled work unwinds')
+    t.equal(target.cleaned, 0, 'cleanup cannot race an outstanding maintenance reader')
+    t.equal(target.children, null, 'no normal owner was launched')
+    retired.resolve()
+    await closing
+    t.equal(target.cleaned, 1)
+    t.equal((await opening).code, Err.NODE_NOT_OPEN)
+    t.equal(h.runs.length, 2, 'retired installation cannot start another owner group')
+  } finally {
+    retired.resolve()
+    await h.supervisor.close()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
   t.end()
 })
 

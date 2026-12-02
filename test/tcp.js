@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import net from 'node:net'
 import { tcpServer, tcpClient } from '../src/net/tcp.js'
@@ -43,11 +44,11 @@ test('TCP transports exact checksummed Buffers including nested Raft and Apply r
         { term: 0n, entry: Buffer.alloc(0) },
         { term: 3n, entry: Buffer.from([0, 255, 128]) },
       ] },
-      { type: 'ack', cid: 'apply', tickCount: 83n, receipt: {
+      { type: 'ack', cid: rpcId('apply'), tickCount: 83n, receipt: {
         seq: 15n, entry_hash: Buffer.alloc(16, 9), local_digest: Buffer.alloc(16, 4),
       }, outcomes: [[0, { answer: 42 }], [1, 'failed', Err.APPLY_ERROR, 1555,
         'Error: failed\n    at userApply (/app.js:15:2)']] },
-      { type: 'err', term: 3n, cid: 'hint', code: Err.REPL_BACKTRACK, logSeq: -1n },
+      { type: 'err', term: 3n, cid: rpcId('hint'), code: Err.REPL_BACKTRACK, logSeq: -1n },
       { type: 'large', data: Buffer.alloc(256 * 1024, 0xff) },
     ]
     for (const message of messages) {

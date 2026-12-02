@@ -1,12 +1,31 @@
 import test from 'tape'
+import { rpcId } from './fixtures/rpc-id.js'
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { schemas, raftSchemas, validate } from '../src/util.js'
+import { schemas, logSchemas, raftSchemas, isCid, validate } from '../src/util.js'
+import { Random } from '../src/random.js'
 import * as Err from '../src/error.js'
 
 const max = 9_223_372_036_854_775_807n
 const append = (fields = {}) => ({
-  type: 'append', cid: 'page', term: 1n, termP: -1n, seqP: -1n,
+  type: 'append', cid: rpcId('page'), term: 1n, termP: -1n, seqP: -1n,
   commitSeq: -1n, ...(fields.data === undefined ? { replCancelled: false } : {}), ...fields,
+})
+
+test('RPC identifiers require generated lengths while member IDs can be one character', (t) => {
+  for (const value of [undefined, null, '', 'a', 'a'.repeat(31), 32]) {
+    t.notOk(schemas.cid.validate(value), 'CID schema rejects an invalid or short identifier')
+    t.notOk(isCid(value), 'CID predicate rejects the same identifier')
+  }
+  for (const value of ['a'.repeat(32), new Random(Buffer.alloc(16, 1)).cid(), randomUUID()]) {
+    t.ok(schemas.cid.validate(value), 'CID schema accepts generated request formats and the minimum length')
+    t.ok(isCid(value), 'CID predicate accepts the same identifier')
+  }
+  t.ok(schemas.id.validate('a'), 'a one-character member ID remains valid')
+  for (const value of ['', null, 1]) t.notOk(schemas.id.validate(value))
+  t.ok(logSchemas.election.validate({ term: 1n, votedFor: 'a' }), 'persisted votes use member IDs')
+  t.notOk(logSchemas.election.validate({ term: 1n, votedFor: '' }), 'empty member IDs remain invalid')
+  t.end()
 })
 
 test('protocol schema validation preserves original objects and byte views', (t) => {
@@ -71,12 +90,29 @@ test('protocol validation reports field paths without exposing Zod errors', (t) 
   t.end()
 })
 
+test('vote replies require both uncoerced candidate log coordinates', (t) => {
+  const vote = { type: 'vote', term: 4n, termP: 2n, seqP: 9n, voteGranted: true }
+  t.equal(validate(raftSchemas.vote, vote, 'vote'), vote, 'valid replies retain their original fields')
+  for (const field of ['termP', 'seqP']) {
+    for (const value of [-1n, 0n, max]) {
+      t.ok(raftSchemas.vote.validate({ ...vote, [field]: value }), `${field} accepts ${value}`)
+    }
+    for (const value of [undefined, null, -2n, max + 1n, 1, '1']) {
+      t.notOk(raftSchemas.vote.validate({ ...vote, [field]: value }), `${field} rejects ${value}`)
+    }
+    const missing = { ...vote }
+    delete missing[field]
+    t.notOk(raftSchemas.vote.validate(missing), `missing ${field} is rejected`)
+  }
+  t.end()
+})
+
 test('Raft ack_err headers leave success fields and error normalization to their owners', (t) => {
-  const error = { type: 'err', cid: 'request', term: 9n }
+  const error = { type: 'err', cid: rpcId('request'), term: 9n }
   t.ok(raftSchemas.ack_err.validate(error), 'error body fields may be absent')
   t.ok(raftSchemas.ack_err.validate({ ...error, code: 'native', message: 17, logSeq: 'bad' }),
     'normalization and optional hint fallback remain owner decisions')
-  t.ok(raftSchemas.ack_err.validate({ type: 'ack', cid: 'request', term: 9n }),
+  t.ok(raftSchemas.ack_err.validate({ type: 'ack', cid: rpcId('request'), term: 9n }),
     'ACK body requirements depend on the outstanding request')
   t.notOk(raftSchemas.ack_err.validate({ ...error, term: max + 1n }))
   t.notOk(raftSchemas.ack_err.validate({ ...error, cid: '' }))

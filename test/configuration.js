@@ -1,6 +1,12 @@
 import test from 'tape'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { Gate, MonsterProc } from '../src/index.js'
+import { openApplyDatabase } from '../src/storage.js'
+import { encodeFrame, decodeFrame } from '../src/wire.js'
 import { protocol } from './fixtures/protocol.js'
+import { rpcId } from './fixtures/rpc-id.js'
 import * as Err from '../src/error.js'
 
 test('component membership and protocol configuration retain supported boundaries', (t) => {
@@ -16,8 +22,9 @@ test('component membership and protocol configuration retain supported boundarie
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     const minimum = name === 'electionTimeout' ? 10 : 1
-    for (const value of [null, false, 0, -1, 1.5, NaN, Infinity, '100', 100n, minimum - 1]) {
-      invalid(() => protocol({ [name]: value }))
+    for (const value of [undefined, null, false, 0, -1, 1.5, NaN, Infinity, '100', 100n, minimum - 1]) {
+      invalid(() => new MonsterProc('procA', 'a', ['a', 'b', 'c'], noop,
+        '/tmp/not-opened', { [name]: value }))
     }
     const f = protocol({ [name]: minimum })
     t.equal(f.proc.engine.opts[name], minimum)
@@ -27,5 +34,60 @@ test('component membership and protocol configuration retain supported boundarie
   const f = protocol({ quorum: 3 })
   t.equal(f.proc.engine.quorum, 3, 'all-node quorum is allowed')
   f.close()
+  t.end()
+})
+
+test('hello supplies repair settings before database opens with the same timing as Raft', (t) => {
+  for (const [options, appendTimeout, retryms, repairPages, repairTimeout] of [
+    [{}, 1_500, 150, 256, 900_000],
+    [{ appendTimeout: 83, electionTimeout: 730, repairPages: 17, repairTimeout: 32_000 },
+      83, 73, 17, 32_000],
+    [{ electionTimeout: 10, repairPages: 0, repairTimeout: 0 }, 1_500, 2, 0, 0],
+  ]) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-repair-settings-'))
+    const databasePath = path.join(directory, 'node')
+    const replies = new Map()
+    const procs = []
+    let apply
+    let next = 0
+    const request = (proc, type) => {
+      const cid = rpcId(`settings-${++next}`)
+      proc.onReceive(encodeFrame({ type, cid, seed: Buffer.alloc(16, 1) }), 'gate')
+      return replies.get(cid)
+    }
+    try {
+      for (const role of ['procA', 'procB', 'procC']) {
+        procs.push(new MonsterProc(role, 'a', ['a', 'b', 'c'], (_, frame) => {
+          const reply = decodeFrame(frame)
+          replies.set(reply.cid, reply)
+        }, databasePath, options))
+      }
+      const settings = procs.map((proc) => {
+        const hello = request(proc, 'hello')
+        t.equal(hello.type, 'ack')
+        t.deepEqual(hello.repair, { databasePath, repairPages, repairTimeout, appendTimeout, retryms },
+          `${proc.role}: hello contains resolved repair settings`)
+        t.equal(proc.db, null, 'hello does not need a database connection')
+        t.equal(proc.engine, null, 'hello does not need a Raft engine')
+        return hello.repair
+      })
+      t.deepEqual(fs.readdirSync(directory), [], 'hello creates no database files')
+      for (const proc of procs) { t.equal(request(proc, 'open').type, 'ack') }
+      apply = openApplyDatabase(databasePath, Buffer.alloc(16, 1))
+      for (const type of ['capture', 'adopt', 'reconcile']) {
+        for (const proc of procs) { t.equal(request(proc, type).type, 'ack') }
+      }
+      for (const [index, proc] of procs.entries()) {
+        t.equal(proc.engine.opts.appendTimeout, settings[index].appendTimeout,
+          `${proc.role}: Raft and repair use the same RPC timeout`)
+        t.equal(proc.engine.retryms, settings[index].retryms,
+          `${proc.role}: Raft and repair use the same retry delay`)
+      }
+    } finally {
+      for (const proc of procs) { proc.close() }
+      apply?.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  }
   t.end()
 })

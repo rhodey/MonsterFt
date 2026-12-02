@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -37,7 +38,7 @@ function fixture() {
       const group = {
         procs, replies, events,
         request(i, type, fields = {}) {
-          const message = { cid: `cleanup-${++cid}`, type, ...fields }
+          const message = { cid: rpcId(`cleanup-${++cid}`), type, ...fields }
           procs[i].onReceive(wire.encodeFrame(message), 'gate')
           return replies[i].find((reply) => reply.cid === message.cid)
         },
@@ -104,11 +105,15 @@ test('Proc startup preserves operation failures and attempts database cleanup on
       proc.on('error', () => {
         try { proc.close() } catch (err) { reentrant.push(err) }
       })
-      t.equal(group.request(0, phase), undefined, `${phase}: failure sends no completion`)
+      const response = group.request(0, phase)
+      if (phase === 'open') {
+        t.equal(response?.type, 'err', 'failed open never sends a successful completion')
+        t.equal(response?.code, Err.REPAIR_STARTUP, 'database startup failure is offered to repair')
+      } else { t.equal(response, undefined, `${phase}: stale generation sends no completion`) }
       t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'error'],
         `${phase}: reports original and cleanup failures without close`)
       const original = group.events[0][0].error
-      t.equal(original.code, phase === 'open' ? Err.SQLITE_ERROR : Err.GENERATION_DIFF,
+      t.equal(original.code, phase === 'open' ? Err.REPAIR_STARTUP : Err.GENERATION_DIFF,
         `${phase}: original failure is reported first`)
       t.ok(original.message.includes(phase === 'open' ? 'generation claim failed' : 'generation different'),
         `${phase}: original diagnostic is preserved`)
@@ -246,12 +251,14 @@ test('adoption readback rejects altered pages before commit and preserves recove
         }
         return write()
       })
-      t.equal(group.request(0, 'adopt'), undefined, `${table}: failed copy sends no completion`)
+      const response = group.request(0, 'adopt')
+      t.equal(response?.type, 'err', `${table}: failed copy cannot ACK adoption`)
+      t.equal(response?.code, Err.REPAIR_STARTUP)
       restore()
       t.ok(injected, 'the copied page was changed')
       t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
         `${table}: original failure precedes owner shutdown`)
-      t.equal(group.events[0][0].error.code, Err.MONSTER_CORRUPT,
+      t.equal(group.events[0][0].error.code, Err.REPAIR_STARTUP,
         `${table}: structurally valid wrong page fails verification`)
       t.deepEqual(snapshot(), before, `${table}: rollback preserves every original page image`)
       for (const proc of group.procs) { proc.close() }
@@ -399,7 +406,9 @@ test('partial capture failures release every reader already opened', (t) => {
         }
         return nativeExec.call(this, sql)
       }
-      t.equal(group.request(0, 'capture'), undefined, `reader ${failAt}: no capture completion`)
+      const response = group.request(0, 'capture')
+      t.equal(response?.type, 'err', `reader ${failAt}: failed capture cannot ACK`)
+      t.equal(response?.code, Err.REPAIR_STARTUP)
       DatabaseSync.prototype.exec = nativeExec
       t.equal(readers.length, failAt, 'the failure occurs at the intended reader')
       t.ok(readers.every((db) => !db.isOpen), 'every opened reader is closed')
@@ -468,7 +477,9 @@ test('capture cleanup failure releases the selected donor and every remaining re
       if (this === readers[0]) { throw failure }
       return nativeClose.call(this)
     }
-    t.equal(group.request(0, 'capture'), undefined, 'cleanup failure prevents capture completion')
+    const response = group.request(0, 'capture')
+    t.equal(response?.type, 'err', 'cleanup failure prevents successful capture completion')
+    t.equal(response?.code, Err.REPAIR_STARTUP)
     t.equal(group.events[0][0].error, failure)
     t.ok(readers.every((db) => attempts.get(db) === 1), 'every reader receives one cleanup attempt')
     t.ok(readers.slice(1).every((db) => !db.isOpen), 'selected donor and other readers are released')
@@ -501,7 +512,9 @@ test('failed donor cleanup cannot replace an installation failure', (t) => {
       return nativeClose.call(this)
     }
     restore = interceptPageWrites(() => { throw failure })
-    t.equal(group.request(0, 'adopt'), undefined)
+    const response = group.request(0, 'adopt')
+    t.equal(response?.type, 'err')
+    t.equal(response?.code, Err.REPAIR_STARTUP)
     t.equal(group.events[0][0].error, failure, 'the original installation error reaches listeners')
     t.equal(attempts, 1, 'donor cleanup is attempted only once')
     t.notOk(proc.log.isOpen, 'owner cleanup still completes')

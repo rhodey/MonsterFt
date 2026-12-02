@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -47,7 +48,7 @@ function fixture(opts={}) {
   return {
     base, procs, replies, events, paths: databasePaths(base),
     request(i, message) {
-      message = { cid: `request-${++cid}`, ...message }
+      message = { cid: rpcId(`request-${++cid}`), ...message }
       procs[i].onReceive(wire.encodeFrame(message), 'gate')
       return replies[i].find((reply) => reply.cid === message.cid)
     },
@@ -206,7 +207,7 @@ test('Proc completes startup before synchronous ACK delivery can reenter', (t) =
       let delivered = 0
       proc._localSend = (to, frame) => {
         send(to, frame)
-        if (wire.decodeFrame(frame).cid !== 'start-completion') { return }
+        if (wire.decodeFrame(frame).cid !== rpcId('start-completion')) { return }
         delivered++
         t.ok(proc.isOpen, 'runtime is available before the start ACK is delivered')
         t.equal(proc._startup, null, 'startup helper has been released')
@@ -218,7 +219,7 @@ test('Proc completes startup before synchronous ACK delivery can reenter', (t) =
           ? f.input(0, 'tick') : f.request(0, { type: 'close' })
         t.equal(next.type, 'ack', `immediate ${action} is accepted`)
       }
-      t.equal(f.input(0, 'start', { cid: 'start-completion' }).type, 'ack')
+      t.equal(f.input(0, 'start', { cid: rpcId('start-completion') }).type, 'ack')
       t.equal(delivered, 1, 'start is acknowledged once')
       t.equal(proc.isOpen, action === 'tick', 'returning from start does not undo reentrant shutdown')
       if (action === 'tick') { t.equal(proc.tickCount, 2n, 'the immediate runtime input completes') }
@@ -407,8 +408,10 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
         frame: wire.encodeFrame({ to: 'a', message: { ...message, from: 'b' } }),
       })
       f.input(0, 'start')
-      f.input(0, 'tick', { timems: 10_000 })
-      const election = receive({ type: 'vote', term: 1n, voteGranted: true })
+      const started = f.input(0, 'tick', { timems: 10_000 })
+      const { term, termP, seqP } = started.outputs.map(wire.decodePayload)
+        .find(({ to, message }) => to === 'b' && message.type === 'vote_request').message
+      const election = receive({ type: 'vote', term, termP, seqP, voteGranted: true })
       const append = election.outputs.map(wire.decodePayload)
         .find(({ to, message }) => to === 'b' && message.type === 'append').message
       const committed = receive({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
@@ -425,8 +428,8 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
         BEGIN SELECT RAISE(ABORT, 'injected CMD insert'); END
       `)
       const response = forwarded ? receive({
-        type: 'fwd_cmd', cid: 'forwarded', term: 1n, items: [Buffer.from('cmd')],
-      }) : f.input(0, 'append', { clientId: 'local', items: [Buffer.from('cmd')] })
+        type: 'fwd_cmd', cid: rpcId('forwarded'), term: 1n, items: [Buffer.from('cmd')],
+      }) : f.input(0, 'append', { clientId: rpcId('local'), items: [Buffer.from('cmd')] })
       t.equal(response, undefined, `${forwarded ? 'forwarded' : 'local'} SQL failure aborts input without a reply`)
       t.notOk(proc.isOpen, 'node cannot keep a half-started command in runtime')
       t.match(f.events[0].find((event) => event.type === 'error').value.message, /injected CMD insert/,
@@ -444,7 +447,7 @@ test('Proc independently matches Apply replies to the original execution identit
     try {
       f.input(0, 'start')
       const committed = f.input(0, 'cluster_message', { frame: wire.encodeFrame({
-        to: 'a', message: { type: 'append', from: 'b', cid: 'setup', term: 1n,
+        to: 'a', message: { type: 'append', from: 'b', cid: rpcId('setup'), term: 1n,
           termP: -1n, seqP: -1n, commitSeq: 0n,
           data: [{ term: 1n, entry: Buffer.alloc(0) }],
         },
@@ -460,7 +463,7 @@ test('Proc independently matches Apply replies to the original execution identit
       if (kind === 'missing tick') { delete reply.tickCount }
       if (kind === 'delivery tick') { reply.tickCount = proc.tickCount + 1n }
       if (kind === 'number tick') { reply.tickCount = Number(execute.tickCount) }
-      if (kind === 'wrong cid') { reply.cid = 'unrelated-execution' }
+      if (kind === 'wrong cid') { reply.cid = rpcId('unrelated-execution') }
       if (kind === 'missing cid') { delete reply.cid }
       const completion = f.input(0, 'apply_result', { reply })
       const applied = readDatabase(f.paths.procA, (db) =>
@@ -598,7 +601,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
   try {
     f.input(0, 'start')
     const frame = wire.encodeFrame({ to: 'a', message: {
-      type: 'append', from: 'b', cid: 'replication', term: 9n,
+      type: 'append', from: 'b', cid: rpcId('replication'), term: 9n,
       seqP: -1n, termP: -1n, commitSeq: -1n,
       data: [{ term: 9n, entry: Buffer.from('must not write') }],
     } })
@@ -616,7 +619,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
 
 test('remote decode and envelope failures complete ordered inputs and still run due timers', (t) => {
   const envelope = { to: 'a', message: {
-    from: 'b', type: 'append', cid: 'remote', term: 9n,
+    from: 'b', type: 'append', cid: rpcId('remote'), term: 9n,
     seqP: -1n, termP: -1n, commitSeq: -1n,
     data: [{ term: 9n, entry: Buffer.from('must not write') }],
   } }
@@ -659,7 +662,7 @@ test('remote decode and envelope failures complete ordered inputs and still run 
           ['vote_request', 'vote_request', 'change'], 'due election and final change still publish')
       }
       const heartbeat = wire.encodeFrame({ to: 'a', message: {
-        from: 'b', type: 'append', cid: 'next-heartbeat', term: 2n,
+        from: 'b', type: 'append', cid: rpcId('next-heartbeat'), term: 2n,
         seqP: -1n, termP: -1n, commitSeq: -1n, replCancelled: false,
       } })
       const continued = f.procs.map((proc, i) => {

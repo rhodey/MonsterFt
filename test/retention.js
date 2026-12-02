@@ -231,7 +231,7 @@ test('startup pruning rejects invalid checkpoints and survives cleanup failures'
         editAll(f, 'UPDATE monsterft_meta SET applied_entry_hash = zeroblob(16)')
       }
       if (fault === 'checkpoint') {
-        t.throws(() => f.reopen(), (err) => err.code === Err.MONSTER_CORRUPT)
+        t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_STARTUP)
       } else {
         f.reopen()
         t.notOk(f.proc.isOpen, 'startup failure closes owner')

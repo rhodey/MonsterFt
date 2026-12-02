@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { setImmediate } from 'node:timers/promises'
 import { protocol, append, messages, outputs } from './fixtures/protocol.js'
@@ -45,7 +46,7 @@ test('malformed remote ack_err headers warn without settling or advancing a requ
       t.equal(messages(result, 'err', 'b').length, 0, 'no ERR is sent in response to a malformed reply')
     }
     const before = warnings(f).length
-    f.rpc({ ...reply, cid: 'unmatched', seq: 'bad' })
+    f.rpc({ ...reply, cid: rpcId('unmatched'), seq: 'bad' })
     f.rpc({ ...reply, seq: 'bad' }, 'c')
     t.equal(warnings(f).length, before, 'unmatched and wrong-peer replies remain quiet')
     waiting(t, f, request, snapshot)
@@ -92,7 +93,7 @@ test('malformed page and heartbeat ACKs warn while valid stale ACKs remain quiet
 test('malformed forwarded ACKs warn and preserve the caller until a valid delayed result', async (t) => {
   const f = protocol().setup()
   try {
-    const sent = f.input('append', { clientId: 'client', items: [Buffer.from('one'), Buffer.from('two')] })
+    const sent = f.input('append', { clientId: rpcId('client'), items: [Buffer.from('one'), Buffer.from('two')] })
     const request = messages(sent, 'fwd_cmd', 'b')[0]
     const reply = { type: 'ack', cid: request.cid, term: request.term, cmdSeq: 1n,
       results: [[0, 'one'], [1, 'failure', 17, 19, 'original trace']] }
@@ -116,7 +117,7 @@ test('malformed forwarded ACKs warn and preserve the caller until a valid delaye
     const result = outputs(f.rpc({ ...reply, term: request.term - 1n })).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type))
     t.deepEqual(result.message.results, reply.results, 'valid lower-term forwarded ACK preserves values, codes, and stack')
-    t.equal(result.message.clientId, 'client')
+    t.equal(result.message.clientId, rpcId('client'))
     t.equal(warnings(f).length, before)
     t.ok(f.procs.every((proc) => !proc.engine.requests.has(request.cid)))
     f.rpc(reply)
@@ -165,7 +166,9 @@ test('malformed vote requests warn and retain negative vote responses', (t) => {
       const result = f.rpc({ type: 'vote_request', term: 2n, termP: 1n, seqP: 0n, ...fields })
       f.onSend = null
       warned(t, f, before, 'vote_request', field)
-      t.deepEqual(messages(result, 'vote', 'b'), [{ type: 'vote', from: 'a', term: 1n, voteGranted: false }])
+      t.deepEqual(messages(result, 'vote', 'b'), [{
+        type: 'vote', from: 'a', term: 1n, voteGranted: false, termP: -1n, seqP: -1n,
+      }])
       for (const role of ['procB', 'procC']) {
         const expected = result.outputs.map((output) => {
           const hash = checksum(output)
@@ -189,26 +192,27 @@ test('malformed vote requests warn and retain negative vote responses', (t) => {
 test('malformed votes warn without changing election progress', (t) => {
   const f = protocol()
   try {
-    f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
-    const term = f.proc.engine.term
+    const election = f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
+    const { term, termP, seqP } = messages(election, 'vote_request', 'b')[0]
     const snapshot = f.state()
     for (const [fields, field] of [
       [{ term: max + 1n }, 'term'], [{ voteGranted: 'yes' }, 'voteGranted'],
+      [{ termP: undefined }, 'termP'], [{ seqP: undefined }, 'seqP'],
     ]) {
       const before = f.diagnostics.length
-      f.rpc({ type: 'vote', term: term + 1n, voteGranted: true, ...fields })
+      f.rpc({ type: 'vote', term: term + 1n, termP, seqP, voteGranted: true, ...fields })
       warned(t, f, before, 'vote', field)
       t.equal(f.proc.engine.state, 'candidate')
       t.deepEqual([...f.proc.engine.votes], ['a'])
       t.deepEqual(f.state(), snapshot)
     }
     const before = warnings(f).length
-    f.rpc({ type: 'vote', term: term - 1n, voteGranted: true })
-    f.rpc({ type: 'vote', term, voteGranted: false })
+    f.rpc({ type: 'vote', term: term - 1n, termP, seqP, voteGranted: true })
+    f.rpc({ type: 'vote', term, termP, seqP, voteGranted: false })
     t.equal(warnings(f).length, before, 'valid stale and denied votes stay quiet')
-    f.rpc({ type: 'vote', term, voteGranted: true })
+    f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true })
     t.equal(f.proc.engine.state, 'leader', 'later valid vote elects the candidate')
-    f.rpc({ type: 'vote', term, voteGranted: true })
+    f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true })
     t.equal(warnings(f).length, before, 'duplicate vote after election stays quiet')
   } finally { f.close() }
   t.end()
@@ -229,7 +233,7 @@ test('requests without usable CIDs and unknown message types warn without replie
       }
     }
     const before = f.diagnostics.length
-    const result = f.rpc({ type: 'future_protocol', cid: 'unknown', term: 100n })
+    const result = f.rpc({ type: 'future_protocol', cid: rpcId('unknown'), term: 100n })
     warned(t, f, before, 'future_protocol')
     t.equal(outputs(result).filter(({ to }) => to === 'b').length, 0, 'unknown type receives no generic ERR')
     t.deepEqual(f.state(), snapshot)
@@ -247,7 +251,7 @@ test('Monster messages retain the inherited sender and stopped guards', (t) => {
     engine.output = (to, message) => effects.push({ to, message })
     engine.queueLocalEvent = (type, error) => effects.push({ type, error })
     const receive = (from) => f.proc.executor.run(f.proc.executor.timems, () => engine.receive(from, {
-      type: 'fwd_cmd', cid: 'guarded-forward', term: engine.term, items: [Buffer.from('one')],
+      type: 'fwd_cmd', cid: rpcId('guarded-forward'), term: engine.term, items: [Buffer.from('one')],
     }))
     for (const from of [engine.id, 'nonmember']) {
       receive(from)

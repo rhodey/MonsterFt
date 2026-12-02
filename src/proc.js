@@ -6,6 +6,7 @@ import { ProtocolStore } from './storage.js'
 import { Executor } from './executor.js'
 import { ProcStartup } from './startup.js'
 import * as wire from './wire.js'
+import { ProcRepair } from './repair/repair-proc.js'
 
 class MonsterProc extends EventEmitter {
   constructor(role, id, nodes, localSend, databasePath, opts={}) {
@@ -37,7 +38,7 @@ class MonsterProc extends EventEmitter {
     this.engine = null
     this.random = null
     this._localSend = localSend
-    this._startup = new ProcStartup(this, opts)
+    this._startup = new ProcStartup(this, databasePath, opts)
     this._outputs = null
     this._localEvents = null
     this._watchdog = null
@@ -45,6 +46,7 @@ class MonsterProc extends EventEmitter {
     this._fenced = false
     this._closeError = null
     this._fatalError = null
+    this._repair = new ProcRepair(this)
   }
 
   get isOpen() { return this._startup === null && !this._stopped }
@@ -128,6 +130,7 @@ class MonsterProc extends EventEmitter {
     this._outputs = null
     this._localEvents = null
     const failures = []
+    try { this._repair.close() } catch (err) { failures.push(Err.wrapError(err)) }
     try {
       this.engine?.stop()
     } catch (err) {
@@ -167,6 +170,11 @@ class MonsterProc extends EventEmitter {
         case 'append': this.engine.submit(message.clientId, message.items); break
         case 'drain': this.engine.drain(message.clientId); break
         case 'apply_result': this.engine.receiveApply(message.reply); break
+        case 'repair_db1_prepare_finish': this.engine.receiveRepairDb1PrepareFinish(message.reply); break
+        case 'repair_db2_pin_result': this.engine.receiveRepairDb2PinResult(message.reply); break
+        case 'repair_db2_inventory_result': this.engine.receiveRepairDb2InventoryResult(message.reply); break
+        case 'repair_db2_read_result': this.engine.receiveRepairDb2ReadResult(message.reply); break
+        case 'repair_db2_release_result': this.engine.receiveRepairDb2ReleaseResult(message.reply); break
         case 'tick': break
       }
     }, () => {
@@ -179,6 +187,7 @@ class MonsterProc extends EventEmitter {
       }
     })
     this.db.exec('COMMIT')
+    this.engine.afterCommit?.()
     const outputs = this._outputs
     const localEvents = this._localEvents
     const tickCount = this.tickCount
@@ -226,6 +235,10 @@ class MonsterProc extends EventEmitter {
         return
       }
       if (this._stopped || this._fenced) { return }
+      if (message?.type === 'repair_db1_prepare' && this.isOpen) {
+        this._repair.prepare(message)
+        return
+      }
       const parsed = utilm.parseProcRequest(message, this.id, this.nodes)
       if (this._startup !== null) {
         this._startup.receive(parsed)
@@ -240,6 +253,11 @@ class MonsterProc extends EventEmitter {
       err = Err.wrapError(err)
       this._outputs = null
       this._localEvents = null
+      if (this._startup !== null && ['open', 'capture', 'adopt', 'reconcile'].includes(message?.type) &&
+          [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(message.cid)) {
+        err = Err.wrapError(err, Err.REPAIR_STARTUP)
+        this._send({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
+      }
       this._fatal(err)
     }
   }

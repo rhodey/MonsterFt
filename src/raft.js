@@ -16,6 +16,21 @@ const max = (a, b) => a > b ? a : b
 const failure = (message, code) => new Err.ErrorWithCode(message, code)
 const illegal = (message) => failure(message, Err.ARGUMENT_ILLEGAL)
 
+function normalizeRaftOptions(opts = {}) {
+  const options = {
+    electionTimeout: 1500, appendTimeout: 1500,
+    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
+  }
+  for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
+    if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
+      throw illegal(`${name} is illegal`)
+    }
+  }
+  return options
+}
+
+const raftRetryMs = (electionTimeout) => Math.max(2, electionTimeout * 0.1)
+
 // Internal Raft engine. All methods run synchronously in a Proc input's
 // executor and DB1 transaction; remote waits are registered continuations.
 class RaftEngine {
@@ -39,22 +54,14 @@ class RaftEngine {
     this.random = proc.random
     this.output = proc.output.bind(proc)
     this.queueLocalEvent = proc.queueLocalEvent.bind(proc)
-    this.opts = {
-      electionTimeout: 1500, appendTimeout: 1500,
-      rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
-    }
+    this.opts = normalizeRaftOptions(opts)
     const minQuorum = Math.floor(this.nodes.length / 2) + 1
     this.quorum = opts.quorum ?? minQuorum
     if (!Number.isSafeInteger(this.quorum) ||
         this.quorum < minQuorum || this.quorum > this.nodes.length) {
       throw illegal(`quorum must be an integer from ${minQuorum} to ${this.nodes.length}`)
     }
-    for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
-      if (!Number.isSafeInteger(this.opts[name]) || this.opts[name] < (name === 'electionTimeout' ? 10 : 1)) {
-        throw illegal(`${name} is illegal`)
-      }
-    }
-    this.retryms = Math.max(2, this.opts.electionTimeout * 0.1)
+    this.retryms = raftRetryMs(this.opts.electionTimeout)
     this.state = FOLLOWER
     this.leader = null
     this.term = this.log.elec.term
@@ -80,9 +87,10 @@ class RaftEngine {
     return this.nodes.filter((id) => id !== this.id &&
       this.now - (this.pongs.get(id) ?? -Infinity) < this.opts.electionTimeout)
   }
-  applyReady() {}
+  applyNextReady() {}
   leaderChanged() {}
   replicationCancelled() {}
+  replicated() {}
 
   entry(seq) {
     if (seq < 0n || seq > this.log.seq || seq < this.log.begin) { return null }
@@ -228,7 +236,8 @@ class RaftEngine {
         this.resetElection()
       }
     }
-    this.send(from, { type: 'vote', term: this.term, voteGranted: granted })
+    this.send(from, { type: 'vote', term: this.term, voteGranted: granted,
+      termP: valid ? termP : -1n, seqP: valid ? seqP : -1n })
   }
 
   voteReply(from, msg) {
@@ -236,6 +245,7 @@ class RaftEngine {
     catch (err) { this.warn(err); return }
     if (this.advanceTerm(msg.term)) { return }
     if (this.state !== CANDIDATE || msg.term !== this.term || !msg.voteGranted) { return }
+    if (msg.termP !== this.log.term || msg.seqP !== this.seq) { return }
     this.votes.add(from)
     this.pongs.set(from, this.now)
     if (this.votes.size < this.quorum) { return }
@@ -297,7 +307,7 @@ class RaftEngine {
     this.commitSeq = seq
     this.commitTerm = record.term
     this.event('commit', { seq })
-    this.executor.enqueue(() => this.applyReady())
+    this.executor.enqueue(() => this.applyNextReady())
     for (const waiter of [...this.appendWaiters]) {
       if (waiter.seq <= seq) { this.finishAppend(waiter) }
     }
@@ -406,6 +416,7 @@ class RaftEngine {
       this.pongs.set(state.to, this.now)
       state.matchIndex = max(state.matchIndex, matched)
       state.nextIndex = max(state.nextIndex, matched + 1n)
+      this.replicated(state.to)
       this.checkCommit()
       this.executor.enqueue(() => this.replicate(state))
     }
@@ -478,7 +489,7 @@ class RaftEngine {
         this.commitSeq = next
         this.commitTerm = record.term
         this.event('commit', { seq: next })
-        this.executor.enqueue(() => this.applyReady())
+        this.executor.enqueue(() => this.applyNextReady())
       }
     }
     this.send(from, { type: 'ack', cid, term: this.term, seq: seqP + 1n })
@@ -515,4 +526,4 @@ class RaftEngine {
   }
 }
 
-export { RaftEngine, FOLLOWER, CANDIDATE, LEADER }
+export { RaftEngine, FOLLOWER, CANDIDATE, LEADER, normalizeRaftOptions, raftRetryMs }

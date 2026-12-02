@@ -42,8 +42,8 @@ const corrupt = (message) => {
 }
 
 function validateReceipt(receipt) {
-  return util.validate(receipt?.seq === -1n ? initialReceiptSchema : appliedReceiptSchema,
-    receipt, 'apply receipt', Err.MONSTER_CORRUPT)
+  const schema = receipt?.seq === -1n ? initialReceiptSchema : appliedReceiptSchema
+  return util.validate(schema, receipt, 'apply receipt', Err.MONSTER_CORRUPT)
 }
 
 function checkGeneration(db, table, generation, statement = null) {
@@ -161,8 +161,8 @@ function readMeta(db1) {
   if (rows.length !== 1 || rows[0].id !== 1n) {
     corrupt('meta row is missing or not singleton')
   }
-  util.validate(rows[0].applied_seq === -1n ? initialMetaSchema : appliedMetaSchema,
-    rows[0], 'DB1 meta', Err.MONSTER_CORRUPT)
+  const schema = rows[0].applied_seq === -1n ? initialMetaSchema : appliedMetaSchema
+  util.validate(schema, rows[0], 'DB1 meta', Err.MONSTER_CORRUPT)
   const { generation, ...meta } = rows[0]
   const pending = meta.pending_cmd_seq
   if (pending !== null && pending > meta.applied_seq) {

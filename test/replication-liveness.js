@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -20,7 +21,7 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   })
   let cid = 0
   const request = (proc, message) => {
-    message = { cid: `local-${++cid}`, ...message }
+    message = { cid: rpcId(`local-${++cid}`), ...message }
     proc.onReceive(wire.encodeFrame(message), 'gate')
     const reply = replies.find((value) => value.cid === message.cid)
     if (reply?.type !== 'ack') { throw new Error(reply?.message ?? 'missing local reply') }
@@ -52,10 +53,12 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   return {
     proc, input, rpc, outputs, page, heartbeat,
     elect() {
-      input('tick', { timems: 10_000 })
+      const election = input('tick', { timems: 10_000 })
       let reply
       for (const from of nodes.filter((node) => node !== id).slice(0, Math.floor(nodes.length / 2))) {
-        reply = rpc({ type: 'vote', term: proc.engine.term, voteGranted: true }, from)
+        const { term, termP, seqP } = outputs(election)
+          .find(({ to, message }) => to === from && message.type === 'vote_request').message
+        reply = rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, from)
       }
       return reply
     },
@@ -87,7 +90,7 @@ test('heartbeat ACK commits an acknowledged CMD when it restores a live quorum',
       if (heartbeat) { f.rpc({ type: 'ack', cid: heartbeat.cid, term: 1n, seq: 1n }, to) }
     }
     const command = f.input('append', {
-      clientId: 'user-command', items: [Buffer.from('insert')], timems: 10_001,
+      clientId: rpcId('user-command'), items: [Buffer.from('insert')], timems: 10_001,
     })
     const b = f.page(command, 'b')
     const c = f.page(command, 'c')
@@ -118,7 +121,7 @@ test('backtracking handles equal, longer divergent and empty follower logs', (t)
       // These are legal uncommitted histories received from an earlier leader.
       for (const [f, term, length] of [[a, 2n, 100], [b, 1n, followerLength]]) {
         if (length === 0) { continue }
-        f.rpc({ type: 'append', cid: 'old-history', term: 3n, termP: -1n, seqP: -1n,
+        f.rpc({ type: 'append', cid: rpcId('old-history'), term: 3n, termP: -1n, seqP: -1n,
           commitSeq: -1n, data: Array.from({ length }, () => ({ term, entry: Buffer.alloc(0) })),
         }, 'c')
       }
@@ -166,7 +169,7 @@ test('backtracking handles equal, longer divergent and empty follower logs', (t)
 test('stale-term backtracking replies cannot keep a follower live', (t) => {
   const f = fixture()
   try {
-    f.rpc({ type: 'append', cid: 'old-history', term: 1n, termP: -1n, seqP: -1n,
+    f.rpc({ type: 'append', cid: rpcId('old-history'), term: 1n, termP: -1n, seqP: -1n,
       commitSeq: -1n, data: Array.from({ length: 9 }, () => ({ term: 1n, entry: Buffer.alloc(0) })),
     })
     let page = f.page(f.elect())

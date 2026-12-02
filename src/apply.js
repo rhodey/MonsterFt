@@ -8,6 +8,7 @@ import { openApplyDatabase } from './storage.js'
 import { readApply, checkGeneration } from './utils.js'
 import { decodeFrame, encodeFrame, errorToWire } from './wire.js'
 import { readDb2Range } from './dbpage.js'
+import { RepairApply } from './repair/repair-apply.js'
 
 const noop = () => {}
 
@@ -40,6 +41,7 @@ class MonsterApply extends EventEmitter {
     this._closeWork = null
     this._work = null
     this._fatalError = null
+    this._repair = new RepairApply(this)
   }
 
   get isOpen() { return this.db !== null && !this._stopped }
@@ -68,7 +70,10 @@ class MonsterApply extends EventEmitter {
     this._stopped = true
     this._ready = false
     const active = this._work
-    this._closeWork = Promise.resolve(active).catch(noop).then(() => {
+    this._closeWork = Promise.resolve().then(() => {
+      this._repair.close()
+      return Promise.resolve(active).catch(noop)
+    }).then(() => {
       if (this.db !== null) {
         try {
           this.db.close()
@@ -147,6 +152,8 @@ class MonsterApply extends EventEmitter {
       try {
         if (msg.scrub) {
           outcomes.push({ status: 'fulfilled', result: readDb2Range(db, msg.scrub) })
+        } else if (msg.repairComplete !== undefined) {
+          outcomes.push({ status: 'fulfilled', result: this.id === msg.repairComplete ? 1 : 0 })
         }
         for (let index = 0; index < msg.items.length; index++) {
           this._throwIfStopped()
@@ -200,8 +207,9 @@ class MonsterApply extends EventEmitter {
       ))
       return
     }
+    let msg = null
     try {
-      let msg = decodeFrame(frame)
+      msg = decodeFrame(frame)
       if (msg?.to === 'apply') { msg = msg.message }
       if (msg?.type === 'close' && isCid(msg.cid)) {
         try {
@@ -246,6 +254,10 @@ class MonsterApply extends EventEmitter {
       if (!this._ready) {
         throw new Err.ErrorWithCode('Apply is not ready', Err.MONSTER_ILLEGAL)
       }
+      if (msg.type.startsWith('repair_')) {
+        this._repair.receive(msg)
+        return
+      }
       if (this._work !== null) {
         throw new Err.ErrorWithCode('Apply is already executing', Err.MONSTER_ILLEGAL)
       }
@@ -274,6 +286,12 @@ class MonsterApply extends EventEmitter {
       }
     } catch (err) {
       if (this._stopped) { return }
+      err = Err.wrapError(err)
+      if (!this._ready && ['open', 'ready'].includes(msg?.type) &&
+          [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(msg.cid)) {
+        err = Err.wrapError(err, Err.REPAIR_STARTUP)
+        this._send({ type: 'err', cid: msg.cid, ...errorToWire(err, false) })
+      }
       this._fatal(err)
     }
   }

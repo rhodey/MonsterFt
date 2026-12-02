@@ -1,60 +1,59 @@
-# MonsterFt repair
+# MonsterFt online repair
 
-Use this procedure when a node reports `REPAIR_NO_QUORUM` or
-`REPAIR_OUTSIDE`, or when history can no longer catch it up due
-to retention. Each node owns 4 databases: `${databasePath}1a`,
-`${databasePath}1b`, `${databasePath}1c`, and `${databasePath}2`. The first
-3 belong to ProcA/B/C; the last belongs to Apply.
+Online repair is enabled by default. Pass `repairPages` and `repairTimeout` to
+`MonsterProc` to change its hash-group size and total attempt timeout:
 
-The Raft log lives in 1a, 1b, 1c and the ["Retention"](README.md#retention)
-section of README explains how log size can be kept within limits. The result
-is that a 3 node MonsterFt cluster only uses approx 3x storage (approx the
-size of 3 Apply DBs).
+```js
+const procOptions = {
+  repairPages: 256,
+  repairTimeout: 900_000,
+}
+```
 
-Applied `REPAIR_OUTSIDE` and `REPAIR_NO_QUORUM` fences shut down normal operation;
-a fence preserved by the local DB1 majority prevents normal startup. The early
-client no-quorum error can precede SYNC commitment and is not proof that shutdown
-has finished. With no outcome quorum, choosing the authoritative donor remains
-an explicit operator decision.
+Both options must be positive, or both must be zero to disable repair. Size the
+databases and configure retention so copying and validating them, followed by
+normal replication catch-up, can finish before required history is discarded.
 
-1. Choose the donor whose state you accept. If it is running, drain it:
+`Supervisor` handles repair after a repair fence or an unreadable database stops
+startup. It first stops and reaps the previous owners. An optional Gate callback
+can then decline the attempt:
 
-   ```js
-   await supervisor.drainCmd() // (donor)
-   ```
+```js
+const gateOptions = {
+  beforeRepair({ id, reason }) {
+    console.warn(`${id}: online repair requested`, reason)
+    return true
+  },
+}
+```
 
-   If repair has already stopped it, keep it offline and close its Supervisor
-   instead. Before certification, ensure all four owners have stopped and been
-   reaped; do not restart a fenced donor just to drain it.
+The callback may return a Promise. Returning false leaves the node stopped;
+throwing reports an error and also leaves it stopped. Disabled repair does not
+call the callback. Each new attempt has a fresh total deadline; retries within
+an attempt do not extend it.
 
-2. Certify the donor's databasePath:
+Owner error handlers should give coordinated shutdown time to complete for the
+`REPAIR_NO_QUORUM`, `REPAIR_OUTSIDE`, `REPAIR_NO_REPL`, and `REPAIR_STARTUP` error
+codes. `REPAIR_STARTUP` identifies startup database failures; the original message,
+local stack, and SQLite `sqlCode` remain available. The process examples allow
+five seconds before exiting themselves.
 
-   ```js
-   import { certify } from 'monsterft'
+The target remains outside Raft during repair. The leader supplies DB1 and
+coordinates DB2 page agreement among healthy members. In a three-member cluster,
+both remaining members must agree. A successful installation is validated before
+normal owners reopen and the node resumes ordinary Raft operation. If an attempt
+fails or expires, Supervisor can start another attempt after cleanup and the
+callback. An interrupted installation remains marked for repair across restarts.
 
-   certify(databasePath) // (donor)
-   ```
+Hosts managing owners without `Supervisor` must stop and reap all old owners,
+then call `await oldGate.prepareAutoRepair()`. A non-null result can be passed to
+`await freshGate.repair(context)` on a fresh transport before launching any
+replacement owners. After that resolves, launch the owners and call
+`await freshGate.open()` normally.
 
-   Certification rejects an undrained state by default. If an operator
-   determines that this needs to be bypassed, it may be:
-
-   ```js
-   certify(databasePath, true) // (donor)
-   ```
-
-3. Close each node to be repaired through its Supervisor:
-
-   ```js
-   await supervisor.close() // (recipient)
-   ```
-
-4. Copy all four donor databases to the recipient paths, replacing the
-   recipient nodes's files.
-
-5. Create a fresh Supervisor for each node, using original node IDs
-   and constructor args.
-
-6. Start/open Supervisors as before.
+There is no offline `certify` API. Automatic repair requires a healthy leader and
+enough remaining members to agree on the donated DB2 pages. Recovery of a cluster
+that cannot form this agreement remains an operator task.
 
 ## Copyright
 LOCK HOST, INC. 2026. GNU AGPLv3.

@@ -29,6 +29,10 @@ export const FRAME_CORRUPT: 10027
 export const GENERATION_DIFF: 10028
 export const SUPERVISOR_ERROR: 10029
 export const REPAIR_NO_REPL: 10030
+export const REPAIR_BUSY: 10031
+export const REPAIR_TIMEOUT: 10032
+export const REPAIR_FAILED: 10033
+export const REPAIR_STARTUP: 10034
 export const REPAIR_NONE: 0
 
 export const ErrorCodes: Readonly<{
@@ -63,6 +67,10 @@ export const ErrorCodes: Readonly<{
   GENERATION_DIFF: typeof GENERATION_DIFF
   SUPERVISOR_ERROR: typeof SUPERVISOR_ERROR
   REPAIR_NO_REPL: typeof REPAIR_NO_REPL
+  REPAIR_BUSY: typeof REPAIR_BUSY
+  REPAIR_TIMEOUT: typeof REPAIR_TIMEOUT
+  REPAIR_FAILED: typeof REPAIR_FAILED
+  REPAIR_STARTUP: typeof REPAIR_STARTUP
 }>
 
 export type ErrorCode = typeof ErrorCodes[keyof typeof ErrorCodes]

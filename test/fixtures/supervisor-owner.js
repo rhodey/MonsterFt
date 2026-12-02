@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { MonsterProc } from '../../src/proc.js'
 import { MonsterApply } from '../../src/apply.js'
 import { udxClient } from '../../src/net/udx.js'
-import { REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL } from '../../src/error.js'
+import { REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL, REPAIR_STARTUP } from '../../src/error.js'
 
 const [role, id, base, socketPath] = process.argv.slice(2)
 const connection = await udxClient(socketPath)
@@ -43,7 +43,7 @@ let repairExit = null
 component.on('error', (err) => {
   try { diagnostics('error')(err) }
   finally {
-    if (role !== 'apply' && [REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL].includes(err.code)) {
+    if ([REPAIR_STARTUP, REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL].includes(err.code)) {
       repairExit ??= setTimeout(() => process.exit(1), 5_000)
     } else { process.exit(1) }
   }

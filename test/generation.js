@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -53,7 +54,7 @@ function fixture(callback = null) {
       const group = {
         components, errors, replies, seed,
         async request(role, message) {
-          message = { cid: `request-${++cid}`, ...message }
+          message = { cid: rpcId(`request-${++cid}`), ...message }
           await components[role].onReceive(encodeFrame(message), 'gate')
           return replies[role].find((reply) => reply.cid === message.cid)
         },
@@ -105,8 +106,9 @@ function fixture(callback = null) {
           await this.inputAll('start', { pageCount: ready.pageCount })
         },
         async elect() {
-          await this.inputAll('tick', { timems: 10_000 })
-          const election = await this.rpcAll({ type: 'vote', term: 1n, voteGranted: true })
+          const started = await this.inputAll('tick', { timems: 10_000 })
+          const { term, termP, seqP } = output(started[0], 'b', 'vote_request')
+          const election = await this.rpcAll({ type: 'vote', term, termP, seqP, voteGranted: true })
           const append = output(election[0], 'b', 'append')
           const committed = await this.rpcAll({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
           const execute = output(committed[0], 'apply', 'execute')
@@ -115,7 +117,7 @@ function fixture(callback = null) {
         },
         async commitCommand(value) {
           const appended = await this.inputAll('append', {
-            clientId: 'public-command', items: [Buffer.from(value)],
+            clientId: rpcId('public-command'), items: [Buffer.from(value)],
           })
           const append = output(appended[0], 'b', 'append')
           const committed = await this.rpcAll({ type: 'ack', term: 1n, cid: append.cid, seq: 1n })
@@ -171,7 +173,7 @@ test('new generation fences old voting, timer, command, and Apply execution path
     }), 'higher-term vote')
     fenced(t, old, 'procB', await old.input('procB', 'tick', { timems: 20_000 }), 'timer input')
     fenced(t, old, 'procC', await old.input('procC', 'append', {
-      clientId: 'stale-command', items: [Buffer.from('must not append')],
+      clientId: rpcId('stale-command'), items: [Buffer.from('must not append')],
     }), 'local command')
     const callCount = f.calls.length
     fenced(t, old, 'apply', await old.request('apply', {
@@ -243,7 +245,7 @@ for (const claimed of roles) {
       await old.finish()
       await old.elect()
       t.equal((await old.input('procC', 'append', {
-        clientId: 'partial-input', items: [Buffer.from('uncommitted outlier')],
+        clientId: rpcId('partial-input'), items: [Buffer.from('uncommitted outlier')],
       }))?.type, 'ack', 'one Proc commits the interrupted input')
       const next = f.group(replacementSeed)
       await next.open()
@@ -306,8 +308,11 @@ test('an active Apply transaction blocks generation takeover until it completes'
     await blocked.hello()
     // Match Gate's startup order: DB1 claims can finish before DB2 is busy.
     for (const role of roles) { await blocked.ack(role, { type: 'open' }) }
-    t.equal(await blocked.request('apply', { type: 'open' }), undefined, 'busy takeover sends no ACK')
-    t.equal(blocked.errors.apply.at(-1)?.code, Err.SQLITE_ERROR)
+    const failure = await blocked.request('apply', { type: 'open' })
+    t.equal(failure?.type, 'err', 'busy takeover cannot acknowledge successful startup')
+    t.equal(failure?.code, Err.REPAIR_STARTUP, 'the startup failure reaches Gate for coordinated cleanup')
+    t.equal(failure?.sqlCode, 5, 'the startup reply retains SQLITE_BUSY')
+    t.equal(blocked.errors.apply.at(-1)?.code, Err.REPAIR_STARTUP)
     t.equal(blocked.errors.apply.at(-1)?.sqlCode, 5, 'SQLite writer lock prevents mid-callback takeover')
     t.ok(old.components.apply.isOpen, 'original Apply remains available')
     t.equal(readDatabase(f.paths.apply, readApply).seq, 0n, 'uncommitted work remains invisible')

@@ -1,7 +1,6 @@
 export { Gate } from './gate.js'
 export { MonsterProc } from './proc.js'
 export { MonsterApply } from './apply.js'
-export { certify } from './certify.js'
 export { tcpServer, tcpClient } from './net/tcp.js'
 export { udxServer, udxClient } from './net/udx.js'
 export { TcpCluster } from './net/tcpcluster.js'

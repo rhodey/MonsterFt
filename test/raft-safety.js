@@ -1,10 +1,14 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
+import { DatabaseSync } from 'node:sqlite'
+import { pack } from 'msgpackr'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { stateDigest } from '../src/storage.js'
+import { readDb1Image, writeDb1Image } from '../src/dbpage.js'
 import * as Err from '../src/error.js'
 
 const max = 9_223_372_036_854_775_807n
-const reply = (r, cid='page') => outputs(r).find(({ message }) => message.cid === cid)?.message
+const reply = (r, cid=rpcId('page')) => outputs(r).find(({ message }) => message.cid === cid)?.message
 const page = (r, to='b') => messages(r, 'append', to).find((msg) => msg.data)
 const ack = (f, msg, from='b') => f.rpc({ type: 'ack', term: msg.term, cid: msg.cid, seq: msg.seqP + 1n }, from)
 
@@ -52,10 +56,11 @@ test('log freshness, unique votes, and configured quorum govern elections', (t) 
   }
   const f = protocol({ quorum: 4 }, ['a', 'b', 'c', 'd', 'e'])
   try {
-    f.tick(1000)
-    for (const from of ['b', 'b', 'c']) f.rpc({ type: 'vote', term: 1n, voteGranted: true }, from)
+    const election = f.tick(1000)
+    const { term, termP, seqP } = messages(election, 'vote_request', 'b')[0]
+    for (const from of ['b', 'b', 'c']) f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, from)
     t.equal(f.proc.engine.state, 'candidate', 'self plus two unique peers cannot satisfy quorum four')
-    f.rpc({ type: 'vote', term: 1n, voteGranted: true }, 'd')
+    f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, 'd')
     t.equal(f.proc.engine.state, 'leader')
   } finally { f.close() }
   t.end()
@@ -80,6 +85,141 @@ test('a returning stale candidate cannot win votes from a more recent log', (t) 
     t.equal(b.proc.engine.state, 'leader', 'the up-to-date candidate can establish leadership')
     t.equal(a.proc.engine.state, 'follower')
   } finally { a.close(); b.close() }
+  t.end()
+})
+
+test('vote replies echo the requested log even when the grant is denied', (t) => {
+  const f = protocol().setup()
+  try {
+    for (const [from, term, termP, seqP, granted] of [
+      ['b', 4n, 2n, 9n, true], ['c', 4n, 3n, 11n, false], ['b', 3n, 1n, 0n, false],
+    ]) {
+      const vote = messages(f.rpc({ type: 'vote_request', term, termP, seqP }, from), 'vote', from)[0]
+      t.equal(vote.voteGranted, granted)
+      t.equal(vote.termP, termP, 'echoes candidate last-log term, not the voter log')
+      t.equal(vote.seqP, seqP, 'echoes candidate last-log sequence, not the voter log')
+      t.equal(vote.term, 4n, 'reply term remains the voter current term')
+    }
+  } finally { f.close() }
+  t.end()
+})
+
+test('candidates count grants only when both log coordinates match', (t) => {
+  const f = protocol({}, ['a', 'b', 'c', 'd', 'e']).setup()
+  try {
+    const election = f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
+    const { term, termP, seqP } = messages(election, 'vote_request', 'b')[0]
+    const grant = { type: 'vote', term, termP, seqP, voteGranted: true }
+    f.rpc({ ...grant, termP: termP - 1n }, 'b')
+    f.rpc({ ...grant, seqP: seqP + 1n }, 'c')
+    t.deepEqual([...f.proc.engine.votes], ['a'], 'neither partial coordinate match counts')
+    t.equal(f.proc.engine.state, 'candidate')
+    f.rpc(grant, 'b')
+    t.equal(f.proc.engine.state, 'candidate', 'two fresh votes are still short of quorum')
+    f.rpc(grant, 'c')
+    t.equal(f.proc.engine.state, 'leader', 'three fresh matching grants elect the candidate')
+  } finally { f.close() }
+  t.end()
+})
+
+test('a valid higher-term vote still advances term before checking echoed log coordinates', (t) => {
+  for (const voteGranted of [false, true]) {
+    const f = protocol().setup()
+    try {
+      const election = f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
+      const request = messages(election, 'vote_request', 'b')[0]
+      f.rpc({ type: 'vote', term: request.term + 1n,
+        termP: -1n, seqP: -1n, voteGranted }, 'b')
+      t.equal(f.proc.engine.state, 'follower')
+      t.equal(f.proc.engine.term, request.term + 1n, 'valid higher term is observed despite stale echoes')
+      t.equal(f.state().election.term, request.term + 1n, 'new term is durable')
+      t.equal(f.state().election.votedFor, null, 'the old campaign vote is cleared')
+    } finally { f.close() }
+  }
+  t.end()
+})
+
+test('successive donor DB1 replacements cannot revive a delayed grant when a numeric election term repeats', (t) => {
+  const nodes = ['a', 'b', 'c', 'd', 'e']
+  const a = protocol({}, nodes, 'a').setup()
+  const b = protocol({}, nodes, 'b').setup()
+  const c = protocol({}, nodes, 'c').leader()
+  try {
+    const election = a.tick(a.proc.executor.timers.get(a.proc.engine.electionTimer).due)
+    const oldRequest = messages(election, 'vote_request', 'b')[0]
+    const delayed = messages(b.rpc(oldRequest, 'a'), 'vote', 'a')[0]
+    t.ok(delayed.voteGranted, 'B grants the earlier unsuccessful election')
+    t.equal(oldRequest.term, 2n)
+    t.equal(oldRequest.seqP, 0n)
+    a.stop()
+
+    // C still has the original term-1 leadership. C, D and E commit a new
+    // repair boundary after A stops, without counting A or B in that quorum.
+    for (const from of ['d', 'e']) {
+      const state = c.proc.engine.replication.get(from)
+      c.rpc({ type: 'ack', cid: state.cid, term: 1n, seq: 0n }, from)
+    }
+    const boundary = (target) => {
+      const entry = pack({ type: 'repair_begin', repairPages: 256,
+        session: { target, attempt: rpcId(`copy-${target}`), leader: 'c', term: 1n } })
+      for (const proc of c.procs) { proc.executor.enqueue(() => proc.engine.appendEntry(entry, () => {})) }
+      const proposed = c.tick(c.proc.executor.timems)
+      let committed
+      for (const from of ['d', 'e']) { committed = ack(c, page(proposed, from), from) }
+      const pin = messages(committed, 'repair_db2_pin', 'apply')[0]
+      c.input('repair_db2_pin_result', { reply: { cid: pin.cid, session: pin.session, result: {
+        receipt: c.proc.engine.lastReceipt, pageCount: Number(c.db2.prepare('PRAGMA page_count').get().page_count),
+        pageSize: 4096, autoVacuum: 0 } } })
+      return entry
+    }
+    const replace = (target) => {
+      const reader = new DatabaseSync(c.paths.procA, { readBigInts: true, readOnly: true })
+      try {
+        reader.exec('BEGIN')
+        const donor = readDb1Image(reader)
+        for (const role of ['procA', 'procB', 'procC']) {
+          const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
+          try {
+            installer.prepare('ATTACH DATABASE ? AS repair').run(target.paths[role])
+            installer.exec('PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE')
+            writeDb1Image(installer, donor)
+            installer.exec('COMMIT')
+          } finally { installer.close() }
+        }
+      } finally { reader.close() }
+      target.open()
+    }
+    boundary('a')
+    t.equal(c.proc.engine.commitSeq, 1n, 'C/D/E commit the first fresh repair boundary')
+    t.equal(c.proc.engine.appliedSeq, 1n)
+    replace(a)
+    t.equal(a.proc.engine.term, 1n, 'installed donor election state lowers the previously stored term')
+    t.equal(a.proc.engine.votedFor, 'c', 'the donor vote is installed along with its log')
+
+    // B later undergoes its own repair. Its earlier grant to A is also erased,
+    // while the held network reply from that first campaign still exists.
+    b.stop()
+    const second = boundary('b')
+    t.equal(c.proc.engine.commitSeq, 2n, 'C/D/E commit another boundary after B stops')
+    replace(b)
+    t.equal(b.proc.engine.term, 1n, 'the old voter also returns to the lower donor term')
+    t.equal(b.proc.engine.votedFor, 'c')
+    a.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, second)], commitSeq: 2n }), 'c')
+    t.equal(a.proc.engine.appliedSeq, 2n, 'the first repaired node catches up through the second boundary')
+    const retry = a.tick(a.proc.executor.timers.get(a.proc.engine.electionTimer).due)
+    const freshRequest = messages(retry, 'vote_request', 'b')[0]
+    t.equal(freshRequest.term, oldRequest.term, 'the numeric election term repeats')
+    t.equal(freshRequest.termP, oldRequest.termP, 'the last-log term alone cannot distinguish the campaigns')
+    t.equal(freshRequest.seqP, 2n, 'the committed repair boundaries change the echoed sequence')
+    a.rpc(delayed, 'b')
+    t.deepEqual([...a.proc.engine.votes], ['a'], 'the delayed old grant cannot join the new election')
+    for (const voter of [b, c]) {
+      const grant = messages(voter.rpc(freshRequest, 'a'), 'vote', 'a')[0]
+      t.ok(grant.voteGranted, `${voter.id} can grant the new up-to-date request`)
+      a.rpc(grant, voter.id)
+    }
+    t.equal(a.proc.engine.state, 'leader', 'a fresh majority can elect the repaired candidate normally')
+  } finally { a.close(); b.close(); c.close() }
   t.end()
 })
 
@@ -111,7 +251,7 @@ test('old-term pages cannot commit until a current-term entry reaches quorum', (
     const first = page(election)
     let r = f.rpc({ type: 'err', cid: first.cid, term: first.term,
       code: Err.REPL_BACKTRACK, message: 'empty', logSeq: -1n })
-    f.input('append', { clientId: 'queued', items: [Buffer.from('later')] })
+    f.input('append', { clientId: rpcId('queued'), items: [Buffer.from('later')] })
     for (let i = 0; i < 3; i++) {
       r = ack(f, page(r))
       t.equal(f.proc.engine.commitSeq, -1n, 'old-term replica count does not commit')
@@ -196,7 +336,7 @@ test('Raft read failures abort replication, commitment, and application inputs',
     const f = protocol().leader()
     try {
       const before = stateDigest(f.state())
-      const request = f.input('append', { clientId: 'command', items: [Buffer.from('one')] })
+      const request = f.input('append', { clientId: rpcId('command'), items: [Buffer.from('one')] })
       for (const proc of f.procs) {
         const all = proc.log._statements.range.all.bind(proc.log._statements.range)
         let reads = 0
@@ -269,8 +409,8 @@ test('replication validation covers overflow, later bad records, and unrelated t
       } finally { other.close() }
     }
     for (const message of [
-      { type: 'ack', cid: 'expired', term: 50n, seq: 1n },
-      { type: 'err', cid: 'unrelated', term: 50n, message: 'error' },
+      { type: 'ack', cid: rpcId('expired'), term: 50n, seq: 1n },
+      { type: 'err', cid: rpcId('unrelated'), term: 50n, message: 'error' },
       { type: 'vote', term: 50n, voteGranted: 'yes' },
       { type: 'vote_request', term: '50', termP: 0n, seqP: 0n },
     ]) {

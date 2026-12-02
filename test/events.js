@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { isDeepStrictEqual } from 'node:util'
 import { pack } from 'msgpackr'
@@ -79,13 +80,13 @@ test('candidate votes become sorted followers only when the final state is leade
     const election = f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
     t.deepEqual(messages(election, 'change', 'gate').map(({ status }) => [status.state, status.followers]),
       [['candidate', []]], 'starting an election reports no followers')
-    const term = f.proc.engine.term
-    const partial = f.rpc({ type: 'vote', term, voteGranted: true }, 'd')
+    const { term, termP, seqP } = messages(election, 'vote_request', 'd')[0]
+    const partial = f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, 'd')
     t.equal(messages(partial, 'change', 'gate').length, 0, 'a vote below quorum changes no public field')
     t.deepEqual(f.proc.engine.followers, [], 'a candidate does not expose voters as followers')
     const completions = new Map()
     f.onSend = (proc, reply) => completions.set(proc.role, reply)
-    const elected = f.rpc({ type: 'vote', term, voteGranted: true }, 'b')
+    const elected = f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, 'b')
     const expected = {
       state: 'leader', leader: 'a', term, seq: 0n,
       commitSeq: -1n, commitTerm: -1n, followers: ['b', 'd'],
@@ -249,14 +250,14 @@ test('paired SYNC and CMD report one final change with captured commit status', 
     type: 'ack', cid: message.cid, term: message.term, seq: message.seqP + 1n,
   })
   try {
-    const first = f.input('append', { clientId: 'first', items: [Buffer.from('first')] })
+    const first = f.input('append', { clientId: rpcId('first'), items: [Buffer.from('first')] })
     t.equal(messages(first, 'change', 'gate').at(-1).status.seq, 1n, 'CMD append reports its log head')
     const committed = ack(page(first))
     t.deepEqual(outputs(committed).filter(({ to, message }) =>
       to === 'gate' && ['change', 'commit', 'cmd', 'sync'].includes(message.type)).map(({ message }) => message.type),
       ['commit', 'change'], 'commit remains observable without a duplicate replication change')
     f.complete(messages(committed, 'execute', 'apply')[0])
-    f.input('append', { clientId: 'second', items: [Buffer.from('second')] })
+    f.input('append', { clientId: rpcId('second'), items: [Buffer.from('second')] })
     const decision = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.alloc(16) }, 'b')
     t.equal(messages(decision, 'change', 'gate').at(-1).status.seq, 3n,
       'the decision input appends both SYNC and the queued CMD')

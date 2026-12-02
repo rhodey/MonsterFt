@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { unpack } from 'msgpackr'
 import { protocol, append, messages, outputs } from './fixtures/protocol.js'
@@ -16,8 +17,8 @@ const queries = (reply) => outputs(reply).filter(({ message }) =>
 const begin = (f, forwarded=false) => {
   const items = [Buffer.from('one')]
   const reply = forwarded
-    ? f.rpc({ type: 'fwd_cmd', cid: 'caller', term: f.proc.engine.term, items }, 'c')
-    : f.input('append', { clientId: 'caller', items })
+    ? f.rpc({ type: 'fwd_cmd', cid: rpcId('caller'), term: f.proc.engine.term, items }, 'c')
+    : f.input('append', { clientId: rpcId('caller'), items })
   return messages(ack(f, page(reply)), 'execute', 'apply')[0]
 }
 
@@ -35,8 +36,8 @@ for (const forwarded of [false, true]) {
       t.deepEqual(queries(decided), [], 'a ready announcement needs no retry, even at the deadline')
       t.equal(unpack(page(decided).data[0].entry).type, 'sync')
       t.ok(!f.proc.executor.timers.has(timer))
-      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === 'caller')
-        : messages(decided, 'ack', 'gate').find((m) => m.clientId === 'caller')
+      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === rpcId('caller'))
+        : messages(decided, 'ack', 'gate').find((m) => m.clientId === rpcId('caller'))
       t.deepEqual(result.results, [[0, 'ok']])
       t.ok(f.procs.every((proc) => proc.engine.leaderCommand.phase === 'sync'))
     } finally { f.close() }
@@ -48,7 +49,7 @@ test('lost announcements retry only missing peers until agreement', (t) => {
   const f = protocol({}, ['a', 'b', 'c', 'd', 'e']).leader()
   try {
     // Five members require two remote reports; retain one before local Apply finishes.
-    const first = f.input('append', { clientId: 'caller', items: [Buffer.from('one')] })
+    const first = f.input('append', { clientId: rpcId('caller'), items: [Buffer.from('one')] })
     ack(f, page(first))
     const other = messages(first, 'append', 'c').find((msg) => msg.data)
     const committed = f.rpc({ type: 'ack', cid: other.cid, term: other.term, seq: 1n }, 'c')

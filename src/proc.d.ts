@@ -27,6 +27,10 @@ export interface ProcOptions {
   scrubIntervalCmd?: number
   /** Milliseconds between scrubs; defaults to 30,000. Zero disables this trigger. A new leader may scrub earlier. */
   scrubIntervalMs?: number
+  /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 256. Both repair settings must be zero to disable. */
+  repairPages?: number
+  /** Total milliseconds per repair attempt; defaults to 900,000. Retries do not extend this deadline. */
+  repairTimeout?: number
 }
 
 export class MonsterProc extends EventEmitter<DiagnosticEvents> {

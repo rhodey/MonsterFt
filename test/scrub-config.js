@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import * as utilm from '../src/utilm.js'
 import * as wire from '../src/wire.js'
@@ -11,7 +12,7 @@ const command = (changes={}) => ({
   scrub: { start: 17, count: 16, cycleEnd: 100 }, ...changes,
 })
 const execute = (entry=command()) => ({
-  ...entry, type: 'execute', cid: 'scrub', term: 1n, seq: 1n,
+  ...entry, type: 'execute', cid: rpcId('scrub'), term: 1n, seq: 1n,
   tickCount: 2n, entryHash: Buffer.alloc(16),
 })
 
@@ -116,10 +117,10 @@ test('internal scrub commands carry an exact standalone page range through the w
 })
 
 test('startup carries a bounded page count from Apply ready to ordered Proc start', (t) => {
-  const ready = { type: 'ready', cid: 'ready' }
-  const reply = { type: 'ack', cid: 'ready', pageCount: 4 }
+  const ready = { type: 'ready', cid: rpcId('ready') }
+  const reply = { type: 'ack', cid: rpcId('ready'), pageCount: 4 }
   t.equal(utilm.validateLocalAckErr(reply, ready, 'apply'), reply, 'ready returns the initial DB2 size')
-  const start = { type: 'start', cid: 'start', tickCount: 1n, timems: 0, pageCount: reply.pageCount }
+  const start = { type: 'start', cid: rpcId('start'), tickCount: 1n, timems: 0, pageCount: reply.pageCount }
   t.equal(utilm.parseProcRequest(start, 'a', nodes).message, start,
     'the same size travels in the existing ordered start input')
   for (const pageCount of [undefined, 0, -1, 1.5, 0xffffffff, 4n]) {

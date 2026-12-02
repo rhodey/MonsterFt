@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
@@ -87,7 +88,7 @@ test('Gate releases preserved outputs then stops on three matching repair comple
         local({ to, message, complete }) {
           if (message.type !== 'append') { return false }
           const outputs = [
-            wire.encodePayload({ to: 'b', message: { type: 'append', cid: 'final-replication' } }),
+            wire.encodePayload({ to: 'b', message: { type: 'append', cid: rpcId('final-replication') } }),
             wire.encodePayload({ to: 'gate', message: { type: 'commit', seq: 3n, status: status() } }),
             wire.encodePayload({ to: 'gate', message: {
               type: 'err', clientId: message.clientId,
@@ -111,7 +112,7 @@ test('Gate releases preserved outputs then stops on three matching repair comple
         const queued = h.gate.append(Buffer.from('two')).catch((err) => err)
         await immediate()
         const first = pending.get(order[0])
-        h.complete(order[0], { ...first.message, cid: 'old-input' }, first.outputs)
+        h.complete(order[0], { ...first.message, cid: rpcId('old-input') }, first.outputs)
         await immediate()
         t.deepEqual(events, [], 'stale fence completion does not count')
         for (const role of order.slice(0, 2)) {
@@ -143,7 +144,7 @@ test('Gate releases preserved outputs then stops on three matching repair comple
 })
 
 test('Gate checks fence agreement before release and validates its code when routing', async (t) => {
-  const prefix = wire.encodePayload({ to: 'b', message: { type: 'append', cid: 'ordinary-output' } })
+  const prefix = wire.encodePayload({ to: 'b', message: { type: 'append', cid: rpcId('ordinary-output') } })
   const cases = [
     ['invalid repair code', fence(Err.SQLITE_ERROR), Err.RPC_ILLEGAL, 1],
     ['repair code disagreement', fence(), Err.LOCAL_DISAGREE, 0],
@@ -296,7 +297,7 @@ test('Gate sends each ordered operation directly in its type field', async (t) =
     },
     outputs(input) {
       if (input.type === 'append') {
-        return [wire.encodePayload({ to: 'apply', message: execution('operation-type', input.tickCount) }), client(input)]
+        return [wire.encodePayload({ to: 'apply', message: execution(rpcId('operation-type'), input.tickCount) }), client(input)]
       }
       if (input.type === 'drain') {
         return [wire.encodePayload({ to: 'gate', message: { type: 'ack', clientId: input.clientId } })]
@@ -371,7 +372,7 @@ test('Gate duplicate client IDs reject the new call without replacing or queuing
     let duplicate
     const randomUUID = crypto.randomUUID
     try {
-      crypto.randomUUID = () => 'same-client-id'
+      crypto.randomUUID = () => rpcId('same-client-id')
       first = h.gate.append(Buffer.from('first'))
       duplicate = h.gate.appendBatch([Buffer.from('duplicate')])
     } finally { crypto.randomUUID = randomUUID }
@@ -397,14 +398,14 @@ test('Gate duplicate local CIDs reject the new request without replacing or send
   })
   try {
     await h.gate.open()
-    const message = execution('same-local-cid')
+    const message = execution(rpcId('same-local-cid'))
     const first = h.gate._request('apply', message)
     first.catch(() => {})
-    const pending = h.gate._requests.get('apply:same-local-cid')
+    const pending = h.gate._requests.get(`apply:${message.cid}`)
     await assert.rejects(h.gate._request('apply', message), {
       code: Err.MONSTER_ILLEGAL, message: 'duplicate local request cid',
     })
-    t.equal(h.gate._requests.get('apply:same-local-cid'), pending,
+    t.equal(h.gate._requests.get(`apply:${message.cid}`), pending,
       'the original request and timeout remain registered')
     t.equal(h.requests.filter(({ message }) => message.type === 'execute').length, 1,
       'the duplicate is never sent')
@@ -423,7 +424,7 @@ test('Gate duplicate Apply request CIDs from agreed outputs remain fatal', async
     local: ({ message }) => message.type === 'execute',
     outputs: (input) => input.type === 'append'
       ? [0, 1].map(() => wire.encodePayload({
-        to: 'apply', message: execution('same-output-cid', input.tickCount),
+        to: 'apply', message: execution(rpcId('same-output-cid'), input.tickCount),
       })) : [],
   })
   let closed = false
@@ -501,7 +502,7 @@ test('Gate holds every output until all three complete in any arrival order', as
           if (message.type !== 'append') { return false }
           outputs = [
             wire.encodePayload({ to: 'b', message: { type: 'append', data: Buffer.from('remote') } }),
-            wire.encodePayload({ to: 'apply', message: execution('barrier', message.tickCount) }),
+            wire.encodePayload({ to: 'apply', message: execution(rpcId('barrier'), message.tickCount) }),
             wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
             client(message),
           ]
@@ -590,7 +591,7 @@ test('Gate does not rehash output bytes damaged after agreement', async (t) => {
   for (const destination of ['b', 'apply']) {
     const marker = Buffer.from('amount=1')
     const original = wire.encodePayload({ to: destination, message: destination === 'apply'
-      ? { ...execution('damaged-after-agreement'), items: [marker] }
+      ? { ...execution(rpcId('damaged-after-agreement')), items: [marker] }
       : { type: 'append', data: marker } })
     const applyFrames = []
     let aPayload
@@ -738,7 +739,7 @@ test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
 })
 
 test('Gate Apply watchdog expires while a later input waits for a third Proc', async (t) => {
-  const execute = wire.encodePayload({ to: 'apply', message: execution('apply-timeout') })
+  const execute = wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-timeout')) })
   const h = harness({
     opts: { applyTimeout: 30 },
     outputs: (input) => input.type === 'append' ? [execute] : [],
@@ -766,7 +767,7 @@ test('Gate cancels Apply timeout when reply arrives before queued delivery', asy
   let clientId
   let replyApply
   let releaseC
-  const execute = wire.encodePayload({ to: 'apply', message: execution('apply-fast') })
+  const execute = wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-fast')) })
   const h = harness({
     opts: { applyTimeout: 25 },
     outputs(input) {
@@ -857,7 +858,7 @@ test('Gate stop preserves an earlier fatal error', async (t) => {
 })
 
 test('Gate rejects corrupt or malformed local replies and closes pending public work', async (t) => {
-  const checksum = wire.encodeFrame({ type: 'ack', cid: 'corrupt-local-reply' })
+  const checksum = wire.encodeFrame({ type: 'ack', cid: rpcId('corrupt-local-reply') })
   checksum[checksum.length - 1] ^= 1
   const invalid = [
     ['checksum', checksum, Err.FRAME_CORRUPT],
@@ -1272,7 +1273,7 @@ test('Gate missing completion or stop releases none of the waiting outputs', asy
           if (message.type !== 'append') { return false }
           const outputs = [
             wire.encodePayload({ to: 'b', message: { type: 'append' } }),
-            wire.encodePayload({ to: 'apply', message: execution('missing') }),
+            wire.encodePayload({ to: 'apply', message: execution(rpcId('missing')) }),
             wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
             client(message),
           ]
@@ -1374,7 +1375,7 @@ test('Gate warning listener may throw or close without dispatching later Apply w
       if (input.type !== 'append') { return [] }
       return [
         wire.encodePayload({ to: 'b', message: { type: 'append' } }),
-        wire.encodePayload({ to: 'apply', message: execution('warn-close') }),
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('warn-close')) }),
       ]
     },
     send() { throw new Error('transport failed') },
@@ -1494,7 +1495,7 @@ test('Gate preserves supported protocol events', async (t) => {
       ? [...messages.map((message) => wire.encodePayload({
         to: 'gate', message: { ...message, status },
       })), client(input), client(input), wire.encodePayload({
-        to: 'gate', message: { type: 'err', clientId: 'old-request', message: 'late failure', code: Err.NO_LEADER },
+        to: 'gate', message: { type: 'err', clientId: rpcId('old-request'), message: 'late failure', code: Err.NO_LEADER },
       })] : [],
   })
   const events = []
@@ -1596,7 +1597,7 @@ test('Gate checks every output before releasing a matching prefix of the list', 
         if (message.type !== 'append') { return false }
         const outputs = [
           wire.encodePayload({ to: 'b', message: { type: 'append' } }),
-          wire.encodePayload({ to: 'apply', message: execution('late-disagreement') }),
+          wire.encodePayload({ to: 'apply', message: execution(rpcId('late-disagreement')) }),
           wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
           client(message),
         ]
@@ -1665,7 +1666,7 @@ test('Gate correlates Apply replies with the execution tick', async (t) => {
   ]) {
     const h = harness({
       outputs: (input) => input.type === 'append'
-        ? [wire.encodePayload({ to: 'apply', message: execution('apply-tick', input.tickCount) })] : [],
+        ? [wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-tick'), input.tickCount) })] : [],
       local({ to, message, reply }) {
         if (message.type !== 'execute') { return false }
         const completion = executionReply(message)
@@ -1762,7 +1763,7 @@ test('Gate validates event-specific fields before delivery', async (t) => {
 
 test('Gate invalid command results stop before releasing further outputs', async (t) => {
   const invalid = [
-    { clientId: undefined, cid: 'not-a-client-result' }, { clientId: '' },
+    { clientId: undefined, cid: rpcId('not-a-client-result') }, { clientId: '' },
     { clientId: null }, { clientId: 1 },
     { cmdSeq: undefined }, { cmdSeq: -1n }, { cmdSeq: 3 },
     { results: undefined }, { results: [[0]] },

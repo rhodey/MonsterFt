@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -124,7 +125,7 @@ test('Apply rejects invalid hello seeds before creating a database', async (t) =
     const apply = new MonsterApply('a', () => { sends++ }, base, () => {})
     apply.on('error', (err) => errors.push(err))
     try {
-      const message = { type: 'hello', cid: 'hello' }
+      const message = { type: 'hello', cid: rpcId('hello') }
       if (value !== undefined) { message.seed = value }
       await apply.onReceive(encodeFrame(message), 'gate')
       t.equal(errors[0]?.code, Err.RPC_ILLEGAL, 'invalid seed reports a local protocol error')

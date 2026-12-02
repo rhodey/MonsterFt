@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import crypto from 'node:crypto'
 import xxhash from 'xxhash-addon'
@@ -123,12 +124,12 @@ test('random consumes the same full seed for identical jitter and CIDs', (t) => 
 
 test('frames decode independently and preserve nested records and shared errors', (t) => {
   const messages = [
-    { type: 'hello', cid: 'first', seed: crypto.randomBytes(16) },
+    { type: 'hello', cid: rpcId('first'), seed: crypto.randomBytes(16) },
     { type: 'append', term: 9_223_372_036_854_775_807n, seqP: -1n, data: [
       { term: 0n, entry: Buffer.alloc(0) },
       { term: 1n, entry: Buffer.from([0, 255, 17]) },
     ] },
-    { type: 'err', cid: 'last', code: Err.REPL_BACKTRACK, logSeq: -1n },
+    { type: 'err', cid: rpcId('last'), code: Err.REPL_BACKTRACK, logSeq: -1n },
   ]
   const frames = messages.map(encodeFrame)
   t.deepEqual(decodeFrame(frames[2]), messages[2], 'later frame decodes without earlier messages')

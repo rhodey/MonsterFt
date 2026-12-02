@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -52,7 +53,7 @@ function member(base, id) {
   let cid = 0
   const replies = []
   const request = async (msg) => {
-    const request = { cid: `request-${++cid}`, ...msg }
+    const request = { cid: rpcId(`request-${++cid}`), ...msg }
     await apply.onReceive(encodeFrame(request), 'gate')
     const reply = replies.find((reply) => reply.cid === request.cid)
     if (!reply) { throw errors.at(-1) ?? new Error(`missing ${request.type} completion`) }

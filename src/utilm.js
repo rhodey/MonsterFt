@@ -4,6 +4,7 @@ import * as Err from './error.js'
 import { schemas, validate, HASH_BYTES, hash, hashParts } from './util.js'
 import * as wire from './wire.js'
 import { FOLLOWER, CANDIDATE, LEADER } from './raft.js'
+import * as utilr from './repair/utilr.js'
 
 const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
 const helloSchema = requestSchema.extend({ type: z.literal('hello'), seed: schemas.seed })
@@ -38,14 +39,15 @@ const cmdFieldsSchema = z.looseObject({
   type: z.literal('cmd'), matchIndex: matchIndexSchema,
 })
 const cmdSchema = z.union([
-  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).min(1), scrub: z.undefined().optional() }),
-  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: scrubSchema }),
+  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).min(1), scrub: z.undefined().optional(), repairComplete: z.undefined().optional() }),
+  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: scrubSchema, repairComplete: z.undefined().optional() }),
+  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: z.undefined().optional(), repairComplete: schemas.id }),
 ])
 const scrubResultSchema = z.object({
   pageCount: pageCountSchema,
   digest: schemas.digest,
 })
-const nodeIdsSchema = z.array(schemas.cid)
+const nodeIdsSchema = z.array(schemas.id)
 const syncFieldsSchema = z.looseObject({
   type: z.literal('sync'), cmdSeq: schemas.nonnegativeSeq,
   agree: nodeIdsSchema, disagree: nodeIdsSchema,
@@ -64,10 +66,16 @@ const setupSchema = executeSchema.extend({
 const executeCmdSchema = executeSchema.extend({
   items: z.array(schemas.buffer).min(1), matchIndex: matchIndexSchema,
   scrub: z.undefined().optional(),
+  repairComplete: z.undefined().optional(),
 })
 const executeScrubSchema = executeSchema.extend({
   items: z.array(schemas.buffer).length(0), matchIndex: matchIndexSchema,
   scrub: scrubSchema,
+  repairComplete: z.undefined().optional(),
+})
+const executeRepairSchema = executeSchema.extend({
+  items: z.array(schemas.buffer).length(0), matchIndex: matchIndexSchema,
+  scrub: z.undefined().optional(), repairComplete: schemas.id,
 })
 const inputSchema = requestSchema.extend({
   tickCount: schemas.tickCount, timems: schemas.timems,
@@ -80,8 +88,10 @@ const inputSchemas = {
   }),
   drain: inputSchema.extend({ clientId: schemas.cid }),
   apply_result: inputSchema.extend({ reply: applyAckSchema }),
+  ...Object.fromEntries(Object.entries(utilr.repairInputSchemas).map(([type, schema]) =>
+    [type, inputSchema.extend(schema.shape)])),
 }
-const envelopeSchema = z.looseObject({ to: schemas.cid, message: schemas.rpc })
+const envelopeSchema = z.looseObject({ to: schemas.id, message: schemas.rpc })
 const outputCompletionSchema = completionSchema.extend({ outputs: z.array(schemas.buffer) })
 const checksumCompletionSchema = completionSchema.extend({
   outputs: z.array(z.custom((value) => Buffer.isBuffer(value) && value.length === HASH_BYTES / 2)),
@@ -95,7 +105,7 @@ const fenceSchema = z.looseObject({
   code: z.union([z.literal(Err.REPAIR_NO_QUORUM), z.literal(Err.REPAIR_OUTSIDE), z.literal(Err.REPAIR_NO_REPL)]),
 })
 const statusSchema = z.looseObject({
-  state: z.enum([FOLLOWER, CANDIDATE, LEADER]), leader: schemas.cid.nullable(),
+  state: z.enum([FOLLOWER, CANDIDATE, LEADER]), leader: schemas.id.nullable(),
   term: schemas.term, seq: schemas.seq, commitSeq: schemas.seq,
   commitTerm: schemas.seq, followers: nodeIdsSchema,
 })
@@ -231,6 +241,15 @@ const normalizeScrubOptions = (opts) => {
   }
 }
 
+const normalizeRepairOptions = ({ repairPages = 256, repairTimeout = 900_000 }) => {
+  if (!Number.isSafeInteger(repairPages) || repairPages < 0 || repairPages > 0xfffffffe ||
+      !Number.isSafeInteger(repairTimeout) || repairTimeout < 0 ||
+      (repairPages === 0) !== (repairTimeout === 0)) {
+    throw new Err.ErrorWithCode('repairPages and repairTimeout must both be positive or both zero', Err.ARGUMENT_ILLEGAL)
+  }
+  return { repairPages, repairTimeout }
+}
+
 const validateAckErr = (message) => validate(ackErrSchema, message, 'local ack_err')
 const validateClientAckErr = (message) => validate(clientAckErrSchema, message, 'client ack_err')
 
@@ -256,16 +275,30 @@ const validateRequest = (message, owner) => {
 
 function validateExecute(message) {
   const setup = message?.seq === 0n
-  validate(setup ? setupSchema : message?.scrub === undefined ? executeCmdSchema : executeScrubSchema,
-    message, setup ? 'Apply setup' : 'Apply command')
+  let schema
+  if (setup) {
+    schema = setupSchema
+  } else if (message?.repairComplete !== undefined) {
+    schema = executeRepairSchema
+  } else if (message?.scrub === undefined) {
+    schema = executeCmdSchema
+  } else {
+    schema = executeScrubSchema
+  }
+  validate(schema, message, setup ? 'Apply setup' : 'Apply command')
   if (!setup && !message.matchIndex.every((seq) => seq < message.seq)) {
     fail('Apply command matchIndex is illegal')
   }
   return message
 }
 
-const validateApplyRequest = (message) => message?.type === 'execute'
-  ? validateExecute(message) : validateRequest(message, 'Apply')
+const validateApplyRequest = (message) => {
+  if (typeof message?.type === 'string' && message.type.startsWith('repair_')) {
+    return utilr.validateRepairApplyRequest(message)
+  }
+  if (message?.type === 'execute') { return validateExecute(message) }
+  return validateRequest(message, 'Apply')
+}
 
 function validateLocalAckErr(message, request, role) {
   // Gate has validated type/cid and matched the sender and cid to a request.
@@ -299,7 +332,7 @@ function decodeEntry(buffer) {
   try { entry = unpack(buffer) } catch (err) {
     throw Err.wrapError(err, Err.MONSTER_CORRUPT, 'entry decode ')
   }
-  if (entry?.type !== 'cmd' && entry?.type !== 'sync') {
+  if (entry?.type !== 'cmd' && entry?.type !== 'sync' && entry?.type !== 'repair_begin') {
     fail('entry type is corrupt', Err.MONSTER_CORRUPT)
   }
   return entry
@@ -337,6 +370,9 @@ const validateCmdEntry = (node, entry, seq) => {
       'CMD entry matchIndex has corrupt seq',
       Err.MONSTER_CORRUPT,
     )
+  }
+  if (entry.repairComplete !== undefined && !node.nodes.includes(entry.repairComplete)) {
+    fail('CMD repair nominee is corrupt', Err.MONSTER_CORRUPT)
   }
 }
 
@@ -404,6 +440,6 @@ export {
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,
   isFwdCmdMsg, isFwdCmdAck, isOutcomeTuple, isOutcomes,
-  normalizeKeepOptions, normalizeScrubOptions,
+  normalizeKeepOptions, normalizeScrubOptions, normalizeRepairOptions,
   scrubResultSchema,
 }
