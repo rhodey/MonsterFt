@@ -315,11 +315,6 @@ class RepairEngine extends MonsterEngine {
     donor.pinned.add(from)
     if (donor.phase === PHASE_PINNING && donor.pinned.size >= this.quorum) {
       donor.phase = PHASE_VOTING
-      for (const to of this.nodes) {
-        if (to !== this.id && to !== session.target) {
-          this.request(to, { type: 'repair_compare', session, inventory: donor.inventory }, this.opts.appendTimeout, () => {})
-        }
-      }
       this.pumpLeader()
     }
   }
@@ -576,13 +571,11 @@ class RepairEngine extends MonsterEngine {
         this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
           db1: this.localRepair.db1, db2: donor.db2, groups: donor.groups }); return
       }
-      if (message.type === 'repair_release' || message.type === 'repair_compare') {
+      if (message.type === 'repair_release') {
         if (session.leader !== from || session.term !== this.term || this.leader !== from) {
           throw failed('repair leader changed', Err.TERM_DIFF)
         }
-        if (message.type === 'repair_release') {
-          this.releaseLocal(session, (error) => error ? this.rpcError(from, cid, error) : this.repairAck(from, cid))
-        } else { this.repairAck(from, cid) }
+        this.releaseLocal(session, (error) => error ? this.rpcError(from, cid, error) : this.repairAck(from, cid))
         return
       }
       if (message.type === 'repair_pinned' || message.type === 'repair_report') {

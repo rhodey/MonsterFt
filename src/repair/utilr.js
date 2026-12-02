@@ -51,7 +51,6 @@ const clusterRequests = {
   repair_installed: sessionRequest,
   repair_cancel: releaseRequest,
   repair_release: releaseRequest,
-  repair_compare: sessionRequest.extend({ inventory: inventorySchema.nullable() }),
   repair_pinned: sessionRequest.extend({
     receipt: receiptSchema,
     pageCount: page,
