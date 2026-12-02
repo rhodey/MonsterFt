@@ -251,7 +251,7 @@ class RepairEngine extends MonsterEngine {
     const { result, error } = this.proc._repair1.finishPrepare()
     if (error) { this.localRepairFailed(local, error, 'db1'); return }
     local.db1 = result
-    this.chooseRepairImage()
+    this.chooseDb2Groups()
   }
 
   requestRepairDb2Read(session, group, callback) {
@@ -334,11 +334,11 @@ class RepairEngine extends MonsterEngine {
     }
     donor.reports.set(from, report)
     if (error) { this.warn(error) }
-    if (donor.phase === PHASE_READY) { this.chooseNextRepair() }
-    else { this.chooseRepairImage() }
+    if (donor.phase === PHASE_READY) { this.updateDb2SourcesAndNominee() }
+    else { this.chooseDb2Groups() }
   }
 
-  chooseRepairImage() {
+  chooseDb2Groups() {
     const donor = this.donor
     if (!donor || donor.phase === PHASE_READY || !donor.session.hash) { return }
     const reports = [...donor.reports].filter(([, report]) => report !== null)
@@ -370,11 +370,11 @@ class RepairEngine extends MonsterEngine {
       return old && equal(old, hash) ? [] : [index]
     })
     donor.phase = PHASE_READY
-    this.chooseNextRepair()
+    this.updateDb2SourcesAndNominee()
     this.pumpLeader()
   }
 
-  chooseNextRepair() {
+  updateDb2SourcesAndNominee() {
     const donor = this.donor
     const matching = [...donor.reports].filter(([, report]) => report && contextKey(report) === donor.context)
     donor.sources = donor.hashes.map((hash, index) => matching
