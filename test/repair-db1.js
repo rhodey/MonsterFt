@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { ProcRepair } from '../src/repair/repair-proc.js'
+import { RepairDb1 } from '../src/repair/repair-db1.js'
 import { readDb1Image } from '../src/dbpage.js'
 import * as Err from '../src/error.js'
 import { rpcId } from './fixtures/rpc-id.js'
@@ -12,7 +12,7 @@ import { until } from './helper.js'
 const turn = () => new Promise((resolve) => setImmediate(resolve))
 const prepareFixture = (prepare) => {
   const replies = []
-  const repair = new ProcRepair({ _stopped: false,
+  const repair = new RepairDb1({ _stopped: false,
     _ack(message, fields) { replies.push({ type: 'ack', cid: message.cid, ...fields }) },
     _send(message) { replies.push(message) },
   })
@@ -104,7 +104,7 @@ test('DB1 preparation is asynchronous while synchronous batches retain the snaps
     _ack(message, fields) { replies.push({ type: 'ack', cid: message.cid, ...fields }) },
     _send(message) { replies.push(message) },
   }
-  const repair = new ProcRepair(owner)
+  const repair = new RepairDb1(owner)
   const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n,
     seq: 4n, hash: Buffer.alloc(16, 1) }
   try {

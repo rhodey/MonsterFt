@@ -4,7 +4,7 @@ import { pinRepairImage, createDb1Digest } from './repair-pages.js'
 
 // DB1 readers are pinned immediately after the ordered input commits. Slow
 // preparation runs outside that input; page batches use normal ordered inputs.
-class ProcRepair {
+class RepairDb1 {
   constructor(proc) {
     this.proc = proc
     this.active = null
@@ -93,4 +93,4 @@ class ProcRepair {
   }
 }
 
-export { ProcRepair }
+export { RepairDb1 }

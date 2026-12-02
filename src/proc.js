@@ -6,7 +6,7 @@ import { ProtocolStore } from './storage.js'
 import { Executor } from './executor.js'
 import { ProcStartup } from './startup.js'
 import * as wire from './wire.js'
-import { ProcRepair } from './repair/repair-proc.js'
+import { RepairDb1 } from './repair/repair-db1.js'
 
 class MonsterProc extends EventEmitter {
   constructor(role, id, nodes, localSend, databasePath, opts={}) {
@@ -46,7 +46,7 @@ class MonsterProc extends EventEmitter {
     this._fenced = false
     this._closeError = null
     this._fatalError = null
-    this._repair = new ProcRepair(this)
+    this._repair = new RepairDb1(this)
   }
 
   get isOpen() { return this._startup === null && !this._stopped }

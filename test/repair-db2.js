@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { MonsterApply } from '../src/apply.js'
-import { RepairApply } from '../src/repair/repair-apply.js'
+import { RepairDb2 } from '../src/repair/repair-db2.js'
 import * as utilr from '../src/repair/utilr.js'
 import { ProtocolStore, databasePaths } from '../src/storage.js'
 import { createApply, readApply } from '../src/utils.js'
@@ -96,7 +96,7 @@ test('Apply repair rejects unknown requests without accepting inventory work', a
   for (const pinned of [false, true]) {
     const replies = []
     let inventories = 0
-    const repair = new RepairApply({ _stopped: false,
+    const repair = new RepairDb2({ _stopped: false,
       _ack(message, fields) { replies.push({ type: 'ack', cid: message.cid, ...fields }) },
       _send(message) { replies.push(message) },
     })

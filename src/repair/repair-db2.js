@@ -8,7 +8,7 @@ import { pinRepairImage } from './repair-pages.js'
 const equalBytes = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 const stopped = () => new Err.ErrorWithCode('repair snapshot is retired', Err.NODE_NOT_OPEN)
 
-class RepairApply {
+class RepairDb2 {
   constructor(owner) {
     this.owner = owner
     this.snapshot = null
@@ -129,4 +129,4 @@ class RepairApply {
   }
 }
 
-export { RepairApply }
+export { RepairDb2 }

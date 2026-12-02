@@ -8,7 +8,7 @@ import { openApplyDatabase } from './storage.js'
 import { readApply, checkGeneration } from './utils.js'
 import { decodeFrame, encodeFrame, errorToWire } from './wire.js'
 import { readDb2Range } from './dbpage.js'
-import { RepairApply } from './repair/repair-apply.js'
+import { RepairDb2 } from './repair/repair-db2.js'
 
 const noop = () => {}
 
@@ -41,7 +41,7 @@ class MonsterApply extends EventEmitter {
     this._closeWork = null
     this._work = null
     this._fatalError = null
-    this._repair = new RepairApply(this)
+    this._repair = new RepairDb2(this)
   }
 
   get isOpen() { return this.db !== null && !this._stopped }
