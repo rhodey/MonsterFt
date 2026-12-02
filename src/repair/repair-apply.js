@@ -98,26 +98,31 @@ class RepairApply {
         this.owner._ack(message, this.pin(message))
         return
       }
-      const snapshot = this.find(message.session)
       if (message.type === 'repair_db2_read') {
+        const snapshot = this.find(message.session)
         this.owner._ack(message, this.read(snapshot, message.group))
         return
       }
-      this.owner._ack(message, { accepted: true })
-      // Inventory preparation and hashing yield after admission is acknowledged.
-      setImmediate(async () => {
-        try {
-          this.active(snapshot)
-          const result = await this.inventory(snapshot)
-          this.active(snapshot)
-          this.owner._send({ type: 'repair_db2_inventory_result',
-            reply: { cid: message.cid, session: message.session, result } })
-        } catch (err) {
-          if (this.owner._stopped || this.snapshot !== snapshot) { return }
-          this.owner._send({ type: 'repair_db2_inventory_result',
-            reply: { cid: message.cid, session: message.session, error: errorToWire(err, false) } })
-        }
-      })
+      if (message.type === 'repair_db2_inventory') {
+        const snapshot = this.find(message.session)
+        this.owner._ack(message, { accepted: true })
+        // Inventory preparation and hashing yield after admission is acknowledged.
+        setImmediate(async () => {
+          try {
+            this.active(snapshot)
+            const result = await this.inventory(snapshot)
+            this.active(snapshot)
+            this.owner._send({ type: 'repair_db2_inventory_result',
+              reply: { cid: message.cid, session: message.session, result } })
+          } catch (err) {
+            if (this.owner._stopped || this.snapshot !== snapshot) { return }
+            this.owner._send({ type: 'repair_db2_inventory_result',
+              reply: { cid: message.cid, session: message.session, error: errorToWire(err, false) } })
+          }
+        })
+        return
+      }
+      throw new Err.ErrorWithCode('unknown Apply repair request', Err.RPC_ILLEGAL)
     } catch (err) {
       this.owner._send({ type: 'err', cid: message.cid, ...errorToWire(err, false) })
     }

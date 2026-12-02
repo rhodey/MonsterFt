@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { MonsterApply } from '../src/apply.js'
+import { RepairApply } from '../src/repair/repair-apply.js'
 import * as utilr from '../src/repair/utilr.js'
 import { ProtocolStore, databasePaths } from '../src/storage.js'
 import { createApply, readApply } from '../src/utils.js'
@@ -90,6 +91,31 @@ function fixture(callback, { pageSize=4096 }={}) {
   }
   return f
 }
+
+test('Apply repair rejects unknown requests without accepting inventory work', async (t) => {
+  for (const pinned of [false, true]) {
+    const replies = []
+    let inventories = 0
+    const repair = new RepairApply({ _stopped: false,
+      _ack(message, fields) { replies.push({ type: 'ack', cid: message.cid, ...fields }) },
+      _send(message) { replies.push(message) },
+    })
+    const identity = session()
+    if (pinned) { repair.snapshot = { key: utilr.attemptKey(identity), session: identity } }
+    repair.inventory = async () => { inventories++; return { pageCount: 1, hashes: [Buffer.alloc(16)] } }
+    const request = { type: 'repair_db2_unknown', cid: rpcId('unknown'),
+      ...(pinned ? { session: identity } : {}),
+    }
+    repair.receive(request)
+    await turn()
+    t.equal(replies.length, 1, 'unknown requests produce one final reply and no deferred completion')
+    t.equal(replies[0].type, 'err')
+    t.equal(replies[0].code, Err.RPC_ILLEGAL, 'unknown type is rejected even without a session or snapshot')
+    t.equal(replies[0].cid, request.cid)
+    t.equal(inventories, 0, 'inventory work never starts')
+  }
+  t.end()
+})
 
 test('Apply repair pins DB2 before newer writes and hashes without blocking command execution', async (t) => {
   const f = fixture()
