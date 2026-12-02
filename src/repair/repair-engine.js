@@ -155,12 +155,12 @@ class RepairEngine extends MonsterEngine {
     if (this.pinAfterCommit) {
       const session = this.pinAfterCommit
       this.pinAfterCommit = null
-      this.proc._repair.pin(session)
+      this.proc._repair1.pin(session)
     }
   }
 
   stop() {
-    this.proc._repair.close()
+    this.proc._repair1.close()
     this.db2Reads.clear()
     this.db2Releases.clear()
     super.stop()
@@ -242,7 +242,7 @@ class RepairEngine extends MonsterEngine {
     const local = this.localRepair
     if (!local || local.db1PrepareCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
     local.db1PrepareCid = null
-    const { result, error } = this.proc._repair.finishPrepare()
+    const { result, error } = this.proc._repair1.finishPrepare()
     if (error) { this.localRepairFailed(local, error, 'db1'); return }
     local.db1 = result
     this.chooseRepairImage()
@@ -450,7 +450,7 @@ class RepairEngine extends MonsterEngine {
 
   releaseLocal(session, complete=() => {}) {
     this.repairRetired.add(utilr.attemptKey(session))
-    this.proc._repair.release(session)
+    this.proc._repair1.release(session)
     if (this.pinAfterCommit && utilr.sameAttempt(this.pinAfterCommit, session)) { this.pinAfterCommit = null }
     if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) { this.localRepair = null }
     for (const [cid, read] of this.db2Reads) {
@@ -612,7 +612,7 @@ class RepairEngine extends MonsterEngine {
       }
       if (donor.phase !== 'ready') { throw failed('repair image is not ready') }
       if (message.type === 'repair_read_db1') {
-        const result = this.proc._repair.read(session, message.start, message.count)
+        const result = this.proc._repair1.read(session, message.start, message.count)
         this.repairAck(from, cid, { session, ...result })
       } else { this.readRepairDb2(from, message, donor) }
     } catch (error) {

@@ -28,7 +28,7 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   const finishDb1 = (request, outcomes=f.procs.map(() => ({
     result: { pageSize: 4096, pageCount: 8, autoVacuum: 0 },
   }))) => {
-    f.procs.forEach((proc, index) => { proc._repair.finishPrepare = () => outcomes[index] })
+    f.procs.forEach((proc, index) => { proc._repair1.finishPrepare = () => outcomes[index] })
     return f.input('repair_db1_prepare_finish', { reply: { cid: request.cid, session: request.session } })
   }
   return Object.assign(f, {
@@ -117,7 +117,7 @@ test('a DB1 prepare finish after release cannot consume a retired outcome', (t) 
     const request = f.db1Request
     let finishes = 0
     for (const proc of f.procs) {
-      proc._repair.finishPrepare = () => { finishes++; return { result: {} } }
+      proc._repair1.finishPrepare = () => { finishes++; return { result: {} } }
     }
     f.rpcRepair('repair_cancel', { session: f.getSession() })
     f.input('repair_db1_prepare_finish', { reply: { cid: request.cid, session: request.session } })
@@ -145,7 +145,7 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
       f.pinned('b'); f.pinned('c'); f.vote('b'); f.vote('c')
       const session = f.getSession()
       for (const proc of f.procs) {
-        proc._repair.read = (identity, start, count) => {
+        proc._repair1.read = (identity, start, count) => {
           reads.push({ role: proc.role, identity, start, count, transaction: proc.db.isTransaction })
           return { pages: [{ pgno: 1, type: 0,
             canonical: Buffer.alloc(4096, disagree && proc.role === 'procC' ? 2 : 1) }] }
@@ -314,7 +314,7 @@ test('release before delayed repair_begin application retires reader creation', 
     const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
     t.notOk(envelope(committed, 'repair_db2_pin', 'apply'), 'the late boundary cannot ask Apply to pin')
     t.equal(d.proc.engine.localRepair, null)
-    t.equal(d.proc._repair.active, null, 'DB1 does not reopen a reader either')
+    t.equal(d.proc._repair1.active, null, 'DB1 does not reopen a reader either')
     t.equal(d.proc.engine.appliedSeq, session.seq, 'retirement does not block ordinary committed progress')
   } finally { f.close(); d.close() }
   t.end()
@@ -386,7 +386,7 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     const close = envelope(cleanup, 'repair_db2_release', 'apply')
     t.ok(close, 'terminal inactive-attempt rejection requests Apply reader closure')
     t.equal(d.proc.engine.localRepair, null)
-    t.equal(d.proc._repair.active, null, 'the restarted DB1 reader also closes')
+    t.equal(d.proc._repair1.active, null, 'the restarted DB1 reader also closes')
     d.input('repair_db2_release_result', { reply: { cid: close.cid, session, result: {} } })
     const late = d.input('repair_db2_inventory_result', { reply: { cid: inventory.cid, session,
       result: { pageCount: image.pageCount, hashes: image.hashes } } })

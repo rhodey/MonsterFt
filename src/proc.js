@@ -46,7 +46,7 @@ class MonsterProc extends EventEmitter {
     this._fenced = false
     this._closeError = null
     this._fatalError = null
-    this._repair = new RepairDb1(this)
+    this._repair1 = new RepairDb1(this)
   }
 
   get isOpen() { return this._startup === null && !this._stopped }
@@ -130,7 +130,7 @@ class MonsterProc extends EventEmitter {
     this._outputs = null
     this._localEvents = null
     const failures = []
-    try { this._repair.close() } catch (err) { failures.push(Err.wrapError(err)) }
+    try { this._repair1.close() } catch (err) { failures.push(Err.wrapError(err)) }
     try {
       this.engine?.stop()
     } catch (err) {
@@ -236,7 +236,7 @@ class MonsterProc extends EventEmitter {
       }
       if (this._stopped || this._fenced) { return }
       if (message?.type === 'repair_db1_prepare' && this.isOpen) {
-        this._repair.prepare(message)
+        this._repair1.prepare(message)
         return
       }
       const parsed = utilm.parseProcRequest(message, this.id, this.nodes)
