@@ -6,6 +6,12 @@ import { pack } from 'msgpackr'
 import { errorFromWire, errorToWire } from '../wire.js'
 import * as utilr from './utilr.js'
 
+const PHASE_DRAINING = 'draining'
+const PHASE_COMMITTING = 'committing'
+const PHASE_PINNING = 'pinning'
+const PHASE_VOTING = 'voting'
+const PHASE_READY = 'ready'
+
 const failed = (message, code=Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
 const equal = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 const contextKey = (report) => pack([
@@ -80,7 +86,7 @@ class RepairEngine extends MonsterEngine {
 
   nextCommand(completing = null) {
     if (this.draining) { return null }
-    if (this.donor && ['draining', 'committing', 'pinning'].includes(this.donor.phase)) { return null }
+    if (this.donor && [PHASE_DRAINING, PHASE_COMMITTING, PHASE_PINNING].includes(this.donor.phase)) { return null }
     if (this.nextRepair?.due) {
       const next = this.nextRepair.next
       this.nextRepair = null
@@ -186,7 +192,7 @@ class RepairEngine extends MonsterEngine {
     this.pinAfterCommit = session
     if (this.donor && utilr.sameAttempt(this.donor.session, session)) {
       this.donor.session = session
-      this.donor.phase = 'pinning'
+      this.donor.phase = PHASE_PINNING
       this.donor.boundary = { seq, hash, receipt: this.lastReceipt }
     }
     this.requestRepairDb2Pin(local)
@@ -307,8 +313,8 @@ class RepairEngine extends MonsterEngine {
     const donor = this.donor
     if (!donor || !utilr.sameSession(donor.session, session)) { return }
     donor.pinned.add(from)
-    if (donor.phase === 'pinning' && donor.pinned.size >= this.quorum) {
-      donor.phase = 'voting'
+    if (donor.phase === PHASE_PINNING && donor.pinned.size >= this.quorum) {
+      donor.phase = PHASE_VOTING
       for (const to of this.nodes) {
         if (to !== this.id && to !== session.target) {
           this.request(to, { type: 'repair_compare', session, inventory: donor.inventory }, this.opts.appendTimeout, () => {})
@@ -328,13 +334,13 @@ class RepairEngine extends MonsterEngine {
     }
     donor.reports.set(from, report)
     if (error) { this.warn(error) }
-    if (donor.phase === 'ready') { this.chooseNextRepair() }
+    if (donor.phase === PHASE_READY) { this.chooseNextRepair() }
     else { this.chooseRepairImage() }
   }
 
   chooseRepairImage() {
     const donor = this.donor
-    if (!donor || donor.phase === 'ready' || !donor.session.hash) { return }
+    if (!donor || donor.phase === PHASE_READY || !donor.session.hash) { return }
     const reports = [...donor.reports].filter(([, report]) => report !== null)
     const missing = this.nodes.length - 1 - donor.reports.size
     const contexts = groupBy(reports, contextKey)
@@ -363,7 +369,7 @@ class RepairEngine extends MonsterEngine {
       const old = donor.inventory?.hashes[index]
       return old && equal(old, hash) ? [] : [index]
     })
-    donor.phase = 'ready'
+    donor.phase = PHASE_READY
     this.chooseNextRepair()
     this.pumpLeader()
   }
@@ -382,19 +388,19 @@ class RepairEngine extends MonsterEngine {
   }
 
   pumpLeader() {
-    if (this.donor?.phase === 'draining') {
+    if (this.donor?.phase === PHASE_DRAINING) {
       super.pumpLeader()
       const donor = this.donor
-      if (!donor || donor.phase !== 'draining' || this.state !== LEADER || this.pendingApply ||
+      if (!donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
           this.pendingCommand || this.leaderCommand || this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
-      donor.phase = 'committing'
+      donor.phase = PHASE_COMMITTING
       this.appendEntry(pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages }), (error) => {
         if (this.donor !== donor) { return }
         if (error) { this.endRepair(false, error); this.follower() }
       })
       return
     }
-    if (this.donor && ['committing', 'pinning'].includes(this.donor.phase)) { return }
+    if (this.donor && [PHASE_COMMITTING, PHASE_PINNING].includes(this.donor.phase)) { return }
     super.pumpLeader()
   }
 
@@ -438,7 +444,7 @@ class RepairEngine extends MonsterEngine {
       throw failed('repair inventory has an incomplete group vector', Err.RPC_ILLEGAL)
     }
     this.nextRepair = null
-    const donor = { session, phase: 'draining', pages: message.repairPages, inventory: message.inventory,
+    const donor = { session, phase: PHASE_DRAINING, pages: message.repairPages, inventory: message.inventory,
       reports: new Map(), pinned: new Set(), unavailable: new Set(), timer: null }
     this.donor = donor
     this.holdReplication(from)
@@ -566,7 +572,7 @@ class RepairEngine extends MonsterEngine {
         if (!donor || donor.session.target !== from || donor.session.attempt !== message.attempt || message.term !== this.term) {
           throw this.readyRepair?.error ?? failed('repair attempt is not active')
         }
-        if (donor.phase !== 'ready') { this.repairAck(from, cid, { pending: true }); return }
+        if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }
         this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
           db1: this.localRepair.db1, db2: donor.db2, groups: donor.groups }); return
       }
@@ -606,11 +612,11 @@ class RepairEngine extends MonsterEngine {
       }
       const donor = this.requireDonor(from, session)
       if (message.type === 'repair_installed') {
-        if (donor.phase !== 'ready') { throw failed('repair image is not ready') }
+        if (donor.phase !== PHASE_READY) { throw failed('repair image is not ready') }
         this.endRepair(true)
         this.repairAck(from, cid); return
       }
-      if (donor.phase !== 'ready') { throw failed('repair image is not ready') }
+      if (donor.phase !== PHASE_READY) { throw failed('repair image is not ready') }
       if (message.type === 'repair_read_db1') {
         const result = this.proc._repair1.read(session, message.start, message.count)
         this.repairAck(from, cid, { session, ...result })
