@@ -6,30 +6,10 @@ const FOLLOWER = 'follower'
 const CANDIDATE = 'candidate'
 const LEADER = 'leader'
 
-// Maximum log entries per replication page.
-const DEFAULT_RPC_MAX = 1024
-// Payload bytes per page (64 MiB); one oversized entry is allowed.
-const DEFAULT_RPC_MAX_BYTES = 67_108_864
-
 const min = (a, b) => a < b ? a : b
 const max = (a, b) => a > b ? a : b
 const failure = (message, code) => new Err.ErrorWithCode(message, code)
 const illegal = (message) => failure(message, Err.ARGUMENT_ILLEGAL)
-
-function normalizeRaftOptions(opts = {}) {
-  const options = {
-    electionTimeout: 1500, appendTimeout: 1500,
-    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
-  }
-  for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
-    if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
-      throw illegal(`${name} is illegal`)
-    }
-  }
-  return options
-}
-
-const raftRetryMs = (electionTimeout) => Math.max(2, electionTimeout * 0.1)
 
 // Internal Raft engine. All methods run synchronously in a Proc input's
 // executor and DB1 transaction; remote waits are registered continuations.
@@ -54,14 +34,14 @@ class RaftEngine {
     this.random = proc.random
     this.output = proc.output.bind(proc)
     this.queueLocalEvent = proc.queueLocalEvent.bind(proc)
-    this.opts = normalizeRaftOptions(opts)
+    this.opts = util.normalizeRaftOptions(opts)
     const minQuorum = Math.floor(this.nodes.length / 2) + 1
     this.quorum = opts.quorum ?? minQuorum
     if (!Number.isSafeInteger(this.quorum) ||
         this.quorum < minQuorum || this.quorum > this.nodes.length) {
       throw illegal(`quorum must be an integer from ${minQuorum} to ${this.nodes.length}`)
     }
-    this.retryms = raftRetryMs(this.opts.electionTimeout)
+    this.retryms = util.raftRetryMs(this.opts.electionTimeout)
     this.state = FOLLOWER
     this.leader = null
     this.term = this.log.elec.term
@@ -526,4 +506,4 @@ class RaftEngine {
   }
 }
 
-export { RaftEngine, FOLLOWER, CANDIDATE, LEADER, normalizeRaftOptions, raftRetryMs }
+export { RaftEngine, FOLLOWER, CANDIDATE, LEADER }

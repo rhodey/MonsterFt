@@ -8,6 +8,11 @@ const { XXHash128 } = xxhash
 const HASH_BYTES = 16
 const MAX_INT = 9_223_372_036_854_775_807n
 
+// Maximum log entries per replication page.
+const DEFAULT_RPC_MAX = 1024
+// Payload bytes per page (64 MiB); one oversized entry is allowed.
+const DEFAULT_RPC_MAX_BYTES = 67_108_864
+
 const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
@@ -63,6 +68,21 @@ const raftSchemas = {
     ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
   { path: ['replCancelled'] }),
 }
+
+function normalizeRaftOptions(opts = {}) {
+  const options = {
+    electionTimeout: 1500, appendTimeout: 1500,
+    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
+  }
+  for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
+    if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
+      throw new Err.ErrorWithCode(`${name} is illegal`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  return options
+}
+
+const raftRetryMs = (electionTimeout) => Math.max(2, electionTimeout * 0.1)
 
 // The native addon requires Buffers. Preserve the exact view without copying.
 const asBuffer = (bytes) => Buffer.isBuffer(bytes) ? bytes :
@@ -156,6 +176,7 @@ export {
   isCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, validate,
+  normalizeRaftOptions, raftRetryMs,
   HASH_BYTES, hash, hashParts,
   oneShot,
   createSQLiteDirectory,

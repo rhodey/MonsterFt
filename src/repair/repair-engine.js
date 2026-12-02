@@ -2,7 +2,6 @@ import { MonsterEngine } from '../monster.js'
 import { LEADER } from '../raft.js'
 import * as Err from '../error.js'
 import * as util from '../util.js'
-import * as utilm from '../utilm.js'
 import { pack } from 'msgpackr'
 import { errorFromWire, errorToWire } from '../wire.js'
 import * as utilr from './utilr.js'
@@ -27,7 +26,7 @@ class RepairEngine extends MonsterEngine {
   constructor(proc, opts = {}) {
     super(proc, opts)
     const meta = this.store.load()
-    this.scrub = utilm.normalizeScrubOptions(this.opts)
+    this.scrub = utilr.normalizeScrubOptions(this.opts)
     this.scrubNextPage = Number(meta.scrub_next_page)
     this.scrubCycleEnd = Number(meta.scrub_cycle_end)
     this.scrubCmdCount = meta.scrub_cmd_count
@@ -35,7 +34,7 @@ class RepairEngine extends MonsterEngine {
     this.scrubTimer = null
     this.scrubDue = false
     this.proc = proc
-    this.repair = utilm.normalizeRepairOptions(this.opts)
+    this.repair = utilr.normalizeRepairOptions(this.opts)
     this.lastReceipt = this.store._captured.receipt
     this.donor = null
     this.localRepair = null
@@ -146,7 +145,7 @@ class RepairEngine extends MonsterEngine {
       if (outcomes[0][0] !== 0) {
         throw new Err.ErrorWithCode('scrub result is illegal', Err.MONSTER_ILLEGAL)
       }
-      const result = util.validate(utilm.scrubResultSchema, outcomes[0][1],
+      const result = util.validate(utilr.scrubResultSchema, outcomes[0][1],
         'scrub result', Err.RPC_ILLEGAL)
       this.cacheScrubPageCount(result.pageCount)
     }

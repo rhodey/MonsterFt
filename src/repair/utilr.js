@@ -3,6 +3,17 @@ import * as Err from '../error.js'
 import { schemas, validate } from '../util.js'
 
 const page = z.number().int().min(1).max(0xfffffffe)
+const scrubSchema = z.object({
+  start: page, count: page, cycleEnd: page,
+}).refine((range) => range.start + range.count - 1 <= range.cycleEnd)
+const scrubResultSchema = z.object({
+  pageCount: page,
+  digest: schemas.digest,
+})
+const fenceSchema = z.looseObject({
+  type: z.literal('fence'),
+  code: z.union([z.literal(Err.REPAIR_NO_QUORUM), z.literal(Err.REPAIR_OUTSIDE), z.literal(Err.REPAIR_NO_REPL)]),
+})
 const format = z.looseObject({
   pageCount: page, pageSize: z.number().int().min(512).max(65536),
   autoVacuum: z.number().int().min(0).max(2),
@@ -84,6 +95,35 @@ const inventoryResultSchema = repairInputSchemas.repair_db2_inventory_result.ext
   type: z.literal('repair_db2_inventory_result'),
 })
 
+const normalizeScrubOptions = (opts) => {
+  const { scrubPages = 1_024, scrubIntervalCmd = 100, scrubIntervalMs = 30_000 } = opts
+  if (scrubPages === 0) { return null }
+  for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Err.ErrorWithCode(`${name} must be a nonnegative safe integer`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  if (scrubPages > 0xfffffffe || (scrubIntervalCmd === 0 && scrubIntervalMs === 0)) {
+    throw new Err.ErrorWithCode(
+      'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
+    )
+  }
+  return {
+    pages: scrubPages,
+    intervalCmd: scrubIntervalCmd === 0 ? null : BigInt(scrubIntervalCmd),
+    intervalMs: scrubIntervalMs === 0 ? null : scrubIntervalMs,
+  }
+}
+
+const normalizeRepairOptions = ({ repairPages = 256, repairTimeout = 900_000 }) => {
+  if (!Number.isSafeInteger(repairPages) || repairPages < 0 || repairPages > 0xfffffffe ||
+      !Number.isSafeInteger(repairTimeout) || repairTimeout < 0 ||
+      (repairPages === 0) !== (repairTimeout === 0)) {
+    throw new Err.ErrorWithCode('repairPages and repairTimeout must both be positive or both zero', Err.ARGUMENT_ILLEGAL)
+  }
+  return { repairPages, repairTimeout }
+}
+
 const attemptKey = (session) => JSON.stringify([
   session.target, session.attempt, session.leader, String(session.term),
 ])
@@ -91,6 +131,7 @@ const sameAttempt = (left, right) => left && right && attemptKey(left) === attem
 const sameSession = (left, right) => sameAttempt(left, right) && left.seq === right.seq &&
   left.hash instanceof Uint8Array && right.hash instanceof Uint8Array &&
   Buffer.from(left.hash).equals(Buffer.from(right.hash))
+const validateFence = (message) => validate(fenceSchema, message, 'repair fence')
 const validateRepairMessage = (message) => {
   const schema = clusterRequests[message?.type]
   if (!schema) { throw new Err.ErrorWithCode('unknown repair request', Err.RPC_ILLEGAL) }
@@ -119,6 +160,7 @@ const validateRepairBegin = (entry, nodes, term) => {
   return entry
 }
 export {
+  normalizeScrubOptions, normalizeRepairOptions, scrubSchema, scrubResultSchema, validateFence,
   attemptKey, sameAttempt, sameSession,
   validateRepairMessage, validateRepairBegin, sessionSchema, inventorySchema, reportSchema,
   validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,

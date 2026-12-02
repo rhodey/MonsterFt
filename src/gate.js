@@ -429,7 +429,7 @@ class Gate extends EventEmitter {
         this._db1PrepareWork.set(message.cid, { message, ready: new Set() })
         Promise.all(PROCS.map((role) => this._request(role, message))).catch((err) => this._fatal(err))
       } else if (message.type === 'fence') {
-        utilm.validateFence(message)
+        utilr.validateFence(message)
         throw new Err.ErrorWithCode('repair required', message.code)
       } else if (message.type === 'ack' || message.type === 'err') { this._clientResult(message) }
       else { this._emitEvent(message) }

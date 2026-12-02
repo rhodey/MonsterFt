@@ -32,21 +32,14 @@ const commandResultSchema = z.looseObject({
 })
 const matchIndexSchema = z.array(schemas.seq)
 const pageCountSchema = z.number().int().min(1).max(0xfffffffe)
-const scrubSchema = z.object({
-  start: pageCountSchema, count: pageCountSchema, cycleEnd: pageCountSchema,
-}).refine((range) => range.start + range.count - 1 <= range.cycleEnd)
 const cmdFieldsSchema = z.looseObject({
   type: z.literal('cmd'), matchIndex: matchIndexSchema,
 })
 const cmdSchema = z.union([
   cmdFieldsSchema.extend({ items: z.array(schemas.bytes).min(1), scrub: z.undefined().optional(), repairComplete: z.undefined().optional() }),
-  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: scrubSchema, repairComplete: z.undefined().optional() }),
+  cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: utilr.scrubSchema, repairComplete: z.undefined().optional() }),
   cmdFieldsSchema.extend({ items: z.array(schemas.bytes).length(0), scrub: z.undefined().optional(), repairComplete: schemas.id }),
 ])
-const scrubResultSchema = z.object({
-  pageCount: pageCountSchema,
-  digest: schemas.digest,
-})
 const nodeIdsSchema = z.array(schemas.id)
 const syncFieldsSchema = z.looseObject({
   type: z.literal('sync'), cmdSeq: schemas.nonnegativeSeq,
@@ -70,7 +63,7 @@ const executeCmdSchema = executeSchema.extend({
 })
 const executeScrubSchema = executeSchema.extend({
   items: z.array(schemas.buffer).length(0), matchIndex: matchIndexSchema,
-  scrub: scrubSchema,
+  scrub: utilr.scrubSchema,
   repairComplete: z.undefined().optional(),
 })
 const executeRepairSchema = executeSchema.extend({
@@ -100,10 +93,6 @@ const captureSchema = z.looseObject({ selection: z.looseObject({
   state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB', 'procC']),
 }) })
 const reconciledSchema = z.looseObject({ state: schemas.hash })
-const fenceSchema = z.looseObject({
-  type: z.literal('fence'),
-  code: z.union([z.literal(Err.REPAIR_NO_QUORUM), z.literal(Err.REPAIR_OUTSIDE), z.literal(Err.REPAIR_NO_REPL)]),
-})
 const statusSchema = z.looseObject({
   state: z.enum([FOLLOWER, CANDIDATE, LEADER]), leader: schemas.id.nullable(),
   term: schemas.term, seq: schemas.seq, commitSeq: schemas.seq,
@@ -221,35 +210,6 @@ const normalizeKeepOptions = (opts) => {
   return { target, trigger }
 }
 
-const normalizeScrubOptions = (opts) => {
-  const { scrubPages = 1_024, scrubIntervalCmd = 100, scrubIntervalMs = 30_000 } = opts
-  if (scrubPages === 0) { return null }
-  for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new Err.ErrorWithCode(`${name} must be a nonnegative safe integer`, Err.ARGUMENT_ILLEGAL)
-    }
-  }
-  if (scrubPages > 0xfffffffe || (scrubIntervalCmd === 0 && scrubIntervalMs === 0)) {
-    throw new Err.ErrorWithCode(
-      'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
-    )
-  }
-  return {
-    pages: scrubPages,
-    intervalCmd: scrubIntervalCmd === 0 ? null : BigInt(scrubIntervalCmd),
-    intervalMs: scrubIntervalMs === 0 ? null : scrubIntervalMs,
-  }
-}
-
-const normalizeRepairOptions = ({ repairPages = 256, repairTimeout = 900_000 }) => {
-  if (!Number.isSafeInteger(repairPages) || repairPages < 0 || repairPages > 0xfffffffe ||
-      !Number.isSafeInteger(repairTimeout) || repairTimeout < 0 ||
-      (repairPages === 0) !== (repairTimeout === 0)) {
-    throw new Err.ErrorWithCode('repairPages and repairTimeout must both be positive or both zero', Err.ARGUMENT_ILLEGAL)
-  }
-  return { repairPages, repairTimeout }
-}
-
 const validateAckErr = (message) => validate(ackErrSchema, message, 'local ack_err')
 const validateClientAckErr = (message) => validate(clientAckErrSchema, message, 'client ack_err')
 
@@ -325,7 +285,6 @@ function validateLocalAckErr(message, request, role) {
 }
 
 const parseOutput = (payload) => validate(envelopeSchema, wire.decodePayload(payload), 'output')
-const validateFence = (message) => validate(fenceSchema, message, 'repair fence')
 
 function decodeEntry(buffer) {
   let entry
@@ -434,12 +393,11 @@ function parseProcRequest(message, id, nodes) {
 export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
-  parseOutput, validateFence, validateEvent, validateCommandResult, decodeEntry,
+  parseOutput, validateEvent, validateCommandResult, decodeEntry,
   asBuffer, outcomesWire, outcomesPublic, digestCmd, assertEncodable,
   digestEntry, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,
   isFwdCmdMsg, isFwdCmdAck, isOutcomeTuple, isOutcomes,
-  normalizeKeepOptions, normalizeScrubOptions, normalizeRepairOptions,
-  scrubResultSchema,
+  normalizeKeepOptions,
 }

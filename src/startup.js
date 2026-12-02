@@ -1,7 +1,8 @@
 import * as Err from './error.js'
-import { isInputType, normalizeRepairOptions } from './utilm.js'
+import { isInputType } from './utilm.js'
 import { Random } from './random.js'
-import { normalizeRaftOptions, raftRetryMs } from './raft.js'
+import * as util from './util.js'
+import * as utilr from './repair/utilr.js'
 import { RepairEngine } from './repair/repair-engine.js'
 
 const illegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
@@ -9,10 +10,10 @@ const illegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
 class ProcStartup {
   constructor(proc, databasePath, opts) {
     this.proc = proc
-    this.opts = normalizeRaftOptions(opts)
+    this.opts = util.normalizeRaftOptions(opts)
     this.repairSettings = {
-      databasePath, ...normalizeRepairOptions(this.opts),
-      appendTimeout: this.opts.appendTimeout, retryms: raftRetryMs(this.opts.electionTimeout),
+      databasePath, ...utilr.normalizeRepairOptions(this.opts),
+      appendTimeout: this.opts.appendTimeout, retryms: util.raftRetryMs(this.opts.electionTimeout),
     }
     this.seed = null
     this.step = 'hello'
