@@ -56,7 +56,7 @@ for (const [name, outcome, code] of [
     [`invalid pageCount ${pageCount}`, [0, { pageCount, digest }], Err.RPC_ILLEGAL]),
   ['wrong digest size', [0, { pageCount: 4, digest: Buffer.alloc(15) }], Err.RPC_ILLEGAL],
   ['wrong digest type', [0, { pageCount: 4, digest: 'invalid' }], Err.RPC_ILLEGAL],
-  ['rejected outcome', [1, 'scrub failed', Err.SQLITE_ERROR, null], Err.MONSTER_ILLEGAL],
+  ['rejected outcome', [1, 'scrub failed', Err.SQLITE_ERROR, null], Err.RPC_ILLEGAL],
 ]) {
   test(`scrub completion rejects ${name} without importing its receipt`, (t) => {
     const f = protocol({

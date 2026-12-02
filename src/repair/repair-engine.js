@@ -149,9 +149,6 @@ class RepairEngine extends MonsterEngine {
     super.recordApply(receipt, outcomes)
     this.lastReceipt = receipt
     if (this.pendingApply.scrub) {
-      if (outcomes[0][0] !== 0) {
-        throw new Err.ErrorWithCode('scrub result is illegal', Err.MONSTER_ILLEGAL)
-      }
       const result = util.validate(utilr.scrubResultSchema, outcomes[0][1],
         'scrub result', Err.RPC_ILLEGAL)
       this.cacheScrubPageCount(result.pageCount)
