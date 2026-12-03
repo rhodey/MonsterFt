@@ -8,6 +8,7 @@ import { udxServer } from '../src/net/udx.js'
 import { UdxRouter } from '../src/net/udxrouter.js'
 import { decodeFrame, decodePayload } from '../src/wire.js'
 import { readApply, readMeta } from '../src/utils.js'
+import { repairMarkerPath, writeRepairMarker, readRepairMarker } from '../src/repair/repair-pages.js'
 import * as Err from '../src/error.js'
 import { roles, until, pause } from './helper.js'
 
@@ -215,6 +216,72 @@ test('Supervisor restarts four owners and imports a committed Apply receipt with
     t.equal(afterDisconnect.filter((seq) => seq === receipt.seq.toString()).length, 1)
     t.notOk(c.errors.some(({ error }) =>
       [Err.MONSTER_CORRUPT, Err.LOCAL_DISAGREE].includes(error.code)))
+  } finally { await c.close() }
+  t.end()
+})
+
+test('Supervisor repairs a corrupted marker and resumes normal replication', async (t) => {
+  let target = null
+  let failed = null
+  let callbacks = 0
+  const requests = new Map()
+  const c = await processCluster({
+    send({ id, frame, run }) {
+      if (id !== target) { return }
+      if (!requests.has(run)) { requests.set(run, []) }
+      requests.get(run).push(decodeFrame(frame).type)
+    },
+    gateError({ id, error, run }) {
+      if (id === target && error.code === Err.FRAME_CORRUPT) { failed = run }
+    },
+    beforeRepair(context) {
+      callbacks++
+      t.equal(context.id, target)
+      t.equal(context.reason.code, Err.FRAME_CORRUPT, 'marker corruption selects automatic repair')
+      t.ok(failed.cleaned, 'failed-startup transport cleanup precedes the callback')
+      t.ok([...failed.children.values()].every((child) =>
+        child.exitCode !== null || child.signalCode !== null), 'all failed-startup owners have exited')
+      t.throws(() => readRepairMarker(failed.base), (error) => error.code === Err.FRAME_CORRUPT,
+        'repair is allowed while the old marker is still unreadable')
+      return true
+    },
+  })
+  try {
+    await c.open()
+    const retained = await c.leader().append(Buffer.from('before marker corruption'))
+    await until(() => c.ids.every((id) =>
+      read(`${path.join(c.directory, id)}2`, readApply).seq >= retained[0]), 'retained command on all members')
+    await c.settled()
+    target = c.ids.find((id) => id !== c.leader().id)
+    const supervisor = c.supervisors.get(target)
+    const original = c.runs.get(target)[0]
+    const base = path.join(c.directory, target)
+    writeRepairMarker(base, { attempt: 'interrupted repair' })
+    const damaged = fs.readFileSync(repairMarkerPath(base))
+    damaged[damaged.length - 1] ^= 1
+    fs.writeFileSync(repairMarkerPath(base), damaged)
+    original.children.get('procB').kill('SIGKILL')
+    await until(() => supervisor.gate?.isOpen && supervisor.gate._repairSession !== null,
+      'automatic repair after corrupted marker', 10_000)
+    await c.settled()
+    t.equal(callbacks, 1, 'one failed startup leads to one repair attempt')
+    t.deepEqual(requests.get(failed), Array(4).fill('hello'), 'the damaged marker blocks every database open')
+    t.notEqual(supervisor.gate, failed.gate, 'repair runs on a fresh Gate')
+    t.equal(c.runs.get(target).length, 3, 'original, blocked startup, and repaired startup are the only runs')
+    t.equal(readRepairMarker(base), null, 'real installation and validation remove the replacement marker')
+    t.deepEqual(read(`${base}2`, (db) => db.prepare('SELECT value FROM items ORDER BY id').all()
+      .map((row) => Buffer.from(row.value).toString())), ['before marker corruption'],
+    'repair preserves previously committed application data')
+    const continued = await supervisor.gate.append(Buffer.from('after marker repair'))
+    t.equal(continued[1], 'after marker repair')
+    await until(() => c.ids.every((id) =>
+      read(`${path.join(c.directory, id)}2`, readApply).seq >= continued[0]), 'replication after marker repair')
+    await c.settled()
+    for (const id of c.ids) {
+      t.deepEqual(read(`${path.join(c.directory, id)}2`, (db) => db.prepare('SELECT value FROM items ORDER BY id').all()
+        .map((row) => Buffer.from(row.value).toString())), ['before marker corruption', 'after marker repair'],
+      `${id}: normal replication and Apply continue after recovery`)
+    }
   } finally { await c.close() }
   t.end()
 })
