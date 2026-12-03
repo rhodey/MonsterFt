@@ -187,14 +187,12 @@ Nix.
 
 ### Roadmap
 
-MonsterFt has these users in mind: **space, aerospace, defense, fintech, ai
-(autonomy).**
-
 A thorough reading of [DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
 What we're aiming for is on the order of 1 error per 100 Billion server-years
-and we think our current direction can get us there.
+and we think our current direction can get us there. MonsterFt has these
+users in mind: space, aerospace, defense, fintech, ai (autonomy).
 
 #### Latency (rust (p95))
 
