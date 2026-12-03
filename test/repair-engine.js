@@ -489,7 +489,7 @@ test('a restarted and reelected donor rejects admission from its previous term',
 })
 
 test('repair defaults enable bounded attempts and both options must be disabled together', (t) => {
-  t.deepEqual(utilr.normalizeRepairOptions({}), { repairPages: 256, repairTimeout: 900_000 })
+  t.deepEqual(utilr.normalizeRepairOptions({}), { repairPages: 256, repairTimeout: 600_000 })
   t.deepEqual(utilr.normalizeRepairOptions({ repairPages: 0, repairTimeout: 0 }), { repairPages: 0, repairTimeout: 0 })
   for (const options of [{ repairPages: 0 }, { repairTimeout: 0 }, { repairPages: -1 },
     { repairPages: 1.5 }, { repairPages: 0xffffffff }, { repairTimeout: Infinity }]) {

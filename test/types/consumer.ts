@@ -159,7 +159,7 @@ const procOptions: ProcOptions = {
   rpcMax: 1024, rpcMaxBytes: 1024 * 1024, iterStepSize: 64,
   keepTarget: 100, keepTrigger: 200,
   scrubPages: 256, scrubIntervalCmd: 1000, scrubIntervalMs: 60_000,
-  repairPages: 256, repairTimeout: 900_000,
+  repairPages: 256, repairTimeout: 600_000,
 }
 const disabledMaintenance: ProcOptions = { keepTarget: 0, scrubPages: 0, repairPages: 0, repairTimeout: 0 }
 const commandOnlyScrub: ProcOptions = { scrubIntervalMs: 0 }
@@ -172,7 +172,7 @@ const invalidScrubPages: ProcOptions = { scrubPages: '256' }
 // @ts-expect-error Scrub intervals are numbers.
 const invalidScrubInterval: ProcOptions = { scrubIntervalMs: 60n }
 // @ts-expect-error Repair timeouts are numbers of milliseconds.
-const invalidRepairTimeout: ProcOptions = { repairTimeout: '900000' }
+const invalidRepairTimeout: ProcOptions = { repairTimeout: '600000' }
 const role: ProcRole = 'procA'
 const proc = new MonsterProc(role, 'a', nodes, send, '/tmp/a', () => procOptions)
 expect<ProcRole>(proc.role)

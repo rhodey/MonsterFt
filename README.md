@@ -150,7 +150,7 @@ const opts = {
   scrubIntervalCmd: 100,
   scrubIntervalMs: 30_000,
   repairPages: 256,
-  repairTimeout: 900_000,
+  repairTimeout: 600_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
@@ -161,7 +161,7 @@ At Raft log entry `102,000` nodes will shrink the logs so only `100,000`
 entries remain, and then again after the next `2,000`. Also every `100`
 commands (or batches) the next `1,024` SQLite pages will be scrubbed.
 Also every `30s`. Also at repair time SQLite pages will be compared in
-groups of `256` and a total repair budget of `15min` is allowed.
+groups of `256` and a total repair budget of `10min` is allowed.
 
 Repair is an online protocol and commands don't stop being accepted or
 applied. SQLite `WAL` mode allows a reader to keep a read-only view of

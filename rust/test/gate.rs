@@ -1569,7 +1569,7 @@ async fn repair_marker_blocks_database_open_and_before_repair_controls_the_next_
                         *repair = Some(RepairSettings {
                             database_path: base.clone(),
                             repair_pages: if enabled { 256 } else { 0 },
-                            repair_timeout: if enabled { 900_000 } else { 0 },
+                            repair_timeout: if enabled { 600_000 } else { 0 },
                             rpc_timeout: 450,
                             retryms: 150,
                         });

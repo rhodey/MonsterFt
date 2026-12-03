@@ -651,7 +651,7 @@ for (const brokenRole of roles) {
       local(run, to, message, reply) {
         if (message.type === 'hello' && to !== 'apply') {
           reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
-            databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
+            databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 600_000,
             rpcTimeout: 450, retryms: 150,
           } })
           return true
@@ -701,7 +701,7 @@ test('Supervisor repairs on a fresh transport before launching replacement owner
     local(run, to, message, reply) {
       if (message.type === 'hello' && to !== 'apply') {
         reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
-          databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
+          databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 600_000,
           rpcTimeout: 450, retryms: 150,
         } })
         return true
@@ -741,7 +741,7 @@ test('Supervisor awaits retired target work before transport cleanup', async (t)
     local(run, to, message, reply) {
       if (message.type === 'hello' && to !== 'apply') {
         reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
-          databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
+          databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 600_000,
           rpcTimeout: 450, retryms: 150,
         } })
         return true

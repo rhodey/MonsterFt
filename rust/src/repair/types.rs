@@ -18,7 +18,7 @@ impl Default for RepairOptions {
     fn default() -> Self {
         Self {
             pages: 256,
-            timeout: 900_000,
+            timeout: 600_000,
         }
     }
 }

@@ -114,7 +114,7 @@ const normalizeScrubOptions = (opts) => {
   }
 }
 
-const normalizeRepairOptions = ({ repairPages = 256, repairTimeout = 900_000 }) => {
+const normalizeRepairOptions = ({ repairPages = 256, repairTimeout = 600_000 }) => {
   if (!Number.isSafeInteger(repairPages) || repairPages < 0 || repairPages > 0xfffffffe ||
       !Number.isSafeInteger(repairTimeout) || repairTimeout < 0 ||
       (repairPages === 0) !== (repairTimeout === 0)) {
