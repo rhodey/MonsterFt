@@ -17,7 +17,7 @@ let repairExit = null
 proc.on('error', (err) => {
   console.error(`${id}/procA`, err.message, err)
   if ([ErrorCodes.REPAIR_STARTUP, ErrorCodes.REPAIR_NO_QUORUM, ErrorCodes.REPAIR_OUTSIDE, ErrorCodes.REPAIR_NO_REPL].includes(err.code)) {
-    // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
+    // Give Gate time to receive the repair and coordinate shutdown.
     repairExit ??= setTimeout(() => process.exit(1), 5_000)
   } else { process.exit(1) }
 })
