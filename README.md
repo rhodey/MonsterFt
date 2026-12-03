@@ -136,28 +136,39 @@ Useful public state includes `.id`, `.state`, and `.isOpen`.
 
 Public events include `change`, `warn`, and `error`.
 
-### Retention
+### Retention, Repair, Scrub
 
-MonsterFt can be configured to limit growth of the Raft log to target limits.
-Each MonsterFt command adds two log entries: one `CMD` and one `SYNC`. Raft
-also comes with post-election no-op entries but in general `keepTarget` of
-1,000 will retain 500 commands.
+MonsterFt can be configured to limit growth of the Raft log to target limits
+and this is called retention. MonsterFt also detects when nodes in a cluster
+disagree and then queues repair. Additionally [data scrubbing](https://en.wikipedia.org/wiki/Data_scrubbing)
+in the background can also queue repair:
 
 ```js
+// defaults
 const opts = {
-  keepTarget: 1_000,
-  keepTrigger: 1_500,
+  keepTarget: 100_000,
+  keepTrigger: 102_000,
+  scrubPages: 1_024,
+  scrubIntervalCmd: 100,
+  scrubIntervalMs: 30_000,
+  repairPages: 256,
+  repairTimeout: 900_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
 )
 ```
 
-This author chose to not implement Raft "Log Compaction" and to not implement
-Raft membership changes because both were deemed too complicated to justify
-what they bring. Readers who consult the [Raft PDF](https://raft.github.io/raft.pdf)
-will agree that both Log Compaction and membership changes are extensions
-outside of core.
+At Raft log entry `102,000` nodes will shrink the logs so only `100,000`
+entries remain, and then again after the next `2,000`. Also every `100`
+commands (or batches) the next `1,024` SQLite pages will be scrubbed.
+Also every `30s`. Also at repair time SQLite pages will be compared in
+groups of `256` and a total repair budget of `15min` is allowed.
+
+Repair is an online protocol and commands don't stop being accepted or
+applied. SQLite `WAL` mode allows a reader to keep a read-only view of
+the pages needed for repair while writing moves on. `WAL` "checkpointing"
+is paused by read-only views and `repairTimeout` addresses this.
 
 ### Repair
 
