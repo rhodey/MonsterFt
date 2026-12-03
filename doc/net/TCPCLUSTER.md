@@ -5,7 +5,7 @@ Trivial getters and forwarding methods are omitted.
 
 ## `constructor`
 
-Configures a single listening port for each member using `{ host, port }`. Each node dials the other members independently.
+Configures peer addresses and connection lifecycle for a cluster transport.
 
 ### findings
 
@@ -61,7 +61,8 @@ no findings
 
 ## `_start`
 
-Binds one listener and starts dialing without waiting for the other nodes. Each accepted stream emits individual Buffer frames. Incoming connections can overlap during reconnect. The cluster protocol reads the sender ID from each frame.
+Starts listening and connecting to peers, delivering received frames without
+waiting for every peer to be online.
 
 ### findings
 

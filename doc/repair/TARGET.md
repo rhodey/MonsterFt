@@ -1,0 +1,172 @@
+# Repair target and installed notification
+
+Function notes for [src/repair/repair-target.js](../../src/repair/repair-target.js),
+in source order. Trivial helpers are omitted, and nested callbacks are covered
+with their enclosing function.
+
+## `envelope`
+
+Validates the destination and cluster sender of an incoming repair message.
+
+### findings
+
+no findings
+
+## `RepairTarget.constructor`
+
+Prepares a target repair attempt with its original total deadline.
+
+### findings
+
+no findings
+
+## `RepairTarget.checkActive`
+
+Rejects target work after retirement or expiration.
+
+### findings
+
+no findings
+
+## `RepairTarget.close`
+
+Retires target work and releases pending requests, waits, and installation writers.
+
+### findings
+
+no findings
+
+## `RepairTarget.wait`
+
+Waits before another repair request while remaining cancellable.
+
+### findings
+
+no findings
+
+## `RepairTarget.receive`
+
+Accepts correlated repair responses and observes Raft terms that can invalidate
+the active attempt.
+
+### findings
+
+no findings
+
+## `RepairTarget.request`
+
+Sends a repair request with a bounded response wait and optional retry for
+transient transport failures.
+
+### findings
+
+no findings
+
+## `RepairTarget.inventory`
+
+Hashes readable local DB2 pages for partial repair or selects full replacement
+when that inventory is unavailable.
+
+### findings
+
+no findings
+
+## `RepairTarget.admit`
+
+Discovers the leader and obtains admission for the target's repair attempt.
+
+### findings
+
+- **Accepted: a first admission request can arrive after the target's
+  deadline.** The donor may begin unnecessary work in the same term and retain
+  replication holds or readers until its deadline or term change. This does
+  not reactivate the retired target or permit further installation writes.
+
+## `RepairTarget.status`
+
+Waits for the donor's selected repair image and validates its session and
+boundary coordinates.
+
+### findings
+
+no findings
+
+## `RepairTarget.read`
+
+Retrieves the requested ordered page group from the donor.
+
+### findings
+
+no findings
+
+## `RepairTarget.install`
+
+Installs the donated DB1 and required DB2 groups, validates the committed result,
+and clears the incomplete-installation marker.
+
+### findings
+
+no findings
+
+## `RepairTarget.run`
+
+Runs inventory, admission, and installation, cancelling an admitted attempt
+when target repair fails.
+
+### findings
+
+no findings
+
+## `RepairInstalled.constructor`
+
+Prepares notification of a completed installation and observes changes that
+retire the notification.
+
+### findings
+
+no findings
+
+## `RepairInstalled.start`
+
+Starts installed notification for the reopened target.
+
+### findings
+
+no findings
+
+## `RepairInstalled.send`
+
+Notifies the donor that the target has activated.
+
+### findings
+
+no findings
+
+## `RepairInstalled.retry`
+
+Schedules another installed notification after an unsuccessful delivery.
+
+### findings
+
+no findings
+
+## `RepairInstalled.receive`
+
+Accepts a correlated installed-notification response and determines whether
+notification is complete or should continue.
+
+### findings
+
+- **Accepted: losing installed notifications can delay replication restoration
+  and reader cleanup until donor expiry or a leadership change.** The validated
+  target remains activated; notification failure cannot undo installation or
+  reopen retired writers.
+
+## `RepairInstalled.close`
+
+Retires installed notification and releases its timer and status listener.
+
+### findings
+
+no findings
+

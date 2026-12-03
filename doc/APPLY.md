@@ -55,8 +55,8 @@ no findings
 
 ## `_execute`
 
-Executes setup or a command batch in DB2, returning command outcomes and a
-durable apply receipt.
+Executes setup, user commands, or internal commands in DB2 and commits their
+outcomes with a durable apply receipt.
 
 ### findings
 
@@ -72,7 +72,7 @@ durable apply receipt.
 
 ## `onReceive`
 
-Handles Gate's startup, execution, and shutdown requests for Apply.
+Handles Gate’s database startup, execution, repair-read, and shutdown requests.
 
 ### findings
 

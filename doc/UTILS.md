@@ -30,7 +30,7 @@ no findings
 
 ## `claimGeneration`
 
-Claims database ownership for the supplied startup generation.
+Sets a database's current startup generation.
 
 ### findings
 
@@ -46,7 +46,7 @@ no findings
 
 ## `createApply`
 
-Initializes DB2's Apply receipt metadata.
+Initializes DB2's dedicated generation table and Apply receipt metadata.
 
 ### findings
 
@@ -54,7 +54,7 @@ no findings
 
 ## `createMeta`
 
-Initializes DB1's protocol metadata.
+Initializes DB1's protocol, repair-fence, and scrub-progress metadata.
 
 ### findings
 

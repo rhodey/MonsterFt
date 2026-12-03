@@ -2,14 +2,12 @@
 
 Function notes for [src/util.js](../src/util.js), in source order.
 
-All hashes use XXH3-128 with seed zero and canonical 16-byte big-endian
-output. The seed is fixed across nodes and restarts, independently of Gate's
-generation. Hashing is synchronous; byte views are passed to the native addon
-as Buffers without copying their contents.
+Hashes use XXH3-128 with seed zero and canonical 16-byte big-endian output,
+independently of Gate's generation.
 
 ## `isCid`
 
-Checks that a request identifier is a nonempty string.
+Checks that an RPC request identifier is a string of at least 32 characters.
 
 ### findings
 
@@ -43,7 +41,25 @@ no findings
 ## `schemas` / `logSchemas` / `raftSchemas`
 
 Define shared fields and the accepted shapes of stored Raft rows, requests,
-and `ack_err` headers.
+and replies. Member IDs and RPC correlation IDs have separate constraints.
+
+### findings
+
+no findings
+
+## `normalizeRaftOptions`
+
+Supplies defaults and validates Raft timing and replication limits.
+
+### findings
+
+- **Deferred: an explicit `undefined` does not select some defaults.**
+  An explicitly undefined electionTimeout, appendTimeout, rpcMax, or rpcMaxBytes
+  overrides its default and fails validation. Leave this behavior unchanged.
+
+## `raftRetryMs` / `raftRpcTimeout`
+
+Derive the retry delay and control-RPC response timeout from electionTimeout.
 
 ### findings
 

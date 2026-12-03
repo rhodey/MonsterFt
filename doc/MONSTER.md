@@ -20,6 +20,14 @@ Prepares the Monster protocol engine from stored state.
 
 no findings
 
+## `repairError`
+
+Produces the error corresponding to a stored repair fence.
+
+### findings
+
+no findings
+
 ## `available`
 
 Rejects new commands when repair is required or commands are draining.
@@ -92,6 +100,14 @@ Stops a dissenting leader's participation and marks it as requiring repair.
 
 no findings
 
+## `replicationCancelled`
+
+Fences the node for repair when the leader has cancelled its replication.
+
+### findings
+
+no findings
+
 ## `finishDrain`
 
 Completes drain requests when outstanding protocol work has finished.
@@ -120,6 +136,14 @@ no findings
 ## `syncAgrees`
 
 Determines whether this node’s command outcome agrees with a SYNC decision.
+
+### findings
+
+no findings
+
+## `writeCommandDecision`
+
+Persists the completed command decision and any resulting repair fence.
 
 ### findings
 
@@ -192,7 +216,7 @@ Processes queued leader commands one at a time.
 
 no findings
 
-## `applyReady`
+## `applyNextReady`
 
 Processes committed log entries.
 
@@ -202,7 +226,8 @@ no findings
 
 ## `receiveApply`
 
-Accepts an Apply completion and advances the corresponding protocol state.
+Accepts a matching Apply completion and advances protocol state or installs a
+repair fence for an unreadable scrub result.
 
 ### findings
 
