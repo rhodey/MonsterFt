@@ -307,6 +307,36 @@ test('Gate opens database owners one at a time before capture', async (t) => {
   t.end()
 })
 
+test('Gate finishes each capture before opening the next Proc reader', async (t) => {
+  const captures = []
+  const h = harness({
+    local({ to, message, reply }) {
+      if (message.type !== 'capture') { return false }
+      captures.push({ to, release: () => reply(to, {
+        type: 'ack', cid: message.cid,
+        selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
+      }) })
+      return true
+    },
+  })
+  try {
+    const opening = h.gate.open()
+    for (let index = 0; index < procs.length; index++) {
+      await immediate()
+      t.deepEqual(captures.map(({ to }) => to), procs.slice(0, index + 1),
+        'later readers wait for the current capture to finish')
+      t.notOk(h.requests.some(({ message }) => message.type === 'adopt'),
+        'adoption waits for all three independent selections')
+      captures[index].release()
+    }
+    await opening
+    t.ok(h.gate.isOpen)
+    t.deepEqual(h.errors, [])
+    await h.gate.close()
+  } finally { h.gate.stop() }
+  t.end()
+})
+
 test('Gate sends each ordered operation directly in its type field', async (t) => {
   const remote = wire.encodeFrame({ to: 'a', message: {
     type: 'vote_request', from: 'b', term: 1n, termP: -1n, seqP: -1n,

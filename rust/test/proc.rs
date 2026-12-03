@@ -140,6 +140,50 @@ impl LocalProcs {
 }
 
 #[test]
+fn startup_lock_is_reported_without_requesting_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("node");
+    let paths = storage::database_paths(&base).unwrap();
+    let locked = rusqlite::Connection::open(&paths.proc_a).unwrap();
+    locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let replies = Rc::new(RefCell::new(Vec::<LocalReply>::new()));
+    let sent = replies.clone();
+    let mut proc = Proc::new(
+        ProcRole::A,
+        "a",
+        vec!["a".into(), "b".into(), "c".into()],
+        Box::new(move |_, frame| {
+            sent.borrow_mut().push(wire::decode_frame(&frame)?);
+            Ok(())
+        }),
+        &base,
+        Options::default(),
+    )
+    .unwrap();
+    for request in [
+        StartupRequest::Hello {
+            cid: rpc_id("hello"),
+            seed: [1; 16],
+        },
+        StartupRequest::Open {
+            cid: rpc_id("open"),
+        },
+    ] {
+        proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
+    }
+    let error = proc.fatal_error().unwrap();
+    assert_eq!(error.code, Some(Code::SqliteError));
+    assert_eq!(error.sql_code.unwrap() & 0xff, 5);
+    let replies = replies.borrow();
+    let LocalReply::Err { error: reply, .. } = replies.last().unwrap() else {
+        panic!("missing startup error reply")
+    };
+    assert_eq!(reply.code, error.code);
+    assert_eq!(reply.sql_code, error.sql_code);
+    assert!(proc.is_stopped());
+}
+
+#[test]
 fn three_independent_startups_commit_matching_halves() {
     let locals = LocalProcs::new();
     let states: Vec<_> = locals

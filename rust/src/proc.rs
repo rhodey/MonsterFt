@@ -519,7 +519,17 @@ impl Proc {
                             )
                         )
                     {
-                        let error = error.with_code(Code::RepairStartup);
+                        // BUSY/LOCKED, including extended SQLite codes, need a
+                        // normal restart rather than database replacement.
+                        let locked = error.code == Some(Code::SqliteError)
+                            && error
+                                .sql_code
+                                .is_some_and(|code| matches!(code & 0xff, 5 | 6));
+                        let error = if locked {
+                            error
+                        } else {
+                            error.with_code(Code::RepairStartup)
+                        };
                         let mut wire_error = error.clone();
                         wire_error.stack = None;
                         self.send_reply(LocalReply::Err {

@@ -39,6 +39,23 @@ fn setup(db: &Connection) -> monsterft::error::Result<Value> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn startup_lock_is_reported_without_requesting_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let paths = monsterft::storage::database_paths(&path).unwrap();
+    let locked = Connection::open(&paths.apply).unwrap();
+    locked.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let mut apply = Apply::new("a", &path, apply_sync(|_, _, _| Ok(Value::Nil))).unwrap();
+    apply.hello([1; 16]).unwrap();
+    let error = apply.open().unwrap_err();
+    assert_eq!(error.code, Some(Code::SqliteError));
+    assert_eq!(error.sql_code.unwrap() & 0xff, 5);
+    assert_eq!(apply.fatal_error().unwrap().code, error.code);
+    assert!(apply.is_stopped());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn atomic_receipt_rejections_and_no_reexecution() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node");

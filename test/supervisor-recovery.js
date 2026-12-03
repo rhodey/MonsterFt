@@ -144,6 +144,42 @@ async function processCluster(options = {}) {
   return { directory, supervisors, runs, errors, ids, gates, leader, open, close, settled }
 }
 
+test('Supervisor restarts temporarily locked members without entering online repair', async (t) => {
+  const blocked = new Set()
+  const locks = new Map()
+  let repairs = 0
+  const c = await processCluster({
+    router: true,
+    beforeRepair() { repairs += 1; return false },
+    send({ id, to, frame, run }) {
+      if (id === 'c' || to !== 'procA' || blocked.has(id) || decodeFrame(frame).type !== 'open') { return }
+      const db = new DatabaseSync(`${run.base}1a`)
+      db.exec('BEGIN EXCLUSIVE')
+      locks.set(id, db)
+      blocked.add(id)
+    },
+    gateError({ id }) {
+      locks.get(id)?.close()
+      locks.delete(id)
+    },
+  })
+  try {
+    await c.open()
+    t.equal(blocked.size, 2, 'two members encounter a real startup lock')
+    t.equal(repairs, 0, 'neither invokes beforeRepair')
+    for (const id of blocked) {
+      t.ok(c.runs.get(id).length >= 2, `${id}: Supervisor starts replacement owners`)
+      t.ok(c.runs.get(id)[0].cleaned, `${id}: the failed group was cleaned up`)
+    }
+    t.equal((await c.leader().append(Buffer.from('after locks')))[1], 'after locks',
+      'the cluster elects a leader and accepts work after normal restart')
+  } finally {
+    for (const db of locks.values()) { db.close() }
+    await c.close()
+  }
+  t.end()
+})
+
 test('Supervisor restarts four owners and imports a committed Apply receipt without replay', async (t) => {
   let target = null
   let held = null

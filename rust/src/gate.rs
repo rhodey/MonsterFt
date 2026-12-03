@@ -433,7 +433,7 @@ enum Stage {
     Idle,
     Hello,
     Open(usize),
-    Capture,
+    Capture(usize),
     Adopt,
     Reconcile,
     Ready,
@@ -900,7 +900,7 @@ impl GateRunner {
             let cid = random_id()?;
             let message = match stage {
                 Stage::Open(_) => StartupRequest::Open { cid: cid.clone() },
-                Stage::Capture => StartupRequest::Capture { cid: cid.clone() },
+                Stage::Capture(_) => StartupRequest::Capture { cid: cid.clone() },
                 Stage::Adopt => StartupRequest::Adopt { cid: cid.clone() },
                 Stage::Reconcile => StartupRequest::Reconcile { cid: cid.clone() },
                 Stage::Ready => StartupRequest::Ready { cid: cid.clone() },
@@ -917,7 +917,7 @@ impl GateRunner {
         state: Option<Digest>,
         page_count: Option<u32>,
     ) -> Result<()> {
-        if self.stage == Stage::Capture {
+        if matches!(self.stage, Stage::Capture(_)) {
             self.captures
                 .push(selection.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "capture ACK missing selection")
@@ -936,8 +936,12 @@ impl GateRunner {
             Stage::Open(index) if index + 1 < COMPONENTS.len() => {
                 self.startup(Stage::Open(index + 1), &[COMPONENTS[index + 1]])
             }
-            Stage::Open(_) => self.startup(Stage::Capture, &PROCS),
-            Stage::Capture => {
+            // New readers can contend while SQLite recovers the shared WAL index.
+            Stage::Open(_) => self.startup(Stage::Capture(0), &PROCS[..1]),
+            Stage::Capture(index) if index + 1 < PROCS.len() => {
+                self.startup(Stage::Capture(index + 1), &[PROCS[index + 1]])
+            }
+            Stage::Capture(_) => {
                 if self.captures.len() != 3 || !self.captures.iter().all(|c| c == &self.captures[0])
                 {
                     return Err(Error::new(

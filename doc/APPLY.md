@@ -73,6 +73,8 @@ outcomes with a durable apply receipt.
 ## `onReceive`
 
 Handles Gate’s database startup, execution, repair-read, and shutdown requests.
+Startup SQLite locks remain ordinary failures eligible for restart; they do
+not request database repair.
 
 ### findings
 

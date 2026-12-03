@@ -310,9 +310,9 @@ test('an active Apply transaction blocks generation takeover until it completes'
     for (const role of roles) { await blocked.ack(role, { type: 'open' }) }
     const failure = await blocked.request('apply', { type: 'open' })
     t.equal(failure?.type, 'err', 'busy takeover cannot acknowledge successful startup')
-    t.equal(failure?.code, Err.REPAIR_STARTUP, 'the startup failure reaches Gate for coordinated cleanup')
+    t.equal(failure?.code, Err.SQLITE_ERROR, 'the startup lock reaches Gate for normal restart, not repair')
     t.equal(failure?.sqlCode, 5, 'the startup reply retains SQLITE_BUSY')
-    t.equal(blocked.errors.apply.at(-1)?.code, Err.REPAIR_STARTUP)
+    t.equal(blocked.errors.apply.at(-1)?.code, Err.SQLITE_ERROR)
     t.equal(blocked.errors.apply.at(-1)?.sqlCode, 5, 'SQLite writer lock prevents mid-callback takeover')
     t.ok(old.components.apply.isOpen, 'original Apply remains available')
     t.equal(readDatabase(f.paths.apply, readApply).seq, 0n, 'uncommitted work remains invisible')

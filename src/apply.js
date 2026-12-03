@@ -308,7 +308,10 @@ class MonsterApply extends EventEmitter {
       err = Err.wrapError(err)
       if (!this._ready && ['open', 'ready'].includes(msg?.type) &&
           [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(msg.cid)) {
-        err = Err.wrapError(err, Err.REPAIR_STARTUP)
+        // SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes,
+        // require an ordinary restart, not database replacement.
+        const locked = err.code === Err.SQLITE_ERROR && [5, 6].includes(err.sqlCode & 0xff)
+        if (!locked) { err = Err.wrapError(err, Err.REPAIR_STARTUP) }
         this._send({ type: 'err', cid: msg.cid, ...errorToWire(err, false) })
       }
       this._fatal(err)

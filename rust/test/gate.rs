@@ -203,6 +203,52 @@ fn startup_reply(kind: &str, cid: &str) -> LocalReply {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn capture_readers_wait_for_each_previous_proc_to_finish() {
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            let opening = h.gate.open();
+            let mut captured = 0;
+            loop {
+                let (to, frame) = h.local.recv().await.unwrap();
+                let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
+                let kind = match &request {
+                    monsterft::local::StartupRequest::Hello { .. } => "hello",
+                    monsterft::local::StartupRequest::Capture { .. } => {
+                        assert_eq!(to, PROCS[captured]);
+                        tokio::task::yield_now().await;
+                        assert!(
+                            h.local.try_recv().is_err(),
+                            "later readers and adoption wait for this capture"
+                        );
+                        captured += 1;
+                        "capture"
+                    }
+                    _ => "ack",
+                };
+                h.gate
+                    .on_receive(
+                        wire::encode_frame(&startup_reply(kind, request.cid())).unwrap(),
+                        Some(&to),
+                    )
+                    .unwrap();
+                if captured == PROCS.len() {
+                    break;
+                }
+            }
+            for (to, input) in h.start_requests().await {
+                h.complete(&to, &input, vec![]);
+            }
+            opening.await.unwrap();
+            assert!(h.errors.try_recv().is_err());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn reconciled_page_disagreement_blocks_apply_ready_and_protocol_start() {
     LocalSet::new()
         .run_until(async {

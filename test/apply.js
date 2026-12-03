@@ -69,6 +69,21 @@ function fixture(apply) {
   }
 }
 
+test('Apply startup reports a locked database without requesting repair', async (t) => {
+  const f = fixture(() => {})
+  const locked = new DatabaseSync(`${f.base}2`)
+  try {
+    locked.exec('BEGIN EXCLUSIVE')
+    await f.request({ type: 'hello', seed })
+    const reply = await f.request({ type: 'open' })
+    t.equal(reply.type, 'err')
+    t.equal(reply.code, Err.SQLITE_ERROR, 'a lock is an ordinary startup failure')
+    t.equal(reply.sqlCode & 0xff, 5, 'SQLite reports BUSY')
+    t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.SQLITE_ERROR)
+  } finally { locked.close(); await f.close() }
+  t.end()
+})
+
 test('Apply commits setup and CMD receipts without hashing receipt writes', async (t) => {
   const calls = []
   const f = fixture((db, data, term, seq, index, matchIndex) => {

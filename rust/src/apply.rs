@@ -680,10 +680,16 @@ fn dispatch_repair(
 }
 
 fn startup_error(error: Error) -> Error {
+    // BUSY/LOCKED, including extended SQLite codes, need a normal restart.
+    let locked = error.code == Some(Code::SqliteError)
+        && error
+            .sql_code
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6));
     if matches!(
         error.code,
         Some(Code::SqliteError | Code::FsError | Code::LogCorrupt | Code::MonsterCorrupt)
-    ) {
+    ) && !locked
+    {
         error.with_code(Code::RepairStartup)
     } else {
         error

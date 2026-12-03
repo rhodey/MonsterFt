@@ -97,6 +97,25 @@ test('Proc hello retains one seed and initializes randomness only on leaving hel
   t.end()
 })
 
+test('Proc startup locks retain their SQLite codes instead of requesting repair', (t) => {
+  for (const sqlCode of [5, 261, 517, 6, 262, 11]) {
+    const f = fixture().startup('open')
+    try {
+      f.procs[0].store.capture = () => {
+        throw Object.assign(new Error('SQLite capture failed'), { code: 'ERR_SQLITE_ERROR', errcode: sqlCode })
+      }
+      const reply = f.request(0, { type: 'capture' })
+      const code = sqlCode === 11 ? Err.REPAIR_STARTUP : Err.SQLITE_ERROR
+      t.equal(reply.type, 'err')
+      t.equal(reply.code, code, `SQLite ${sqlCode}: corruption requests repair, locks do not`)
+      t.equal(reply.sqlCode, sqlCode, 'Gate retains the extended SQLite result')
+      t.equal(f.events[0].find(({ type }) => type === 'error').value.code, code,
+        'the owner reports the same failure before closing')
+    } finally { f.cleanup() }
+  }
+  t.end()
+})
+
 test('Proc distinguishes startup work before hello from malformed seeds', (t) => {
   for (const [message, code] of [
     [{ type: 'open' }, Err.MONSTER_ILLEGAL],

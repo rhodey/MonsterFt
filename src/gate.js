@@ -614,7 +614,9 @@ class Gate extends EventEmitter {
       // Opening inspects peer files; do not overlap those reads with fresh
       // schema creation or another owner's switch into WAL mode.
       for (const to of COMPONENTS) { await this._request(to, { type: 'open' }) }
-      const captured = await this._startupRequest('capture')
+      // New readers can contend while SQLite recovers the shared WAL index.
+      const captured = []
+      for (const to of PROCS) { captured.push(await this._request(to, { type: 'capture' })) }
       const selections = captured.map((reply) => wire.encodePayload(reply.selection))
       if (!selections.every((selection) => selection.equals(selections[0]))) {
         throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DISAGREE)
