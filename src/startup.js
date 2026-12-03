@@ -13,7 +13,7 @@ class ProcStartup {
     this.opts = util.normalizeRaftOptions(opts)
     this.repairSettings = {
       databasePath, ...utilr.normalizeRepairOptions(this.opts),
-      appendTimeout: this.opts.appendTimeout, retryms: util.raftRetryMs(this.opts.electionTimeout),
+      rpcTimeout: util.raftRpcTimeout(this.opts.electionTimeout), retryms: util.raftRetryMs(this.opts.electionTimeout),
     }
     this.seed = null
     this.step = 'hello'
@@ -26,7 +26,7 @@ class ProcStartup {
       if (this.step !== 'hello') { throw illegal('Proc received hello after startup') }
       // Hello can repeat until open, without advancing the shared generator.
       this.seed = message.seed
-      proc._ack(message, { repair: this.repairSettings })
+      proc._ack(message, { appendTimeout: this.opts.appendTimeout, repair: this.repairSettings })
       return
     }
     if (this.seed === null) { throw illegal('Proc has not received hello') }

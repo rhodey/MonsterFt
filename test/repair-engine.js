@@ -548,8 +548,9 @@ test('repair expiry starts release retries and a new term ends them', (t) => {
     t.ok(release, 'expiry immediately requests follower reader release')
     t.equal(f.proc.engine.donor, null)
     t.equal(f.proc.engine.readyRepair.error.code, Err.REPAIR_TIMEOUT)
-    f.tick(deadline + 20)
-    const retried = f.tick(deadline + 20 + f.proc.engine.retryms)
+    const rpcTimeout = f.proc.engine.rpcTimeout
+    f.tick(deadline + rpcTimeout)
+    const retried = f.tick(deadline + rpcTimeout + f.proc.engine.retryms)
     const repeat = envelope(retried, 'repair_release', 'b')
     t.ok(repeat, 'release retries continue beyond the repair deadline')
     t.notEqual(repeat.cid, release.cid)
@@ -605,6 +606,11 @@ for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Er
       const deadline = f.proc.executor.timers.get(donor.timer).due
       const fail = (request, from) => {
         if (code === Err.APPEND_TIMEOUT) {
+          for (const id of ['b', 'c', 'd']) {
+            for (const cid of [...engine.replication.get(id).heartbeatCids]) {
+              f.rpc({ type: 'ack', cid, term: engine.term, seq: engine.seq }, id)
+            }
+          }
           return f.tick(f.proc.executor.timers.get(engine.requests.get(request.cid).timer).due)
         }
         return f.rpc({ type: 'err', term: session.term, cid: request.cid,
@@ -612,7 +618,10 @@ for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Er
       }
       const pages = [1, 2, 3, 4].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
       const initial = f.rpcRepair('repair_read_db2', { session, group: 0 })
-      const fallback = fail(envelope(initial, 'repair_fetch', 'b'), 'b')
+      const firstFetch = envelope(initial, 'repair_fetch', 'b')
+      t.equal(f.proc.executor.timers.get(engine.requests.get(firstFetch.cid).timer).due - f.proc.executor.timems,
+        engine.rpcTimeout, 'provider fetch uses the short RPC timeout rather than appendTimeout')
+      const fallback = fail(firstFetch, 'b')
       const replacement = envelope(fallback, 'repair_fetch', 'c')
       t.ok(replacement, 'the current read still tries another agreeing provider')
       const first = f.rpc({ type: 'ack', term: session.term, cid: replacement.cid, pages: pages.slice(0, 2) }, 'c')

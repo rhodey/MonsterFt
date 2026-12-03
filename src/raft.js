@@ -42,6 +42,7 @@ class RaftEngine {
       throw illegal(`quorum must be an integer from ${minQuorum} to ${this.nodes.length}`)
     }
     this.retryms = util.raftRetryMs(this.opts.electionTimeout)
+    this.rpcTimeout = util.raftRpcTimeout(this.opts.electionTimeout)
     this.state = FOLLOWER
     this.leader = null
     this.term = this.log.elec.term

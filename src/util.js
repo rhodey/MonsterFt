@@ -83,6 +83,7 @@ function normalizeRaftOptions(opts = {}) {
 }
 
 const raftRetryMs = (electionTimeout) => Math.max(2, electionTimeout * 0.1)
+const raftRpcTimeout = (electionTimeout) => electionTimeout * 0.3
 
 // The native addon requires Buffers. Preserve the exact view without copying.
 const asBuffer = (bytes) => Buffer.isBuffer(bytes) ? bytes :
@@ -176,7 +177,7 @@ export {
   isCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, validate,
-  normalizeRaftOptions, raftRetryMs,
+  normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
   HASH_BYTES, hash, hashParts,
   oneShot,
   createSQLiteDirectory,

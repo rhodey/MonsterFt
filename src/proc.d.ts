@@ -8,7 +8,7 @@ export interface ProcOptions {
   localTimeout?: number
   /** Milliseconds; defaults to 1,500. */
   electionTimeout?: number
-  /** Milliseconds; defaults to 1,500. */
+  /** Total public append deadline in milliseconds; also bounds Raft appends and defaults to 1,500. */
   appendTimeout?: number
   quorum?: number
   /** Maximum entries per replication request; defaults to 1,024. */

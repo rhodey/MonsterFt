@@ -52,8 +52,9 @@ declare const preparedRepair: PreparedRepair
 expect<Promise<void>>(gate.repair(preparedRepair))
 expect<number>(preparedRepair.deadline)
 expect<string>(preparedRepair.databasePath)
-expect<number>(preparedRepair.appendTimeout)
+expect<number>(preparedRepair.rpcTimeout)
 expect<number>(preparedRepair.retryms)
+expect<number | null>(gate.applyTimeout)
 // @ts-expect-error Prepared repair carries the resolved retry delay.
 preparedRepair.electionTimeout
 // @ts-expect-error beforeRepair must explicitly allow or decline the attempt.

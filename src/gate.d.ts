@@ -13,7 +13,7 @@ export interface PreparedRepair extends RepairContext {
   databasePath: string
   repairPages: number
   repairTimeout: number
-  appendTimeout: number
+  rpcTimeout: number
   retryms: number
   deadline: number
 }
@@ -23,7 +23,7 @@ export interface GateOptions {
   tickInterval?: number
   /** Milliseconds; defaults to 1,000. */
   localTimeout?: number
-  /** Milliseconds; defaults to 5,000. */
+  /** Local execution watchdog in milliseconds; defaults to Proc's appendTimeout. */
   applyTimeout?: number
   /** Runs after owner cleanup. Omission or true permits repair; false leaves the node stopped. */
   beforeRepair?: (context: RepairContext) => boolean | Promise<boolean>
@@ -77,7 +77,8 @@ export class Gate<Result = unknown> extends EventEmitter<GateEvents> {
   readonly repairNeeded: boolean
   tickInterval: number
   localTimeout: number
-  applyTimeout: number
+  /** Null until startup resolves the inherited timeout, unless explicitly configured. */
+  applyTimeout: number | null
   tickCount: bigint
   timems: number
   state: ChangeEvent['state']

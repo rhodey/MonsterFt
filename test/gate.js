@@ -43,7 +43,9 @@ function harness(options = {}) {
     const message = decoded.to === 'apply' ? decoded.message : decoded
     requests.push({ to, message, frame })
     if (options.local?.({ to, message, frame, reply, complete })) { return }
-    if (message.type === 'capture') {
+    if (message.type === 'hello' && procs.includes(to)) {
+      reply(to, { type: 'ack', cid: message.cid, appendTimeout: options.appendTimeout ?? 1_500 })
+    } else if (message.type === 'capture') {
       reply(to, {
         type: 'ack', cid: message.cid,
         selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
@@ -219,10 +221,31 @@ test('a remote fence-shaped frame cannot directly shut down Gate', async (t) => 
   t.end()
 })
 
-test('Gate defaults Apply timeout to five seconds and permits an override', (t) => {
-  const make = (opts) => new Gate('a', ['a', 'b', 'c'], () => {}, () => {}, opts)
-  t.equal(make().applyTimeout, 5_000)
-  t.equal(make({ applyTimeout: 12_000 }).applyTimeout, 12_000)
+test('Gate inherits Apply timeout from Proc startup and permits an override', async (t) => {
+  for (const applyTimeout of [undefined, 12_000]) {
+    const h = harness({ appendTimeout: 2_300, opts: { applyTimeout } })
+    try {
+      t.equal(h.gate.applyTimeout, applyTimeout ?? null, 'omitted timeout is unresolved before startup')
+      await h.gate.open()
+      t.equal(h.gate.applyTimeout, applyTimeout ?? 2_300,
+        'startup resolves the default without changing an explicit override')
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate requires local agreement on appendTimeout before opening databases', async (t) => {
+  const h = harness({ local({ to, message, reply }) {
+    if (to !== 'procC' || message.type !== 'hello') { return false }
+    reply(to, { type: 'ack', cid: message.cid, appendTimeout: 2_000 })
+    return true
+  } })
+  try {
+    await assert.rejects(h.gate.open(), { code: Err.LOCAL_DISAGREE })
+    t.notOk(h.requests.some(({ message }) => message.type === 'open'),
+      'disagreeing deadlines cannot select runtime settings or open a database')
+    t.equal(h.errors[0].code, Err.LOCAL_DISAGREE)
+  } finally { await h.gate.close() }
   t.end()
 })
 
@@ -234,8 +257,8 @@ test('Gate hello retries use fresh CIDs and one seed before opening', async (t) 
     local({ to, message, reply }) {
       if (to !== 'procB' || message.type !== 'hello') { return false }
       if (!old) { old = message; return true }
-      release = () => reply(to, { type: 'ack', cid: message.cid })
-      reply(to, { type: 'ack', cid: old.cid })
+      release = () => reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500 })
+      reply(to, { type: 'ack', cid: old.cid, appendTimeout: 1_500 })
       return true
     },
   })
@@ -353,6 +376,52 @@ test('Gate correlates later client results independently of input RPC calls', as
       'out-of-order results select callers by clientId, ignoring unrelated cid fields')
     t.equal(h.gate._clients.size, 0)
     t.deepEqual(h.errors, [])
+  } finally { await h.gate.close() }
+  t.end()
+})
+
+test('Gate append deadline includes its input queue while timed-out work keeps the supplied buffers', async (t) => {
+  let release
+  const h = harness({
+    appendTimeout: 30,
+    outputs: (input) => input.type === 'append' ? [client(input)] : [],
+    local({ to, message, complete }) {
+      if (to !== 'procC' || message.type !== 'cluster_message') { return false }
+      release = () => complete(to, message)
+      return true
+    },
+  })
+  try {
+    await h.gate.open()
+    h.gate.onReceive(wire.encodeFrame({ to: 'a', message: {
+      from: 'b', type: 'vote_request', term: 1n, termP: -1n, seqP: -1n,
+    } }))
+    await immediate()
+    t.equal(typeof release, 'function', 'an earlier input is held at the three-Proc barrier')
+    const bytes = Buffer.from('original')
+    const items = [bytes]
+    const error = await h.gate.appendBatch(items).catch((err) => err)
+    t.equal(error.code, Err.APPEND_TIMEOUT, 'the caller times out before its input can run')
+    t.equal(h.requests.filter(({ message }) => message.type === 'append').length, 0,
+      'no Proc has received the queued append')
+    t.equal(h.gate._queue.filter(({ input }) => input.type === 'append').length, 1,
+      'the timed-out append remains queued')
+    t.equal(h.gate._clients.size, 0, 'the expired caller no longer waits for a result')
+    t.ok(h.gate.isOpen, 'a public append deadline does not stop Gate')
+
+    const queued = h.gate._queue.find(({ input }) => input.type === 'append').input
+    t.equal(queued.items, items, 'the queued append retains ownership of the supplied array')
+    t.equal(queued.items[0], bytes, 'timeout does not copy the submitted buffer')
+    release()
+    await immediate()
+    const dispatched = h.requests.filter(({ message }) => message.type === 'append')
+    t.equal(dispatched.length, 3, 'the retained append executes once on each Proc')
+    t.ok(dispatched.every(({ message }) => message.items.length === 1 &&
+      message.items[0].equals(Buffer.from('original'))),
+    'the queued command still executes after its caller timed out')
+    t.deepEqual(h.errors, [], 'the late agreed result is ignored without a fatal error')
+    t.deepEqual(await h.gate.append(Buffer.from('next')), [3n, 'next'],
+      'a subsequent append still receives its own result')
   } finally { await h.gate.close() }
   t.end()
 })
@@ -1319,6 +1388,7 @@ test('Gate drain closes owners after agreed drain result and rejects new command
   let release
   const events = []
   const h = harness({
+    appendTimeout: 20,
     local({ to, message, complete }) {
       if (message.type !== 'drain') { return false }
       const outputs = [
@@ -1338,8 +1408,11 @@ test('Gate drain closes owners after agreed drain result and rejects new command
   h.gate.on('close', () => events.push('close'))
   await h.gate.open()
   const draining = h.gate.drainCmd()
+  let settled = false
+  draining.then(() => { settled = true }, () => { settled = true })
   await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.DRAINING })
-  await immediate()
+  await delay(40)
+  t.notOk(settled, 'the public append deadline does not expire a drain request')
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 0,
     'drain waits for the final completion before closing owners')
   release()

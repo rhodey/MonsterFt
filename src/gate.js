@@ -44,12 +44,14 @@ class Gate extends EventEmitter {
     this.id = id
     this.tickInterval = opts.tickInterval ?? 10
     this.localTimeout = opts.localTimeout ?? 1_000
-    this.applyTimeout = opts.applyTimeout ?? 5_000
+    this.applyTimeout = opts.applyTimeout ?? null
+    this._appendTimeout = null
     if (opts.beforeRepair !== undefined && typeof opts.beforeRepair !== 'function') {
       throw illegal('beforeRepair must be a function')
     }
     this._beforeRepair = opts.beforeRepair
     for (const name of ['tickInterval', 'localTimeout', 'applyTimeout']) {
+      if (name === 'applyTimeout' && this.applyTimeout === null) { continue }
       if (!Number.isSafeInteger(this[name]) || this[name] < 1) {
         throw illegal(`${name} must be a positive safe integer`)
       }
@@ -193,11 +195,17 @@ class Gate extends EventEmitter {
         reject(monsterIllegal('duplicate client id'))
         return
       }
+      let timer = null
       const finish = (err, result) => {
         if (!this._clients.delete(clientId)) { return }
+        clearTimeout(timer)
         err ? reject(err) : resolve(result)
       }
       this._clients.set(clientId, { finish, type, itemCount: fields.items?.length })
+      if (type === 'append') {
+        timer = setTimeout(() => finish(new Err.ErrorWithCode('append timeout', Err.APPEND_TIMEOUT)),
+          this._appendTimeout)
+      }
       this._enqueue({ type, clientId, ...fields })
     })
   }
@@ -582,13 +590,15 @@ class Gate extends EventEmitter {
     do { this._seed = crypto.randomBytes(16) } while (this._seed.every((byte) => byte === 0))
     this._openWork = (async () => {
       const hellos = await Promise.all(COMPONENTS.map((to) => this._hello(to)))
-      const repairs = hellos.slice(0, PROCS.length).map((reply) => reply.repair)
-      if (repairs.some((repair) => repair !== undefined)) {
-        const encoded = repairs.map((repair) => wire.encodePayload(repair))
-        if (!encoded.every((value) => value.equals(encoded[0]))) {
-          throw new Err.ErrorWithCode('local repair settings disagree', Err.LOCAL_DISAGREE)
-        }
-        this._repairSettings = repairs[0]
+      const settings = hellos.slice(0, PROCS.length)
+      const encoded = settings.map(({ appendTimeout, repair }) => wire.encodePayload({ appendTimeout, repair }))
+      if (!encoded.every((value) => value.equals(encoded[0]))) {
+        throw new Err.ErrorWithCode('local startup settings disagree', Err.LOCAL_DISAGREE)
+      }
+      this._appendTimeout = settings[0].appendTimeout
+      this.applyTimeout ??= this._appendTimeout
+      if (settings[0].repair !== undefined) {
+        this._repairSettings = settings[0].repair
         let marker
         try { marker = readRepairMarker(this._repairSettings.databasePath) }
         catch (err) {

@@ -44,7 +44,9 @@ function harness(options = {}) {
       const message = decoded.to === 'apply' ? decoded.message : decoded
       run.requests.push({ to, message })
       if (options.local?.(run, to, message, reply)) { return }
-      if (message.type === 'capture') {
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500 })
+      } else if (message.type === 'capture') {
         reply(to, {
           type: 'ack', cid: message.cid,
           selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
@@ -588,9 +590,9 @@ test('Supervisor force-stops an agreed NO_REPL fence and stays stopped when repa
   const h = harness({
     local(run, to, message, reply) {
       if (message.type === 'hello' && to !== 'apply') {
-        reply(to, { type: 'ack', cid: message.cid, repair: {
+        reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
           databasePath: path.join(directory, 'node'), repairPages: 0, repairTimeout: 0,
-          appendTimeout: 100, retryms: 150,
+          rpcTimeout: 450, retryms: 150,
         } })
         return true
       }
@@ -648,9 +650,9 @@ for (const brokenRole of roles) {
       },
       local(run, to, message, reply) {
         if (message.type === 'hello' && to !== 'apply') {
-          reply(to, { type: 'ack', cid: message.cid, repair: {
+          reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
             databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
-            appendTimeout: 100, retryms: 150,
+            rpcTimeout: 450, retryms: 150,
           } })
           return true
         }
@@ -698,9 +700,9 @@ test('Supervisor repairs on a fresh transport before launching replacement owner
     },
     local(run, to, message, reply) {
       if (message.type === 'hello' && to !== 'apply') {
-        reply(to, { type: 'ack', cid: message.cid, repair: {
+        reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
           databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
-          appendTimeout: 100, retryms: 150,
+          rpcTimeout: 450, retryms: 150,
         } })
         return true
       }
@@ -738,9 +740,9 @@ test('Supervisor awaits retired target work before transport cleanup', async (t)
     async repair() { repairing = true; await retired.promise },
     local(run, to, message, reply) {
       if (message.type === 'hello' && to !== 'apply') {
-        reply(to, { type: 'ack', cid: message.cid, repair: {
+        reply(to, { type: 'ack', cid: message.cid, appendTimeout: 100, repair: {
           databasePath: path.join(directory, 'node'), repairPages: 256, repairTimeout: 900_000,
-          appendTimeout: 100, retryms: 150,
+          rpcTimeout: 450, retryms: 150,
         } })
         return true
       }

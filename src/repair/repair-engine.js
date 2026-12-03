@@ -291,7 +291,7 @@ class RepairEngine extends MonsterEngine {
   reportToLeader(type, local, fields) {
     const send = () => {
       if (this.localRepair !== local || this.term !== local.session.term || this.leader !== local.session.leader) { return }
-      this.request(local.session.leader, { type, session: local.session, ...fields }, this.opts.appendTimeout,
+      this.request(local.session.leader, { type, session: local.session, ...fields }, this.rpcTimeout,
         (error) => {
           if (!error || this.localRepair !== local) { return }
           if (error.code === Err.APPEND_TIMEOUT || error.code === Err.SEND_ERROR) {
@@ -470,7 +470,7 @@ class RepairEngine extends MonsterEngine {
     this.repairReleases.set(key, release)
     const send = () => {
       if (this.repairReleases.get(key) !== release || this.state !== LEADER || this.term !== session.term) { return }
-      this.request(to, { type: 'repair_release', session }, this.opts.appendTimeout, (error) => {
+      this.request(to, { type: 'repair_release', session }, this.rpcTimeout, (error) => {
         if (this.repairReleases.get(key) !== release) { return }
         if (!error) { this.repairReleases.delete(key) }
         else { release.timer = this.executor.after(this.retryms, send) }
@@ -534,7 +534,7 @@ class RepairEngine extends MonsterEngine {
       if (source === this.id) {
         this.requestRepairDb2Read(session, group, received)
       } else {
-        this.request(source, { type: 'repair_fetch', session, group }, this.opts.appendTimeout,
+        this.request(source, { type: 'repair_fetch', session, group }, this.rpcTimeout,
           (error, reply) => received(error, { pages: reply?.pages }))
       }
     }

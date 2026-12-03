@@ -17,7 +17,7 @@ import { pause, until } from './helper.js'
 const session = () => ({ target: 'a', attempt: rpcId('attempt'), leader: 'b', term: 4n,
   seq: 10n, hash: Buffer.alloc(16, 9) })
 const settings = (fields = {}) => ({ repairPages: 8, repairTimeout: 1_000,
-  appendTimeout: 20, retryms: 5, deadline: Date.now() + 1_000, ...fields })
+  rpcTimeout: 20, retryms: 5, deadline: Date.now() + 1_000, ...fields })
 const respond = (message, fields = {}, from = 'b') => wire.encodeFrame({ to: 'a',
   message: { from, type: 'ack', cid: message.cid, ...fields } })
 const observeTerm = (target, term, type = 'append') => target.receive(wire.encodeFrame({ to: 'a',
@@ -55,6 +55,33 @@ test('repair target retries lost requests within one total deadline and retires 
     target.receive(respond(gate.sent.at(-1)))
     t.equal(closes, 1, 'late replies cannot reopen the retired handler')
     t.throws(() => target.checkActive(), (error) => error === result)
+  } finally { target.close() }
+  t.end()
+})
+
+test('repair page requests allow relay time while control requests use the short timeout', async (t) => {
+  for (const type of ['repair_status', 'repair_read_db1', 'repair_read_db2']) {
+    const gate = remoteGate((message) => {
+      setTimeout(() => target.receive(respond(message, { marker: 'delayed reply' })), 80)
+    })
+    gate.nodes = ['a', 'b', 'c', 'd', 'e']
+    const target = new RepairTarget(gate, settings({ rpcTimeout: 40 }))
+    try {
+      const result = await target.request('b', type, {}, false).catch((error) => error)
+      if (type === 'repair_status') {
+        t.equal(result.code, Err.APPEND_TIMEOUT, 'control delivery does not wait for a whole group budget')
+      } else {
+        t.equal(result.marker, 'delayed reply', `${type} permits a response after the per-peer timeout`)
+      }
+      t.equal(gate.sent.length, 1, 'the request completes without a retry')
+    } finally { target.close() }
+  }
+  const gate = remoteGate()
+  const target = new RepairTarget(gate, settings({ rpcTimeout: 40, deadline: Date.now() + 60 }))
+  try {
+    const result = await target.request('b', 'repair_read_db2', {}).catch((error) => error)
+    t.equal(result.code, Err.REPAIR_TIMEOUT, 'a group budget cannot extend the total repair deadline')
+    t.equal(target.requests.size, 0)
   } finally { target.close() }
   t.end()
 })

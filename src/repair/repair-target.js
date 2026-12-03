@@ -101,6 +101,8 @@ class RepairTarget {
   }
 
   async request(to, type, fields, retry = true) {
+    const pages = type === 'repair_read_db1' || type === 'repair_read_db2'
+    const timeout = this.settings.rpcTimeout * (pages ? this.gate.nodes.length : 1)
     while (true) {
       this.checkActive()
       try {
@@ -114,7 +116,7 @@ class RepairTarget {
             err ? reject(err) : resolve(reply)
           }
           const timer = setTimeout(() => finish(error(`${type} timeout`, Err.APPEND_TIMEOUT)),
-            Math.min(this.settings.appendTimeout, this.settings.deadline - Date.now()))
+            Math.min(timeout, this.settings.deadline - Date.now()))
           this.requests.set(cid, { to, finish, timer })
           try {
             Promise.resolve(this.gate._send(to, wire.encodeFrame({ to, message: {
@@ -299,7 +301,7 @@ class RepairInstalled {
     if (!this.active || !this.gate.isOpen) { return }
     const cid = this.cid = crypto.randomUUID()
     const retry = () => { if (this.cid === cid) { this.retry() } }
-    this.timer = setTimeout(retry, this.settings.appendTimeout)
+    this.timer = setTimeout(retry, this.settings.rpcTimeout)
     try {
       Promise.resolve(this.gate._send(this.session.leader, wire.encodeFrame({
         to: this.session.leader, message: {

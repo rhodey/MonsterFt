@@ -27,7 +27,7 @@ const status = { session, boundary, db1: image(db1), db2: {
 
 const target = new RepairTarget({ id: 'a', _emitSafe() {} }, {
   databasePath: base, repairPages: 2, repairTimeout: 10_000,
-  appendTimeout: 50, retryms: 10, deadline: Date.now() + 10_000,
+  rpcTimeout: 50, retryms: 10, deadline: Date.now() + 10_000,
 })
 target.session = session
 target.request = async (to, type, request) => {

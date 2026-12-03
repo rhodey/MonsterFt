@@ -78,12 +78,12 @@ test('online repair replaces DB1, repairs only changed DB2 groups, and rejoins n
   t.end()
 })
 
-test('a lost installed request can elect a new leader and release every repair reader', async (t) => {
+test('lost installed notifications can elect a new leader and release every repair reader', async (t) => {
   let notifications = 0
   const c = cluster({ opts: { repairPages: 2, repairTimeout: 15_000,
     appendTimeout: 1_500, electionTimeout: 500 },
     transport({ message }) {
-      if (message.type === 'repair_installed' && ++notifications === 1) { return false }
+      if (message.type === 'repair_installed') { notifications++; return false }
     },
   })
   try {
@@ -108,11 +108,11 @@ test('a lost installed request can elect a new leader and release every repair r
     await target.gate.open()
     t.equal(notifications, 1, 'the first installed request is lost before reaching the donor')
     t.ok(c.nodes.get(leader.id).procA.engine.donor, 'the donor still holds the admitted repair')
-    await until(() => c.leader()?.term > term, 'election before installed retry')
+    await until(() => c.leader()?.term > term, 'election after lost installed notifications')
     await until(() => donors.every((node) => node.apply._repair.snapshot === null &&
       roles.every((role) => node[role]._repair1.active === null && node[role].engine.localRepair === null)),
     'all repair snapshots released after the election')
-    t.equal(notifications, 1, 'term change retires the notifier before it retries')
+    t.ok(notifications > 1, 'the short RPC timeout permits retries before the election')
     t.ok(readers.every((image) => !image.db.isOpen), 'all captured SQLite reader connections are closed')
     t.equal(c.nodes.get(leader.id).procA.engine.donor, null, 'the old leader abandons its donor operation')
     t.notOk(c.history.some(({ message }) => message.type === 'repair_release'),
@@ -127,6 +127,91 @@ test('a lost installed request can elect a new leader and release every repair r
     t.deepEqual(target.apply.db.prepare('SELECT value FROM items ORDER BY id').all()
       .map((row) => Buffer.from(row.value).toString()), ['before repair', 'after lost installed request'],
     'the repaired target preserves its data and applies subsequent commands')
+  } catch (error) { t.fail(error.stack) }
+  finally { await c.close() }
+  t.end()
+})
+
+test('a lost installed request retries before the target election timeout', async (t) => {
+  let notifications = 0
+  const c = cluster({ opts: { repairPages: 2, repairTimeout: 15_000,
+    appendTimeout: 1_500, electionTimeout: 500 },
+    transport({ message }) {
+      if (message.type === 'repair_installed' && ++notifications === 1) { return false }
+    },
+  })
+  try {
+    await c.open()
+    await c.settled()
+    const leader = c.leader()
+    const term = leader.term
+    const targetId = c.ids.find((id) => id !== leader.id)
+    const old = c.nodes.get(targetId)
+    old.gate._fatal(new Err.ErrorWithCode('test repair fence', Err.REPAIR_OUTSIDE))
+    await stopOwners(old)
+    const target = c.makeNode(targetId)
+    await target.gate.repair(await old.gate.prepareAutoRepair())
+    await target.gate.open()
+    await until(() => !c.nodes.get(leader.id).procA.engine.donor, 'installed retry restores replication')
+    await until(() => [...c.nodes.values()].every((node) => node.apply._repair.snapshot === null), 'reader release')
+    t.equal(notifications, 2, 'one lost request needs one short-timeout retry')
+    t.equal(leader.term, term, 'the retry completes before another election')
+    t.ok(target.gate.isOpen && !target.gate.repairNeeded)
+    await leader.append(command('after installed retry'))
+    await c.settled()
+    t.equal(target.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 1n)
+  } catch (error) { t.fail(error.stack) }
+  finally { await c.close() }
+  t.end()
+})
+
+test('a whole-group deadline leaves time for a healthy fallback after a lost provider reply', async (t) => {
+  let blocked = null
+  const fetches = new Map()
+  const c = cluster({ ids: ['a', 'b', 'c', 'd', 'e'],
+    opts: { repairPages: 256, repairTimeout: 4_000, electionTimeout: 500, appendTimeout: 100 },
+    transport({ to, message, deliver }) {
+      if (message.type === 'repair_fetch') {
+        blocked ??= to
+        fetches.set(message.cid, to)
+        if (to === blocked) { return false }
+      }
+      if (message.type === 'ack' && fetches.has(message.cid)) {
+        setTimeout(deliver, 75)
+        return false
+      }
+    },
+    apply(id, db, buffer, term, seq) {
+      if (seq === 0n) {
+        db.exec('CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB NOT NULL) STRICT')
+        db.prepare('INSERT INTO items(value) VALUES(?)').run(Buffer.alloc(64 * 1024, 42))
+        return null
+      }
+      return null
+    },
+  })
+  try {
+    await c.open()
+    await c.settled()
+    const leader = c.leader()
+    const leaderNode = c.nodes.get(leader.id)
+    const targetId = c.ids.find((id) => id !== leader.id)
+    const old = c.nodes.get(targetId)
+    old.gate._fatal(new Err.ErrorWithCode('test repair fence', Err.REPAIR_OUTSIDE))
+    await stopOwners(old)
+    fs.rmSync(old.procA.store.paths.apply)
+    leaderNode.apply.db.exec("UPDATE items SET value = CAST(replace(CAST(value AS TEXT), '*', '!') AS BLOB)")
+    const target = c.makeNode(targetId)
+    const context = await old.gate.prepareAutoRepair()
+    await target.gate.repair(context)
+    const reads = c.history.filter(({ from, message }) => from === targetId && message.type === 'repair_read_db2')
+    t.equal(reads.length, 1, 'the fallback response arrives within the original whole-group request')
+    t.equal(fetches.size, 2, 'one silent provider is followed by a healthy provider')
+    t.equal(new Set(fetches.values()).size, 2)
+    t.equal(readRepairMarker(context.databasePath), null, 'the completed copy passes final validation')
+    await target.gate.open()
+    t.equal(target.apply.db.prepare('SELECT value FROM items').get().value[0], 42,
+      'the target installs the quorum-winning follower bytes')
   } catch (error) { t.fail(error.stack) }
   finally { await c.close() }
   t.end()
