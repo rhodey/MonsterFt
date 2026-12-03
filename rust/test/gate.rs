@@ -5,6 +5,7 @@ use monsterft::{
     error::{Code, Error},
     gate::{EventKind, Gate, GateEvent, GateOptions, GateRunner},
     local::{Input, LocalReply, OrderedInput, PROCS},
+    protocol::Envelope,
     rpc::{ClientReply, GateNotice, Output, OutputMessage},
     storage::{Capture, ProcRole},
     wire,
@@ -19,6 +20,7 @@ struct Harness {
     local: mpsc::UnboundedReceiver<Frame>,
     remote: mpsc::UnboundedReceiver<Frame>,
     errors: mpsc::UnboundedReceiver<Error>,
+    append_timeout: u64,
 }
 impl Harness {
     fn new() -> Self {
@@ -54,6 +56,7 @@ impl Harness {
             local,
             remote,
             errors,
+            append_timeout: 1500,
         }
     }
     fn start(&mut self) -> tokio::task::JoinHandle<()> {
@@ -85,11 +88,14 @@ impl Harness {
                 starts.push((to, wire::decode_frame::<OrderedInput>(&frame).unwrap()));
                 continue;
             }
+            let mut reply = startup_reply(kind, cid);
+            if kind == "hello"
+                && let LocalReply::Ack { append_timeout, .. } = &mut reply
+            {
+                *append_timeout = Some(self.append_timeout);
+            }
             self.gate
-                .on_receive(
-                    wire::encode_frame(&startup_reply(kind, cid)).unwrap(),
-                    Some(&to),
-                )
+                .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
                 .unwrap();
         }
         starts
@@ -104,6 +110,8 @@ impl Harness {
             receipt: None,
             outcomes: None,
             page_count: None,
+            append_timeout: None,
+            repair: None,
         };
         self.gate
             .on_receive(wire::encode_frame(&reply).unwrap(), Some(to))
@@ -149,7 +157,9 @@ impl Harness {
                 requests.push((to, request.cid().to_owned()));
                 continue;
             }
-            let kind = if matches!(request, monsterft::local::StartupRequest::Capture { .. }) {
+            let kind = if matches!(request, monsterft::local::StartupRequest::Hello { .. }) {
+                "hello"
+            } else if matches!(request, monsterft::local::StartupRequest::Capture { .. }) {
                 "capture"
             } else {
                 "ack"
@@ -170,9 +180,13 @@ fn startup_reply(kind: &str, cid: &str) -> LocalReply {
         selection,
         state,
         page_count,
+        append_timeout,
         ..
     } = &mut reply
     {
+        if kind == "hello" {
+            *append_timeout = Some(1500);
+        }
         if kind == "capture" {
             *selection = Some(Capture {
                 state: [1; 16],
@@ -464,7 +478,7 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
                     }
                     let (to, input) = &requests[0];
                     let mut stale = input.clone();
-                    stale.cid = "old-input".into();
+                    stale.cid = "old-input-000000000000000000000000".into();
                     h.complete(to, &stale, outputs(&payloads, to));
                     for (to, input) in &requests[..2] {
                         h.complete(to, input, outputs(&payloads, to));
@@ -829,6 +843,7 @@ async fn explicit_close_failure_preserves_details_and_is_not_retried() {
                 let reply = if index == 0 {
                     LocalReply::Err {
                         cid: request.cid().into(),
+                        tick_count: None,
                         error: expected.clone(),
                     }
                 } else {
@@ -1363,6 +1378,317 @@ async fn apply_ready_rejects_missing_or_unsupported_page_counts_before_start() {
                 h.close().await;
                 driver.abort();
             }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn append_deadline_does_not_cancel_queued_work_or_return_buffer_ownership() {
+    use monsterft::protocol::{CommandResult, Outcome};
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            h.append_timeout = 25;
+            let driver = h.start();
+            h.open().await;
+            h.trigger();
+            let held = h.next_input().await;
+            let bytes = Bytes::from_static(b"still owned by Monster");
+            let operation = h.gate.append_batch(vec![bytes]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(operation.await.unwrap_err().code, Some(Code::AppendTimeout));
+            assert!(h.gate.is_open());
+            assert!(h.errors.try_recv().is_err());
+            for (to, input) in held {
+                h.complete(&to, &input, vec![]);
+            }
+            let requests = h.next_input().await;
+            let Input::Append { client_id, items } = &requests[0].1.input else {
+                panic!("expected queued append")
+            };
+            assert_eq!(items[0], Bytes::from_static(b"still owned by Monster"));
+            let payload = wire::encode_payload(&Output {
+                to: "gate".into(),
+                message: OutputMessage::Client(ClientReply::Ack {
+                    client_id: client_id.clone(),
+                    result: Some(CommandResult {
+                        cmd_seq: 1,
+                        results: vec![Outcome::Fulfilled(1.into())],
+                    }),
+                }),
+            })
+            .unwrap();
+            for (to, input) in requests {
+                h.complete(&to, &input, outputs(&[payload.clone().into()], &to));
+            }
+            tokio::task::yield_now().await;
+            assert!(h.gate.is_open());
+            assert!(h.errors.try_recv().is_err());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn apply_watchdog_defaults_to_twice_append_timeout_and_allows_an_override() {
+    use monsterft::{protocol::Execute, rpc::ApplyRequest};
+    LocalSet::new()
+        .run_until(async {
+            for explicit in [None, Some(Duration::from_millis(300))] {
+                let mut h = Harness::with_options(GateOptions {
+                    tick_interval: Duration::from_secs(3600),
+                    apply_timeout: explicit,
+                    ..Default::default()
+                });
+                h.append_timeout = 100;
+                let driver = h.start();
+                h.open().await;
+                h.trigger();
+                let requests = h.next_input().await;
+                let execute = Execute {
+                    cid: "execute-0000000000000000000000000".into(),
+                    term: 1,
+                    seq: 1,
+                    tick_count: requests[0].1.tick_count,
+                    entry_hash: [1; 16],
+                    items: Some(vec![Bytes::from_static(b"slow")]),
+                    match_index: Some(vec![0; 3]),
+                    scrub: None,
+                    repair_complete: None,
+                };
+                let payload: Bytes = wire::encode_payload(&Output {
+                    to: "apply".into(),
+                    message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+                })
+                .unwrap()
+                .into();
+                for (to, input) in requests {
+                    h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+                }
+                let (to, _) = h.local.recv().await.unwrap();
+                assert_eq!(to, "apply");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert!(
+                    h.gate.is_open(),
+                    "Apply remains alive after the append budget"
+                );
+                if explicit.is_some() {
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    assert!(
+                        h.gate.is_open(),
+                        "explicit watchdog exceeds inherited duration"
+                    );
+                }
+                let error = tokio::time::timeout(Duration::from_millis(300), h.gate.wait_stopped())
+                    .await
+                    .unwrap();
+                assert_eq!(error.code, Some(Code::ApplyTimeout));
+                assert!(!h.gate.repair_needed());
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repair_marker_blocks_database_open_and_before_repair_controls_the_next_attempt() {
+    use monsterft::repair::{pages, types::RepairSettings};
+    LocalSet::new()
+        .run_until(async {
+            for (enabled, allowed) in [(false, true), (true, false), (true, true)] {
+                let directory = tempfile::tempdir().unwrap();
+                let base = directory.path().join("db");
+                pages::write_repair_marker(&base, &Value::Nil).unwrap();
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let observed = calls.clone();
+                let mut h = Harness::with_options(GateOptions {
+                    before_repair: Some(Rc::new(move |context| {
+                        observed.borrow_mut().push(context);
+                        Box::pin(async move { Ok(allowed) })
+                    })),
+                    ..Default::default()
+                });
+                let driver = h.start();
+                let opening = h.gate.open();
+                for _ in 0..4 {
+                    let (to, frame) = h.local.recv().await.unwrap();
+                    let request: monsterft::local::StartupRequest =
+                        wire::decode_frame(&frame).unwrap();
+                    let mut reply = startup_reply("hello", request.cid());
+                    if PROCS.contains(&to.as_str())
+                        && let LocalReply::Ack { repair, .. } = &mut reply
+                    {
+                        *repair = Some(RepairSettings {
+                            database_path: base.clone(),
+                            repair_pages: if enabled { 256 } else { 0 },
+                            repair_timeout: if enabled { 900_000 } else { 0 },
+                            rpc_timeout: 450,
+                            retryms: 150,
+                        });
+                    }
+                    h.gate
+                        .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                        .unwrap();
+                }
+                assert_eq!(opening.await.unwrap_err().code, Some(Code::RepairOutside));
+                assert!(h.gate.repair_needed());
+                assert!(h.local.try_recv().is_err(), "no database owner was opened");
+                let prepared = h.gate.prepare_auto_repair().await.unwrap();
+                assert_eq!(prepared.is_some(), enabled && allowed);
+                assert_eq!(calls.borrow().len(), usize::from(enabled));
+                if let Some(prepared) = prepared {
+                    assert_eq!(prepared.context.id, "a");
+                    assert_eq!(prepared.context.reason.code, Some(Code::RepairOutside));
+                    assert!(prepared.deadline > tokio::time::Instant::now());
+                }
+                h.close().await;
+                driver.abort();
+            }
+        })
+        .await;
+}
+
+fn repair_session() -> monsterft::repair::types::RepairSession {
+    monsterft::repair::types::RepairSession {
+        target: "c".into(),
+        leader: "a".into(),
+        attempt: "attempt-0000000000000000000000000".into(),
+        term: 1,
+        seq: Some(2),
+        hash: Some([2; 16]),
+    }
+}
+fn typed_value(kind: &str, item: &impl serde::Serialize) -> Value {
+    let Value::Map(mut fields) =
+        wire::decode_payload(&wire::encode_payload(item).unwrap()).unwrap()
+    else {
+        panic!("expected map")
+    };
+    fields.push(("type".into(), kind.into()));
+    Value::Map(fields)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db1_prepare_uses_three_notices_then_an_ordinary_ordered_completion() {
+    use monsterft::repair::types::{RepairIdentity, RepairInput};
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            let identity = RepairIdentity {
+                cid: "prepare-0000000000000000000000000".into(),
+                session: repair_session(),
+            };
+            let message = typed_value("repair_db1_prepare", &identity);
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "gate".into(),
+                message: OutputMessage::Repair(message),
+            })
+            .unwrap()
+            .into();
+            h.trigger();
+            for (to, input) in h.next_input().await {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            for _ in 0..3 {
+                let (to, frame) = h.local.recv().await.unwrap();
+                let request: RepairIdentity = wire::decode_frame(&frame).unwrap();
+                assert_eq!(request.cid, identity.cid);
+                h.gate
+                    .on_receive(
+                        wire::encode_frame(&LocalReply::ack(&request.cid)).unwrap(),
+                        Some(&to),
+                    )
+                    .unwrap();
+            }
+            let notice =
+                wire::encode_frame(&typed_value("repair_db1_prepare_result", &identity)).unwrap();
+            for role in &PROCS[..2] {
+                h.gate.on_receive(notice.clone(), Some(role)).unwrap();
+            }
+            tokio::task::yield_now().await;
+            assert!(h.local.try_recv().is_err());
+            h.gate.on_receive(notice, Some(PROCS[2])).unwrap();
+            for (to, input) in h.next_input().await {
+                let Input::Repair(RepairInput::RepairDb1PrepareFinish { reply }) = &input.input
+                else {
+                    panic!("expected ordered preparation completion")
+                };
+                assert_eq!(reply.cid, identity.cid);
+                assert!(reply.session.same_session(&identity.session));
+                h.complete(&to, &input, vec![]);
+            }
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db2_inventory_acceptance_is_not_its_ordered_result() {
+    use monsterft::repair::types::{RepairApplyRequest, RepairInput, RepairResult};
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            let request = RepairApplyRequest::RepairDb2Inventory {
+                cid: "inventory-00000000000000000000000".into(),
+                session: repair_session(),
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Repair(
+                    wire::decode_payload(&wire::encode_payload(&request).unwrap()).unwrap(),
+                ),
+            })
+            .unwrap()
+            .into();
+            h.trigger();
+            for (to, input) in h.next_input().await {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (to, frame) = h.local.recv().await.unwrap();
+            assert_eq!(to, "apply");
+            let sent: Envelope<RepairApplyRequest> = wire::decode_frame(&frame).unwrap();
+            let identity = sent.message.identity();
+            h.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::ack(&identity.cid)).unwrap(),
+                    Some("apply"),
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(h.local.try_recv().is_err());
+            let result = RepairInput::RepairDb2InventoryResult {
+                reply: RepairResult {
+                    cid: identity.cid,
+                    session: identity.session,
+                    result: Some(Value::Map(vec![
+                        ("pageCount".into(), 1.into()),
+                        (
+                            "hashes".into(),
+                            Value::Array(vec![Value::Binary(vec![1; 16])]),
+                        ),
+                    ])),
+                    error: None,
+                },
+            };
+            h.gate
+                .on_receive(wire::encode_frame(&result).unwrap(), Some("apply"))
+                .unwrap();
+            for (to, input) in h.next_input().await {
+                assert!(matches!(
+                    input.input,
+                    Input::Repair(RepairInput::RepairDb2InventoryResult { .. })
+                ));
+                h.complete(&to, &input, vec![]);
+            }
+            h.close().await;
+            driver.abort();
         })
         .await;
 }

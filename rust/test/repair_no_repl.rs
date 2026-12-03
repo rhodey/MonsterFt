@@ -78,7 +78,7 @@ impl Node {
             GateOptions {
                 tick_interval: Duration::from_secs(60),
                 local_timeout: Duration::from_secs(10),
-                apply_timeout: Duration::from_secs(10),
+                apply_timeout: Some(Duration::from_secs(10)),
                 ..Default::default()
             },
         )
@@ -236,7 +236,7 @@ async fn until(mut predicate: impl FnMut() -> bool) {
 
 fn append(seq_p: i64, commit_seq: i64, data: Option<Vec<LogEntry>>, cancelled: bool) -> Rpc {
     Rpc::Append {
-        cid: if cancelled { "cancel" } else { "append" }.into(),
+        cid: rpc_id(if cancelled { "cancel" } else { "append" }),
         term: 1,
         term_p: if seq_p < 0 { -1 } else { 1 },
         seq_p,
@@ -291,6 +291,7 @@ async fn race(seq: i64, boundary: Boundary) {
     if seq == 1 {
         until(|| node.meta(ProcRole::A).applied_seq == 0).await;
         let cmd = Entry::Cmd {
+            repair_complete: None,
             scrub: None,
             items: vec![Bytes::from_static(b"once")],
             match_index: vec![0; 3],
@@ -356,7 +357,7 @@ async fn race(seq: i64, boundary: Boundary) {
             .remote
             .borrow()
             .iter()
-            .any(|rpc| matches!(rpc, Rpc::Ack { cid, .. } if cid == "cancel"))
+            .any(|rpc| matches!(rpc, Rpc::Ack { cid, .. } if cid == &rpc_id("cancel")))
     );
 
     let committed = !matches!(boundary, Boundary::RollbackOnClose);
@@ -415,4 +416,8 @@ async fn race(seq: i64, boundary: Boundary) {
         assert_eq!(meta.pending_cmd_seq, (committed && seq > 0).then_some(seq));
     }
     reopened.finish().await;
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

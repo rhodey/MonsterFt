@@ -1,17 +1,16 @@
 //! Ports of JS raft-safety, replication-liveness, paired-recovery, retention,
-//! and certify regressions. See README.md for scope and remaining priorities.
+//! and recovery regressions. See README.md for scope and remaining priorities.
 #[path = "support/protocol.rs"]
 mod support;
 
 use bytes::Bytes;
 use monsterft::{
-    certify::certify,
     engine::{Options, Retention},
     error::{Code, Error},
     local::{Input, OrderedInput},
     protocol::{ApplyCompletion, Event, Outcome, State},
     rpc::{ClientReply, GateNotice, Rpc, RpcEnvelope},
-    storage::{self, ProcRole, Receipt},
+    storage::{self, Receipt},
 };
 use std::collections::VecDeque;
 use support::*;
@@ -124,7 +123,10 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
         let before = f.snapshot();
         let receipt = f.receipt();
         assert!(
-            f.try_input(Input::ApplyResult { reply }).is_none(),
+            f.try_input(Input::ApplyResult {
+                reply: reply.into()
+            })
+            .is_none(),
             "{case}"
         );
         for proc in &f.procs {
@@ -235,7 +237,7 @@ fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecut
         let receipt = f.receipt();
         let input = f.rpc_input("b", append(1, 2, 1, 2, None));
         let frame = monsterft::wire::encode_frame(&OrderedInput {
-            cid: "partial-sync".into(),
+            cid: rpc_id("partial-sync"),
             tick_count: f.procs[0].tick_count + 1,
             timems: f.clock,
             input,
@@ -412,6 +414,8 @@ fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
             Rpc::Vote {
                 term: 1,
                 vote_granted: true,
+                term_p: -1,
+                seq_p: -1,
             },
         );
         assert_eq!(f.status.as_ref().unwrap().state, State::Candidate);
@@ -422,6 +426,8 @@ fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
         Rpc::Vote {
             term: 1,
             vote_granted: true,
+            term_p: -1,
+            seq_p: -1,
         },
     );
     assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
@@ -483,7 +489,7 @@ fn old_term_majority_cannot_commit_until_current_term_entry_is_replicated() {
         },
     );
     f.input(Input::Append {
-        client_id: "queued".into(),
+        client_id: rpc_id("queued"),
         items: vec![Bytes::from_static(b"later")],
     });
     for _ in 0..3 {
@@ -778,7 +784,7 @@ fn heartbeat_restores_live_quorum_and_commits_an_already_acknowledged_command() 
     }
     f.clock = 10_001;
     let command = f.input(Input::Append {
-        client_id: "user-command".into(),
+        client_id: rpc_id("user-command"),
         items: vec![Bytes::from_static(b"insert")],
     });
     f.clock = 10_002;
@@ -936,12 +942,12 @@ fn backtracking_replaces_empty_equal_and_longer_divergent_logs_with_delayed_deli
 }
 
 #[test]
-fn drain_between_paired_entries_leaves_certifiable_sync_and_resumable_command() {
+fn drain_between_paired_entries_leaves_applied_sync_and_resumable_command() {
     let mut f = Protocol::new(options());
     f.setup();
     f.pending();
     f.input(Input::Drain {
-        client_id: "drain".into(),
+        client_id: rpc_id("drain"),
     });
     let out = f.rpc("b", append(1, 1, 1, 3, Some(vec![sync(1), command()])));
     assert!(executes(&out).is_empty());
@@ -951,7 +957,7 @@ fn drain_between_paired_entries_leaves_certifiable_sync_and_resumable_command() 
         .filter_map(|o| rmpv::ext::from_value(o.message.clone()).ok())
         .collect();
     assert!(
-        matches!(&replies[..], [ClientReply::Ack { client_id, result: None }] if client_id == "drain")
+        matches!(&replies[..], [ClientReply::Ack { client_id, result: None }] if client_id == &rpc_id("drain"))
     );
     assert!(
         f.snapshot()
@@ -960,7 +966,6 @@ fn drain_between_paired_entries_leaves_certifiable_sync_and_resumable_command() 
     );
     assert_eq!(f.receipt().seq, 1);
     f.stop();
-    assert_eq!(certify(&f.base, false).unwrap(), 2);
     f.reopen();
     let out = f.rpc("b", append(1, 3, 1, 3, None));
     let execute = executes(&out).remove(0);
@@ -1082,52 +1087,6 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
     );
 }
 
-#[test]
-fn certification_checks_every_matching_copy_before_adopting_or_clearing_fences() {
-    for (corrupt, outlier) in [
-        (ProcRole::B, None),
-        (ProcRole::C, None),
-        (ProcRole::C, Some(ProcRole::A)),
-    ] {
-        let mut f = Protocol::new(options());
-        f.setup();
-        f.pending();
-        f.rpc("b", append(1, 1, 1, 2, Some(vec![sync(1)])));
-        f.rpc("b", append(1, 2, 1, 2, Some(vec![noop(1)])));
-        f.sql(&format!(
-            "UPDATE monsterft_meta SET repair_state={} WHERE id=1",
-            storage::REPAIR_NO_QUORUM
-        ));
-        f.db(corrupt)
-            .execute(
-                "UPDATE raft_log SET entry=? WHERE seq=2",
-                [b"damaged".as_slice()],
-            )
-            .unwrap();
-        if let Some(role) = outlier {
-            f.db(role)
-                .execute_batch("INSERT INTO raft_log(seq,term,entry) VALUES(4,2,x'01')")
-                .unwrap();
-        }
-        let receipt = f.receipt();
-        f.stop();
-        let before = f.snapshot();
-        let donor = if outlier == Some(ProcRole::A) { 1 } else { 0 };
-        assert_eq!(
-            storage::state_digest(&before[donor].0).unwrap(),
-            storage::state_digest(&before[corrupt.index()].0).unwrap(),
-            "corrupt checkpoint is below the matching captured head"
-        );
-        let error = certify(&f.base, false).unwrap_err();
-        assert_eq!(error.code, Some(Code::MonsterCorrupt));
-        assert!(error.message.contains("applied entry hash"));
-        assert_eq!(
-            f.snapshot(),
-            before,
-            "neither fence clearance nor adoption may commit"
-        );
-        let db2 =
-            rusqlite::Connection::open(storage::database_paths(&f.base).unwrap().apply).unwrap();
-        assert_eq!(storage::read_apply(&db2).unwrap(), receipt);
-    }
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

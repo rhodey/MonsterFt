@@ -90,7 +90,10 @@ impl Cluster {
                 if inject.get() == 2
                     && to != "procA"
                     && let Ok(monsterft::local::OrderedInput {
-                        input: monsterft::local::Input::ApplyResult { reply },
+                        input:
+                            monsterft::local::Input::ApplyResult {
+                                reply: monsterft::protocol::ApplyReply::Completion(reply),
+                            },
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
                     && reply.receipt.seq > 0
@@ -112,7 +115,7 @@ impl Cluster {
                 local,
                 GateOptions {
                     local_timeout: LOCAL_TIMEOUT,
-                    apply_timeout: LOCAL_TIMEOUT,
+                    apply_timeout: Some(LOCAL_TIMEOUT),
                     ..Default::default()
                 },
             )

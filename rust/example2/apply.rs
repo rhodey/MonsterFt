@@ -48,7 +48,15 @@ async fn run() -> Result<()> {
 
     apply.diagnostics().on_error(move |error| {
         eprintln!("{id}/apply: {error}");
-        std::process::exit(1);
+        if error.code == Some(Code::RepairStartup) {
+            // Allow Gate/Supervisor to coordinate replacement after the startup reply.
+            tokio::task::spawn_local(async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                std::process::exit(1);
+            });
+        } else {
+            std::process::exit(1);
+        }
     });
 
     // Wait for Gate's endpoint before starting this component.
@@ -57,7 +65,13 @@ async fn run() -> Result<()> {
     let (incoming, receiver) = mpsc::channel(64);
 
     let owner = async {
-        apply.run(receiver, local_send).await?;
+        if let Err(error) = apply.run(receiver, local_send).await {
+            if error.code != Some(Code::RepairStartup) {
+                return Err(error);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            return Err(error);
+        }
 
         // After a graceful close, Supervisor still owns this child's lifetime.
         std::future::pending::<Result<()>>().await

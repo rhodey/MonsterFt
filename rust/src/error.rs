@@ -36,6 +36,10 @@ pub enum Code {
     GenerationDiff,
     SupervisorError,
     RepairNoRepl,
+    RepairBusy,
+    RepairTimeout,
+    RepairFailed,
+    RepairStartup,
     Other(i64),
 }
 
@@ -77,6 +81,10 @@ impl Code {
             Self::GenerationDiff => 10_028,
             Self::SupervisorError => 10_029,
             Self::RepairNoRepl => 10_030,
+            Self::RepairBusy => 10_031,
+            Self::RepairTimeout => 10_032,
+            Self::RepairFailed => 10_033,
+            Self::RepairStartup => 10_034,
             Self::Other(number) => number,
         }
     }
@@ -116,6 +124,10 @@ impl From<i64> for Code {
             10_028 => Self::GenerationDiff,
             10_029 => Self::SupervisorError,
             10_030 => Self::RepairNoRepl,
+            10_031 => Self::RepairBusy,
+            10_032 => Self::RepairTimeout,
+            10_033 => Self::RepairFailed,
+            10_034 => Self::RepairStartup,
             number => Self::Other(number),
         }
     }
@@ -168,6 +180,10 @@ impl Error {
 
     pub fn with_code(mut self, code: Code) -> Self {
         self.code = Some(code);
+        self
+    }
+    pub fn without_stack(mut self) -> Self {
+        self.stack = None;
         self
     }
 

@@ -2,6 +2,7 @@
 use crate::{
     error::{Code, Error, Result},
     local::StartupRequest,
+    repair::types::RepairSettings,
     storage::{Capture, ProtocolStore},
 };
 
@@ -16,6 +17,10 @@ enum Step {
 
 pub(crate) enum StartupAction {
     Ack,
+    Hello {
+        append_timeout: u64,
+        repair: RepairSettings,
+    },
     Capture(Capture),
     ConstructEngine([u8; 16]),
 }
@@ -23,13 +28,24 @@ pub(crate) enum StartupAction {
 pub(crate) struct Startup {
     seed: Option<[u8; 16]>,
     step: Step,
+    append_timeout: u64,
+    repair: RepairSettings,
 }
 
 impl Startup {
-    pub fn new() -> Self {
+    pub fn new(base: &std::path::Path, options: &crate::engine::Options) -> Self {
         Self {
             seed: None,
             step: Step::Hello,
+            append_timeout: options.append_timeout,
+            repair: RepairSettings {
+                database_path: base.to_owned(),
+                repair_pages: options.repair.pages,
+                repair_timeout: options.repair.timeout,
+                rpc_timeout: (options.election_timeout / 10) * 3
+                    + ((options.election_timeout % 10) * 3).div_ceil(10),
+                retryms: options.election_timeout.div_ceil(10).max(2),
+            },
         }
     }
     pub fn seed(&self) -> Result<[u8; 16]> {
@@ -58,7 +74,10 @@ impl Startup {
             })?;
             // Repeated hello does not consume deterministic random values.
             self.seed = Some(*seed);
-            return Ok(StartupAction::Ack);
+            return Ok(StartupAction::Hello {
+                append_timeout: self.append_timeout,
+                repair: self.repair.clone(),
+            });
         }
         let seed = self.seed()?;
         match (request, self.step) {

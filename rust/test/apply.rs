@@ -10,7 +10,8 @@ use std::{cell::RefCell, rc::Rc};
 
 fn request(seq: i64, items: &[&[u8]]) -> Execute {
     Execute {
-        cid: format!("execute-{seq}"),
+        repair_complete: None,
+        cid: rpc_id(format!("execute-{seq}")),
         tick_count: seq + 1,
         term: 1,
         seq,
@@ -335,12 +336,14 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
     let controller = async {
         for request in [
             StartupRequest::Hello {
-                cid: "hello".into(),
+                cid: rpc_id("hello"),
                 seed: [1; 16],
             },
-            StartupRequest::Open { cid: "open".into() },
+            StartupRequest::Open {
+                cid: rpc_id("open"),
+            },
             StartupRequest::Ready {
-                cid: "ready".into(),
+                cid: rpc_id("ready"),
             },
         ] {
             tx.send(Received {
@@ -373,7 +376,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
         })
         .await
         .unwrap();
-        assert_eq!(replies.recv().await.unwrap().cid(), "execute-0");
+        assert_eq!(replies.recv().await.unwrap().cid(), rpc_id("execute-0"));
         tx.send(Received {
             from: "gate".into(),
             frame: wire::encode_frame(&ApplyRequest::Execute {
@@ -387,7 +390,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
         tx.send(Received {
             from: "gate".into(),
             frame: wire::encode_frame(&StartupRequest::Close {
-                cid: "close".into(),
+                cid: rpc_id("close"),
             })
             .unwrap(),
         })
@@ -398,7 +401,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
         }
         assert!(replies.try_recv().is_err());
         released.notify_one();
-        assert_eq!(replies.recv().await.unwrap().cid(), "close");
+        assert_eq!(replies.recv().await.unwrap().cid(), rpc_id("close"));
         assert!(replies.recv().await.is_none());
     };
     let (result, ()) = tokio::join!(owner, controller);
@@ -730,4 +733,8 @@ async fn warning_listener_failure_stops_before_later_listeners_and_rolls_back() 
         0
     );
     assert_eq!(monsterft::storage::read_apply(&db).unwrap().seq, 0);
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

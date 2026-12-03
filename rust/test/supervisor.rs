@@ -3,9 +3,10 @@ use monsterft::{
     Value,
     error::{Code, Error, Result},
     gate::GateMessage,
-    gate::{Gate, GateOptions},
+    gate::{BeforeRepair, Gate, GateOptions},
     local::LocalReply,
     protocol::Envelope,
+    repair::types::RepairSettings,
     rpc::{ClientReply, GateNotice},
     storage::{Capture, ProcRole},
     supervisor::{ChildRole, ChildSpec, Children, Setup, Supervisor, SupervisorOptions},
@@ -79,6 +80,8 @@ struct Run {
     held_fence: RefCell<Option<GateMessage>>,
     gate_errors: RefCell<Vec<Error>>,
     live_children_at_stop: Cell<usize>,
+    repair: RefCell<Option<RepairSettings>>,
+    before_repair: RefCell<Option<BeforeRepair>>,
 }
 
 fn setup(
@@ -95,9 +98,10 @@ fn setup(
         let kind = field(&value, "type").and_then(Value::as_str).unwrap();
         let cid = field(&value, "cid").and_then(Value::as_str).unwrap();
         logs.requests.borrow_mut().push(format!("{to}/{kind}"));
-        let reply = if kind == "close" && close_fails {
+        let mut reply = if kind == "close" && close_fails {
             LocalReply::Err {
                 cid: cid.into(),
+                tick_count: None,
                 error: Error::new(Code::SqliteError, "injected close failure"),
             }
         } else if kind == "capture" {
@@ -114,6 +118,8 @@ fn setup(
                 receipt: None,
                 outcomes: None,
                 page_count: None,
+                append_timeout: None,
+                repair: None,
             }
         } else if let Some(tick) = field(&value, "tickCount").and_then(Value::as_i64) {
             let mut outputs = Vec::new();
@@ -169,6 +175,8 @@ fn setup(
                 receipt: None,
                 outcomes: None,
                 page_count: None,
+                append_timeout: None,
+                repair: None,
             }
         } else if kind == "reconcile" {
             let mut reply = LocalReply::ack(cid);
@@ -185,6 +193,16 @@ fn setup(
         } else {
             LocalReply::ack(cid)
         };
+        if kind == "hello"
+            && let LocalReply::Ack {
+                append_timeout,
+                repair,
+                ..
+            } = &mut reply
+        {
+            *append_timeout = Some(1500);
+            *repair = logs.repair.borrow().clone();
+        }
         let receiver = send_to.borrow().as_ref().unwrap().clone();
         let message = (wire::encode_frame(&reply)?, Some(to.to_owned()));
         if logs.fence.get().is_some() && to == "procC" && field(&value, "tickCount").is_some() {
@@ -216,6 +234,7 @@ fn setup(
         GateOptions {
             tick_interval: Duration::from_secs(60),
             local_timeout: Duration::from_millis(50),
+            before_repair: record.before_repair.borrow().clone(),
             ..Default::default()
         },
     )?;
@@ -900,4 +919,66 @@ fn terminal_cleanup_errors_observe_stopped_and_reentrant_close_keeps_failure() {
         }
         Ok(())
     })
+}
+
+#[test]
+fn before_repair_veto_runs_after_reaping_and_cleanup_and_stops_restarts() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let record = Rc::new(Run::default());
+        record.fence.set(Some(Code::RepairOutside));
+        *record.repair.borrow_mut() = Some(RepairSettings {
+            database_path: dir.path().into(),
+            repair_pages: 8,
+            repair_timeout: 500,
+            rpc_timeout: 20,
+            retryms: 2,
+        });
+        let callbacks = Rc::new(Cell::new(0));
+        let calls = callbacks.clone();
+        let inspect = record.clone();
+        *record.before_repair.borrow_mut() = Some(Rc::new(move |context| {
+            assert_eq!(context.reason.code, Some(Code::RepairOutside));
+            assert_eq!(inspect.cleanups.get(), 1);
+            assert!(
+                inspect
+                    .children
+                    .borrow()
+                    .values()
+                    .all(|child| child.has_exited())
+            );
+            calls.set(calls.get() + 1);
+            Box::pin(async { Ok(false) })
+        }));
+        let setups = Rc::new(Cell::new(0));
+        let count = setups.clone();
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                count.set(count.get() + 1);
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            options(),
+        )?;
+        let task = tokio::task::spawn_local(runner.run());
+        let opening = supervisor.open();
+        until(|| record.held_fence.borrow().is_some()).await;
+        let message = record.held_fence.borrow_mut().take().unwrap();
+        record
+            .gate
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .receiver()
+            .try_send(message)
+            .unwrap();
+        assert_eq!(opening.await.unwrap_err().code, Some(Code::RepairOutside));
+        assert_eq!(callbacks.get(), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(setups.get(), 1);
+        supervisor.close(false).await?;
+        task.await.unwrap();
+        Ok(())
+    });
 }

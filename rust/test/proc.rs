@@ -72,14 +72,17 @@ impl LocalProcs {
             .unwrap();
             proc.on_receive(
                 wire::encode_frame(&StartupRequest::Hello {
-                    cid: "hello".into(),
+                    cid: rpc_id("hello"),
                     seed,
                 })
                 .unwrap(),
                 "gate",
             );
             proc.on_receive(
-                wire::encode_frame(&StartupRequest::Open { cid: "open".into() }).unwrap(),
+                wire::encode_frame(&StartupRequest::Open {
+                    cid: rpc_id("open"),
+                })
+                .unwrap(),
                 "gate",
             );
             assert!(!proc.is_stopped());
@@ -89,13 +92,13 @@ impl LocalProcs {
         let apply = storage::open_apply_database(&base, &seed).unwrap();
         for request in [
             StartupRequest::Capture {
-                cid: "capture".into(),
+                cid: rpc_id("capture"),
             },
             StartupRequest::Adopt {
-                cid: "adopt".into(),
+                cid: rpc_id("adopt"),
             },
             StartupRequest::Reconcile {
-                cid: "reconcile".into(),
+                cid: rpc_id("reconcile"),
             },
         ] {
             for proc in &mut procs {
@@ -104,7 +107,7 @@ impl LocalProcs {
             }
         }
         let input = OrderedInput {
-            cid: "start".into(),
+            cid: rpc_id("start"),
             tick_count: 1,
             timems: 1,
             input: Input::Start {
@@ -147,7 +150,7 @@ fn three_independent_startups_commit_matching_halves() {
                 .borrow()
                 .iter()
                 .find_map(|reply| match reply {
-                    LocalReply::Ack { cid, state, .. } if cid == "reconcile" => *state,
+                    LocalReply::Ack { cid, state, .. } if cid == &rpc_id("reconcile") => *state,
                     _ => None,
                 })
                 .expect("reconcile returns its canonical DB1 page digest")
@@ -190,7 +193,7 @@ fn remote_bad_decode_warns_after_committed_completion() {
     });
     let corrupt = wire::frame_payload(&[0xc1], &wire::checksum(&[0xc1])).unwrap();
     let input = OrderedInput {
-        cid: "bad_remote".into(),
+        cid: rpc_id("bad_remote"),
         tick_count: 2,
         timems: 2,
         input: Input::ClusterMessage { frame: corrupt },
@@ -262,7 +265,7 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
         finish_execute(&mut locals, 3, setup);
         let command = latest_execute(&locals);
         let input = OrderedInput {
-            cid: "malformed-apply-outcomes".into(),
+            cid: rpc_id("malformed-apply-outcomes"),
             tick_count: 4,
             timems: 4,
             input: Input::ApplyResult {
@@ -275,7 +278,8 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
                         local_digest: Some([1; 16]),
                     },
                     outcomes: vec![Outcome::Fulfilled("ok".into())],
-                },
+                }
+                .into(),
             },
         };
         let mut value: Value = wire::decode_frame(&wire::encode_frame(&input).unwrap()).unwrap();
@@ -316,7 +320,7 @@ fn nested_checksum_failure_is_local_after_gates_acceptance() {
     let mut locals = LocalProcs::new();
     let before = locals.replies[0].borrow().len();
     let input = OrderedInput {
-        cid: "nested".into(),
+        cid: rpc_id("nested"),
         tick_count: 2,
         timems: 2,
         input: Input::ClusterMessage {
@@ -350,7 +354,7 @@ fn stale_generation_overrides_pending_remote_warning() {
         .unwrap();
     let malformed = wire::frame_payload(&[0xc1], &wire::checksum(&[0xc1])).unwrap();
     let input = OrderedInput {
-        cid: "stale".into(),
+        cid: rpc_id("stale"),
         tick_count: 2,
         timems: 2,
         input: Input::ClusterMessage { frame: malformed },
@@ -367,7 +371,7 @@ fn stale_generation_overrides_pending_remote_warning() {
 fn duplicated_tick_and_late_hello_are_terminal_state_errors() {
     let mut locals = LocalProcs::new();
     let tick = OrderedInput {
-        cid: "duplicate".into(),
+        cid: rpc_id("duplicate"),
         tick_count: 1,
         timems: 1,
         input: Input::Tick,
@@ -379,7 +383,7 @@ fn duplicated_tick_and_late_hello_are_terminal_state_errors() {
     );
     locals.procs[1].on_receive(
         wire::encode_frame(&StartupRequest::Hello {
-            cid: "late".into(),
+            cid: rpc_id("late"),
             seed: [1; 16],
         })
         .unwrap(),
@@ -432,7 +436,7 @@ fn malformed_remote_addresses_warn_without_an_output() {
         .unwrap();
         let tick = index as i64 + 2;
         let input = OrderedInput {
-            cid: format!("bad-address-{tick}"),
+            cid: rpc_id(format!("bad-address-{tick}")),
             tick_count: tick,
             timems: tick as u64,
             input: Input::ClusterMessage { frame },
@@ -449,7 +453,7 @@ fn malformed_remote_addresses_warn_without_an_output() {
 
 fn deliver(locals: &mut LocalProcs, tick: i64, input: Input) {
     let ordered = OrderedInput {
-        cid: format!("input-{tick}"),
+        cid: rpc_id(format!("input-{tick}")),
         tick_count: tick,
         timems: tick as u64,
         input,
@@ -471,7 +475,7 @@ fn append_input(previous: i64, commit: i64, entries: Vec<monsterft::log::LogEntr
             message: RpcEnvelope {
                 from: "b".into(),
                 rpc: Rpc::Append {
-                    cid: format!("append-{previous}"),
+                    cid: rpc_id(format!("append-{previous}")),
                     term: 1,
                     term_p: if previous < 0 { -1 } else { 1 },
                     seq_p: previous,
@@ -496,7 +500,7 @@ fn cancellation_input(term: i64) -> Input {
             message: RpcEnvelope {
                 from: "b".into(),
                 rpc: Rpc::Append {
-                    cid: "cancel".into(),
+                    cid: rpc_id("cancel"),
                     term,
                     term_p: -1,
                     seq_p: -1,
@@ -622,7 +626,7 @@ fn cancellation_commits_before_publication_before_setup_and_remains_fenced_on_re
         assert_eq!(proc.store.load().unwrap().applied_seq, -1);
         proc.on_receive(
             wire::encode_frame(&StartupRequest::Close {
-                cid: "cleanup".into(),
+                cid: rpc_id("cleanup"),
             })
             .unwrap(),
             "gate",
@@ -668,6 +672,7 @@ fn command_entry() -> monsterft::log::LogEntry {
     monsterft::log::LogEntry {
         term: 1,
         entry: wire::encode_payload(&monsterft::protocol::Entry::Cmd {
+            repair_complete: None,
             match_index: vec![-1; 3],
             items: vec![Bytes::from_static(b"command")],
             scrub: None,
@@ -721,7 +726,8 @@ fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protoc
                 outcomes: request.items.map_or_else(Vec::new, |items| {
                     items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
                 }),
-            },
+            }
+            .into(),
         },
     );
 }
@@ -888,7 +894,7 @@ fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_clean
         for (index, proc) in locals.procs.iter_mut().enumerate() {
             proc.on_receive(
                 wire::encode_frame(&StartupRequest::Hello {
-                    cid: "ignored-restart".into(),
+                    cid: rpc_id("ignored-restart"),
                     seed: [2; 16],
                 })
                 .unwrap(),
@@ -902,7 +908,7 @@ fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_clean
             );
             proc.on_receive(
                 wire::encode_frame(&StartupRequest::Close {
-                    cid: "cleanup".into(),
+                    cid: rpc_id("cleanup"),
                 })
                 .unwrap(),
                 "gate",
@@ -912,7 +918,7 @@ fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_clean
             assert!(proc.store.db().is_err());
             assert!(proc.fatal_error().is_none());
             assert!(
-                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if cid == "cleanup")
+                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if cid == &rpc_id("cleanup"))
             );
         }
         assert_eq!(*observed.borrow(), vec!["error", "close"]);
@@ -969,12 +975,12 @@ fn inert_repair_owners_observe_stop_requests_before_ignoring_inputs() {
             proc.stop_handle().stop();
             let frame = if startup {
                 wire::encode_frame(&StartupRequest::Hello {
-                    cid: "cancelled-startup".into(),
+                    cid: rpc_id("cancelled-startup"),
                     seed: [2; 16],
                 })
             } else {
                 wire::encode_frame(&OrderedInput {
-                    cid: "cancelled-tick".into(),
+                    cid: rpc_id("cancelled-tick"),
                     tick_count: 5,
                     timems: 5,
                     input: Input::Tick,
@@ -1022,4 +1028,8 @@ fn warning_listener_failure_stops_before_later_listeners() {
     locals.procs[0].on_receive(Bytes::new(), "not-gate");
     assert!(locals.procs[0].is_stopped());
     assert_eq!(*events.borrow(), vec!["error", "close", "later warning"]);
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

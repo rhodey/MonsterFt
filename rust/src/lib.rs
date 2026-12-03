@@ -17,7 +17,6 @@ pub mod random;
 pub mod storage;
 pub mod wire;
 
-pub mod certify;
 pub mod local;
 
 pub mod engine;
@@ -26,7 +25,7 @@ mod monster;
 pub mod net;
 pub mod proc;
 mod raft;
-mod repair;
+pub mod repair;
 pub mod rpc;
 mod startup;
 

@@ -265,6 +265,17 @@ pub enum Entry {
         items: Vec<Bytes>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scrub: Option<ScrubRange>,
+        #[serde(
+            rename = "repairComplete",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        repair_complete: Option<String>,
+    },
+    RepairBegin {
+        session: crate::repair::types::RepairSession,
+        #[serde(rename = "repairPages")]
+        repair_pages: u32,
     },
     Sync {
         #[serde(rename = "cmdSeq")]
@@ -284,8 +295,13 @@ impl Entry {
                 match_index,
                 items,
                 scrub,
+                repair_complete,
             } => {
-                if items.is_empty() != scrub.is_some()
+                if items.is_empty() != (scrub.is_some() || repair_complete.is_some())
+                    || (scrub.is_some() && repair_complete.is_some())
+                    || repair_complete
+                        .as_ref()
+                        .is_some_and(|id| !nodes.contains(id))
                     || match_index.len() != nodes.len()
                     || match_index.iter().any(|p| *p < -1 || *p >= seq)
                 {
@@ -295,6 +311,22 @@ impl Entry {
                     scrub
                         .validate()
                         .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
+                }
+            }
+            Self::RepairBegin {
+                session,
+                repair_pages,
+            } => {
+                session
+                    .validate(false)
+                    .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
+                if !nodes.contains(&session.target)
+                    || !nodes.contains(&session.leader)
+                    || session.target == session.leader
+                    || *repair_pages == 0
+                    || *repair_pages > 0xffff_fffe
+                {
+                    return Err(illegal("repair boundary is corrupt"));
                 }
             }
             Self::Sync {
@@ -335,16 +367,25 @@ pub struct Execute {
     pub match_index: Option<Vec<Seq>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrub: Option<ScrubRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_complete: Option<String>,
 }
 impl Execute {
     pub fn validate(&self) -> Result<()> {
-        let valid = !self.cid.is_empty() && self.tick_count >= 0 && self.term >= 0 && self.seq >= 0;
+        let valid = crate::repair::types::is_cid(&self.cid)
+            && self.tick_count >= 0
+            && self.term >= 0
+            && self.seq >= 0;
         let fields = if self.seq == 0 {
             self.items.is_none() && self.match_index.is_none()
         } else {
-            self.items
-                .as_ref()
-                .is_some_and(|items| items.is_empty() == self.scrub.is_some())
+            self.items.as_ref().is_some_and(|items| {
+                items.is_empty() == (self.scrub.is_some() || self.repair_complete.is_some())
+            }) && !(self.scrub.is_some() && self.repair_complete.is_some())
+                && self
+                    .repair_complete
+                    .as_ref()
+                    .is_none_or(|id| !id.is_empty())
                 && self.scrub.is_none_or(|scrub| scrub.validate().is_ok())
                 && self
                     .match_index
@@ -369,6 +410,26 @@ pub struct ApplyCompletion {
     pub tick_count: i64,
     pub receipt: crate::storage::Receipt,
     pub outcomes: Vec<Outcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyFailure {
+    pub cid: String,
+    pub tick_count: i64,
+    #[serde(flatten)]
+    pub error: Error,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApplyReply {
+    Completion(ApplyCompletion),
+    Failure(ApplyFailure),
+}
+impl From<ApplyCompletion> for ApplyReply {
+    fn from(value: ApplyCompletion) -> Self {
+        Self::Completion(value)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

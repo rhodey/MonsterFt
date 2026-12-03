@@ -45,7 +45,12 @@ async fn run() -> Result<()> {
 
         if matches!(
             error.code,
-            Some(Code::RepairNoQuorum | Code::RepairOutside | Code::RepairNoRepl)
+            Some(
+                Code::RepairNoQuorum
+                    | Code::RepairOutside
+                    | Code::RepairNoRepl
+                    | Code::RepairStartup
+            )
         ) {
             // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
             if !repair_exit_scheduled {
@@ -66,7 +71,13 @@ async fn run() -> Result<()> {
     let (incoming, receiver) = mpsc::channel(64);
 
     let owner = async {
-        proc.run(receiver).await?;
+        if let Err(error) = proc.run(receiver).await {
+            if error.code != Some(Code::RepairStartup) {
+                return Err(error);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            return Err(error);
+        }
 
         // After a graceful close, Supervisor still owns this child's lifetime.
         std::future::pending::<Result<()>>().await

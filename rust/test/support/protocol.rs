@@ -94,6 +94,7 @@ impl Protocol {
                                     Rpc::Vote {
                                         term,
                                         vote_granted: true,
+                                        ..
                                     } => Some((term, out.to)),
                                     Rpc::VoteRequest { term, .. } => Some((term, id.clone())),
                                     _ => None,
@@ -126,10 +127,12 @@ impl Protocol {
             .unwrap();
             for request in [
                 StartupRequest::Hello {
-                    cid: "hello".into(),
+                    cid: rpc_id("hello"),
                     seed,
                 },
-                StartupRequest::Open { cid: "open".into() },
+                StartupRequest::Open {
+                    cid: rpc_id("open"),
+                },
             ] {
                 proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
                 assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
@@ -139,13 +142,13 @@ impl Protocol {
         self.apply = Some(storage::open_apply_database(&self.base, &seed).unwrap());
         for request in [
             StartupRequest::Capture {
-                cid: "capture".into(),
+                cid: rpc_id("capture"),
             },
             StartupRequest::Adopt {
-                cid: "adopt".into(),
+                cid: rpc_id("adopt"),
             },
             StartupRequest::Reconcile {
-                cid: "reconcile".into(),
+                cid: rpc_id("reconcile"),
             },
         ] {
             for proc in &mut self.procs {
@@ -192,7 +195,7 @@ impl Protocol {
         self.tick += 1;
         self.replies.borrow_mut().clear();
         let frame = wire::encode_frame(&OrderedInput {
-            cid: format!("input-{}", self.tick),
+            cid: rpc_id(format!("input-{}", self.tick)),
             tick_count: self.tick,
             timems: self.clock,
             input,
@@ -290,12 +293,15 @@ impl Protocol {
             .cloned()
             .collect();
         let mut out = vec![];
+        let head = self.snapshot()[0].0.head.clone();
         for peer in peers {
             out = self.rpc(
                 &peer,
                 Rpc::Vote {
                     term,
                     vote_granted: true,
+                    term_p: head.as_ref().map_or(-1, |head| head.term),
+                    seq_p: head.as_ref().map_or(-1, |head| head.seq),
                 },
             );
         }
@@ -322,7 +328,8 @@ impl Protocol {
                     .iter()
                     .map(|_| Outcome::Fulfilled("ok".into()))
                     .collect(),
-            },
+            }
+            .into(),
         })
     }
     pub fn setup(&mut self) {
@@ -385,6 +392,7 @@ pub fn command() -> LogEntry {
     LogEntry {
         term: 1,
         entry: wire::encode_payload(&Entry::Cmd {
+            repair_complete: None,
             match_index: vec![0; 3],
             items: vec![Bytes::from_static(b"next")],
             scrub: None,
@@ -413,7 +421,7 @@ pub fn append(
     data: Option<Vec<LogEntry>>,
 ) -> Rpc {
     Rpc::Append {
-        cid: "page".into(),
+        cid: rpc_id("page"),
         term,
         seq_p,
         term_p,
@@ -462,4 +470,8 @@ pub fn executes(out: &Outputs) -> Vec<Execute> {
             execute
         })
         .collect()
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

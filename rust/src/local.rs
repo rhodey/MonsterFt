@@ -1,7 +1,8 @@
 //! Local RPCs carry the same frames in process and through shared memory.
 use crate::{
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Seed},
+    protocol::{ApplyCompletion, ApplyReply, Seed},
+    repair::types::{RepairInput, RepairSettings},
     storage::{Capture, Receipt},
 };
 use bytes::Bytes;
@@ -84,8 +85,10 @@ pub enum Input {
         client_id: String,
     },
     ApplyResult {
-        reply: ApplyCompletion,
+        reply: ApplyReply,
     },
+    #[serde(untagged)]
+    Repair(RepairInput),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,23 +101,31 @@ pub struct OrderedInput {
 }
 impl OrderedInput {
     pub fn validate(&self) -> Result<()> {
-        if self.cid.is_empty() || self.tick_count < 0 || self.timems > i64::MAX as u64 {
+        if !crate::repair::types::is_cid(&self.cid)
+            || self.tick_count < 0
+            || self.timems > i64::MAX as u64
+        {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "Proc input fields are illegal",
             ));
         }
         match &self.input {
+            Input::Repair(input) => input.validate(),
             Input::Start { page_count } if !(1..=0xffff_fffe).contains(page_count) => Err(
                 Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"),
             ),
-            Input::Append { client_id, items } if client_id.is_empty() || items.is_empty() => Err(
-                Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
+            Input::Append { client_id, items }
+                if !crate::repair::types::is_cid(client_id) || items.is_empty() =>
+            {
+                Err(Error::new(
+                    Code::RpcIllegal,
+                    "Proc append fields are illegal",
+                ))
+            }
+            Input::Drain { client_id } if !crate::repair::types::is_cid(client_id) => Err(
+                Error::new(Code::RpcIllegal, "Proc drain clientId is illegal"),
             ),
-            Input::Drain { client_id } if client_id.is_empty() => Err(Error::new(
-                Code::RpcIllegal,
-                "Proc drain clientId is illegal",
-            )),
             _ => Ok(()),
         }
     }
@@ -147,9 +158,19 @@ pub enum LocalReply {
         outcomes: Option<Vec<crate::protocol::Outcome>>,
         #[serde(rename = "pageCount", default, skip_serializing_if = "Option::is_none")]
         page_count: Option<u32>,
+        #[serde(
+            rename = "appendTimeout",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        append_timeout: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<RepairSettings>,
     },
     Err {
         cid: String,
+        #[serde(rename = "tickCount", default, skip_serializing_if = "Option::is_none")]
+        tick_count: Option<i64>,
         #[serde(flatten)]
         error: Error,
     },
@@ -165,6 +186,8 @@ impl LocalReply {
             receipt: None,
             outcomes: None,
             page_count: None,
+            append_timeout: None,
+            repair: None,
         }
     }
     pub fn cid(&self) -> &str {
@@ -182,6 +205,8 @@ impl LocalReply {
             receipt: Some(completion.receipt),
             outcomes: Some(completion.outcomes),
             page_count: None,
+            append_timeout: None,
+            repair: None,
         }
     }
 }

@@ -70,7 +70,8 @@ fn binary_vectors_and_hashes_accept_both_wire_and_owned_value_paths() {
         assert_eq!(rmpv::ext::from_value::<LogEntry>(value).unwrap(), entry);
     }
     let execute = Execute {
-        cid: "call".into(),
+        repair_complete: None,
+        cid: rpc_id("call"),
         tick_count: 4,
         term: 1,
         seq: 2,
@@ -115,7 +116,7 @@ fn binary_fields_remain_strict_about_types_and_lengths() {
     ] {
         let hello = Value::Map(vec![
             ("type".into(), "hello".into()),
-            ("cid".into(), "call".into()),
+            ("cid".into(), rpc_id("call").into()),
             ("seed".into(), bad.clone()),
         ]);
         assert!(
@@ -204,6 +205,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
         },
     ] {
         let entry = Entry::Cmd {
+            repair_complete: None,
             items: vec![],
             match_index: vec![0; 3],
             scrub: Some(range),
@@ -212,7 +214,8 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
         let encoded = wire::encode_payload(&entry).unwrap();
         assert_eq!(wire::decode_payload::<Entry>(&encoded).unwrap(), entry);
         let execute = Execute {
-            cid: "scrub".into(),
+            repair_complete: None,
+            cid: rpc_id("scrub"),
             tick_count: 1,
             term: 1,
             seq: 1,
@@ -230,6 +233,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
         mixed.items = Some(vec![Bytes::from_static(b"application")]);
         assert_eq!(mixed.validate().unwrap_err().code, Some(Code::RpcIllegal));
         let mixed = Entry::Cmd {
+            repair_complete: None,
             items: mixed.items.unwrap(),
             match_index: vec![0; 3],
             scrub: Some(range),
@@ -267,6 +271,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
         },
     ] {
         let entry = Entry::Cmd {
+            repair_complete: None,
             items: vec![],
             match_index: vec![0; 3],
             scrub: Some(range),
@@ -276,7 +281,8 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
             Some(Code::MonsterCorrupt)
         );
         let execute = Execute {
-            cid: "scrub".into(),
+            repair_complete: None,
+            cid: rpc_id("scrub"),
             tick_count: 1,
             term: 1,
             seq: 1,
@@ -288,6 +294,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
         assert_eq!(execute.validate().unwrap_err().code, Some(Code::RpcIllegal));
     }
     let empty = Entry::Cmd {
+        repair_complete: None,
         items: vec![],
         match_index: vec![0; 3],
         scrub: None,
@@ -332,7 +339,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
 fn ordered_start_requires_a_supported_page_count() {
     for page_count in [1, 4, 0xffff_fffe] {
         let start = OrderedInput {
-            cid: "start".into(),
+            cid: rpc_id("start"),
             tick_count: 1,
             timems: 0,
             input: Input::Start { page_count },
@@ -344,7 +351,7 @@ fn ordered_start_requires_a_supported_page_count() {
     }
     for page_count in [0, u32::MAX] {
         let start = OrderedInput {
-            cid: "start".into(),
+            cid: rpc_id("start"),
             tick_count: 1,
             timems: 0,
             input: Input::Start { page_count },
@@ -353,9 +360,108 @@ fn ordered_start_requires_a_supported_page_count() {
     }
     let missing = Value::Map(vec![
         ("type".into(), "start".into()),
-        ("cid".into(), "start".into()),
+        ("cid".into(), rpc_id("start").into()),
         ("tickCount".into(), 1.into()),
         ("timems".into(), 0.into()),
     ]);
     assert!(wire::decode_frame::<OrderedInput>(&wire::encode_frame(&missing).unwrap()).is_err());
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
+}
+
+#[test]
+fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() {
+    use monsterft::repair::{
+        pages::{ImageInfo, Inventory},
+        types::{RepairMessage, RepairOptions, TargetInventory},
+    };
+    let inventory = Inventory {
+        page_count: 3,
+        hashes: vec![[17; 16], [18; 16]],
+    };
+    let encoded = wire::encode_payload(&inventory).unwrap();
+    assert_eq!(
+        wire::decode_payload::<Inventory>(&encoded).unwrap(),
+        inventory
+    );
+    let message: Value = wire::decode_payload(&encoded).unwrap();
+    assert_eq!(
+        rmpv::ext::from_value::<Inventory>(message).unwrap(),
+        inventory
+    );
+    for bad in [
+        Value::Array(vec![17.into(); 16]),
+        Value::Binary(vec![17; 15]),
+    ] {
+        let message = Value::Map(vec![
+            ("pageCount".into(), 3.into()),
+            ("hashes".into(), Value::Array(vec![bad])),
+        ]);
+        assert!(
+            wire::decode_payload::<Inventory>(&wire::encode_payload(&message).unwrap()).is_err()
+        );
+        assert!(rmpv::ext::from_value::<Inventory>(message).is_err());
+    }
+    let request = RepairMessage::RepairRequest {
+        cid: rpc_id("request"),
+        term: 2,
+        attempt: rpc_id("attempt"),
+        repair_pages: 2,
+        inventory: Some(TargetInventory {
+            info: ImageInfo {
+                page_size: 4096,
+                page_count: 3,
+                auto_vacuum: 0,
+            },
+            hashes: inventory.hashes,
+        }),
+    };
+    let decoded: RepairMessage =
+        wire::decode_frame(&wire::encode_frame(&request).unwrap()).unwrap();
+    decoded.validate().unwrap();
+    let mut execute = Execute {
+        cid: rpc_id("execute"),
+        tick_count: 1,
+        term: 2,
+        seq: 3,
+        entry_hash: [7; 16],
+        items: Some(vec![]),
+        match_index: Some(vec![2; 3]),
+        scrub: None,
+        repair_complete: Some("A".into()),
+    };
+    execute.validate().unwrap();
+    let value: Value = wire::decode_payload(&wire::encode_payload(&execute).unwrap()).unwrap();
+    assert_eq!(
+        value
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key.as_str() == Some("repairComplete"))
+            .unwrap()
+            .1
+            .as_str(),
+        Some("A")
+    );
+    execute.items = Some(vec![Bytes::from_static(b"user command")]);
+    assert_eq!(execute.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    execute.items = Some(vec![]);
+    execute.scrub = Some(ScrubRange {
+        start: 1,
+        count: 1,
+        cycle_end: 3,
+    });
+    assert_eq!(execute.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        RepairOptions::default(),
+        RepairOptions {
+            pages: 256,
+            timeout: 900_000
+        }
+    );
+    for (pages, timeout, valid) in [(0, 0, true), (1, 1, true), (0, 1, false), (1, 0, false)] {
+        assert_eq!(RepairOptions { pages, timeout }.validate().is_ok(), valid);
+    }
 }

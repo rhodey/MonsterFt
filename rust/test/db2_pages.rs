@@ -158,8 +158,9 @@ impl Member {
             .as_mut()
             .unwrap()
             .execute(Execute {
+                repair_complete: None,
                 scrub: None,
-                cid: format!("execute-{}", self.tick),
+                cid: rpc_id(format!("execute-{}", self.tick)),
                 tick_count: self.tick,
                 term: 7,
                 seq,
@@ -359,4 +360,8 @@ async fn production_db2_pages_match_through_unequal_restarts_rollback_and_receip
         member.close()?;
     }
     Ok(())
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

@@ -68,11 +68,22 @@ struct Node {
     results: Vec<ClientReply>,
     diagnostics: Vec<Diagnostic>,
     executed: Vec<i64>,
+    repair1: monsterft::repair::db1::RepairDb1,
 }
 impl Node {
     fn new(base: &std::path::Path, id: &str, members: &[String], opts: Options) -> Result<Self> {
         let mut store = ProtocolStore::new(ProcRole::A, base, 128)?;
         store.open(&[1; 16])?;
+        for role in [ProcRole::B, ProcRole::C] {
+            let mut peer = ProtocolStore::new(role, base, 128)?;
+            peer.open(&[1; 16])?;
+            peer.close()?;
+        }
+        drop(storage::open_apply_database(base, &[1; 16])?);
+        store.capture()?;
+        store.adopt()?;
+        store.reconcile()?;
+        let repair1 = monsterft::repair::db1::RepairDb1::new(store.paths.proc(ProcRole::A));
         let engine = Engine::new(id.into(), members.to_vec(), [1; 16], opts, &store)?;
         Ok(Self {
             engine,
@@ -84,6 +95,7 @@ impl Node {
             results: vec![],
             diagnostics: vec![],
             executed: vec![],
+            repair1,
         })
     }
     fn input(&mut self, task: Task) -> Result<Vec<Output>> {
@@ -94,6 +106,7 @@ impl Node {
         self.store.db()?.execute_batch("BEGIN IMMEDIATE")?;
         self.store.check_generation()?;
         let mut outputs = Vec::new();
+        let repair1 = &self.repair1;
         let mut context = (
             &mut self.engine,
             &mut self.store,
@@ -114,6 +127,7 @@ impl Node {
                         outputs,
                         diagnostics,
                         tick_count: *tick,
+                        repair1,
                     },
                 )
             },
@@ -124,6 +138,7 @@ impl Node {
                     outputs,
                     diagnostics,
                     tick_count: *tick,
+                    repair1,
                 })
             },
         );
@@ -283,6 +298,7 @@ impl Cluster {
             OutputMessage::Event(event) => self.nodes.get_mut(&from).unwrap().events.push(event),
             OutputMessage::Client(reply) => self.nodes.get_mut(&from).unwrap().results.push(reply),
             OutputMessage::Notice(_) => panic!("Gate notices are produced by Proc, not Engine"),
+            OutputMessage::Repair(_) => panic!("repair is not initiated in this command fixture"),
         }
         Ok(())
     }
@@ -613,7 +629,7 @@ fn malformed_votes_appends_and_acks_do_not_advance_terms() -> Result<()> {
     let value = Value::Map(vec![
         ("type".into(), "append".into()),
         ("term".into(), 99.into()),
-        ("cid".into(), "bad".into()),
+        ("cid".into(), rpc_id("bad").into()),
     ]);
     c.input(
         "1",
@@ -623,10 +639,10 @@ fn malformed_votes_appends_and_acks_do_not_advance_terms() -> Result<()> {
         },
     )?;
     assert_eq!(c.nodes["1"].engine.term, term);
-    assert!(c.queue.iter().any(|(_,o)|matches!(&o.message,OutputMessage::Cluster(RpcEnvelope{rpc:Rpc::Err{cid,error,..},..}) if cid=="bad"&&error.code==Some(Code::RpcIllegal))));
+    assert!(c.queue.iter().any(|(_,o)|matches!(&o.message,OutputMessage::Cluster(RpcEnvelope{rpc:Rpc::Err{cid,error,..},..}) if cid==&rpc_id("bad")&&error.code==Some(Code::RpcIllegal))));
     let value = Value::Map(vec![
         ("type".into(), "err".into()),
-        ("cid".into(), "unused".into()),
+        ("cid".into(), rpc_id("unused").into()),
         ("term".into(), 1.into()),
         ("message".into(), "backtrack".into()),
         ("code".into(), Code::ReplBacktrack.number().into()),
@@ -941,6 +957,8 @@ fn leadership_loss_settles_old_command_once_and_stale_replies_do_not_revive_it()
         rpc: Rpc::Vote {
             term: 99,
             vote_granted: false,
+            term_p: -1,
+            seq_p: -1,
         },
     })?)?;
     c.input(
@@ -1017,7 +1035,7 @@ fn follower_cannot_replace_a_committed_entry() -> Result<()> {
     let rpc = RpcEnvelope {
         from: "1".into(),
         rpc: Rpc::Append {
-            cid: "bad-replacement".into(),
+            cid: rpc_id("bad-replacement"),
             term: 1,
             term_p: 1,
             seq_p: 0,
@@ -1354,4 +1372,8 @@ fn network_floor_uses_fast_quorum_path_and_excludes_final_sync_from_first_reply(
         }
     }
     Ok(())
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

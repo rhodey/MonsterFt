@@ -9,6 +9,11 @@ use crate::{
         self, ApplyCompletion, CommandResult, Entry, Hash, Outcome, ScrubRange, State, Status,
     },
     random::Random,
+    repair::{
+        RepairState, RepairTask,
+        db1::RepairDb1,
+        types::{RepairOptions, RepairSession},
+    },
     rpc::{ClientReply, Diagnostic, Output, OutputMessage, Rpc, RpcEnvelope},
     storage::ProtocolStore,
 };
@@ -24,6 +29,7 @@ pub struct Options {
     pub quorum: Option<usize>,
     pub keep: Option<Retention>,
     pub scrub: Option<Scrub>,
+    pub repair: RepairOptions,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
@@ -63,11 +69,13 @@ impl Default for Options {
             quorum: None,
             keep: Some(Retention::default()),
             scrub: Some(Scrub::default()),
+            repair: RepairOptions::default(),
         }
     }
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
+        self.repair.validate()?;
         if self.election_timeout < 10 || self.election_timeout > i64::MAX as u64 {
             return Err(Error::new(
                 Code::ArgumentIllegal,
@@ -113,6 +121,7 @@ impl Options {
 
 pub struct Context<'a> {
     pub store: &'a mut ProtocolStore,
+    pub repair1: &'a RepairDb1,
     pub executor: &'a mut Executor<Task>,
     pub outputs: &'a mut Vec<Output>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
@@ -137,6 +146,12 @@ pub enum Task {
         client_id: String,
     },
     Apply(ApplyCompletion),
+    ApplyError {
+        cid: String,
+        tick_count: i64,
+        error: Error,
+    },
+    Repair(RepairTask),
     Election,
     Heartbeat,
     ApplyReady,
@@ -203,6 +218,7 @@ pub struct PendingRequest {
 pub enum AppendKind {
     Noop { term: i64 },
     Command { id: u64 },
+    RepairBegin { session: RepairSession },
 }
 #[derive(Clone, Debug)]
 pub struct CommandRequest {
@@ -211,6 +227,7 @@ pub struct CommandRequest {
     pub(crate) items: Vec<Bytes>,
     pub(crate) replied: bool,
     pub(crate) scrub: Option<ScrubRange>,
+    pub(crate) repair_complete: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct AppendWaiter {
@@ -250,6 +267,7 @@ pub(crate) struct PendingCommand {
     pub seq: i64,
     pub digest: Hash,
     pub scrub: Option<ScrubRange>,
+    pub repair_complete: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -259,6 +277,7 @@ pub(crate) struct PendingApply {
     pub tick_count: i64,
     pub count: usize,
     pub scrub: Option<ScrubRange>,
+    pub repair_complete: Option<String>,
 }
 
 pub struct Engine {
@@ -300,6 +319,7 @@ pub struct Engine {
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<String>,
     pub(crate) fatal_error: Option<Error>,
+    pub(crate) repair: RepairState,
 }
 
 impl Engine {
@@ -339,14 +359,19 @@ impl Engine {
                     })?;
                 let entry: Entry = crate::wire::decode_payload(&record.entry)
                     .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
-                let scrub = match entry {
-                    Entry::Cmd { scrub, .. } => scrub,
-                    _ => None,
+                let (scrub, repair_complete) = match entry {
+                    Entry::Cmd {
+                        scrub,
+                        repair_complete,
+                        ..
+                    } => (scrub, repair_complete),
+                    _ => (None, None),
                 };
                 Ok(PendingCommand {
                     seq,
                     digest: meta.applied_local_digest.expect("validated metadata"),
                     scrub,
+                    repair_complete,
                 })
             })
             .transpose()?;
@@ -389,6 +414,7 @@ impl Engine {
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
+            repair: RepairState::new(store.captured_receipt()?),
         })
     }
     pub fn fatal_error(&self) -> Option<&Error> {
@@ -402,6 +428,9 @@ impl Engine {
         self.requests.clear();
         self.append_waiters.clear();
         self.replication.clear();
+        self.repair.requests.clear();
+        self.repair.reads.clear();
+        self.repair.releases.clear();
     }
     pub(crate) fn operation(&mut self) -> Result<u64> {
         self.next_operation = self
@@ -412,6 +441,9 @@ impl Engine {
     }
     pub(crate) fn retryms(&self) -> u64 {
         self.opts.election_timeout.div_ceil(10).max(2)
+    }
+    pub(crate) fn rpc_timeout(&self) -> u64 {
+        (self.opts.election_timeout / 10) * 3 + ((self.opts.election_timeout % 10) * 3).div_ceil(10)
     }
     pub(crate) fn entry(&self, ctx: &Context<'_>, seq: i64) -> Result<Option<LogRow>> {
         if seq < 0 || seq > ctx.store.log.seq || seq < ctx.store.log.begin {
@@ -505,7 +537,7 @@ impl Engine {
         seq: i64,
         outcomes: Option<Vec<Outcome>>,
     ) {
-        if request.scrub.is_some() || request.replied {
+        if request.scrub.is_some() || request.repair_complete.is_some() || request.replied {
             return;
         }
         request.replied = true;
@@ -565,6 +597,12 @@ impl Engine {
             Task::Submit { client_id, items } => self.submit(ctx, client_id, items),
             Task::Drain { client_id } => self.drain(ctx, client_id),
             Task::Apply(reply) => self.receive_apply(ctx, reply),
+            Task::ApplyError {
+                cid,
+                tick_count,
+                error,
+            } => self.receive_apply_error(ctx, cid, tick_count, error),
+            Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
                 self.vote_self(ctx)?;
                 if self.state != State::Leader {

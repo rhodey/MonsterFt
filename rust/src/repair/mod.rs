@@ -1,10 +1,18 @@
-//! Scrub scheduling and progress layered on command execution.
+//! Scrubbing and online repair layered on normal command execution.
+pub mod db1;
+pub mod db2;
+mod engine;
+pub mod pages;
+pub mod target;
+pub mod types;
 use crate::{
     engine::{CommandRequest, Context, Engine, PendingCommand, Task},
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Hash, Outcome, ScrubRange, ScrubResult, State},
     storage::{self, REPAIR_NONE},
 };
+pub(crate) use engine::RepairState;
+pub use engine::RepairTask;
 use rusqlite::params;
 
 impl Engine {
@@ -51,16 +59,31 @@ impl Engine {
         &mut self,
         completing: Option<PendingCommand>,
     ) -> Option<CommandRequest> {
-        if self.draining {
+        if self.draining
+            || self
+                .repair
+                .donor
+                .as_ref()
+                .is_some_and(|donor| donor.blocks_commands())
+        {
             return None;
+        }
+        if self.repair.next.as_ref().is_some_and(|next| next.due) {
+            let next = self.repair.next.take().unwrap();
+            return Some(CommandRequest {
+                to: String::new(),
+                call_id: String::new(),
+                items: Vec::new(),
+                replied: false,
+                scrub: None,
+                repair_complete: Some(next.next),
+            });
         }
         // decide() can append the next CMD together with a not-yet-applied SYNC.
         let count = i128::from(self.scrub_cmd_count)
-            + i128::from(
-                completing
-                    .as_ref()
-                    .is_some_and(|command| command.scrub.is_none()),
-            );
+            + i128::from(completing.as_ref().is_some_and(|command| {
+                command.scrub.is_none() && command.repair_complete.is_none()
+            }));
         if let Some(scrub) = self.opts.scrub
             && completing
                 .as_ref()
@@ -79,6 +102,7 @@ impl Engine {
                 call_id: String::new(),
                 items: Vec::new(),
                 replied: false,
+                repair_complete: None,
                 scrub: Some(ScrubRange {
                     start: start as u32,
                     count: i64::from(scrub.pages).min(cycle_end - start + 1) as u32,
@@ -112,7 +136,7 @@ impl Engine {
                 };
                 self.scrub_cmd_count = 0;
                 self.restart_scrub_timer(ctx)?;
-            } else {
+            } else if command.repair_complete.is_none() {
                 self.scrub_cmd_count = self.scrub_cmd_count.checked_add(1).ok_or_else(|| {
                     Error::new(Code::MonsterIllegal, "scrub command count overflow")
                 })?;
@@ -140,7 +164,7 @@ impl Engine {
         storage::copy_apply_into(ctx.store.db()?, &reply.receipt)?;
         if scrub.is_some() {
             let Outcome::Fulfilled(value) = &reply.outcomes[0] else {
-                return Err(Error::new(Code::MonsterIllegal, "scrub result is illegal"));
+                return Err(Error::new(Code::RpcIllegal, "scrub result is illegal"));
             };
             let result: ScrubResult = rmpv::ext::from_value(value.clone())
                 .map_err(|error| Error::new(Code::RpcIllegal, format!("scrub result: {error}")))?;

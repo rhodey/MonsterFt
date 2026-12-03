@@ -196,3 +196,27 @@ path = "bench/entry.rs"
 [[example]]
 name = "monsterft-netprobe"
 path = "bench/probe.rs"
+
+[[test]]
+name = "repair_pages"
+path = "test/repair_pages.rs"
+
+[[test]]
+name = "repair_db1"
+path = "test/repair_db1.rs"
+
+[[test]]
+name = "repair_db2"
+path = "test/repair_db2.rs"
+
+[[test]]
+name = "online_repair"
+path = "test/online_repair.rs"
+
+[[test]]
+name = "repair_engine"
+path = "test/repair_engine.rs"
+
+[[test]]
+name = "repair_crash"
+path = "test/repair_crash.rs"

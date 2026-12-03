@@ -4,7 +4,7 @@
 use crate::{
     diagnostics::{Diagnostics, panic_error},
     error::{Code, Error, Result},
-    gate::Gate,
+    gate::{Gate, PreparedRepair},
 };
 use command_fds::CommandFdExt;
 pub use command_fds::FdMapping;
@@ -470,7 +470,7 @@ impl SupervisorRunner {
             tokio::select! {biased;command=self.commands.recv(),if !self.commands.is_closed()=>self.control(command),result=&mut future=>return result.unwrap_or_else(|panic|Err(panic_error(panic).with_code(Code::SupervisorError)))}
         }
     }
-    fn attempt(&mut self, setup: Setup) -> (Attempt, Option<Error>) {
+    fn attempt(&mut self, setup: Setup, spawn: bool) -> (Attempt, Option<Error>) {
         let Setup {
             gate,
             children,
@@ -487,7 +487,7 @@ impl SupervisorRunner {
         } else {
             None
         };
-        if self.requested.is_none() && error.is_none() {
+        if spawn && self.requested.is_none() && error.is_none() {
             for (role, spec) in ChildRole::ALL.into_iter().zip(children) {
                 match spawn_child(role, spec, exits_tx.clone()) {
                     Ok(child) => {
@@ -512,7 +512,7 @@ impl SupervisorRunner {
             }
             std::future::pending().await
         });
-        let ready = if error.is_none() && self.requested.is_none() {
+        let ready = if spawn && error.is_none() && self.requested.is_none() {
             ready.map(
                 |ready| match catch_unwind(AssertUnwindSafe(|| ready(records.clone()))) {
                     Ok(future) => future,
@@ -538,6 +538,42 @@ impl SupervisorRunner {
             },
             error,
         )
+    }
+    async fn repair_setup(&mut self, setup: &mut Setup, prepared: PreparedRepair) -> Result<()> {
+        let work = setup.gate.repair(prepared);
+        tokio::pin!(work);
+        loop {
+            if self.requested.is_some() {
+                return Err(stopped());
+            }
+            tokio::select! {biased;
+                command=self.commands.recv()=>self.control(command),
+                result=async {match setup.failed.as_mut(){Some(work)=>AssertUnwindSafe(work).catch_unwind().await,None=>std::future::pending().await}}=>{
+                    setup.failed=None;
+                    result.map_err(|panic|panic_error(panic).with_code(Code::SupervisorError))??;
+                },
+                result=&mut work=>return result,
+            }
+        }
+    }
+    async fn repair_stopped(&mut self, error: Error) {
+        self.view.borrow_mut().stopped = true;
+        settle(&mut self.open_waiters, Err(error));
+        while self.requested.is_none() {
+            let command = self.commands.recv().await;
+            self.control(command);
+        }
+        self.explicit_shutdown(None).await;
+    }
+    async fn prepare_auto_repair(&mut self, gate: &Gate) -> Result<Option<PreparedRepair>> {
+        let work = gate.prepare_auto_repair();
+        tokio::pin!(work);
+        loop {
+            if self.requested.is_some() {
+                return Err(stopped());
+            }
+            tokio::select! {biased;command=self.commands.recv()=>self.control(command),result=&mut work=>return result}
+        }
     }
     async fn run_attempt(&mut self, attempt: &mut Attempt) -> AttemptEnd {
         let ready = attempt.ready.take();
@@ -704,12 +740,13 @@ impl SupervisorRunner {
             let command = self.commands.recv().await;
             self.control(command);
         }
+        let mut repair = None;
         loop {
             if self.requested.is_some() {
                 self.explicit_shutdown(None).await;
                 return;
             }
-            let setup = match self.factory().await {
+            let mut setup = match self.factory().await {
                 Ok(setup) => setup,
                 Err(error) => {
                     if self.requested.is_none() {
@@ -723,7 +760,13 @@ impl SupervisorRunner {
                     continue;
                 }
             };
-            let (mut attempt, error) = self.attempt(setup);
+            let repair_error = if let Some(prepared) = repair.take() {
+                self.repair_setup(&mut setup, prepared).await.err()
+            } else {
+                None
+            };
+            let (mut attempt, setup_error) = self.attempt(setup, repair_error.is_none());
+            let error = repair_error.or(setup_error);
             if self.requested.is_some() {
                 self.explicit_shutdown(Some(attempt)).await;
                 return;
@@ -759,6 +802,24 @@ impl SupervisorRunner {
                 }
                 self.finish(Err(failure.error), None);
                 return;
+            }
+            if self.requested.is_none() && attempt.gate.repair_needed() {
+                match self.prepare_auto_repair(&attempt.gate).await {
+                    Ok(Some(prepared)) => repair = Some(prepared),
+                    Ok(None) => {
+                        let reason = attempt.gate.wait_stopped().await;
+                        self.repair_stopped(reason).await;
+                        return;
+                    }
+                    Err(error) => {
+                        if self.requested.is_some() {
+                            continue;
+                        }
+                        self.report(error.clone());
+                        self.repair_stopped(error).await;
+                        return;
+                    }
+                }
             }
             self.delay().await;
         }

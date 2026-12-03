@@ -825,6 +825,12 @@ impl ProtocolStore {
     pub fn load(&self) -> Result<Meta> {
         read_meta(self.db()?)
     }
+    pub fn captured_receipt(&self) -> Result<Receipt> {
+        self.captured
+            .as_ref()
+            .map(|capture| capture.receipt.clone())
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply receipt has not been captured"))
+    }
     pub fn check_generation(&self) -> Result<()> {
         let generation = self
             .generation

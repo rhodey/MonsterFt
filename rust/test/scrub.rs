@@ -105,7 +105,9 @@ impl Driver {
                     continue;
                 }
                 let reply = self.completion(&execute);
-                queue.extend(self.f.input(Input::ApplyResult { reply }));
+                queue.extend(self.f.input(Input::ApplyResult {
+                    reply: reply.into(),
+                }));
                 if execute.seq > 0 {
                     queue.extend(self.f.rpc(
                         "b",
@@ -186,7 +188,7 @@ impl Driver {
 
     fn submit(&mut self, items: usize) {
         let out = self.f.input(Input::Append {
-            client_id: format!("app-{}", self.f.clock),
+            client_id: rpc_id(format!("app-{}", self.f.clock)),
             items: (0..items).map(|_| Bytes::from_static(b"app")).collect(),
         });
         self.drive(out);
@@ -348,7 +350,7 @@ fn due_scrubs_are_not_starved_by_the_application_queue() {
     let mut outputs = vec![];
     for index in 0..8 {
         outputs.extend(driver.f.input(Input::Append {
-            client_id: format!("queued-{index}"),
+            client_id: rpc_id(format!("queued-{index}")),
             items: vec![Bytes::from_static(b"queued")],
         }));
     }
@@ -611,7 +613,7 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
     cases.push((
         "rejected scrub",
         Outcome::Rejected(Error::new(Code::ApplyError, "unexpected rejection")),
-        Code::MonsterIllegal,
+        Code::RpcIllegal,
     ));
 
     for (name, outcome, expected) in cases {
@@ -628,7 +630,12 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
         let reply = persist(&driver.f, &execute, vec![outcome]);
 
         assert!(
-            driver.f.try_input(Input::ApplyResult { reply }).is_none(),
+            driver
+                .f
+                .try_input(Input::ApplyResult {
+                    reply: reply.into()
+                })
+                .is_none(),
             "{name} must not publish a completion"
         );
         for proc in &driver.f.procs {
@@ -656,13 +663,14 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
     driver.submit(1);
     let execute = driver.held.take().unwrap();
     let out = driver.f.input(Input::Drain {
-        client_id: "drain".into(),
+        client_id: rpc_id("drain"),
     });
     assert!(!out.iter().any(|output| {
         output.to == "gate"
             && output.message.as_map().is_some_and(|fields| {
                 fields.iter().any(|(key, value)| {
-                    key.as_str() == Some("clientId") && value.as_str() == Some("drain")
+                    key.as_str() == Some("clientId")
+                        && value.as_str() == Some(rpc_id("drain").as_str())
                 })
             })
     }));
@@ -672,7 +680,9 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
     assert_eq!(driver.executed.len(), executions);
     let reply = driver.completion(&execute);
     driver.hold_scrub = false;
-    let out = driver.f.input(Input::ApplyResult { reply });
+    let out = driver.f.input(Input::ApplyResult {
+        reply: reply.into(),
+    });
     driver.drive(out);
     let out = driver.f.rpc(
         "b",
@@ -688,7 +698,8 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
         output.to == "gate"
             && output.message.as_map().is_some_and(|fields| {
                 fields.iter().any(|(key, value)| {
-                    key.as_str() == Some("clientId") && value.as_str() == Some("drain")
+                    key.as_str() == Some("clientId")
+                        && value.as_str() == Some(rpc_id("drain").as_str())
                 })
             })
     }));
@@ -743,4 +754,8 @@ fn failed_scrub_cmd_and_sync_appends_warn_and_step_down_without_a_caller_reply()
                 })
             })));
     }
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

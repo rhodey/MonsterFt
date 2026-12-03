@@ -23,6 +23,10 @@ pub enum Rpc {
         term: i64,
         #[serde(rename = "voteGranted")]
         vote_granted: bool,
+        #[serde(rename = "termP")]
+        term_p: i64,
+        #[serde(rename = "seqP")]
+        seq_p: i64,
     },
     Append {
         cid: String,
@@ -126,7 +130,12 @@ impl Rpc {
                 term_p,
                 seq_p,
             } => *term >= 0 && *term_p >= -1 && *seq_p >= -1,
-            Self::Vote { term, .. } => *term >= 0,
+            Self::Vote {
+                term,
+                term_p,
+                seq_p,
+                ..
+            } => *term >= 0 && *term_p >= -1 && *seq_p >= -1,
             Self::Append {
                 cid,
                 term,
@@ -136,7 +145,7 @@ impl Rpc {
                 data,
                 ..
             } => {
-                !cid.is_empty()
+                crate::repair::types::is_cid(cid)
                     && *term >= 0
                     && *term_p >= -1
                     && *seq_p >= -1
@@ -151,9 +160,11 @@ impl Rpc {
                     })
             }
             Self::Ack { cid, term, .. } | Self::Err { cid, term, .. } => {
-                !cid.is_empty() && *term >= 0
+                crate::repair::types::is_cid(cid) && *term >= 0
             }
-            Self::FwdCmd { cid, term, items } => !cid.is_empty() && *term >= 0 && !items.is_empty(),
+            Self::FwdCmd { cid, term, items } => {
+                crate::repair::types::is_cid(cid) && *term >= 0 && !items.is_empty()
+            }
             Self::MonsterOutcome { cmd_seq, .. } | Self::MonsterOutcomeRequest { cmd_seq } => {
                 *cmd_seq >= 0
             }
@@ -241,6 +252,7 @@ pub enum OutputMessage {
     Event(Event),
     Client(ClientReply),
     Notice(GateNotice),
+    Repair(Value),
 }
 
 #[derive(Clone, Debug, Serialize)]

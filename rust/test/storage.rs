@@ -667,66 +667,6 @@ fn receipt_cannot_go_backwards_or_be_written_outside_a_transaction() {
 }
 
 #[test]
-fn certification_clears_fences_and_repairs_outlier_offline() {
-    for repair in [
-        storage::REPAIR_NO_QUORUM,
-        storage::REPAIR_OUTSIDE,
-        storage::REPAIR_NO_REPL,
-    ] {
-        let mut locals = Locals::new();
-        locals.append_all(1, b"setup");
-        let receipt = locals.receipt(0, 1, b"setup", [3; 16]);
-        for store in &mut locals.stores {
-            let db = store.db().unwrap();
-            db.execute_batch("BEGIN IMMEDIATE").unwrap();
-            storage::copy_apply_into(db, &receipt).unwrap();
-            db.execute(
-                "UPDATE monsterft_meta SET repair_state=?,generation=? WHERE id=1",
-                params![repair, [store.role.index() as u8 + 1; 16].as_slice()],
-            )
-            .unwrap();
-            db.execute_batch("COMMIT").unwrap();
-        }
-        locals.stores[0]
-            .db()
-            .unwrap()
-            .execute(
-                "UPDATE raft_log SET entry=? WHERE seq=0",
-                [b"outlier".as_slice()],
-            )
-            .unwrap();
-        for store in &mut locals.stores {
-            store.close().unwrap();
-        }
-        locals
-            .apply
-            .execute(
-                "UPDATE monsterft_generation SET generation=?",
-                [[4u8; 16].as_slice()],
-            )
-            .unwrap();
-        locals.apply.close().unwrap();
-        assert_eq!(monsterft::certify::certify(&locals.base, false).unwrap(), 0);
-        let paths = storage::database_paths(&locals.base).unwrap();
-        for role in ProcRole::ALL {
-            storage::read_database(paths.proc(role), |db| {
-                assert_eq!(storage::read_meta(db)?.repair_state, 0);
-                assert_eq!(storage::read_state(db)?.head.unwrap().entry, b"setup");
-                storage::check_generation(db, "monsterft_meta", &[role.index() as u8 + 1; 16])?;
-                Ok(())
-            })
-            .unwrap();
-        }
-        storage::read_database(&paths.apply, |db| {
-            storage::check_generation(db, "monsterft_generation", &[4; 16])?;
-            assert_eq!(storage::read_apply(db)?, receipt);
-            Ok(())
-        })
-        .unwrap();
-    }
-}
-
-#[test]
 fn metadata_and_hashes_reject_invalid_stored_values() {
     let locals = Locals::new();
     let db = locals.stores[0].db().unwrap();
