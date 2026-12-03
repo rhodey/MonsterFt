@@ -23,7 +23,7 @@ export interface GateOptions {
   tickInterval?: number
   /** Milliseconds; defaults to 1,000. */
   localTimeout?: number
-  /** Local execution watchdog in milliseconds; defaults to Proc's appendTimeout. */
+  /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
   /** Runs after owner cleanup. Omission or true permits repair; false leaves the node stopped. */
   beforeRepair?: (context: RepairContext) => boolean | Promise<boolean>

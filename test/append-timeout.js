@@ -120,8 +120,8 @@ test('raising appendTimeout alone extends the inherited Apply watchdog beyond th
   })
   try {
     await c.open()
-    t.ok(c.gates().every((gate) => gate.applyTimeout === 8_000),
-      'omitted Apply watchdog inherits the normalized append timeout')
+    t.ok(c.gates().every((gate) => gate.applyTimeout === 16_000),
+      'omitted Apply watchdog is twice the normalized append timeout')
     const follower = c.nodes.get(c.ids.find((id) => id !== c.leader().id)).gate
     t.equal((await follower.append(Buffer.from('longer')))[1], 'longer',
       'a longer append configuration alone permits the longer execution and forwarded result')

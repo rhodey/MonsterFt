@@ -596,7 +596,7 @@ class Gate extends EventEmitter {
         throw new Err.ErrorWithCode('local startup settings disagree', Err.LOCAL_DISAGREE)
       }
       this._appendTimeout = settings[0].appendTimeout
-      this.applyTimeout ??= this._appendTimeout
+      this.applyTimeout ??= 2 * this._appendTimeout
       if (settings[0].repair !== undefined) {
         this._repairSettings = settings[0].repair
         let marker

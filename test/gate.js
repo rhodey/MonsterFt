@@ -221,13 +221,13 @@ test('a remote fence-shaped frame cannot directly shut down Gate', async (t) => 
   t.end()
 })
 
-test('Gate inherits Apply timeout from Proc startup and permits an override', async (t) => {
+test('Gate defaults Apply timeout to twice Proc appendTimeout and permits an override', async (t) => {
   for (const applyTimeout of [undefined, 12_000]) {
     const h = harness({ appendTimeout: 2_300, opts: { applyTimeout } })
     try {
       t.equal(h.gate.applyTimeout, applyTimeout ?? null, 'omitted timeout is unresolved before startup')
       await h.gate.open()
-      t.equal(h.gate.applyTimeout, applyTimeout ?? 2_300,
+      t.equal(h.gate.applyTimeout, applyTimeout ?? 4_600,
         'startup resolves the default without changing an explicit override')
     } finally { await h.gate.close() }
   }
