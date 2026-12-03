@@ -144,7 +144,7 @@ disagree and then queues repair. Additionally [data scrubbing](https://en.wikipe
 in the background can also queue repair:
 
 ```js
-// defaults
+// library defaults
 const opts = {
   keepTarget: 100_000,
   keepTrigger: 102_000,
@@ -170,23 +170,22 @@ applied. SQLite `WAL` mode allows a reader to keep a read-only view of
 the pages needed for repair while writing moves on. `WAL` "checkpointing"
 is paused by read-only views and `repairTimeout` addresses this.
 
-### Repair
-
-A node requires repair when an error with code `REPAIR_NO_QUORUM` or
-`REPAIR_OUTSIDE` is thrown or emit. Respectively these represent a
-command for which no quorum can agree (most likely your app failed to use
-SQLite deterministically) and a command in which only a minority of nodes
-disagree. A node also requires repair if it falls behind retention.
-
-The MonsterFt repair protocol is an "offline" procedure to be carried out by
-an operator. [REPAIR.md](REPAIR.md) documents the procedure, in summary its
-SQLite database copies from a healthy donor to an unhealthy node/nodes.
-
 ### Examples
 
 - [example1/](example1/): in-process MonsterFt cluster.
 - [example2/](example2/): supervised child processes, Unix sockets, and TCP.
 - [example3/](example3/): supervised MonsterFt with HTTP side effects.
+
+```sh
+./nix/run.sh node example1/entry.js
+./nix/run.sh example2/entry.sh
+./nix/run.sh example3/entry.sh
+```
+
+SQLite needs `SQLITE_ENABLE_DBPAGE_VTAB` at compile time for page level
+repairs. Nodejs bundled SQLite lacks this and so Nix was added to close the
+gap. If you look in [run.sh](nix/run.sh) you'll see Docker is used to give
+Nix so Host doesn't need it.
 
 ### Roadmap
 
