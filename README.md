@@ -187,16 +187,32 @@ Nix so Host doesn't need it.
 
 ### Roadmap
 
-MonsterFt has **big** ambitions on Earth and in orbit. A thorough reading of
-[DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
+MonsterFt has these users in mind: **space, aerospace, defense, fintech, ai
+(autonomy).**
+
+A thorough reading of [DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
 What we're aiming for is on the order of 1 error per 100 Billion server-years
 and we think our current direction can get us there.
 
-MonsterFt has these users in mind: space, aerospace, defense, fintech, ai
-(autonomy). `0.8.0` saw many big changes, next up on path to 100 Billion:
-upgrades to repairs. Soon after: Rust implementation.
+#### Latency (rust (p95))
+
+| Batch size | Same-AZ | Multi-AZ |
+| ---: | ---: | ---: |
+| 1 | 1.660ms | 2.543ms |
+| 256 | 3.485ms | 4.890ms |
+| 512 | 5.652ms | 7.295ms |
+| 1024 | 9.838ms | 11.369ms |
+
+#### Throughput (rust)
+
+| Batch size | Same-AZ | Multi-AZ |
+| ---: | ---: | ---: |
+| 1 | 1,082/s | 545/s |
+| 256 | 84,293/s | 72,596/s |
+| 512 | 98,447/s | 81,113/s |
+| 1024 | 108,323/s | 96,999/s |
 
 ### Collaborations
 
@@ -208,7 +224,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-This software is on NPM with version `0.8.4` for educational purposes. The
+This software is on NPM with version `0.9.0` for educational purposes. The
 primary purpose of this README is introductory, not exhaustive. `1.0.0` will
 aim for exhaustive doc.
 
