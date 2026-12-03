@@ -5,9 +5,7 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 runtime=$(mktemp -d "${TMPDIR:-/tmp}/monsterft-nix.XXXXXX")
 trap 'rm -rf "$runtime"' EXIT HUP INT TERM
-mkdir "$runtime/nix"
-cp "$repo/flake.nix" "$repo/flake.lock" "$runtime/"
-cp "$repo/nix/test-runtime.mjs" "$runtime/nix/"
+cp "$repo/nix/flake.nix" "$repo/nix/flake.lock" "$repo/nix/test-runtime.mjs" "$runtime/"
 
 if [ "$#" -eq 0 ]; then set -- bash; fi
 docker run --rm \

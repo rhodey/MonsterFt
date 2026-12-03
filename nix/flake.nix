@@ -40,7 +40,7 @@
             paths = [ nodeSlim npm ];
             meta = original.meta;
             postBuild = ''
-              "$out/bin/node" ${./nix/test-runtime.mjs}
+              "$out/bin/node" ${./test-runtime.mjs}
             '';
           };
         in { inherit pkgs node; };
@@ -59,7 +59,7 @@
         let inherit (runtimeFor system) pkgs node;
         in {
           runtime = pkgs.runCommand "monsterft-node-runtime-check" { } ''
-            ${node}/bin/node ${./nix/test-runtime.mjs}
+            ${node}/bin/node ${./test-runtime.mjs}
             touch "$out"
           '';
         });
