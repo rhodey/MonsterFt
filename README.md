@@ -175,7 +175,7 @@ is paused by read-only views and `repairTimeout` addresses this.
 - [example3/](example3/): supervised MonsterFt with HTTP side effects.
 
 ```sh
-./nix/run.sh node example1/entry.js
+./nix/run.sh example1/entry.sh
 ./nix/run.sh example2/entry.sh
 ./nix/run.sh example3/entry.sh
 ```
@@ -183,7 +183,7 @@ is paused by read-only views and `repairTimeout` addresses this.
 SQLite needs `SQLITE_ENABLE_DBPAGE_VTAB` at compile time for page level
 repairs. Nodejs bundled SQLite lacks this and so Nix was added to close the
 gap. If you look in [run.sh](nix/run.sh) you'll see Docker is used to give
-Nix so Host doesn't need it.
+Nix.
 
 ### Roadmap
 
