@@ -132,9 +132,7 @@ same order. A command with error is rolled back without discarding
 successful commands; singular `append()` throws its application error
 instead.
 
-Useful public state includes `.id`, `.state`, and `.isOpen`.
-
-Public events include `change`, `warn`, and `error`.
+Useful public state includes `.id`, `.state`, and `.isOpen`. Public events include `change`, `warn`, and `error`.
 
 ### Retention, Repair, Scrub
 
