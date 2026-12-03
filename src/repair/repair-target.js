@@ -31,6 +31,7 @@ class RepairTarget {
     this.attempt = crypto.randomUUID()
     this.session = null
     this.admission = null
+    this.observedTerm = -1n
     this.active = true
     this.requests = new Map()
     this.waiters = new Set()
@@ -83,9 +84,12 @@ class RepairTarget {
     const session = this.session ?? this.admission
     const schema = message.type === 'append' ? raftSchemas.append
       : message.type === 'vote_request' ? raftSchemas.voteRequest : null
-    if (session && schema?.safeParse(message).success && message.term > session.term) {
-      this.close(error('repair term changed', Err.TERM_DIFF))
-      return
+    if (schema?.safeParse(message).success) {
+      if (message.term > this.observedTerm) { this.observedTerm = message.term }
+      if (session && message.term > session.term) {
+        this.close(error('repair term changed', Err.TERM_DIFF))
+        return
+      }
     }
     const request = this.requests.get(message.cid)
     if (!request || request.to !== message.from) { return }
@@ -147,14 +151,18 @@ class RepairTarget {
           reply.leader !== this.gate.id && typeof reply.term === 'bigint')
         .sort((a, b) => a.term > b.term ? -1 : a.term < b.term ? 1 : a.leader.localeCompare(b.leader))
       for (const { leader, term } of leaders) {
+        if (term < this.observedTerm) { continue }
         try {
           const reply = await this.request(leader, 'repair_request', {
             term, attempt: this.attempt, repairPages: this.settings.repairPages, inventory,
           })
+          this.checkActive()
           if (reply.accepted !== true || reply.attempt !== this.attempt ||
               reply.leader !== leader || reply.term !== term) {
             throw error('repair admission response is illegal', Err.RPC_ILLEGAL)
           }
+          if (term < this.observedTerm) { continue }
+          this.admission = { target: this.gate.id, attempt: this.attempt, leader, term }
           return reply
         } catch (err) {
           if (![Err.NOT_LEADER, Err.TERM_DIFF, Err.REPAIR_BUSY].includes(err.code)) { throw err }
@@ -245,8 +253,6 @@ class RepairTarget {
     try {
       const inventory = await this.inventory()
       const admission = await this.admit(inventory)
-      this.admission = { target: this.gate.id, attempt: this.attempt,
-        leader: admission.leader, term: admission.term }
       const status = await this.status(admission)
       await this.install(inventory, status)
       return this.session

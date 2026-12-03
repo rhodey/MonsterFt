@@ -59,6 +59,9 @@ application commands. DB1 needs no target inventory because it is fully replaced
 Unreadable DB1 does not force full DB2 replacement. Use partial DB2 when its own
 inventory is usable and installation compatible; otherwise fully replace DB2.
 Discovery responses are hints; leader admission establishes the session.
+Bind admission requests and ACKs to the discovered term. Remember higher terms
+from valid Raft messages even before admission; delayed ACKs cannot establish an
+older session. Once admitted, newer-term traffic cancels the attempt immediately.
 
 The leader admits one target at a time and returns busy for another. It starts
 its own deadline on admission. Retries resume the same attempt without extending
@@ -243,6 +246,9 @@ The full implementation and protocol/10 GiB validation agenda is in [PLAN.md](PL
 - A delayed same-term replCancelled=true heartbeat can unnecessarily install
   REPAIR_NO_REPL after successful repair. Accept this possibility; any resulting
   repair is a fresh attempt with a fresh repair_begin, never an old installation.
+- A first admission request can arrive after its target timed out, in the same
+  term. The donor may hold replication/readers until its timeout or term change.
+  Accept this bounded delay; the request cannot reopen retired target writers.
 - Retention can overtake ordinary catch-up and trigger repair again. A lost ACK
   followed by enough pruning can also cancel replication unnecessarily. Sizing
   reduces these risks; repair does not pin retained history indefinitely.

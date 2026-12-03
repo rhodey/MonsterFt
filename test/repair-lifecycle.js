@@ -20,6 +20,10 @@ const settings = (fields = {}) => ({ repairPages: 8, repairTimeout: 1_000,
   appendTimeout: 20, retryms: 5, deadline: Date.now() + 1_000, ...fields })
 const respond = (message, fields = {}, from = 'b') => wire.encodeFrame({ to: 'a',
   message: { from, type: 'ack', cid: message.cid, ...fields } })
+const observeTerm = (target, term, type = 'append') => target.receive(wire.encodeFrame({ to: 'a',
+  message: { from: 'c', type, term, termP: 4n, seqP: 10n,
+    ...(type === 'append' ? { cid: rpcId(`term-${term}`), commitSeq: 10n, replCancelled: false } : {}),
+  } }))
 
 function remoteGate(send) {
   const gate = new EventEmitter()
@@ -119,6 +123,84 @@ test('repair admission rejects an ACK with a different term from the request', a
   t.end()
 })
 
+test('repair discovery remembers only the highest validated Raft term', async (t) => {
+  let round = 0
+  const gate = remoteGate((message, to) => {
+    if (message.type === 'repair_discover') {
+      if (to === 'b') { round++ }
+      if (round === 1 && to === 'b') {
+        target.receive(wire.encodeFrame({ to: 'a', message: { from: 'c', type: 'append', term: 9n } }))
+        observeTerm(target, 5n, 'vote_request')
+        observeTerm(target, 4n)
+      }
+      target.receive(respond(message, { leader: 'b', term: round === 1 ? 4n : 5n }, to))
+    } else if (message.type === 'repair_request') {
+      target.receive(respond(message, { accepted: true, attempt: message.attempt, leader: 'b', term: message.term }))
+    }
+  })
+  const target = new RepairTarget(gate, settings())
+  try {
+    const admission = await target.admit(null)
+    t.equal(admission.term, 5n, 'malformed higher terms and validated lower terms do not replace the observation')
+    t.deepEqual(gate.sent.filter((message) => message.type === 'repair_request').map((message) => message.term),
+      [5n], 'stale discovery responses cannot initiate admission')
+    t.ok(target.active, 'discovery can continue in the observed term')
+  } finally { target.close() }
+  t.end()
+})
+
+test('a newer Raft term while admission is pending invalidates its delayed ACK', async (t) => {
+  let round = 0
+  const gate = remoteGate((message, to) => {
+    if (message.type === 'repair_discover') {
+      if (to === 'b') { round++ }
+      target.receive(respond(message, { leader: 'b', term: round === 1 ? 4n : 5n }, to))
+    } else if (message.type === 'repair_request') {
+      if (message.term === 4n) { observeTerm(target, 5n) }
+      target.receive(respond(message, { accepted: true, attempt: message.attempt, leader: 'b', term: message.term }))
+    }
+  })
+  const target = new RepairTarget(gate, settings())
+  const deadline = target.settings.deadline
+  const timer = target.timer
+  try {
+    const admission = await target.admit(null)
+    t.equal(admission.term, 5n, 'the old ACK cannot establish a term-4 session')
+    t.deepEqual(gate.sent.filter((message) => message.type === 'repair_request').map((message) => message.term),
+      [4n, 5n], 'the target rediscovers before requesting the new term')
+    t.equal(target.settings.deadline, deadline, 'rediscovery keeps the original total deadline')
+    t.equal(target.timer, timer, 'rediscovery does not restart the deadline timer')
+  } finally { target.close() }
+  t.end()
+})
+
+test('admission records its session before handing control back to repair run', async (t) => {
+  const gate = remoteGate((message, to) => {
+    if (message.type === 'repair_discover') {
+      target.receive(respond(message, { leader: 'b', term: 4n }, to))
+    } else if (message.type === 'repair_request') {
+      target.receive(respond(message, { accepted: true, attempt: message.attempt, leader: 'b', term: 4n }))
+    }
+  })
+  const target = new RepairTarget(gate, settings())
+  const admit = target.admit.bind(target)
+  target.inventory = async () => null
+  target.admit = async (inventory) => {
+    const reply = await admit(inventory)
+    observeTerm(target, 5n)
+    return reply
+  }
+  try {
+    const failure = await target.run().catch((error) => error)
+    t.equal(failure.code, Err.TERM_DIFF, 'a newer term between admission and run retires the attempt')
+    t.notOk(target.active)
+    t.notOk(gate.sent.some((message) => message.type === 'repair_status'), 'the retired attempt starts no snapshot transfer')
+    t.equal(gate.sent.at(-1).type, 'repair_cancel')
+    t.equal(gate.sent.at(-1).session.term, 4n, 'cleanup still identifies the admitted session')
+  } finally { target.close() }
+  t.end()
+})
+
 test('repair target inventories readable DB2 independently of unreadable DB1', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-target-inventory-'))
   const base = path.join(directory, 'node')
@@ -141,15 +223,20 @@ test('repair target inventories readable DB2 independently of unreadable DB1', a
 })
 
 test('repair target cancellation after admission identifies the existing attempt', async (t) => {
-  const gate = remoteGate()
+  const gate = remoteGate((message, to) => {
+    if (message.type === 'repair_discover') {
+      target.receive(respond(message, { leader: 'b', term: 4n }, to))
+    } else if (message.type === 'repair_request') {
+      target.receive(respond(message, { accepted: true, attempt: message.attempt, leader: 'b', term: 4n }))
+    }
+  })
   const target = new RepairTarget(gate, settings())
   const failure = new Err.ErrorWithCode('quorum impossible', Err.REPAIR_FAILED)
   target.inventory = async () => null
-  target.admit = async () => ({ leader: 'b', term: 4n })
   target.status = async () => { throw failure }
   t.equal(await target.run().catch((error) => error), failure)
-  t.deepEqual(gate.sent[0].session, { target: 'a', attempt: target.attempt, leader: 'b', term: 4n })
-  t.equal(gate.sent[0].type, 'repair_cancel')
+  t.deepEqual(gate.sent.at(-1).session, { target: 'a', attempt: target.attempt, leader: 'b', term: 4n })
+  t.equal(gate.sent.at(-1).type, 'repair_cancel')
   t.notOk(target.active)
   t.end()
 })

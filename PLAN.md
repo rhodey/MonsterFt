@@ -218,6 +218,11 @@ the newly donated DB1.
 Ask every member for its current leader and term. Treat these responses as
 discovery hints; admission and the new committed repair entry below establish
 the actual leader/session. Redirect or rediscover on leadership changes.
+Admission requests and ACKs must match the discovered leader term. Throughout
+discovery and admission, remember the highest term observed in valid Raft append
+or vote-request messages. Do not accept admission below that term, including
+when its ACK was delayed. Record the accepted admission before continuing to
+snapshot discovery so subsequent higher-term traffic immediately cancels it.
 
 Identify a session by target, fresh attempt identity, leader, leader term, and
 the committed repair boundary once established. Bind every work request, result,
@@ -616,6 +621,11 @@ DB2-only in-place repair path for these later nodes.
 - In a cluster already shut down by REPAIR_NO_QUORUM, there may be no leader or
   eligible quorum to answer discovery. Remain fenced; arbitrary donor selection
   and cluster-wide disaster recovery are outside this version.
+- A first admission request delayed beyond the target's timeout can still reach
+  the donor in the same term and start unnecessary work. The donor has no prior
+  retirement record for that attempt. Accept the resulting replication hold and
+  possible reader retention until donor timeout or term change; this cannot
+  reopen the target's retired writers. Do not add another confirmation round.
 
 ## Implementation and validation sequence
 
