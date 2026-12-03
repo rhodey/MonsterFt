@@ -146,13 +146,13 @@ class RepairTarget {
         .map((item) => item.value).filter((reply) => this.gate.nodes.includes(reply.leader) &&
           reply.leader !== this.gate.id && typeof reply.term === 'bigint')
         .sort((a, b) => a.term > b.term ? -1 : a.term < b.term ? 1 : a.leader.localeCompare(b.leader))
-      for (const { leader } of leaders) {
+      for (const { leader, term } of leaders) {
         try {
           const reply = await this.request(leader, 'repair_request', {
-            attempt: this.attempt, repairPages: this.settings.repairPages, inventory,
+            term, attempt: this.attempt, repairPages: this.settings.repairPages, inventory,
           })
           if (reply.accepted !== true || reply.attempt !== this.attempt ||
-              reply.leader !== leader || typeof reply.term !== 'bigint') {
+              reply.leader !== leader || reply.term !== term) {
             throw error('repair admission response is illegal', Err.RPC_ILLEGAL)
           }
           return reply

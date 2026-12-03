@@ -41,7 +41,7 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
         const state = f.proc.engine.replication.get(from)
         if (state.cid !== null) { f.rpc({ type: 'ack', term: 1n, cid: state.cid, seq: 0n }, from) }
       }
-      const proposed = rpc('repair_request', { attempt, repairPages: 2, inventory })
+      const proposed = rpc('repair_request', { term: f.proc.engine.term, attempt, repairPages: 2, inventory })
       let committed
       for (const from of nodes.slice(1, f.proc.engine.quorum)) { committed = ack(page(proposed, from), from) }
       const pinRequest = envelope(committed, 'repair_db2_pin', 'apply')
@@ -433,20 +433,57 @@ test('duplicate repair admission preserves its deadline and old attempts remain 
     const first = f.getSession()
     const timer = f.proc.engine.donor.timer
     const deadline = f.proc.executor.timers.get(timer).due
-    const repeat = f.rpcRepair('repair_request', { attempt: first.attempt, repairPages: 2, inventory: null })
+    const repeat = f.rpcRepair('repair_request', { term: first.term, attempt: first.attempt, repairPages: 2, inventory: null })
     t.ok(envelope(repeat, 'ack', 'e').accepted)
     t.equal(f.proc.engine.donor.timer, timer, 'a repeated request keeps the existing timeout')
     t.equal(f.proc.executor.timers.get(timer).due, deadline)
     f.rpcRepair('repair_cancel', { session: first })
     t.equal(f.proc.engine.donor, null)
 
-    f.rpcRepair('repair_request', { attempt: rpcId('second'), repairPages: 2, inventory: null })
+    f.rpcRepair('repair_request', { term: first.term, attempt: rpcId('second'), repairPages: 2, inventory: null })
     const second = f.getSession()
     f.rpcRepair('repair_cancel', { session: second })
     t.equal(f.proc.engine.readyRepair.session.attempt, rpcId('second'))
-    const stale = f.rpcRepair('repair_request', { attempt: first.attempt, repairPages: 2, inventory: null })
+    const stale = f.rpcRepair('repair_request', { term: first.term, attempt: first.attempt, repairPages: 2, inventory: null })
     t.equal(envelope(stale, 'err', 'e').code, Err.REPAIR_FAILED, 'retirement outlives the latest completed attempt')
     t.equal(f.proc.engine.donor, null, 'a delayed old request cannot create a new pin hold')
+  } finally { f.close() }
+  t.end()
+})
+
+test('a restarted and reelected donor rejects admission from its previous term', (t) => {
+  const f = fixture()
+  try {
+    f.begin()
+    const first = f.getSession()
+    f.rpcRepair('repair_cancel', { session: first })
+    f.reopen()
+    t.equal(f.proc.engine.state, 'follower', 'restart does not restore leadership')
+    t.equal(f.proc.engine.repairRetired.size, 0, 'restart forgets in-memory retirement')
+    f.elect()
+    const engine = f.proc.engine
+    t.ok(engine.term > first.term, 'reelection advances the term')
+    const replication = engine.replication.get('e')
+    const seq = engine.seq
+    const request = { term: first.term, attempt: first.attempt, repairPages: 2, inventory: null }
+    for (const [term, code] of [[first.term, Err.TERM_DIFF], [engine.term + 1n, Err.TERM_DIFF],
+      [undefined, Err.RPC_ILLEGAL]]) {
+      const reply = f.rpcRepair('repair_request', { ...request, term })
+      t.equal(envelope(reply, 'err', 'e').code, code)
+      t.equal(engine.donor, null, 'invalid admission cannot create a donor operation')
+      t.equal(engine.replication.get('e'), replication, 'target replication is preserved')
+      t.equal(engine.seq, seq, 'invalid admission appends no repair boundary')
+      t.equal(envelope(reply, 'repair_db2_pin', 'apply'), undefined, 'no snapshot work is started')
+    }
+    const accepted = f.rpcRepair('repair_request', { ...request, term: engine.term })
+    t.ok(envelope(accepted, 'ack', 'e').accepted, 'current-term discovery can admit an attempt')
+    const donor = engine.donor
+    const deadline = f.proc.executor.timers.get(donor.timer).due
+    const late = f.rpcRepair('repair_request', request)
+    t.equal(envelope(late, 'err', 'e').code, Err.TERM_DIFF,
+      'a stale request cannot use the duplicate-admission shortcut')
+    t.equal(engine.donor, donor)
+    t.equal(f.proc.executor.timers.get(donor.timer).due, deadline, 'the active deadline is unchanged')
   } finally { f.close() }
   t.end()
 })
@@ -460,7 +497,7 @@ test('repair defaults enable bounded attempts and both options must be disabled 
   }
   const f = fixture(undefined, { quorum: 5 })
   try {
-    const reply = f.rpcRepair('repair_request', { attempt: rpcId('all-members'), repairPages: 2, inventory: null })
+    const reply = f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('all-members'), repairPages: 2, inventory: null })
     t.equal(envelope(reply, 'err', 'e').code, Err.REPAIR_FAILED, 'all-member quorum cannot exclude a repair target')
     t.equal(f.proc.engine.donor, null)
   } finally { f.close() }

@@ -421,6 +421,7 @@ class RepairEngine extends MonsterEngine {
 
   admitRepair(from, message) {
     if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
+    if (message.term !== this.term) { throw failed('repair leader term changed', Err.TERM_DIFF) }
     if (!this.repair.repairPages) { throw failed('online repair is disabled') }
     if (this.quorum >= this.nodes.length) { throw failed('repair cannot obtain quorum without its target') }
     if (this.donor) {

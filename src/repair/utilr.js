@@ -44,7 +44,7 @@ const reportSchema = format.extend({
 })
 const clusterRequests = {
   repair_discover: request,
-  repair_request: request.extend({ attempt: schemas.cid, repairPages: page, inventory: inventorySchema.nullable() }),
+  repair_request: request.extend({ term: schemas.term, attempt: schemas.cid, repairPages: page, inventory: inventorySchema.nullable() }),
   repair_status: request.extend({ attempt: schemas.cid, term: schemas.term }),
   repair_read_db1: readRequest,
   repair_read_db2: groupRequest,

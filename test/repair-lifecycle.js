@@ -80,6 +80,45 @@ test('repair target accepts only the current peer request and observes validated
   t.end()
 })
 
+test('repair admission binds discovery terms and rediscovers after a term mismatch', async (t) => {
+  let term = 4n
+  const gate = remoteGate((message, to) => {
+    if (message.type === 'repair_discover') {
+      target.receive(respond(message, { leader: 'b', term }, to))
+    } else if (message.term === 4n) {
+      term = 5n
+      target.receive(respond(message, { type: 'err', term, code: Err.TERM_DIFF,
+        message: 'repair leader term changed' }))
+    } else {
+      target.receive(respond(message, { accepted: true, attempt: message.attempt, leader: 'b', term }))
+    }
+  })
+  const target = new RepairTarget(gate, settings())
+  try {
+    const admission = await target.admit(null)
+    const requests = gate.sent.filter((message) => message.type === 'repair_request')
+    t.equal(requests[0].term, 4n, 'the first request uses its discovery term')
+    t.equal(requests.at(-1).term, 5n, 'rediscovery supplies the replacement term')
+    t.equal(admission.term, 5n)
+    t.ok(requests.every((message) => message.attempt === target.attempt), 'rediscovery keeps the target attempt')
+  } finally { target.close() }
+  t.end()
+})
+
+test('repair admission rejects an ACK with a different term from the request', async (t) => {
+  const gate = remoteGate((message, to) => {
+    const fields = message.type === 'repair_discover' ? { leader: 'b', term: 4n }
+      : { accepted: true, attempt: message.attempt, leader: 'b', term: 5n }
+    target.receive(respond(message, fields, to))
+  })
+  const target = new RepairTarget(gate, settings())
+  try {
+    const failure = await target.admit(null).catch((error) => error)
+    t.equal(failure.code, Err.RPC_ILLEGAL)
+  } finally { target.close() }
+  t.end()
+})
+
 test('repair target inventories readable DB2 independently of unreadable DB1', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-target-inventory-'))
   const base = path.join(directory, 'node')
