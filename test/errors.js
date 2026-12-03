@@ -11,9 +11,9 @@ import { encodeFrame, decodeFrame, errorToWire, errorFromWire } from '../src/wir
 
 test('cancelled replication repair errors survive the public and wire boundaries', (t) => {
   t.equal(ErrorCodes.REPAIR_NO_REPL, REPAIR_NO_REPL)
-  t.equal(REPAIR_NO_REPL, 10030)
+  t.equal(REPAIR_NO_REPL, 10021)
   t.equal(ErrorCodes.LOCAL_DISAGREE, LOCAL_DISAGREE)
-  t.equal(LOCAL_DISAGREE, 10026)
+  t.equal(LOCAL_DISAGREE, 10028)
   t.notOk(Object.hasOwn(ErrorCodes, 'LOCAL_DIVERGENCE'))
   t.ok(Object.isFrozen(ErrorCodes))
   const error = new ErrorWithCode('repair required', ErrorCodes.REPAIR_NO_REPL)

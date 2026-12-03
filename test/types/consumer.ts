@@ -339,11 +339,11 @@ new ErrorWithCode('message only')
 expect<number | null>(error.code)
 expect<ErrorCode>(ErrorCodes.REPAIR_NO_QUORUM)
 expect<ErrorCode>(ErrorCodes.REPAIR_NO_REPL)
-expect<10030>(ErrorCodes.REPAIR_NO_REPL)
+expect<10021>(ErrorCodes.REPAIR_NO_REPL)
 expect<ErrorCode>(ErrorCodes.REPAIR_STARTUP)
-expect<10034>(ErrorCodes.REPAIR_STARTUP)
+expect<10022>(ErrorCodes.REPAIR_STARTUP)
 expect<ErrorCode>(ErrorCodes.LOCAL_DISAGREE)
-expect<10026>(ErrorCodes.LOCAL_DISAGREE)
+expect<10028>(ErrorCodes.LOCAL_DISAGREE)
 // @ts-expect-error renamed error code
 ErrorCodes.LOCAL_DIVERGENCE
 // @ts-expect-error ErrorCodes is frozen.

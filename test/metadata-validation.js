@@ -44,11 +44,11 @@ test('stored repair states use only the shared repair error codes or zero', (t) 
   const f = protocol().setup()
   try {
     const update = f.proc.db.prepare('UPDATE monsterft_meta SET repair_state = ?')
-    for (const state of [0n, 10_019n, 10_020n]) {
+    for (const state of [0n, 10_019n, 10_020n, 10_021n]) {
       update.run(state)
       t.equal(sql.readMeta(f.proc.db).repair_state, state, `${state}: accepted by SQLite and metadata validation`)
     }
-    for (const state of [-1n, 1n, 2n, 3n, 5000n, 10_018n, 10_021n]) {
+    for (const state of [-1n, 1n, 2n, 3n, 5000n, 10_018n, 10_022n]) {
       t.throws(() => update.run(state), /CHECK constraint failed/, `${state}: rejected by SQLite`)
     }
   } finally { f.close() }
@@ -57,7 +57,7 @@ test('stored repair states use only the shared repair error codes or zero', (t) 
 
 test('startup rejects malformed protocol meta without executing Apply', (t) => {
   const cases = [
-    ...[-1, 1, 2, 3, 5000, 10_018, 10_021].map((state) => [`repair_state = ${state}`]),
+    ...[-1, 1, 2, 3, 5000, 10_018, 10_022].map((state) => [`repair_state = ${state}`]),
     ['pending_cmd_seq = -1'],
     ['pending_cmd_seq = applied_seq + 1'], ["pending_cmd_seq = 'bad'"],
     ['applied_entry_hash = NULL'], ["applied_entry_hash = 'bad'"],

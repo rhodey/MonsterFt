@@ -42,8 +42,8 @@ test('public components are explicitly wired and preserve command APIs', async (
     t.equal(api.MonsterFt, undefined, 'automatic component wrapper is not exported')
     t.equal(api.RaftNode, undefined, 'standalone RaftNode is not exported')
     t.deepEqual(Object.fromEntries(Object.entries(api.ErrorCodes).filter(([name]) => name.startsWith('REPAIR_'))), {
-      REPAIR_NO_QUORUM: 10_019, REPAIR_OUTSIDE: 10_020, REPAIR_NO_REPL: 10_030,
-      REPAIR_BUSY: 10_031, REPAIR_TIMEOUT: 10_032, REPAIR_FAILED: 10_033, REPAIR_STARTUP: 10_034,
+      REPAIR_OUTSIDE: 10_019, REPAIR_NO_QUORUM: 10_020, REPAIR_NO_REPL: 10_021,
+      REPAIR_STARTUP: 10_022, REPAIR_BUSY: 10_032, REPAIR_TIMEOUT: 10_033, REPAIR_FAILED: 10_034,
     }, 'public repair fence and attempt error constants have distinct values')
     t.equal(api.certify, undefined, 'offline certification is no longer exported')
     await Promise.all([...nodes.values()].map(({ gate }) => gate.open()))

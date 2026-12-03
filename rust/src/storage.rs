@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 
 pub type Digest = [u8; 16];
 pub const REPAIR_NONE: i64 = 0;
-pub const REPAIR_NO_QUORUM: i64 = 10019;
-pub const REPAIR_OUTSIDE: i64 = 10020;
-pub const REPAIR_NO_REPL: i64 = 10030;
+pub const REPAIR_OUTSIDE: i64 = 10019;
+pub const REPAIR_NO_QUORUM: i64 = 10020;
+pub const REPAIR_NO_REPL: i64 = 10021;
 const TABLES: [&str; 3] = ["raft_log", "raft_election", "monsterft_meta"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -549,7 +549,7 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
     db.execute_batch("CREATE TABLE monsterft_meta (
         id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16),
         applied_seq INTEGER NOT NULL, applied_entry_hash BLOB,
-        repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10030)), pending_cmd_seq INTEGER, applied_local_digest BLOB,
+        repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10021)), pending_cmd_seq INTEGER, applied_local_digest BLOB,
         scrub_next_page INTEGER NOT NULL CHECK(scrub_next_page BETWEEN 1 AND 4294967294),
         scrub_cycle_end INTEGER NOT NULL CHECK(scrub_cycle_end BETWEEN 0 AND 4294967294),
         scrub_cmd_count INTEGER NOT NULL CHECK(scrub_cmd_count>=0),
@@ -682,7 +682,7 @@ pub fn copy_apply_into(db: &Connection, receipt: &Receipt) -> Result<()> {
         .checked_sub(1)
         .ok_or_else(|| corrupt("apply receipt sequence is illegal"))?;
     let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,pending_cmd_seq=?,applied_local_digest=?
-        WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10030)")?
+        WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10021)")?
         .execute(params![receipt.seq, receipt.entry_hash.as_ref().map(|h| h.as_slice()), if receipt.seq == 0 {None} else {Some(receipt.seq)},
             receipt.local_digest.as_ref().map(|h| h.as_slice()), previous])?;
     if changed != 1 {
