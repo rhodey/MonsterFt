@@ -20,6 +20,8 @@ pub struct Config {
     pub window: usize,
     #[serde(default = "batch_size")]
     pub batch_size: usize,
+    #[serde(default = "append_timeout_ms")]
+    pub append_timeout_ms: u64,
     pub warmup_ms: u64,
     pub measure_ms: u64,
     #[serde(default = "tick_ms")]
@@ -29,6 +31,9 @@ pub struct Config {
 }
 fn batch_size() -> usize {
     1
+}
+fn append_timeout_ms() -> u64 {
+    monsterft::engine::Options::default().append_timeout
 }
 fn tick_ms() -> u64 {
     10
@@ -49,7 +54,9 @@ impl Config {
             || config.window == 0
             || config.window > 256
             || config.batch_size == 0
-            || config.batch_size > 1024
+            || config.batch_size > 8192
+            || config.append_timeout_ms == 0
+            || config.append_timeout_ms > i64::MAX as u64
             || config.measure_ms == 0
             || config.warmup_ms > 3_600_000
             || config.measure_ms > 3_600_000

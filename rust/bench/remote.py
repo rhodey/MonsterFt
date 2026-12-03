@@ -198,6 +198,8 @@ def trial(args,remotes,name,window,*,before_start=None):
                 one_way_delay_us=0,window=window,warmup_ms=round(args.warmup*1000),
                 measure_ms=round(args.seconds*1000),tick_ms=10,audit_batches=64,
                 batch_size=args.batch_size)
+    if args.append_timeout_ms is not None:
+        config['append_timeout_ms']=args.append_timeout_ms
     write_json(local_dir/'config.json',config)
     nodes=list(zip(['1','2','3'],remotes)); created=[]; processes=[];logs=[]; started=time.monotonic()
     def snapshots():
@@ -282,6 +284,7 @@ def main():
     p.add_argument('--warmup',type=float,default=10);p.add_argument('--seconds',type=float,default=30)
     p.add_argument('--windows',default='1,32');p.add_argument('--repeats',type=int,default=3)
     p.add_argument('--batch-size',type=int,default=1)
+    p.add_argument('--append-timeout-ms',type=int)
     p.add_argument('--profile',choices=('same-az','multi-az'),default='same-az')
     p.add_argument('--skip-rtt',action='store_true')
     args=p.parse_args();args.hosts=args.hosts.split(',');args.private_hosts=args.private_hosts.split(',')
@@ -289,7 +292,8 @@ def main():
     assert all(Path(p).is_absolute() for p in (args.remote_root,args.remote_source,args.binary))
     for host in args.hosts+args.private_hosts:ipaddress.ip_address(host)
     assert 1<=args.base_port<=65533 and args.warmup>=0 and args.seconds>0 and args.repeats>0
-    assert 1<=args.batch_size<=1024
+    assert 1<=args.batch_size<=8192
+    assert args.append_timeout_ms is None or args.append_timeout_ms>0
     windows=[int(w) for w in args.windows.split(',')];assert all(1<=w<=256 for w in windows)
     args.artifacts=args.artifacts.resolve();args.artifacts.mkdir(parents=True,exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='mftssh-') as control:

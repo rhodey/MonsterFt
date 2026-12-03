@@ -113,6 +113,7 @@ pub async fn setup(
                 namespace.directory.as_os_str().to_owned(),
                 OsString::from(&namespace.prefix),
                 OsString::from("3"),
+                OsString::from(config.append_timeout_ms.to_string()),
             ];
             let mut child = ChildSpec::new(&executable)
                 .args(args)

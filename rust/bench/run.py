@@ -89,7 +89,8 @@ def verify_node(directory, node, expected, last):
         value = db.execute('SELECT n FROM counter WHERE id=1').fetchone()[0]
         assert value == expected, (node, value, expected)
         receipt = db.execute('SELECT seq,entry_hash,local_digest FROM monsterft_meta_apply WHERE id=1').fetchone()
-        assert receipt[0] == last, (node, receipt[0], last)
+        # A committed scrub can advance the receipt after the last workload CMD.
+        assert receipt[0] >= last, (node, receipt[0], last)
     copies = []
     for role in ('a', 'b', 'c'):
         path = directory/'data'/f'{node}1{role}'
@@ -109,7 +110,7 @@ def verify_databases(directory, done):
     expected, last = done['total_commands'], done['last_cmd_seq']
     results = [verify_node(directory, node, expected, last) for node in ('1', '2', '3')]
     assert results[0]['receipt'] == results[1]['receipt'] == results[2]['receipt'], 'cluster Apply receipts differ'
-    return dict(counter=expected, receipt_seq=last, db1_copies_agree=True, db2_receipts_agree=True)
+    return dict(counter=expected, receipt_seq=results[0]['receipt'][0], db1_copies_agree=True, db2_receipts_agree=True)
 
 
 def probe(binary, delay_us, samples):
@@ -203,6 +204,7 @@ def main():
     parser.add_argument('--profiles', default='baseline,lan,az')
     parser.add_argument('--windows', default='1,32')
     parser.add_argument('--batch-size', type=int, default=1)
+    parser.add_argument('--append-timeout-ms', type=int)
     parser.add_argument('--warmup', type=float, default=10)
     parser.add_argument('--seconds', type=float, default=30)
     parser.add_argument('--repeats', type=int, default=3)
@@ -214,7 +216,8 @@ def main():
     args = parser.parse_args()
     root = args.root.resolve()
     assert args.warmup >= 0 and args.seconds > 0 and args.repeats > 0
-    assert 1 <= args.batch_size <= 1024
+    assert 1 <= args.batch_size <= 8192
+    assert args.append_timeout_ms is None or args.append_timeout_ms > 0
     windows = [int(v) for v in args.windows.split(',')]; assert all(v > 0 for v in windows)
     profiles = {name: {'baseline': 0, 'lan': args.lan_rtt_us, 'az': args.az_rtt_us}[name] for name in args.profiles.split(',')}
     if not args.no_build:
@@ -243,6 +246,8 @@ def main():
                 config=dict(rtt_us=round(rtt),one_way_delay_us=delay,window=window,batch_size=args.batch_size,
                             warmup_ms=round(args.warmup*1000),measure_ms=round(args.seconds*1000),
                             tick_ms=args.tick_ms,audit_batches=args.audit_batches)
+                if args.append_timeout_ms is not None:
+                    config['append_timeout_ms'] = args.append_timeout_ms
                 print(f'Start {name}', flush=True)
                 result=run_trial(binaries/'monsterft-bench',directory/name,config)
                 result.update(profile=profile,repeat=repeat)

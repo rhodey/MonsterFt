@@ -19,7 +19,7 @@ pub fn endpoints(role: &str) -> (String, String) {
 }
 
 pub async fn run(role: &str, args: &[String]) -> Result<()> {
-    if args.len() != 5 || !NODES.contains(&args[0].as_str()) {
+    if args.len() != 6 || !NODES.contains(&args[0].as_str()) {
         return Err(error("invalid child arguments"));
     }
     let id = args[0].clone();
@@ -89,13 +89,17 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
             "procC" => ProcRole::C,
             _ => return Err(error("invalid owner role")),
         };
+        let mut options = Options::default();
+        options.protocol.append_timeout = args[5]
+            .parse()
+            .map_err(|_| error("invalid append timeout"))?;
         let mut proc = Proc::new(
             proc_role,
             &id,
             NODES.iter().map(|n| (*n).into()).collect(),
             local_send,
             database_path,
-            Options::default(),
+            options,
         )?;
         let mut repair_exit_scheduled = false;
         proc.diagnostics.on_error(move |e| {
