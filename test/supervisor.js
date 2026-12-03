@@ -483,6 +483,7 @@ test('real startup database failures reach Gate over IPC before coordinated owne
     const paths = databasePaths(base)
     if (fault === 'DB1') { fs.writeFileSync(paths.procC, 'unreadable database') }
     let children
+    let ownersAliveAtStop = false
     let cleaned = false
     let attempts = 0
     let callbacks = 0
@@ -515,7 +516,10 @@ test('real startup database failures reach Gate over IPC before coordinated owne
         }])),
         ready: async (owners) => { children = owners; await local.ready() },
         failed: local.failed,
-        stop: () => local.stop(),
+        stop: () => {
+          ownersAliveAtStop = [...children.values()].every((child) => !exited(child))
+          local.stop()
+        },
         cleanup: async () => { await local.close(); cleaned = true },
       }
     }, { restartDelay: 5, startupTimeout: 5_000 })
@@ -526,8 +530,8 @@ test('real startup database failures reach Gate over IPC before coordinated owne
       t.ok(supervisor.isStopped)
       t.equal(callbacks, 1, `${fault}: unreadable startup enters repair directly`)
       t.equal(attempts, 1, 'the child exit does not turn repair into an ordinary restart')
-      t.ok([...children.values()].every((child) => child.signalCode === 'SIGKILL'),
-        'owners wait for Supervisor instead of exiting before their failure is delivered')
+      t.ok(ownersAliveAtStop,
+        'owners remain alive until Supervisor starts coordinated cleanup')
       t.deepEqual(errors.map((error) => error.code), [Err.REPAIR_STARTUP], 'Gate owns the startup failure diagnostic')
     } finally {
       await supervisor.close()
