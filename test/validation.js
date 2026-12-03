@@ -202,11 +202,18 @@ test('one type selects ordered input validation and ignores unrelated extension 
     input('append', { clientId: rpcId('public') }), input('drain'),
     input('cluster_message'), input('apply_result'),
     input('apply_result', { reply: { type: 'ack', cid: rpcId('executed') } }),
-    input('apply_result', { reply: { type: 'err', cid: rpcId('executed'), tickCount: 0n } }),
+    input('apply_result', { reply: { type: 'err', cid: rpcId('executed') } }),
+    input('apply_result', { reply: { type: 'unknown', cid: rpcId('executed'), tickCount: 0n } }),
   ]) {
     t.throws(() => utilm.parseProcRequest(bad, 'a', nodes), isError(Err.RPC_ILLEGAL),
       `${bad.type}: operation-specific fields remain required`)
   }
+  const error = input('apply_result', { reply: {
+    type: 'err', cid: rpcId('executed'), tickCount: 0n,
+    code: Err.REPAIR_OUTSIDE, message: 'DB2 scrub failed',
+  } })
+  t.equal(utilm.parseProcRequest(error, 'a', nodes).message, error,
+    'a failed scrub carries its error through the ordered input without a receipt')
   t.end()
 })
 

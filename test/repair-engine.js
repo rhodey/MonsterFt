@@ -593,6 +593,54 @@ test('winning groups may use different quorums and failed byte providers are ski
   t.end()
 })
 
+for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Err.SEND_ERROR]]) {
+  test(`repair fetch ${name} preserves providers and the repair deadline`, (t) => {
+    const f = fixture(undefined, { electionTimeout: 10_000, appendTimeout: 100 })
+    try {
+      f.begin({ localReport: f.report({ hashes: [hash(9), hash(9)] }), inventory: null })
+      for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
+      const engine = f.proc.engine
+      const donor = engine.donor
+      const { session } = donor
+      const deadline = f.proc.executor.timers.get(donor.timer).due
+      const fail = (request, from) => {
+        if (code === Err.APPEND_TIMEOUT) {
+          return f.tick(f.proc.executor.timers.get(engine.requests.get(request.cid).timer).due)
+        }
+        return f.rpc({ type: 'err', term: session.term, cid: request.cid,
+          code, message: 'transient send failure' }, from)
+      }
+      const pages = [1, 2, 3, 4].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
+      const initial = f.rpcRepair('repair_read_db2', { session, group: 0 })
+      const fallback = fail(envelope(initial, 'repair_fetch', 'b'), 'b')
+      const replacement = envelope(fallback, 'repair_fetch', 'c')
+      t.ok(replacement, 'the current read still tries another agreeing provider')
+      const first = f.rpc({ type: 'ack', term: session.term, cid: replacement.cid, pages: pages.slice(0, 2) }, 'c')
+      t.deepEqual(envelope(first, 'ack', 'e').pages, pages.slice(0, 2))
+
+      let reply = f.rpcRepair('repair_read_db2', { session, group: 1 })
+      const old = envelope(reply, 'repair_fetch', 'b')
+      t.ok(old, 'a transient failure does not exclude B from the next group')
+      for (const id of ['b', 'c', 'd']) { reply = fail(envelope(reply, 'repair_fetch', id), id) }
+      t.equal(envelope(reply, 'err', 'e').code, code, 'exhausted transient attempts return a retryable error')
+      t.equal(donor.unavailable.size, 0, 'healthy providers remain eligible for retry')
+      t.equal(engine.donor, donor, 'temporary transport failures preserve the active repair')
+      t.equal(f.proc.executor.timers.get(donor.timer).due, deadline, 'failures never renew the total deadline')
+
+      const retry = f.rpcRepair('repair_read_db2', { session, group: 1 })
+      const current = envelope(retry, 'repair_fetch', 'b')
+      t.notEqual(current.cid, old.cid, 'the retry has a fresh request identity')
+      const late = f.rpc({ type: 'ack', term: session.term, cid: old.cid, pages: pages.slice(2) }, 'b')
+      t.notOk(envelope(late, 'ack', 'e'), 'a delayed reply from the expired request is ignored')
+      t.ok(engine.requests.has(current.cid), 'the current retry still awaits its own reply')
+      const repaired = f.rpc({ type: 'ack', term: session.term, cid: current.cid, pages: pages.slice(2) }, 'b')
+      t.deepEqual(envelope(repaired, 'ack', 'e').pages, pages.slice(2), 'the same group succeeds on retry')
+      t.equal(f.proc.executor.timers.get(donor.timer).due, deadline)
+    } finally { f.close() }
+    t.end()
+  })
+}
+
 test('whole-group reads retry independently and relay supplied bytes without another hash check', (t) => {
   const f = fixture()
   try {

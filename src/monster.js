@@ -4,7 +4,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as utilm from './utilm.js'
 import * as sql from './utils.js'
-import { errorToWire } from './wire.js'
+import { errorFromWire, errorToWire } from './wire.js'
 
 const MONSTER_OUTCOME = 'monster_outcome'
 const MONSTER_OUTCOME_REQUEST = 'monster_outcome_request'
@@ -371,6 +371,14 @@ class MonsterEngine extends RaftEngine {
     const pending = this.pendingApply
     if (!pending || reply.cid !== pending.cid || reply.tickCount !== pending.tickCount) {
       throw failure('Apply reply has no matching request', Err.MONSTER_ILLEGAL)
+    }
+    if (reply.type === 'err') {
+      const error = errorFromWire(reply.error ?? reply)
+      if (!pending.scrub || error.code !== Err.REPAIR_OUTSIDE) { throw error }
+      this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
+      this.repairState = Err.REPAIR_OUTSIDE
+      this.fatal(error)
+      return
     }
     const receipt = sql.validateReceipt(reply.receipt)
     if (receipt.seq === 0n && !utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES))) {

@@ -78,6 +78,60 @@ test('online repair replaces DB1, repairs only changed DB2 groups, and rejoins n
   t.end()
 })
 
+test('a lost installed request can elect a new leader and release every repair reader', async (t) => {
+  let notifications = 0
+  const c = cluster({ opts: { repairPages: 2, repairTimeout: 15_000,
+    appendTimeout: 1_500, electionTimeout: 500 },
+    transport({ message }) {
+      if (message.type === 'repair_installed' && ++notifications === 1) { return false }
+    },
+  })
+  try {
+    await c.open()
+    await c.leader().append(command('before repair'))
+    await c.settled()
+    const leader = c.leader()
+    const term = leader.term
+    const targetId = c.ids.find((id) => id !== leader.id)
+    const old = c.nodes.get(targetId)
+    old.gate._fatal(new Err.ErrorWithCode('test repair fence', Err.REPAIR_OUTSIDE))
+    await stopOwners(old)
+    const context = await old.gate.prepareAutoRepair()
+    const target = c.makeNode(targetId)
+    await target.gate.repair(context)
+    const donors = [...c.nodes.values()].filter((node) => node.gate.id !== targetId)
+    const readers = donors.flatMap((node) => [
+      ...roles.map((role) => node[role]._repair1.active.image), node.apply._repair.snapshot.image,
+    ])
+    t.equal(readers.length, 8, 'the donor and verifier each hold three DB1 readers and one DB2 reader')
+    t.ok(readers.every((image) => image.db.isOpen), 'repair readers remain open until completion is learned')
+    await target.gate.open()
+    t.equal(notifications, 1, 'the first installed request is lost before reaching the donor')
+    t.ok(c.nodes.get(leader.id).procA.engine.donor, 'the donor still holds the admitted repair')
+    await until(() => c.leader()?.term > term, 'election before installed retry')
+    await until(() => donors.every((node) => node.apply._repair.snapshot === null &&
+      roles.every((role) => node[role]._repair1.active === null && node[role].engine.localRepair === null)),
+    'all repair snapshots released after the election')
+    t.equal(notifications, 1, 'term change retires the notifier before it retries')
+    t.ok(readers.every((image) => !image.db.isOpen), 'all captured SQLite reader connections are closed')
+    t.equal(c.nodes.get(leader.id).procA.engine.donor, null, 'the old leader abandons its donor operation')
+    t.notOk(c.history.some(({ message }) => message.type === 'repair_release'),
+      'each member releases locally on term change without a release RPC')
+    t.ok(target.gate.isOpen && !target.gate.repairNeeded, 'the activated target remains in normal operation')
+    t.equal(readRepairMarker(context.databasePath), null, 'the election does not undo activation')
+    const continued = await c.leader().append(command('after lost installed request'))
+    await until(() => [...c.nodes.values()].every((node) =>
+      node.apply.db.prepare('SELECT count(*) AS n FROM items').get().n === 2n), 'replication after election')
+    await c.settled()
+    t.equal(continued[1], 'after lost installed request')
+    t.deepEqual(target.apply.db.prepare('SELECT value FROM items ORDER BY id').all()
+      .map((row) => Buffer.from(row.value).toString()), ['before repair', 'after lost installed request'],
+    'the repaired target preserves its data and applies subsequent commands')
+  } catch (error) { t.fail(error.stack) }
+  finally { await c.close() }
+  t.end()
+})
+
 test('a five-member repair relays the winning follower pages when its leader disagrees', async (t) => {
   const repairPages = 512
   const c = cluster({ ids: ['a', 'b', 'c', 'd', 'e'],

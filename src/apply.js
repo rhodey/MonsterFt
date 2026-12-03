@@ -151,7 +151,17 @@ class MonsterApply extends EventEmitter {
       let patchset = null
       try {
         if (msg.scrub) {
-          outcomes.push({ status: 'fulfilled', result: readDb2Range(db, msg.scrub) })
+          let result
+          try {
+            result = readDb2Range(db, msg.scrub)
+          } catch (err) {
+            err = Err.wrapError(err)
+            if (err.code === Err.MONSTER_CORRUPT || err.code === Err.SQLITE_ERROR) {
+              throw Err.wrapError(err, Err.REPAIR_OUTSIDE, 'DB2 scrub ')
+            }
+            throw err
+          }
+          outcomes.push({ status: 'fulfilled', result })
         } else if (msg.repairComplete !== undefined) {
           outcomes.push({ status: 'fulfilled', result: this.id === msg.repairComplete ? 1 : 0 })
         }
@@ -274,13 +284,22 @@ class MonsterApply extends EventEmitter {
         throw new Err.ErrorWithCode('Apply sequence is not advancing', Err.MONSTER_ILLEGAL)
       }
       const work = Promise.resolve().then(() => this._execute(msg))
-        .catch((err) => { throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ') })
       this._work = work
       try {
         const result = await work
         this._throwIfStopped()
         this._work = null
         this._ack(msg, result)
+      } catch (err) {
+        this._throwIfStopped()
+        if (!msg.scrub || err.code !== Err.REPAIR_OUTSIDE) {
+          throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ')
+        }
+        // No scrub receipt is committed. Proc persists the repair fence before
+        // Gate coordinates shutdown, so Apply stays alive for that cleanup.
+        if (this.db.isTransaction) { this.db.exec('ROLLBACK') }
+        this._send({ type: 'err', cid: msg.cid, tickCount: msg.tickCount,
+          ...errorToWire(err, false) })
       } finally {
         if (this._work === work) { this._work = null }
       }

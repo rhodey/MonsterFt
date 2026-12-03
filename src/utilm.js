@@ -16,8 +16,8 @@ const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const clientAckErrSchema = z.looseObject({
   type: z.enum(['ack', 'err']), clientId: schemas.cid,
 })
-const applyAckSchema = requestSchema.extend({
-  type: z.literal('ack'), tickCount: schemas.tickCount,
+const applyReplySchema = requestSchema.extend({
+  type: z.enum(['ack', 'err']), tickCount: schemas.tickCount,
 })
 const completionSchema = z.looseObject({ tickCount: schemas.tickCount })
 const outcomeCode = z.number().int().nullable()
@@ -80,7 +80,7 @@ const inputSchemas = {
     clientId: schemas.cid, items: z.array(schemas.buffer).min(1),
   }),
   drain: inputSchema.extend({ clientId: schemas.cid }),
-  apply_result: inputSchema.extend({ reply: applyAckSchema }),
+  apply_result: inputSchema.extend({ reply: applyReplySchema }),
   ...Object.fromEntries(Object.entries(utilr.repairInputSchemas).map(([type, schema]) =>
     [type, inputSchema.extend(schema.shape)])),
 }

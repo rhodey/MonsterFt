@@ -517,15 +517,19 @@ class RepairEngine extends MonsterEngine {
 
   fetchGroup(session, group, sources, callback) {
     const donor = this.donor
+    let transientError = null
     const next = (index) => {
       if (this.donor !== donor) { return }
       const source = sources[index]
-      if (!source) { callback(failed('winning repair pages are unavailable')); return }
+      if (!source) { callback(transientError ?? failed('winning repair pages are unavailable')); return }
       if (donor.unavailable.has(source)) { next(index + 1); return }
       const received = (error, result) => {
         if (this.donor !== donor) { return }
-        if (error) { donor.unavailable.add(source); next(index + 1) }
-        else { callback(null, result) }
+        if (error) {
+          if ([Err.APPEND_TIMEOUT, Err.SEND_ERROR].includes(error.code)) { transientError = error }
+          else { donor.unavailable.add(source) }
+          next(index + 1)
+        } else { callback(null, result) }
       }
       if (source === this.id) {
         this.requestRepairDb2Read(session, group, received)

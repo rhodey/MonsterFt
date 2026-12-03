@@ -556,8 +556,8 @@ class Gate extends EventEmitter {
       if (!request) { return }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
-      if (from === 'apply' && request.message.type.startsWith('repair_')) {
-        // Repair ACK and ERR are operation replies for the ordered Proc input.
+      if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
+        // Execution and repair ACK/ERR are replies for the ordered Proc input.
         request.finish(null, message)
         return
       }

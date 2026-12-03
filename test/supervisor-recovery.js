@@ -272,6 +272,7 @@ test('Supervisor repairs a corrupted marker and resumes normal replication', asy
     t.deepEqual(read(`${base}2`, (db) => db.prepare('SELECT value FROM items ORDER BY id').all()
       .map((row) => Buffer.from(row.value).toString())), ['before marker corruption'],
     'repair preserves previously committed application data')
+    await supervisor.gate.awaitLeader(true)
     const continued = await supervisor.gate.append(Buffer.from('after marker repair'))
     t.equal(continued[1], 'after marker repair')
     await until(() => c.ids.every((id) =>
