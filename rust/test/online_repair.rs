@@ -8,12 +8,13 @@ use monsterft::{
     gate::{EventKind, Gate, GateEvent, GateOptions},
     local::{Received, SendFrame},
     proc::{Options, Proc},
-    protocol::State,
+    protocol::{Envelope, State},
     repair::{
         pages::{RepairImage, read_repair_marker},
         target::PreparedRepair,
         types::{RepairOptions, RepairStatus},
     },
+    rpc::{Rpc, RpcEnvelope},
     storage::{self, ProcRole},
     wire,
 };
@@ -422,6 +423,15 @@ impl Cluster {
 
 #[tokio::test(flavor = "current_thread")]
 async fn partial_db2_full_db1_repair_survives_lost_acks_and_rejoins_normal_replication() {
+    partial_db2_full_db1_repair(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partial_db2_full_db1_repair_rejoins_after_a_term_change_before_activation() {
+    partial_db2_full_db1_repair(true).await;
+}
+
+async fn partial_db2_full_db1_repair(change_term: bool) {
     LocalSet::new()
         .run_until(async {
             let temp = tempfile::tempdir().unwrap();
@@ -499,16 +509,72 @@ async fn partial_db2_full_db1_repair_survives_lost_acks_and_rejoins_normal_repli
                     generation
                 );
             }
+            if change_term {
+                // A later-term vote request retires the donor before the target
+                // can send its installed notification. Recovery then uses Raft.
+                let donor = cluster.nodes[&status.session.leader].gate.clone();
+                let from = cluster
+                    .ids
+                    .iter()
+                    .find(|id| *id != &target && id.as_str() != donor.id())
+                    .unwrap()
+                    .clone();
+                donor
+                    .on_receive(
+                        wire::encode_frame(&Envelope {
+                            to: donor.id().to_owned(),
+                            message: RpcEnvelope {
+                                from,
+                                rpc: Rpc::VoteRequest {
+                                    term: donor.status().term + 1,
+                                    term_p: status.session.term,
+                                    seq_p: status.boundary.seq,
+                                },
+                            },
+                        })
+                        .unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                timeout(Duration::from_secs(5), async {
+                    while donor.status().term <= status.session.term {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
             gate.open().await.unwrap();
             timeout(Duration::from_secs(5), async {
-                while cluster.network.borrow().dropped.len() < 4 {
+                // A term change releases readers without the old session's
+                // installed/release exchanges, so those ACKs may never exist.
+                while !cluster.network.borrow().drop_ack.is_empty()
+                    && cluster
+                        .nodes
+                        .values()
+                        .all(|node| node.gate.status().term <= status.session.term)
+                {
                     sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
-            .unwrap();
-            let (seq, _) = cluster
-                .leader()
+            .unwrap_or_else(|_| {
+                panic!(
+                    "missing repair ACK drops {:?}; errors {:?}; status {:?}",
+                    cluster.network.borrow().drop_ack,
+                    cluster.errors.borrow(),
+                    cluster
+                        .nodes
+                        .values()
+                        .map(|node| (node.gate.id(), node.gate.status()))
+                        .collect::<Vec<_>>()
+                )
+            });
+            timeout(Duration::from_secs(10), gate.await_leader(true))
+                .await
+                .unwrap()
+                .unwrap();
+            let (seq, _) = gate
                 .append(Bytes::from_static(b"after repair"))
                 .await
                 .unwrap();
@@ -517,17 +583,15 @@ async fn partial_db2_full_db1_repair_survives_lost_acks_and_rejoins_normal_repli
             assert_eq!(cluster.rows(&target), expected);
             assert_eq!(expected.len(), 4);
             assert!(!gate.repair_needed());
-            assert_eq!(
-                cluster.network.borrow().dropped,
-                [
-                    "repair_read_db1",
-                    "repair_read_db2",
-                    "repair_installed",
-                    "repair_release"
-                ]
-                .map(str::to_owned)
-                .into()
-            );
+            let dropped = cluster.network.borrow().dropped.clone();
+            assert!(dropped.contains("repair_read_db1"));
+            assert!(dropped.contains("repair_read_db2"));
+            if change_term {
+                assert!(gate.status().term > status.session.term);
+                assert_eq!(dropped.len(), 2, "old-session ACKs are unnecessary");
+            } else if gate.status().term == status.session.term {
+                assert_eq!(dropped.len(), 4, "all ACK losses occur in the same term");
+            }
             cluster.close().await;
         })
         .await;
