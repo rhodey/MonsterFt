@@ -223,9 +223,8 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-This software is on NPM with version `0.9.0` for educational purposes. The
-primary purpose of this README is introductory, not exhaustive. `1.0.0` will
-aim for exhaustive doc.
+This software is on NPM with version `0.9.0`. The primary purpose of this
+README is introductory, not exhaustive. `1.0.0` will aim for exhaustive doc.
 
 ```sh
 npm install monsterft
