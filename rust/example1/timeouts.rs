@@ -11,7 +11,7 @@ pub fn gate_options() -> GateOptions {
 
     if ci() {
         options.local_timeout = Duration::from_secs(10);
-        options.apply_timeout = Duration::from_secs(10);
+        options.apply_timeout = Some(Duration::from_secs(10));
     }
 
     options

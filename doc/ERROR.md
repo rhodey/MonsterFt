@@ -12,8 +12,11 @@ the Proc executor. These categories do not determine warn or fatal handling.
 `LOG_CORRUPT` covers invalid log rows, sequences, terms, and election fields.
 `GENERATION_DIFF` stops an owner superseded by another startup.
 
-Repair states are `REPAIR_NONE` (0), `REPAIR_NO_QUORUM` (10019), and
-`REPAIR_OUTSIDE` (10020). Repair errors use the same codes as their states.
+Stored repair states are `REPAIR_NONE` (0), `REPAIR_OUTSIDE` (10019),
+`REPAIR_NO_QUORUM` (10020), and `REPAIR_NO_REPL` (10021). Repair errors use the
+same codes as their states. `REPAIR_STARTUP` identifies startup failures that
+require repair without a stored fence. `REPAIR_BUSY`, `REPAIR_TIMEOUT`, and
+`REPAIR_FAILED` describe repair-attempt failures.
 
 ## `ErrorWithCode.constructor`
 

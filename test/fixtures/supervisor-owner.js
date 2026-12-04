@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { MonsterProc } from '../../src/proc.js'
 import { MonsterApply } from '../../src/apply.js'
 import { udxClient } from '../../src/net/udx.js'
-import { REPAIR_NO_QUORUM } from '../../src/error.js'
+import { REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL, REPAIR_STARTUP } from '../../src/error.js'
 
 const [role, id, base, socketPath] = process.argv.slice(2)
 const connection = await udxClient(socketPath)
@@ -16,7 +16,7 @@ const diagnostics = (kind) => (err) => fs.appendFileSync(`${base}.diagnostics`,
   })}\n`)
 const opts = {
   electionTimeout: 300, appendTimeout: 2_000,
-  localTimeout: 3_000,
+  localTimeout: 3_000, scrubPages: 0,
 }
 const component = role === 'apply'
   ? new MonsterApply(id, localSend, base,
@@ -39,12 +39,13 @@ const component = role === 'apply'
       return data.toString() === 'diverge' ? id : data.toString()
     })
   : new MonsterProc(role, id, ['a', 'b', 'c'], localSend, base, opts)
+let repairExit = null
 component.on('error', (err) => {
   try { diagnostics('error')(err) }
   finally {
-    if (role === 'apply' || err.code !== REPAIR_NO_QUORUM || !component.isOpen) {
-      process.exit(1)
-    }
+    if ([REPAIR_STARTUP, REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL].includes(err.code)) {
+      repairExit ??= setTimeout(() => process.exit(1), 5_000)
+    } else { process.exit(1) }
   }
 })
 component.on('warn', diagnostics('warn'))

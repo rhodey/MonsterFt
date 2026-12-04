@@ -2,6 +2,7 @@
 """Run the existing workload across three SSH-accessible hosts using private TCP."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
@@ -9,17 +10,78 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import resource
 import shlex
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
-sys.dont_write_bytecode = True
-import run as local
+# Let glibc reuse SQLite journal and result buffers between commands.
+MALLOC_ENV = dict(MALLOC_TRIM_THRESHOLD_='8388608', MALLOC_MMAP_THRESHOLD_='8388608')
+
+
+def command(args, cwd=None):
+    try:
+        return subprocess.check_output(args, cwd=cwd, text=True, stderr=subprocess.STDOUT).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        return str(error)
+
+
+def machine(root, artifacts):
+    data = dict(platform=platform.platform(), architecture=platform.machine(),
+                logical_cpus=os.cpu_count(), rust=command(['rustc', '--version']),
+                revision=command(['git', 'rev-parse', 'HEAD'], root),
+                git_status=command(['git', 'status', '--short'], root),
+                filesystem=command(['df', '-h', str(artifacts)]),
+                allocator_env=MALLOC_ENV)
+    if platform.system() == 'Darwin':
+        data['cpu'] = command(['sysctl', '-n', 'machdep.cpu.brand_string'])
+        data['physical_cpus'] = command(['sysctl', '-n', 'hw.physicalcpu'])
+        data['memory_bytes'] = command(['sysctl', '-n', 'hw.memsize'])
+    else:
+        data['cpu'] = command(['lscpu'])
+        data['memory'] = Path('/proc/meminfo').read_text()
+        data['mount'] = command(['findmnt', '-T', str(artifacts)])
+        data['block_devices'] = command(['lsblk', '-o', 'NAME,SIZE,TYPE,MODEL'])
+    digest = hashlib.sha256()
+    for file in sorted(list((root/'src').rglob('*.rs')) + list((root/'bench').rglob('*.rs')) + [root/'Cargo.toml', root/'Cargo.lock']):
+        digest.update(str(file.relative_to(root)).encode()); digest.update(file.read_bytes())
+    data['source_sha256'] = digest.hexdigest()
+    return data
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def verify_node(directory, node, expected, last):
+    # Owners have exited. All SQL inspection remains outside workload timing.
+    main = directory/'data'/f'{node}2'
+    assert main.is_file(), main
+    with closing(sqlite3.connect(str(main))) as db:
+        value = db.execute('SELECT n FROM counter WHERE id=1').fetchone()[0]
+        assert value == expected, (node, value, expected)
+        receipt = db.execute('SELECT seq,entry_hash,local_digest FROM monsterft_meta_apply WHERE id=1').fetchone()
+        # A committed scrub can advance the receipt after the last workload CMD.
+        assert receipt[0] >= last, (node, receipt[0], last)
+    copies = []
+    for role in ('a', 'b', 'c'):
+        path = directory/'data'/f'{node}1{role}'
+        assert path.is_file(), path
+        with closing(sqlite3.connect(str(path))) as db:
+            meta = db.execute('SELECT * FROM monsterft_meta').fetchall()
+            election = db.execute('SELECT * FROM raft_election').fetchall()
+            log = db.execute('SELECT seq,term,entry FROM raft_log ORDER BY seq').fetchall()
+            fence, pending = db.execute('SELECT repair_state,pending_cmd_seq FROM monsterft_meta').fetchone()
+            assert fence == 0 and pending is None, (node, role, fence, pending)
+            copies.append((meta, election, log))
+    assert copies[0] == copies[1] == copies[2], f'node {node} DB1 copies differ'
+    return dict(counter=expected, receipt=[receipt[0], receipt[1].hex(), receipt[2].hex()], db1_copies_agree=True)
 
 
 def write_json(path, value):
@@ -55,13 +117,14 @@ def terminate_owned(pid, config_path):
 
 def host_run(node, directory, binary):
     config_path = directory/'config.json'
-    config = local.read_json(config_path)
+    config = read_json(config_path)
     started = time.monotonic()
     with open(directory/f'node{node}.log', 'wb') as log, open(directory/'vmstat.log', 'wb') as activity:
         monitor = subprocess.Popen(['vmstat', '-w', '-t', '1'], stdout=activity)
         try:
             process = subprocess.Popen([binary, 'node', node, str(config_path)], stdout=log,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
+                                       stderr=subprocess.STDOUT, start_new_session=True,
+                                       env=os.environ | MALLOC_ENV)
         except BaseException:
             monitor.terminate()
             monitor.wait(timeout=5)
@@ -139,7 +202,7 @@ def host_command(args):
     if action=='_rtt':print(json.dumps(echo_client(args[1],int(args[2]))));return 0
     if action=='_meta':
         os.environ['PATH']=str(Path.home()/'.cargo/bin')+os.pathsep+os.environ['PATH']
-        print(json.dumps(local.machine(Path(__file__).resolve().parents[1],Path(args[1]))));return 0
+        print(json.dumps(machine(Path(__file__).resolve().parents[1],Path(args[1]))));return 0
     node,directory=args[1],Path(args[2])
     if action=='_init':
         directory.mkdir(parents=True,exist_ok=False)
@@ -160,8 +223,8 @@ def host_command(args):
                 terminate_owned(int((directory/'node.pid').read_text()),directory/'config.json')
         return 0
     if action=='_verify':
-        done=local.read_json(directory/'done.json')
-        print(json.dumps(local.verify_node(directory,node,done['total_commands'],done['last_cmd_seq'])));return 0
+        done=read_json(directory/'done.json')
+        print(json.dumps(verify_node(directory,node,done['total_commands'],done['last_cmd_seq'])));return 0
     if action=='_artifacts':
         print(json.dumps({p.name:p.read_text() for p in directory.iterdir()
                           if p.is_file() and p.suffix in ('.json','.log')}));return 0
@@ -194,10 +257,12 @@ def parallel(function,values):
 def trial(args,remotes,name,window,*,before_start=None):
     local_dir=args.artifacts/name;local_dir.mkdir()
     remote_dir=Path(args.remote_root)/name
-    config=dict(run_dir=str(remote_dir),base_port=args.base_port,hosts=args.private_hosts,rtt_us=0,
-                one_way_delay_us=0,window=window,warmup_ms=round(args.warmup*1000),
+    config=dict(run_dir=str(remote_dir),base_port=args.base_port,hosts=args.private_hosts,
+                window=window,warmup_ms=round(args.warmup*1000),
                 measure_ms=round(args.seconds*1000),tick_ms=10,audit_batches=64,
                 batch_size=args.batch_size)
+    if args.append_timeout_ms is not None:
+        config['append_timeout_ms']=args.append_timeout_ms
     write_json(local_dir/'config.json',config)
     nodes=list(zip(['1','2','3'],remotes)); created=[]; processes=[];logs=[]; started=time.monotonic()
     def snapshots():
@@ -282,6 +347,7 @@ def main():
     p.add_argument('--warmup',type=float,default=10);p.add_argument('--seconds',type=float,default=30)
     p.add_argument('--windows',default='1,32');p.add_argument('--repeats',type=int,default=3)
     p.add_argument('--batch-size',type=int,default=1)
+    p.add_argument('--append-timeout-ms',type=int)
     p.add_argument('--profile',choices=('same-az','multi-az'),default='same-az')
     p.add_argument('--skip-rtt',action='store_true')
     args=p.parse_args();args.hosts=args.hosts.split(',');args.private_hosts=args.private_hosts.split(',')
@@ -289,7 +355,8 @@ def main():
     assert all(Path(p).is_absolute() for p in (args.remote_root,args.remote_source,args.binary))
     for host in args.hosts+args.private_hosts:ipaddress.ip_address(host)
     assert 1<=args.base_port<=65533 and args.warmup>=0 and args.seconds>0 and args.repeats>0
-    assert 1<=args.batch_size<=1024
+    assert 1<=args.batch_size<=8192
+    assert args.append_timeout_ms is None or args.append_timeout_ms>0
     windows=[int(w) for w in args.windows.split(',')];assert all(1<=w<=256 for w in windows)
     args.artifacts=args.artifacts.resolve();args.artifacts.mkdir(parents=True,exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='mftssh-') as control:

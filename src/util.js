@@ -8,7 +8,12 @@ const { XXHash128 } = xxhash
 const HASH_BYTES = 16
 const MAX_INT = 9_223_372_036_854_775_807n
 
-const isCid = (cid) => typeof cid === 'string' && cid.length > 0
+// Maximum log entries per replication page.
+const DEFAULT_RPC_MAX = 1024
+// Payload bytes per page (64 MiB); one oversized entry is allowed.
+const DEFAULT_RPC_MAX_BYTES = 67_108_864
+
+const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
 const isSeed = (seed) => Buffer.isBuffer(seed) && seed.length === 16 &&
@@ -19,7 +24,8 @@ const isRpc = (msg) => msg !== null && typeof msg === 'object' &&
   typeof msg.type === 'string'
 
 const schemas = {
-  cid: z.string().min(1),
+  id: z.string().min(1),
+  cid: z.string().min(32),
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
@@ -37,7 +43,7 @@ const logRecordSchema = z.looseObject({ term: schemas.term, entry: schemas.bytes
 const logSchemas = {
   record: logRecordSchema,
   row: logRecordSchema.extend({ seq: schemas.nonnegativeSeq }),
-  election: z.looseObject({ term: schemas.term, votedFor: schemas.cid.nullable() }),
+  election: z.looseObject({ term: schemas.term, votedFor: schemas.id.nullable() }),
 }
 
 const ack_err = z.looseObject({
@@ -51,13 +57,33 @@ const raftSchemas = {
   }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
+    termP: schemas.seq, seqP: schemas.seq,
   }),
   append: z.looseObject({
     type: z.literal('append'), cid: schemas.cid, term: schemas.term,
     termP: schemas.seq, seqP: schemas.seq, commitSeq: schemas.seq,
     data: z.array(z.looseObject({ term: schemas.term, entry: schemas.buffer })).min(1).optional(),
-  }),
+    replCancelled: z.boolean().optional(),
+  }).refine((msg) => msg.data === undefined
+    ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
+  { path: ['replCancelled'] }),
 }
+
+function normalizeRaftOptions(opts = {}) {
+  const options = {
+    electionTimeout: 1500, appendTimeout: 1500,
+    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
+  }
+  for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
+    if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
+      throw new Err.ErrorWithCode(`${name} is illegal`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  return options
+}
+
+const raftRetryMs = (electionTimeout) => Math.max(2, electionTimeout * 0.1)
+const raftRpcTimeout = (electionTimeout) => electionTimeout * 0.3
 
 // The native addon requires Buffers. Preserve the exact view without copying.
 const asBuffer = (bytes) => Buffer.isBuffer(bytes) ? bytes :
@@ -137,16 +163,21 @@ function firstIssue(issues) {
 function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
   if (schema.validate(value)) { return value }
   const issue = firstIssue(schema.safeParse(value).error.issues)
-  const path = issue.path.reduce((text, key) => typeof key === 'number'
-    ? `${text}[${key}]` : `${text}${text ? '.' : ''}${String(key)}`, '')
+  const path = issue.path.reduce((text, key) => {
+    if (typeof key === 'number') { return `${text}[${key}]` }
+    const separator = text ? '.' : ''
+    return `${text}${separator}${String(key)}`
+  }, '')
   const problem = code === Err.LOG_CORRUPT || code === Err.MONSTER_CORRUPT ? 'corrupt' : 'illegal'
-  throw new Err.ErrorWithCode(`${label}${path ? ` ${path}` : ''} is ${problem}`, code)
+  const location = path ? `${label} ${path}` : label
+  throw new Err.ErrorWithCode(`${location} is ${problem}`, code)
 }
 
 export {
   isCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, validate,
+  normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
   HASH_BYTES, hash, hashParts,
   oneShot,
   createSQLiteDirectory,

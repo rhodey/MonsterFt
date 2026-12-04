@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -8,6 +9,8 @@ import { databasePaths, readDatabase, readState, stateDigest } from '../src/stor
 import { readApply, readMeta } from '../src/utils.js'
 import { encodeFrame, decodeFrame, decodePayload } from '../src/wire.js'
 import * as Err from '../src/error.js'
+import { readDb1Image } from '../src/dbpage.js'
+import { interceptPageWrites } from './fixtures/dbpage-fault.js'
 
 const roles = ['procA', 'procB', 'procC']
 const allRoles = [...roles, 'apply']
@@ -33,7 +36,7 @@ function fixture(callback = null) {
       }
       for (const role of roles) {
         components[role] = new MonsterProc(role, 'a', ['a', 'b', 'c'], send(role), base, {
-          electionTimeout: 100, localTimeout: 60_000,
+          electionTimeout: 100, localTimeout: 60_000, scrubPages: 0,
         })
       }
       components.apply = new MonsterApply('a', send('apply'), base,
@@ -51,7 +54,7 @@ function fixture(callback = null) {
       const group = {
         components, errors, replies, seed,
         async request(role, message) {
-          message = { cid: `request-${++cid}`, ...message }
+          message = { cid: rpcId(`request-${++cid}`), ...message }
           await components[role].onReceive(encodeFrame(message), 'gate')
           return replies[role].find((reply) => reply.cid === message.cid)
         },
@@ -99,12 +102,13 @@ function fixture(callback = null) {
         },
         async finish() {
           for (const phase of ['capture', 'adopt', 'reconcile']) { await this.phase(phase) }
-          await this.ack('apply', { type: 'ready' })
-          await this.inputAll('start')
+          const ready = await this.ack('apply', { type: 'ready' })
+          await this.inputAll('start', { pageCount: ready.pageCount })
         },
         async elect() {
-          await this.inputAll('tick', { timems: 10_000 })
-          const election = await this.rpcAll({ type: 'vote', term: 1n, voteGranted: true })
+          const started = await this.inputAll('tick', { timems: 10_000 })
+          const { term, termP, seqP } = output(started[0], 'b', 'vote_request')
+          const election = await this.rpcAll({ type: 'vote', term, termP, seqP, voteGranted: true })
           const append = output(election[0], 'b', 'append')
           const committed = await this.rpcAll({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
           const execute = output(committed[0], 'apply', 'execute')
@@ -113,7 +117,7 @@ function fixture(callback = null) {
         },
         async commitCommand(value) {
           const appended = await this.inputAll('append', {
-            clientId: 'public-command', items: [Buffer.from(value)],
+            clientId: rpcId('public-command'), items: [Buffer.from(value)],
           })
           const append = output(appended[0], 'b', 'append')
           const committed = await this.rpcAll({ type: 'ack', term: 1n, cid: append.cid, seq: 1n })
@@ -169,7 +173,7 @@ test('new generation fences old voting, timer, command, and Apply execution path
     }), 'higher-term vote')
     fenced(t, old, 'procB', await old.input('procB', 'tick', { timems: 20_000 }), 'timer input')
     fenced(t, old, 'procC', await old.input('procC', 'append', {
-      clientId: 'stale-command', items: [Buffer.from('must not append')],
+      clientId: rpcId('stale-command'), items: [Buffer.from('must not append')],
     }), 'local command')
     const callCount = f.calls.length
     fenced(t, old, 'apply', await old.request('apply', {
@@ -231,30 +235,52 @@ for (const claimed of ['procA', 'apply']) {
   })
 }
 
-for (const peer of ['procA', 'procB']) {
-  test(`outlier adoption rejects ${peer === 'procA' ? 'donor' : 'supporting peer'} claimed after capture`, async (t) => {
+for (const claimed of roles) {
+  test(`captured adoption ${claimed === 'procC' ? 'rejects recipient takeover' : `survives ${claimed} takeover`}`, async (t) => {
     const f = fixture()
+    let restore = () => {}
     try {
       const old = f.group(originalSeed)
       await old.open()
       await old.finish()
       await old.elect()
       t.equal((await old.input('procC', 'append', {
-        clientId: 'partial-input', items: [Buffer.from('uncommitted outlier')],
+        clientId: rpcId('partial-input'), items: [Buffer.from('uncommitted outlier')],
       }))?.type, 'ack', 'one Proc commits the interrupted input')
       const next = f.group(replacementSeed)
       await next.open()
       const captured = await next.phase('capture')
       t.equal(captured[2].selection.donor, 'procA', 'outlier selects the matching majority donor')
+      const donorDb = next.components.procC.store._donorSnapshot.db
       const before = f.snapshot()
       t.notOk(before[0].equals(before[2]), 'outlier still needs to copy protocol state')
       const newer = f.group(Buffer.alloc(16, 3))
       await newer.hello()
-      await newer.ack(peer, { type: 'open' })
-      fenced(t, next, 'procC', await next.request('procC', { type: 'adopt' }),
-        `${peer}: changed generation`)
-      t.deepEqual(f.snapshot(), before, 'failed adoption copies no donor contents')
-    } finally { await f.close() }
+      await newer.ack(claimed, { type: 'open' })
+      const claimedImage = readDatabase(f.paths[claimed], (db) => readDb1Image(db).digest)
+      let writes = 0
+      restore = interceptPageWrites((args, write) => { writes++; return write() })
+      const reply = await next.request('procC', { type: 'adopt' })
+      restore()
+      if (claimed === 'procC') {
+        fenced(t, next, 'procC', reply, 'recipient generation changed')
+        t.equal(writes, 0, 'recipient generation is checked before any page writes')
+        t.deepEqual(f.snapshot(), before, 'stale recipient copies no donor contents')
+      } else {
+        t.equal(reply?.type, 'ack', 'the still-owned recipient installs its captured image')
+        t.ok(writes > 0, 'adoption actually copies the selected pages')
+        t.equal(next.errors.procC.length, 0)
+        t.deepEqual(readDatabase(f.paths.procC, (db) => readDb1Image(db).digest),
+          captured[2].selection.state, 'the recipient receives the exact previously approved image')
+        t.ok(f.snapshot()[2].equals(before[0]), 'the original majority protocol state is restored')
+      }
+      t.deepEqual(readDatabase(f.paths[claimed], (db) => readDb1Image(db).digest), claimedImage,
+        'adoption does not overwrite the database claimed by the newer owner')
+      t.deepEqual(readDatabase(f.paths[claimed], (db) => Buffer.from(db.prepare(
+        'SELECT generation FROM monsterft_meta WHERE id = 1').get().generation)), newer.seed,
+      'the newer generation remains intact')
+      t.notOk(donorDb.isOpen, 'the captured donor reader is released on either outcome')
+    } finally { restore(); await f.close() }
     t.end()
   })
 }
@@ -282,7 +308,10 @@ test('an active Apply transaction blocks generation takeover until it completes'
     await blocked.hello()
     // Match Gate's startup order: DB1 claims can finish before DB2 is busy.
     for (const role of roles) { await blocked.ack(role, { type: 'open' }) }
-    t.equal(await blocked.request('apply', { type: 'open' }), undefined, 'busy takeover sends no ACK')
+    const failure = await blocked.request('apply', { type: 'open' })
+    t.equal(failure?.type, 'err', 'busy takeover cannot acknowledge successful startup')
+    t.equal(failure?.code, Err.SQLITE_ERROR, 'the startup lock reaches Gate for normal restart, not repair')
+    t.equal(failure?.sqlCode, 5, 'the startup reply retains SQLITE_BUSY')
     t.equal(blocked.errors.apply.at(-1)?.code, Err.SQLITE_ERROR)
     t.equal(blocked.errors.apply.at(-1)?.sqlCode, 5, 'SQLite writer lock prevents mid-callback takeover')
     t.ok(old.components.apply.isOpen, 'original Apply remains available')

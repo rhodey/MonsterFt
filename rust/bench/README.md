@@ -1,19 +1,10 @@
 # Benchmarks
 
-Each CMD increments a SQLite counter. The elected leader submits the workload;
-results and database agreement are verified after timing.
+Each workload command increments a SQLite counter. The elected leader submits
+the workload; results and database agreement are verified after timing.
 
-## Run simulated
-
-Run from the Rust crate directory with Python 3.9+ and the usual Rust build
-prerequisites. This starts a local three-node cluster and builds release binaries:
-
-```sh
-python3 bench/run.py --profiles lan,az --batch-size 256 --windows 1,32 \
-  --warmup 5 --seconds 30 --repeats 1 --artifacts bench/results/local-256
-```
-
-Use `--profiles baseline` to run without added network latency.
+The runner sets `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_` to
+`8388608` (8 MiB).
 
 ## Run remotes
 
@@ -32,22 +23,19 @@ python3 bench/remote.py \
   --warmup 5 --seconds 30 --repeats 1
 ```
 
-Omit `--user` to use your SSH configuration or current username.
-
-Use `--windows 32 --seconds 20` for throughput, and `--profile multi-az` when
-hosts span availability zones. Choose fresh artifact directories for each run;
-`bench/results/` is ignored by Git. Both runners provide `--help`.
+Use `--windows 32 --seconds 20` for throughput and fresh artifact directories
+for each run. See `--help` for options.
 
 ## Results
 
-November 10, 2026: three AWS `i8g.2xlarge` hosts (8 cores, 64 GiB RAM each),
-local NVMe with ext4/noatime, SQLite WAL/FULL, and private TCP. Same-AZ uses
-`us-east-1b`; multi-AZ uses `us-east-1b`, `us-east-1c`, and `us-east-1d`.
-The same AZ B host leads each trial and submits commands locally.
+December 3, 2026, Rust 0.5.2: three AWS `i8g.2xlarge` hosts (8 cores, 64 GiB
+each), local NVMe/ext4/noatime, SQLite WAL/FULL, and private TCP. Same-AZ uses
+`us-east-2b`; multi-AZ uses `2a`, `2b`, and `2c`. The same `2b` host leads both.
 
-One measured run per configuration after a 5-second warmup: 30 seconds for
-latency and 20 seconds for throughput, plus draining outstanding work.
-All trials passed the result, final SYNC, and database-agreement checks.
+Retention, scrub, and repair use library defaults; append timeout is 10 seconds.
+One run per configuration: 5-second warmup, then 30 seconds for latency or
+20 seconds for throughput, plus draining outstanding work. All trials passed
+result, final SYNC, and database-agreement checks.
 
 ### Batch latency
 
@@ -55,14 +43,17 @@ One outstanding batch. Times are milliseconds until the **whole batch** returns.
 
 | CMDs per batch | Same-AZ p50 | Same-AZ p95 | Same-AZ p99 | Multi-AZ p50 | Multi-AZ p95 | Multi-AZ p99 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1.420 | 1.660 | 1.858 | 2.394 | 2.543 | 2.706 |
-| 16 | 1.415 | 1.534 | 1.599 | 2.534 | 2.705 | 3.834 |
-| 32 | 1.442 | 1.768 | 1.850 | 2.706 | 2.858 | 3.102 |
-| 64 | 1.645 | 1.772 | 1.866 | 2.517 | 3.448 | 4.149 |
-| 128 | 1.868 | 2.344 | 2.737 | 2.920 | 3.856 | 4.345 |
-| 256 | 2.435 | 3.485 | 3.596 | 4.660 | 4.890 | 5.063 |
-| 512 | 5.490 | 5.652 | 7.044 | 6.960 | 7.295 | 7.843 |
-| 1024 | 9.604 | 9.838 | 12.018 | 11.051 | 11.369 | 12.315 |
+| 1 | 0.873 | 0.948 | 1.250 | 1.579 | 1.798 | 2.186 |
+| 16 | 0.932 | 1.028 | 1.309 | 1.662 | 1.792 | 2.243 |
+| 32 | 1.012 | 1.121 | 1.421 | 1.717 | 1.838 | 2.306 |
+| 64 | 1.165 | 1.267 | 1.642 | 1.870 | 2.002 | 2.490 |
+| 128 | 1.518 | 1.831 | 2.226 | 2.120 | 2.271 | 2.873 |
+| 256 | 1.933 | 2.073 | 3.056 | 2.658 | 2.840 | 3.773 |
+| 512 | 2.972 | 3.113 | 4.461 | 3.661 | 3.864 | 5.184 |
+| 1024 | 5.131 | 5.293 | 7.380 | 5.728 | 5.954 | 8.011 |
+| 2048 | 9.307 | 9.528 | 15.304 | 9.994 | 10.226 | 15.999 |
+| 4096 | 17.602 | 17.879 | 25.153 | 18.189 | 18.528 | 25.806 |
+| 8192 | 34.108 | 34.640 | 42.806 | 35.102 | 35.546 | 43.846 |
 
 ### Throughput
 
@@ -71,26 +62,30 @@ drain submitted batches. A backlog exercises paired SYNC/CMD replication.
 
 | CMDs per batch | Same-AZ CMD/s | Multi-AZ CMD/s |
 | ---: | ---: | ---: |
-| 1 | 1,082 | 545 |
-| 16 | 15,551 | 8,375 |
-| 32 | 30,643 | 16,669 |
-| 64 | 51,879 | 32,118 |
-| 128 | 80,978 | 56,975 |
-| 256 | 84,293 | 72,596 |
-| 512 | 98,447 | 81,113 |
-| 1024 | 108,323 | 96,999 |
+| 1 | 1,603 | 906 |
+| 16 | 22,652 | 13,418 |
+| 32 | 41,230 | 25,306 |
+| 64 | 69,953 | 45,048 |
+| 128 | 106,652 | 75,618 |
+| 256 | 146,533 | 114,073 |
+| 512 | 182,466 | 156,168 |
+| 1024 | 205,916 | 188,450 |
+| 2048 | 223,200 | 215,263 |
+| 4096 | 234,048 | 228,003 |
+| 8192 | 238,598 | 237,057 |
 
 ### Private-network RTT
 
 A separate 256-byte TCP_NODELAY echo probe: 1,000 samples after warmup, including
-Python processing and scheduling overhead. `b1`–`b3` are AZ B hosts (`b3` leads);
-`c` and `d` are the AZ C and AZ D hosts.
+Python processing and scheduling overhead. Dates and regions match the results
+above. `b1`–`b3` are same-AZ hosts; the multi-AZ deployment uses `a`, `c`,
+and the same leader `b3`.
 
 | Deployment | Pair | p50 RTT, ms | p95 RTT, ms |
 | --- | --- | ---: | ---: |
-| same-az | b1–b2 | 0.095 | 0.108 |
-| same-az | b1–b3 | 0.133 | 0.137 |
-| same-az | b2–b3 | 0.262 | 0.265 |
-| multi-az | c–d | 0.619 | 0.682 |
-| multi-az | c–b3 | 0.966 | 0.970 |
-| multi-az | d–b3 | 0.511 | 0.548 |
+| same-az | b1–b2 | 0.068 | 0.070 |
+| same-az | b1–b3 | 0.068 | 0.069 |
+| same-az | b2–b3 | 0.053 | 0.056 |
+| multi-az | a–c | 1.001 | 1.005 |
+| multi-az | a–b3 | 0.597 | 0.600 |
+| multi-az | c–b3 | 0.280 | 0.285 |

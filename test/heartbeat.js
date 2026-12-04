@@ -118,7 +118,7 @@ for (const delay of [0, 2]) {
     t.end()
   })
 
-  test(`retention cancellation leaves heartbeats active (${delay} ms transport)`, async (t) => {
+  test(`retention cancellation fences the empty follower through a heartbeat (${delay} ms transport)`, async (t) => {
     const c = cluster({ delay, opts: {
       keepTarget: 2, keepTrigger: 5, electionTimeout: 200, appendTimeout: 1_200,
     } })
@@ -146,34 +146,26 @@ for (const delay of [0, 2]) {
       }, 'retention cancels data replication')
       const term = leader.term
       const before = c.history.length
-      // Eight periodic heartbeats span more than two election timeouts.
-      await until(() => {
-        const traffic = c.history.slice(before)
-        const heartbeats = new Set(traffic.filter(({ from, to, message }) => from === leader.id &&
-          to === 'c' && message.type === 'append' && message.data === undefined).map(({ message }) => message.cid))
-        return traffic.filter(({ from, to, message }) => from === 'c' && to === leader.id &&
-          message.type === 'ack' && heartbeats.has(message.cid)).length >= 8
-      }, 'acknowledged heartbeats after retention cancellation')
+      await until(() => !empty.gate.isOpen, 'cancelled follower fences and stops')
       const traffic = c.history.slice(before)
-      const appends = traffic.filter(({ from, to, message }) => from === leader.id &&
-        to === 'c' && message.type === 'append')
-      t.ok(appends.length >= 2, 'heartbeats continue after retention cancels replication')
-      t.ok(appends.every(({ message }) => message.data === undefined),
-        'canceled data replication is not restarted by heartbeats')
+      const cancelled = c.history.filter(({ from, to, message }) => from === leader.id &&
+        to === 'c' && message.type === 'append' && message.data === undefined && message.replCancelled)
+      t.ok(cancelled.length > 0, 'heartbeats carry the per-follower cancellation')
+      t.ok(roles.every((role) => empty[role].store.load().repair_state === BigInt(Err.REPAIR_NO_REPL)),
+        'all three local owners persist the repair fence')
       t.notOk(traffic.some(({ from, message }) => from === 'c' && message.type === 'vote_request'),
-        'the connected empty follower does not campaign')
-      t.ok(c.gates().every((gate) => gate.term === term), 'the healthy pair keeps a stable term')
+        'the fenced follower does not campaign')
+      t.ok(['a', 'b'].every((id) => c.nodes.get(id).gate.term === term), 'the healthy pair keeps its term')
       t.equal(leader.state, 'leader', 'the retained leader remains available')
-      t.equal(empty.procA.log.seq, -1n, 'heartbeats do not invent the missing log')
-      t.equal(empty.procA.engine.appliedSeq, -1n, 'the empty follower does not apply unavailable history')
-      if (leader.state === 'leader' && leader.term === term) {
-        t.equal((await leader.append(Buffer.from('continued')))[1], 'continued',
-          'the healthy pair continues accepting commands')
-        await until(() => ['a', 'b'].every((id) => c.nodes.get(id).apply.db
-          .prepare('SELECT count(*) AS n FROM items').get().n === 9n), 'continued command on the healthy pair')
-      } else { t.fail('continued commands require no leadership change') }
-      t.equal(empty.procA.log.seq, -1n, 'the additional command does not revive canceled data replication')
-      t.equal(c.errors.length, 0, 'manual-repair requirement does not close healthy nodes')
+      t.equal(empty.procA.log.seq, -1n, 'cancellation does not invent the missing log')
+      t.equal(empty.procA.engine.appliedSeq, -1n, 'the empty follower applies no unavailable history')
+      t.equal((await leader.append(Buffer.from('continued')))[1], 'continued',
+        'the healthy pair continues accepting commands')
+      await until(() => ['a', 'b'].every((id) => c.nodes.get(id).apply.db
+        .prepare('SELECT count(*) AS n FROM items').get().n === 9n), 'continued command on the healthy pair')
+      t.equal(empty.procA.log.seq, -1n, 'fencing prevents later data replication')
+      t.ok(c.errors.every(({ id, error }) => id === 'c' && error.code === Err.REPAIR_NO_REPL),
+        'only the target reports repair errors')
     } finally { await c.close() }
     t.end()
   })

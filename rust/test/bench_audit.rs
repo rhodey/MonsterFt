@@ -12,6 +12,8 @@ use monsterft::{
 
 fn cmd() -> Vec<u8> {
     wire::encode_payload(&Entry::Cmd {
+        repair_complete: None,
+        scrub: None,
         match_index: vec![0, 0, 0],
         items: vec![Bytes::from_static(b"increment")],
     })
@@ -33,11 +35,12 @@ fn append(seq_p: i64, commit_seq: i64, entries: Option<Vec<Vec<u8>>>) -> Bytes {
         message: OutputMessage::Cluster(RpcEnvelope {
             from: "1".into(),
             rpc: Rpc::Append {
-                cid: "audit".into(),
+                cid: rpc_id("audit"),
                 term: 1,
                 term_p: 1,
                 seq_p,
                 commit_seq,
+                repl_cancelled: entries.is_none().then_some(false),
                 data: entries.map(|entries| {
                     entries
                         .into_iter()
@@ -94,4 +97,8 @@ fn heartbeat_single_cmd_and_reversed_entries_are_not_pairs() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

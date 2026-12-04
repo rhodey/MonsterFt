@@ -70,7 +70,8 @@ no findings
 
 ## `_input`
 
-Processes an ordered protocol input and persists the resulting DB1 state.
+Applies an ordered protocol input and publishes its committed DB1 results,
+including repair fences.
 
 ### findings
 
@@ -78,7 +79,9 @@ no findings
 
 ## `onReceive`
 
-Handles Gate's startup, runtime, and shutdown requests for the Proc.
+Handles Gate’s startup, runtime, repair preparation, and shutdown requests.
+Startup SQLite locks remain ordinary failures eligible for restart; they do
+not request database repair.
 
 ### findings
 

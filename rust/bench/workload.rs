@@ -220,12 +220,6 @@ pub async fn run(
     shared.sent_bytes.set(0);
     shared.received_frames.set(0);
     shared.received_bytes.set(0);
-    shared
-        .delay
-        .borrow()
-        .as_ref()
-        .expect("transport is initialized")
-        .reset_stats();
     shared.measuring.set(true);
     let measured = phase(
         gate,
@@ -237,12 +231,6 @@ pub async fn run(
     shared.measuring.set(false);
     let measured = measured?;
     shared.check()?;
-    let delay = shared
-        .delay
-        .borrow()
-        .as_ref()
-        .expect("transport is initialized")
-        .stats();
     Ok(serde_json::json!({
         "leader": leader, "term": term, "window": config.window, "batch_size": config.batch_size,
         "warmup_commands": warmup.submitted_commands,
@@ -264,7 +252,6 @@ pub async fn run(
         "audit": {"paired_appends": paired, "data_appends": shared.data_appends.get()},
         "traffic": {"sent_frames": shared.sent_frames.get(), "sent_bytes": shared.sent_bytes.get(),
             "received_frames": shared.received_frames.get(), "received_bytes": shared.received_bytes.get()},
-        "delay": delay,
         "warmup": warmup,
     }))
 }

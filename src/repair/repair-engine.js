@@ -1,0 +1,627 @@
+import { MonsterEngine } from '../monster.js'
+import { LEADER } from '../raft.js'
+import * as Err from '../error.js'
+import * as util from '../util.js'
+import { pack } from 'msgpackr'
+import { errorFromWire, errorToWire } from '../wire.js'
+import * as utilr from './utilr.js'
+
+const PHASE_DRAINING = 'draining'
+const PHASE_COMMITTING = 'committing'
+const PHASE_PINNING = 'pinning'
+const PHASE_VOTING = 'voting'
+const PHASE_READY = 'ready'
+
+const failed = (message, code=Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
+const equal = (a, b) => Buffer.from(a).equals(Buffer.from(b))
+const contextKey = (report) => pack([
+  report.receipt.seq, report.receipt.entry_hash, report.pageCount, report.pageSize, report.autoVacuum,
+]).toString('hex')
+
+const groupBy = (items, key) => {
+  const groups = new Map()
+  for (const [id, value] of items) {
+    const identity = key(value)
+    const group = groups.get(identity) ?? []
+    group.push([id, value])
+    groups.set(identity, group)
+  }
+  return [...groups.values()].sort((a, b) => b.length - a.length)
+}
+
+class RepairEngine extends MonsterEngine {
+  constructor(proc, opts = {}) {
+    super(proc, opts)
+    const meta = this.store.load()
+    this.scrub = utilr.normalizeScrubOptions(this.opts)
+    this.scrubNextPage = Number(meta.scrub_next_page)
+    this.scrubCycleEnd = Number(meta.scrub_cycle_end)
+    this.scrubCmdCount = meta.scrub_cmd_count
+    this.scrubPageCount = Number(meta.scrub_page_count)
+    this.scrubTimer = null
+    this.scrubDue = false
+    this.proc = proc
+    this.repair = utilr.normalizeRepairOptions(this.opts)
+    this.lastReceipt = this.store._captured.receipt
+    this.donor = null
+    this.localRepair = null
+    this.db2Reads = new Map()
+    this.db2Releases = new Map()
+    this.repairRetired = new Set()
+    this.repairReleases = new Map()
+    this.readyRepair = null
+    this.nextRepair = null
+    this.pinAfterCommit = null
+  }
+
+  start(pageCount) {
+    if (this.repairState === Err.REPAIR_NONE) { this.cacheScrubPageCount(pageCount) }
+    super.start()
+  }
+
+  drain(clientId) {
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = false
+    super.drain(clientId)
+  }
+
+  cacheScrubPageCount(pageCount) {
+    this.writeOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1',
+      [pageCount], 'cache scrub page count')
+    this.scrubPageCount = pageCount
+  }
+
+  restartScrubTimer() {
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = false
+    if (this.state === LEADER && !this.draining && this.scrub && this.scrub.intervalMs !== null) {
+      this.scrubTimer = this.executor.after(this.scrub.intervalMs, () => {
+        this.scrubTimer = null
+        this.scrubDue = true
+        this.pumpLeader()
+      })
+    }
+  }
+
+  nextCommand(completing = null) {
+    if (this.draining) { return null }
+    if (this.donor && [PHASE_DRAINING, PHASE_COMMITTING, PHASE_PINNING].includes(this.donor.phase)) { return null }
+    if (this.nextRepair?.due) {
+      const next = this.nextRepair.next
+      this.nextRepair = null
+      return { items: [], repairComplete: next }
+    }
+    // decide() can append the next CMD together with a not-yet-applied SYNC.
+    const count = this.scrubCmdCount + (completing && !completing.scrub && !completing.repairComplete ? 1n : 0n)
+    if (this.scrub && !completing?.scrub && (this.scrubDue ||
+        (this.scrub.intervalCmd !== null && count >= this.scrub.intervalCmd))) {
+      const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
+      const start = this.scrubNextPage
+      return { items: [], scrub: {
+        start, count: Math.min(this.scrub.pages, cycleEnd - start + 1), cycleEnd,
+      } }
+    }
+    return super.nextCommand()
+  }
+
+  writeCommandDecision(entry, seq, hash, repair) {
+    const command = this.pendingCommand
+    if (repair === Err.REPAIR_NONE) {
+      if (command.scrub) {
+        const next = command.scrub.start + command.scrub.count
+        this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
+        this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
+        this.scrubCmdCount = 0n
+        this.restartScrubTimer()
+      } else if (!command.repairComplete) { this.scrubCmdCount++ }
+    }
+    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
+      applied_seq = ?, applied_entry_hash = ?, repair_state = ?,
+      scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?
+      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair,
+      this.scrubNextPage, this.scrubCycleEnd, this.scrubCmdCount, entry.cmdSeq], 'write CMD decision')
+  }
+
+  leaderChanged() {
+    if (this.donor && (this.state !== LEADER || this.donor.session.term !== this.term)) {
+      this.endRepair(false)
+    }
+    if (this.localRepair && (this.localRepair.session.term !== this.term ||
+        this.state === 'candidate' || this.leader !== this.localRepair.session.leader)) {
+      this.releaseLocal(this.localRepair.session)
+    }
+    if (this.state !== LEADER) { this.nextRepair = null }
+    for (const [key, release] of this.repairReleases) {
+      if (this.state !== LEADER || release.session.term !== this.term) {
+        this.executor.cancel(release.timer)
+        this.repairReleases.delete(key)
+      }
+    }
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = this.state === LEADER && this.scrub !== null && this.scrub.intervalMs !== null
+    super.leaderChanged()
+  }
+
+  recordApply(receipt, outcomes) {
+    super.recordApply(receipt, outcomes)
+    this.lastReceipt = receipt
+    if (this.pendingApply.scrub) {
+      const result = util.validate(utilr.scrubResultSchema, outcomes[0][1],
+        'scrub result', Err.RPC_ILLEGAL)
+      this.cacheScrubPageCount(result.pageCount)
+    }
+  }
+
+  afterCommit() {
+    if (this.pinAfterCommit) {
+      const session = this.pinAfterCommit
+      this.pinAfterCommit = null
+      this.proc._repair1.pin(session)
+    }
+  }
+
+  stop() {
+    this.proc._repair1.close()
+    this.db2Reads.clear()
+    this.db2Releases.clear()
+    super.stop()
+  }
+
+  applyBlocked() { return this.localRepair?.blocked === true }
+
+  applyControl(record, seq, hash, entry) {
+    if (entry.type !== 'repair_begin') { return false }
+    utilr.validateRepairBegin(entry, this.nodes, record.term)
+    this.advanceApplied(seq, hash)
+    const session = { ...entry.session, seq, hash }
+    if (session.target === this.id || session.term !== this.term ||
+        session.leader !== this.leader || this.repairRetired.has(utilr.attemptKey(session))) {
+      this.executor.enqueue(() => this.applyNextReady())
+      return true
+    }
+    if (this.localRepair) { this.releaseLocal(this.localRepair.session) }
+    const local = { session, pages: entry.repairPages, receipt: this.lastReceipt, blocked: true,
+      info: null, db1: null, report: null, failed: false,
+      db2PinCid: null, db2InventoryCid: null, db1PrepareCid: null }
+    this.localRepair = local
+    this.pinAfterCommit = session
+    if (this.donor && utilr.sameAttempt(this.donor.session, session)) {
+      this.donor.session = session
+      this.donor.phase = PHASE_PINNING
+      this.donor.boundary = { seq, hash, receipt: this.lastReceipt }
+    }
+    this.requestRepairDb2Pin(local)
+    if (session.leader === this.id) { this.requestRepairDb1Prepare(local) }
+    return true
+  }
+
+  requestRepairDb2Pin(local) {
+    local.db2PinCid = this.random.cid()
+    this.output('apply', { type: 'repair_db2_pin', cid: local.db2PinCid,
+      session: local.session, receipt: local.receipt, pages: local.pages })
+  }
+
+  receiveRepairDb2PinResult(reply) {
+    const local = this.localRepair
+    if (!local || local.db2PinCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
+    local.db2PinCid = null
+    local.blocked = false
+    if (reply.error) {
+      this.localRepairFailed(local, errorFromWire(reply.error))
+      this.applyNextReady()
+      return
+    }
+    const result = reply.result
+    local.info = result
+    if (this.id === local.session.leader) { this.recordPinned(this.id, local.session, result) }
+    else { this.reportToLeader('repair_pinned', local, { receipt: result.receipt, pageCount: result.pageCount }) }
+    this.requestRepairDb2Inventory(local)
+    this.applyNextReady()
+  }
+
+  requestRepairDb2Inventory(local) {
+    local.db2InventoryCid = this.random.cid()
+    this.output('apply', { type: 'repair_db2_inventory', cid: local.db2InventoryCid, session: local.session })
+  }
+
+  receiveRepairDb2InventoryResult(reply) {
+    const local = this.localRepair
+    if (!local || local.db2InventoryCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
+    local.db2InventoryCid = null
+    if (reply.error) { this.localRepairFailed(local, errorFromWire(reply.error)); return }
+    local.report = { ...local.info, ...reply.result }
+    if (this.id === local.session.leader) { this.recordReport(this.id, local.session, local.report) }
+    else { this.reportToLeader('repair_report', local, { report: local.report }) }
+  }
+
+  requestRepairDb1Prepare(local) {
+    local.db1PrepareCid = this.random.cid()
+    this.output('gate', { type: 'repair_db1_prepare', cid: local.db1PrepareCid, session: local.session })
+  }
+
+  receiveRepairDb1PrepareFinish(reply) {
+    const local = this.localRepair
+    if (!local || local.db1PrepareCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
+    local.db1PrepareCid = null
+    const { result, error } = this.proc._repair1.finishPrepare()
+    if (error) { this.localRepairFailed(local, error, 'db1'); return }
+    local.db1 = result
+    this.chooseDb2Groups()
+  }
+
+  requestRepairDb2Read(session, group, callback) {
+    const cid = this.random.cid()
+    this.db2Reads.set(cid, { session, callback })
+    this.output('apply', { type: 'repair_db2_read', cid, session, group })
+  }
+
+  receiveRepairDb2ReadResult(reply) {
+    const read = this.db2Reads.get(reply.cid)
+    if (!read || !utilr.sameSession(read.session, reply.session)) { return }
+    this.db2Reads.delete(reply.cid)
+    read.callback(reply.error ? errorFromWire(reply.error) : null, reply.result)
+  }
+
+  requestRepairDb2Release(session, callback) {
+    const cid = this.random.cid()
+    this.db2Releases.set(cid, { session, callback })
+    this.output('apply', { type: 'repair_db2_release', cid, session })
+  }
+
+  receiveRepairDb2ReleaseResult(reply) {
+    const release = this.db2Releases.get(reply.cid)
+    if (!release || !utilr.sameAttempt(release.session, reply.session)) { return }
+    this.db2Releases.delete(reply.cid)
+    release.callback(reply.error ? errorFromWire(reply.error) : null)
+  }
+
+  localRepairFailed(local, error, owner='apply') {
+    local.failed = true
+    local.blocked = false
+    this.warn(error)
+    if (this.id === local.session.leader) {
+      if (owner === 'db1') { this.endRepair(false, error) }
+      else { this.recordReport(this.id, local.session, null) }
+    } else { this.reportToLeader('repair_report', local, { error: errorToWire(error, false) }) }
+  }
+
+  reportToLeader(type, local, fields) {
+    const send = () => {
+      if (this.localRepair !== local || this.term !== local.session.term || this.leader !== local.session.leader) { return }
+      this.request(local.session.leader, { type, session: local.session, ...fields }, this.rpcTimeout,
+        (error) => {
+          if (!error || this.localRepair !== local) { return }
+          if (error.code === Err.APPEND_TIMEOUT || error.code === Err.SEND_ERROR) {
+            this.executor.after(this.retryms, send)
+          } else {
+            // A restarted follower may replay an old boundary after forgetting
+            // its retirement. The donor's rejection closes that new reader.
+            this.warn(error)
+            this.releaseLocal(local.session)
+          }
+        })
+    }
+    send()
+  }
+
+  recordPinned(from, session, result) {
+    const donor = this.donor
+    if (!donor || !utilr.sameSession(donor.session, session)) { return }
+    donor.pinned.add(from)
+    if (donor.phase === PHASE_PINNING && donor.pinned.size >= this.quorum) {
+      donor.phase = PHASE_VOTING
+      this.pumpLeader()
+    }
+  }
+
+  recordReport(from, session, report, error=null) {
+    const donor = this.donor
+    if (!donor || !utilr.sameSession(donor.session, session) || from === session.target) { return }
+    if (donor.reports.has(from)) { return }
+    if (report && report.hashes.length !== Math.ceil(report.pageCount / donor.pages)) {
+      error = failed('repair report has an incomplete group vector', Err.RPC_ILLEGAL)
+      report = null
+    }
+    donor.reports.set(from, report)
+    if (error) { this.warn(error) }
+    if (donor.phase === PHASE_READY) { this.updateDb2SourcesAndNominee() }
+    else { this.chooseDb2Groups() }
+  }
+
+  chooseDb2Groups() {
+    const donor = this.donor
+    if (!donor || donor.phase === PHASE_READY || !donor.session.hash) { return }
+    const reports = [...donor.reports].filter(([, report]) => report !== null)
+    const missing = this.nodes.length - 1 - donor.reports.size
+    const contexts = groupBy(reports, contextKey)
+    const matching = contexts.find((group) => group.length >= this.quorum)
+    if (!matching) {
+      if ((contexts[0]?.length ?? 0) + missing < this.quorum) { this.endRepair(false, failed('repair snapshot context has no quorum')) }
+      return
+    }
+    const reference = matching[0][1]
+    const hashes = []
+    for (let index = 0; index < reference.hashes.length; index++) {
+      const groups = groupBy(matching, (report) => Buffer.from(report.hashes[index]).toString('hex'))
+      const winner = groups.find((group) => group.length >= this.quorum)
+      if (!winner) {
+        if ((groups[0]?.length ?? 0) + missing < this.quorum) { this.endRepair(false, failed(`repair group ${index} has no quorum`)) }
+        return
+      }
+      hashes.push(Buffer.from(winner[0][1].hashes[index]))
+    }
+    if (!this.localRepair?.db1) { return }
+    donor.hashes = hashes
+    donor.context = contextKey(reference)
+    donor.db2 = { pageSize: reference.pageSize, pageCount: reference.pageCount,
+      autoVacuum: reference.autoVacuum, repairPages: donor.pages, hashes }
+    donor.groups = hashes.flatMap((hash, index) => {
+      const old = donor.inventory?.hashes[index]
+      return old && equal(old, hash) ? [] : [index]
+    })
+    donor.phase = PHASE_READY
+    this.updateDb2SourcesAndNominee()
+    this.pumpLeader()
+  }
+
+  updateDb2SourcesAndNominee() {
+    const donor = this.donor
+    const matching = [...donor.reports].filter(([, report]) => report && contextKey(report) === donor.context)
+    donor.sources = donor.hashes.map((hash, index) => matching
+      .filter(([, report]) => equal(report.hashes[index], hash))
+      .map(([id]) => id).sort((a, b) => a === this.id ? -1 : b === this.id ? 1 : a.localeCompare(b)))
+    donor.nominee = this.nodes.find((id) => {
+      const report = donor.reports.get(id)
+      return report && (contextKey(report) !== donor.context ||
+        report.hashes.some((hash, index) => !equal(hash, donor.hashes[index])))
+    }) ?? null
+  }
+
+  pumpLeader() {
+    if (this.donor?.phase === PHASE_DRAINING) {
+      super.pumpLeader()
+      const donor = this.donor
+      if (!donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
+          this.pendingCommand || this.leaderCommand || this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
+      donor.phase = PHASE_COMMITTING
+      this.appendEntry(pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages }), (error) => {
+        if (this.donor !== donor) { return }
+        if (error) { this.endRepair(false, error); this.follower() }
+      })
+      return
+    }
+    if (this.donor && [PHASE_COMMITTING, PHASE_PINNING].includes(this.donor.phase)) { return }
+    super.pumpLeader()
+  }
+
+  holdReplication(target) {
+    const state = this.replication.get(target)
+    if (!state) { return }
+    state.cancelled = true
+    this.executor.cancel(state.retryTimer)
+    for (const cid of [state.cid, ...state.heartbeatCids]) {
+      const pending = this.requests.get(cid)
+      if (pending) { this.executor.cancel(pending.timer) }
+      this.requests.delete(cid)
+    }
+    this.replication.delete(target)
+    this.pongs.delete(target)
+  }
+
+  restoreReplication(target) {
+    if (this.state !== LEADER || this.replication.has(target)) { return }
+    const state = { to: target, term: this.term, nextIndex: this.seq + 1n, matchIndex: -1n,
+      cid: null, retryTimer: null, cancelled: false, heartbeatCids: new Set() }
+    this.replication.set(target, state)
+    this.heartbeatFollower(state)
+  }
+
+  admitRepair(from, message) {
+    if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
+    if (message.term !== this.term) { throw failed('repair leader term changed', Err.TERM_DIFF) }
+    if (!this.repair.repairPages) { throw failed('online repair is disabled') }
+    if (this.quorum >= this.nodes.length) { throw failed('repair cannot obtain quorum without its target') }
+    if (this.donor) {
+      if (this.donor.session.target !== from || this.donor.session.attempt !== message.attempt) {
+        throw failed('another repair is active', Err.REPAIR_BUSY)
+      }
+      return
+    }
+    const session = { target: from, attempt: message.attempt, leader: this.id, term: this.term }
+    if (this.repairRetired.has(utilr.attemptKey(session))) {
+      throw failed('repair attempt is already retired')
+    }
+    if (message.inventory && message.inventory.hashes.length !== Math.ceil(message.inventory.pageCount / message.repairPages)) {
+      throw failed('repair inventory has an incomplete group vector', Err.RPC_ILLEGAL)
+    }
+    this.nextRepair = null
+    const donor = { session, phase: PHASE_DRAINING, pages: message.repairPages, inventory: message.inventory,
+      reports: new Map(), pinned: new Set(), unavailable: new Set(), timer: null }
+    this.donor = donor
+    this.holdReplication(from)
+    donor.timer = this.executor.after(this.repair.repairTimeout, () => {
+      if (this.donor === donor) { this.endRepair(false, failed('repair deadline expired', Err.REPAIR_TIMEOUT)) }
+    })
+    this.executor.enqueue(() => this.pumpLeader())
+  }
+
+  releaseLocal(session, complete=() => {}) {
+    this.repairRetired.add(utilr.attemptKey(session))
+    this.proc._repair1.release(session)
+    if (this.pinAfterCommit && utilr.sameAttempt(this.pinAfterCommit, session)) { this.pinAfterCommit = null }
+    if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) { this.localRepair = null }
+    for (const [cid, read] of this.db2Reads) {
+      if (utilr.sameAttempt(read.session, session)) { this.db2Reads.delete(cid) }
+    }
+    for (const [cid, release] of this.db2Releases) {
+      if (utilr.sameAttempt(release.session, session)) { this.db2Releases.delete(cid) }
+    }
+    this.requestRepairDb2Release(session, complete)
+    this.executor.enqueue(() => this.applyNextReady())
+  }
+
+  releaseFollower(to, session) {
+    const key = `${utilr.attemptKey(session)}:${to}`
+    if (this.repairReleases.has(key)) { return }
+    const release = { session, timer: null }
+    this.repairReleases.set(key, release)
+    const send = () => {
+      if (this.repairReleases.get(key) !== release || this.state !== LEADER || this.term !== session.term) { return }
+      this.request(to, { type: 'repair_release', session }, this.rpcTimeout, (error) => {
+        if (this.repairReleases.get(key) !== release) { return }
+        if (!error) { this.repairReleases.delete(key) }
+        else { release.timer = this.executor.after(this.retryms, send) }
+      })
+    }
+    send()
+  }
+
+  endRepair(success, error=null) {
+    const donor = this.donor
+    if (!donor) { return }
+    this.donor = null
+    this.executor.cancel(donor.timer)
+    this.readyRepair = { session: donor.session, success, error }
+    this.releaseLocal(donor.session)
+    if (this.state === LEADER && this.term === donor.session.term) {
+      this.restoreReplication(donor.session.target)
+      for (const to of this.nodes) {
+        if (to !== this.id && to !== donor.session.target) { this.releaseFollower(to, donor.session) }
+      }
+      if (success && donor.nominee) { this.nextRepair = { target: donor.session.target, next: donor.nominee, due: false } }
+      this.executor.enqueue(() => this.pumpLeader())
+    }
+    if (error) { this.warn(error) }
+  }
+
+  replicated(target) {
+    if (this.nextRepair?.target === target) {
+      this.nextRepair.due = true
+      this.executor.enqueue(() => this.pumpLeader())
+    }
+  }
+
+  repairAck(to, cid, fields={}) { this.send(to, { type: 'ack', cid, term: this.term, ...fields }) }
+
+  requireDonor(from, session) {
+    if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
+    const donor = this.donor
+    if (!donor || donor.session.target !== from || !utilr.sameSession(donor.session, session)) {
+      throw failed('repair attempt is not active')
+    }
+    return donor
+  }
+
+  fetchGroup(session, group, sources, callback) {
+    const donor = this.donor
+    let transientError = null
+    const next = (index) => {
+      if (this.donor !== donor) { return }
+      const source = sources[index]
+      if (!source) { callback(transientError ?? failed('winning repair pages are unavailable')); return }
+      if (donor.unavailable.has(source)) { next(index + 1); return }
+      const received = (error, result) => {
+        if (this.donor !== donor) { return }
+        if (error) {
+          if ([Err.APPEND_TIMEOUT, Err.SEND_ERROR].includes(error.code)) { transientError = error }
+          else { donor.unavailable.add(source) }
+          next(index + 1)
+        } else { callback(null, result) }
+      }
+      if (source === this.id) {
+        this.requestRepairDb2Read(session, group, received)
+      } else {
+        this.request(source, { type: 'repair_fetch', session, group }, this.rpcTimeout,
+          (error, reply) => received(error, { pages: reply?.pages }))
+      }
+    }
+    next(0)
+  }
+
+  readRepairDb2(from, message, donor) {
+    const { group, session, cid } = message
+    const sources = donor.sources[group]
+    if (!sources) { throw failed('repair group is outside the winning image', Err.RPC_ILLEGAL) }
+    this.fetchGroup(session, group, sources, (error, result) => {
+      if (error) { this.rpcError(from, cid, error) }
+      else { this.repairAck(from, cid, { session, pages: result.pages }) }
+    })
+  }
+
+  receive(from, message) {
+    if (typeof message.type !== 'string' || !message.type.startsWith('repair_')) { super.receive(from, message); return }
+    if (this.stopped || !this.nodes.includes(from) || from === this.id) { return }
+    try {
+      utilr.validateRepairMessage(message)
+      const { cid, session } = message
+      if (message.type === 'repair_discover') {
+        this.repairAck(from, cid, { leader: this.leader }); return
+      }
+      if (message.type === 'repair_request') {
+        this.admitRepair(from, message)
+        this.repairAck(from, cid, { accepted: true, attempt: message.attempt, leader: this.id }); return
+      }
+      if (message.type === 'repair_status') {
+        if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
+        const donor = this.donor
+        if (!donor || donor.session.target !== from || donor.session.attempt !== message.attempt || message.term !== this.term) {
+          throw this.readyRepair?.error ?? failed('repair attempt is not active')
+        }
+        if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }
+        this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
+          db1: this.localRepair.db1, db2: donor.db2, groups: donor.groups }); return
+      }
+      if (message.type === 'repair_release') {
+        if (session.leader !== from || session.term !== this.term || this.leader !== from) {
+          throw failed('repair leader changed', Err.TERM_DIFF)
+        }
+        this.releaseLocal(session, (error) => error ? this.rpcError(from, cid, error) : this.repairAck(from, cid))
+        return
+      }
+      if (message.type === 'repair_pinned' || message.type === 'repair_report') {
+        if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, session) || from === session.target) {
+          throw failed('repair vote belongs to an inactive attempt')
+        }
+        if (message.type === 'repair_pinned') { this.recordPinned(from, session, message) }
+        else { this.recordReport(from, session, message.report ?? null, message.error ? errorFromWire(message.error) : null) }
+        this.repairAck(from, cid); return
+      }
+      if (message.type === 'repair_fetch') {
+        if (from !== session.leader || this.leader !== from || session.term !== this.term ||
+            !this.localRepair || !utilr.sameSession(this.localRepair.session, session)) { throw failed('repair snapshot is unavailable') }
+        this.requestRepairDb2Read(session, message.group, (error, result) => {
+          if (error) { this.rpcError(from, cid, error) }
+          else { this.repairAck(from, cid, { session, pages: result.pages }) }
+        })
+        return
+      }
+      if (message.type === 'repair_cancel') {
+        if (this.donor && from === this.donor.session.target && utilr.sameAttempt(this.donor.session, session)) { this.endRepair(false) }
+        this.repairAck(from, cid); return
+      }
+      if (message.type === 'repair_installed' && this.readyRepair?.success && from === session.target &&
+          this.state === LEADER && this.term === session.term && utilr.sameSession(this.readyRepair.session, session)) {
+        this.repairAck(from, cid); return
+      }
+      const donor = this.requireDonor(from, session)
+      if (message.type === 'repair_installed') {
+        if (donor.phase !== PHASE_READY) { throw failed('repair image is not ready') }
+        this.endRepair(true)
+        this.repairAck(from, cid); return
+      }
+      if (donor.phase !== PHASE_READY) { throw failed('repair image is not ready') }
+      if (message.type === 'repair_read_db1') {
+        const result = this.proc._repair1.read(session, message.start, message.count)
+        this.repairAck(from, cid, { session, ...result })
+      } else { this.readRepairDb2(from, message, donor) }
+    } catch (error) {
+      if (util.isCid(message.cid)) { this.rpcError(from, message.cid, error) }
+      else { this.warn(error) }
+    }
+  }
+}
+
+export { RepairEngine }

@@ -74,6 +74,55 @@ test('Apply receipt variants preserve original hashes and reject invalid initial
   t.end()
 })
 
+test('replication cancellation permits initial metadata and preserves its fence during receipt import', (t) => {
+  for (const seq of [0n, 1n]) {
+    const db = database()
+    try {
+      const entry = Buffer.from('committed Apply')
+      const hash = digestEntry(1n, entry)
+      db.prepare('INSERT INTO raft_log VALUES (0, 1, ?)').run(entry)
+      db.prepare('INSERT INTO raft_log VALUES (1, 1, ?)').run(entry)
+      if (seq === 1n) {
+        sql.copyApplyInto(db, { seq: 0n, entry_hash: hash, local_digest: Buffer.alloc(16) })
+      }
+      db.prepare('UPDATE monsterft_meta SET repair_state=?').run(Err.REPAIR_NO_REPL)
+      t.equal(sql.readMeta(db).repair_state, BigInt(Err.REPAIR_NO_REPL),
+        `fence is valid before receipt ${seq}`)
+      const receipt = { seq, entry_hash: hash, local_digest: Buffer.alloc(16, Number(seq)) }
+      const meta = sql.reconcileReceipt(db, receipt)
+      t.equal(meta.applied_seq, seq, 'completed Apply progress is imported')
+      t.equal(meta.pending_cmd_seq, seq === 0n ? null : seq, 'pending CMD is preserved')
+      t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_REPL), 'receipt import does not clear the fence')
+      t.deepEqual(sql.reconcileReceipt(db, receipt), meta, 'repeated reconciliation keeps the fence')
+    } finally { db.close() }
+  }
+  t.end()
+})
+
+test('a cancellation fence retains receipt identity, gap and pending-CMD checks', (t) => {
+  for (const fault of ['hash', 'gap', 'missing', 'pending', 'no quorum', 'outside']) {
+    const db = database()
+    try {
+      const entry = Buffer.from('committed Apply')
+      const hash = digestEntry(1n, entry)
+      db.prepare('INSERT INTO raft_log VALUES (0, 1, ?)').run(entry)
+      db.prepare('INSERT INTO raft_log VALUES (1, 1, ?)').run(entry)
+      sql.copyApplyInto(db, { seq: 0n, entry_hash: hash, local_digest: Buffer.alloc(16) })
+      const repair = fault === 'no quorum' ? Err.REPAIR_NO_QUORUM :
+        fault === 'outside' ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_REPL
+      db.prepare('UPDATE monsterft_meta SET repair_state=?').run(repair)
+      if (fault === 'pending') { db.exec('UPDATE monsterft_meta SET pending_cmd_seq=0') }
+      if (fault === 'missing') { db.exec('DELETE FROM raft_log WHERE seq=1') }
+      const receipt = { seq: fault === 'gap' ? 2n : 1n,
+        entry_hash: fault === 'hash' ? Buffer.alloc(16, 1) : hash, local_digest: Buffer.alloc(16, 2) }
+      const before = sql.readMeta(db)
+      t.throws(() => sql.reconcileReceipt(db, receipt), isCorrupt(Err.MONSTER_CORRUPT), fault)
+      t.deepEqual(sql.readMeta(db), before, `${fault} leaves checkpoint and fence unchanged`)
+    } finally { db.close() }
+  }
+  t.end()
+})
+
 test('startup rows and checkpoint references retain their corruption classifications', (t) => {
   const db = database()
   try {

@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
 import { cluster, until, roles } from './helper.js'
@@ -11,8 +12,8 @@ const types = (message) => message.data.map(({ entry }) => unpack(entry).type)
 const ack = (f, message) => f.rpc({
   type: 'ack', cid: message.cid, term: message.term, seq: message.seqP + 1n,
 })
-const submit = (f, clientId, values=[clientId]) =>
-  f.input('append', { clientId, items: values.map(buf) })
+const submit = (f, label, values=[label]) =>
+  f.input('append', { clientId: rpcId(label), items: values.map(buf) })
 const decision = (f, seq, digest=Buffer.alloc(16), from='b') =>
   f.rpc({ type: 'monster_outcome', cmdSeq: seq, digest }, from)
 const pending = (f) => {
@@ -21,8 +22,8 @@ const pending = (f) => {
   f.complete(messages(committed, 'execute', 'apply')[0], [[0, 'first']])
   return first
 }
-const clientReplies = (reply, clientId) => outputs(reply).filter(({ to, message }) =>
-  to === 'gate' && message.clientId === clientId).map(({ message }) => message)
+const clientReplies = (reply, label) => outputs(reply).filter(({ to, message }) =>
+  to === 'gate' && message.clientId === rpcId(label)).map(({ message }) => message)
 const errors = (f) => f.diagnostics.filter(({ type }) => type === 'error')
 
 test('an empty queue keeps initial CMD and final SYNC separate without waiting for more work', (t) => {
@@ -48,7 +49,7 @@ test('backlogged local and forwarded commands pair in FIFO order with separate r
   try {
     pending(f)
     submit(f, 'second', ['second-0', 'second-1'])
-    f.rpc({ type: 'fwd_cmd', cid: 'third', term: f.proc.engine.term, items: [buf('third')] }, 'c')
+    f.rpc({ type: 'fwd_cmd', cid: rpcId('third'), term: f.proc.engine.term, items: [buf('third')] }, 'c')
     const decided = decision(f, 1n)
     const pair = page(decided)
     t.deepEqual(types(pair), ['sync', 'cmd'], 'both records leave in the first replication page')
@@ -76,7 +77,7 @@ test('backlogged local and forwarded commands pair in FIFO order with separate r
     f.complete(third, [[0, 'third']])
     const final = decision(f, 5n)
     t.deepEqual(types(page(final)), ['sync'])
-    t.deepEqual(messages(final, 'ack', 'c').filter(({ cid }) => cid === 'third')
+    t.deepEqual(messages(final, 'ack', 'c').filter(({ cid }) => cid === rpcId('third'))
       .map(({ cmdSeq, results }) => [cmdSeq, results]), [[5n, [[0, 'third']]]])
     ack(f, page(final))
     t.deepEqual(f.rows().slice(1).map(({ entry }) => unpack(entry).type),
@@ -117,18 +118,22 @@ test('no-quorum and dissenting-leader decisions never attach a queued command', 
       decision(f, 1n, Buffer.alloc(16, 1))
       const decided = decision(f, 1n, Buffer.alloc(16, dissent ? 1 : 2), 'c')
       if (dissent) {
-        t.equal(decided, undefined, 'a dissenting leader publishes no completion')
+        t.equal(messages(decided, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
+          'a dissenting leader publishes its fence')
         t.equal(f.rows().length, 2, 'no decision or queued CMD is appended')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
-        t.equal(errors(f).length, 3, 'each Proc stops with its own repair error')
+        t.equal(errors(f).length, 3, 'each Proc reports its own repair error')
       } else {
         t.deepEqual(types(page(decided)), ['sync'])
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
         const fenced = ack(f, page(decided))
         t.equal(messages(fenced, 'execute', 'apply').length, 0)
-        t.equal(clientReplies(fenced, 'second')[0].code, Err.REPAIR_NO_QUORUM)
-        t.ok(f.procs.every((proc) => proc.isOpen), 'no-quorum remains a live fence')
-        t.equal(f.proc.engine.pendingCommand, null)
+        t.equal(messages(fenced, 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+          'shutdown control does not wait for a queued client reply')
+        t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced), 'no-quorum leaves Procs inert after SYNC applies')
+        t.equal(f.state().meta.pending_cmd_seq, null)
+        t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
+        t.equal(f.rows().length, 3, 'queued command is never appended')
       }
     } finally { f.close() }
   }
@@ -150,12 +155,14 @@ test('a dissenting follower fences before executing the CMD paired with SYNC', (
       seqP: 1n, termP: 1n, commitSeq: 3n,
       data: [record(1n, sync), record(1n, cmd([buf('must not execute')], [1n, 2n, 1n]))],
     }))
-    t.equal(fenced, undefined, 'fatal repair publishes no completion or next execution')
+    t.equal(messages(fenced, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
+      'repair reports its durable fence')
+    t.equal(messages(fenced, 'execute', 'apply').length, 0, 'the next command is not executed')
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE), 'the repair fence commits')
     t.equal(f.state().meta.applied_seq, 2n, 'only the SYNC is applied')
     t.equal(readApply(f.db2).seq, 1n, 'the prior Apply receipt remains unchanged')
     t.deepEqual(errors(f).map(({ error }) => error.code), roles.map(() => Err.REPAIR_OUTSIDE))
-    t.ok(f.procs.every((proc) => !proc.isOpen))
+    t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
   } finally { f.close() }
   t.end()
 })
@@ -165,7 +172,7 @@ test('drain before deciding rejects queued work and appends only SYNC', (t) => {
   try {
     pending(f)
     submit(f, 'second')
-    const draining = f.input('drain', { clientId: 'drain' })
+    const draining = f.input('drain', { clientId: rpcId('drain') })
     t.equal(clientReplies(draining, 'second')[0].code, Err.DRAINING)
     t.equal(clientReplies(draining, 'drain').length, 0)
     const decided = decision(f, 1n)
@@ -185,7 +192,7 @@ test('drain after paired replication applies SYNC and leaves the unstarted CMD f
     pending(f)
     submit(f, 'second')
     const pair = page(decision(f, 1n))
-    f.input('drain', { clientId: 'drain' })
+    f.input('drain', { clientId: rpcId('drain') })
     const drained = ack(f, pair)
     t.equal(clientReplies(drained, 'drain')[0].type, 'ack')
     t.equal(messages(drained, 'execute', 'apply').length, 0)

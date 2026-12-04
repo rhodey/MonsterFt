@@ -1,6 +1,8 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
+import { readDatabase, readState } from '../src/storage.js'
 import { isFwdCmdAck } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
@@ -15,7 +17,7 @@ function pending(f) {
 const page = (r) => messages(r, 'append', 'b').find((msg) => msg.data)
 const ack = (f, msg, from='b') => f.rpc({ type: 'ack', cid: msg.cid, term: msg.term, seq: msg.seqP + 1n }, from)
 function active(f) {
-  const request = f.input('append', { clientId: 'user', items: [Buffer.from('item')] })
+  const request = f.input('append', { clientId: rpcId('user'), items: [Buffer.from('item')] })
   const r = ack(f, page(request))
   f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)
 }
@@ -27,7 +29,7 @@ test('queued commands resume after first setup and later election no-ops', (t) =
       if (initialized) f.setup()
       const election = f.elect()
       const noopSeq = f.proc.log.seq
-      const queued = f.input('append', { clientId: 'queued', items: [Buffer.from('item')] })
+      const queued = f.input('append', { clientId: rpcId('queued'), items: [Buffer.from('item')] })
       t.equal(f.proc.log.seq, noopSeq, 'command waits for the election no-op to commit')
       t.equal(messages(queued, 'execute', 'apply').length, 0)
       let released = ack(f, page(election))
@@ -44,7 +46,7 @@ test('queued commands resume after first setup and later election no-ops', (t) =
       f.complete(execute, [[0, 'ok']], digest)
       const decision = f.rpc({ type: 'monster_outcome', cmdSeq: execute.seq, digest })
       t.deepEqual(messages(decision, 'ack', 'gate').map(({ clientId, results }) => [clientId, results]),
-        [['queued', [[0, 'ok']]]], 'queued caller receives its command result')
+        [[rpcId('queued'), [[0, 'ok']]]], 'queued caller receives its command result')
       ack(f, page(decision))
       t.equal(f.state().meta.pending_cmd_seq, null, 'SYNC completes the queued command')
     } finally { f.close() }
@@ -55,14 +57,14 @@ test('queued commands resume after first setup and later election no-ops', (t) =
 test('Apply completions distinguish malformed ticks from pending execution mismatches', (t) => {
   for (const [name, fields, code] of [
     ['no pending execution', null, Err.MONSTER_ILLEGAL],
-    ['different execution CID', { cid: 'different' }, Err.MONSTER_ILLEGAL],
+    ['different execution CID', { cid: rpcId('different') }, Err.MONSTER_ILLEGAL],
     ['different execution tick', { tickCount: 0n }, Err.MONSTER_ILLEGAL],
     ['malformed execution tick', { tickCount: -1n }, Err.RPC_ILLEGAL],
   ]) {
     const f = protocol()
     try {
       const execute = fields === null
-        ? { cid: 'completed', tickCount: 0n, seq: 0n, entryHash: Buffer.alloc(16) }
+        ? { cid: rpcId('completed'), tickCount: 0n, seq: 0n, entryHash: Buffer.alloc(16) }
         : messages(f.rpc(append({ data: [record()], commitSeq: 0n })), 'execute', 'apply')[0]
       const before = f.state().meta
       const reply = {
@@ -75,6 +77,58 @@ test('Apply completions distinguish malformed ticks from pending execution misma
         t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} preserves fatal handling`)
       }
       t.deepEqual(f.state().meta, before, `${name}: protocol receipt remains unchanged`)
+    } finally { f.close() }
+  }
+  t.end()
+})
+
+test('Apply completion errors distinguish corrupt receipts, malformed outcomes and execution mismatches', (t) => {
+  for (const {
+    name, setup = false, receipt: fields = {}, outcomes = [[0, 'ok']], code, message,
+  } of [
+    { name: 'malformed receipt hash', receipt: { entry_hash: Buffer.alloc(15) },
+      code: Err.MONSTER_CORRUPT },
+    { name: 'nonzero setup digest', setup: true, receipt: { local_digest: digest }, outcomes: [],
+      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+    { name: 'corrupt setup digest before sequence mismatch', receipt: { seq: 0n },
+      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+    { name: 'different receipt sequence', receipt: { seq: 2n },
+      code: Err.MONSTER_ILLEGAL, message: 'Apply receipt sequence does not match execution' },
+    { name: 'different receipt entry hash', receipt: { entry_hash: Buffer.alloc(16, 8) },
+      code: Err.MONSTER_ILLEGAL, message: 'Apply receipt entry hash does not match execution' },
+    { name: 'missing outcomes', outcomes: null, code: Err.RPC_ILLEGAL },
+    { name: 'non-array outcomes', outcomes: {}, code: Err.RPC_ILLEGAL },
+    { name: 'malformed fulfilled outcome', outcomes: [[0]], code: Err.RPC_ILLEGAL },
+    { name: 'malformed rejected outcome', outcomes: [[1, 'failed']], code: Err.RPC_ILLEGAL },
+    { name: 'too few outcomes', outcomes: [], code: Err.MONSTER_ILLEGAL,
+      message: 'Apply outcome count does not match execution' },
+    { name: 'too many outcomes', outcomes: [[0, 'ok'], [0, 'extra']], code: Err.MONSTER_ILLEGAL,
+      message: 'Apply outcome count does not match execution' },
+  ]) {
+    const f = protocol()
+    try {
+      if (!setup) f.setup()
+      const committed = f.rpc(append(setup ? { data: [record()], commitSeq: 0n } : {
+        seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n,
+      }))
+      const execute = messages(committed, 'execute', 'apply')[0]
+      const metadata = () => f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
+      const before = metadata()
+      const published = []
+      f.onSend = (proc, reply) => published.push({ role: proc.role, reply })
+      const reply = {
+        type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
+        receipt: { seq: execute.seq, entry_hash: execute.entryHash,
+          local_digest: setup ? Buffer.alloc(16) : digest, ...fields },
+        outcomes,
+      }
+      f.input('apply_result', { reply })
+      t.deepEqual(published, [], `${name}: no Proc publishes the failed input`)
+      for (const proc of f.procs) {
+        t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} reports the expected code`)
+        if (message) t.equal(proc._fatalError?.message, message, `${name}: ${proc.role} identifies the failure`)
+      }
+      t.deepEqual(metadata(), before, `${name}: all DB1 metadata remains unchanged`)
     } finally { f.close() }
   }
   t.end()
@@ -132,7 +186,8 @@ test('SYNC membership takes precedence over the unlisted digest comparison', (t)
       pending(f)
       f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, pack(sync(fields)))] }))
       t.equal(f.state().meta.repair_state, BigInt(expected))
-      t.equal(f.proc.isOpen, expected === 0)
+      t.ok(f.proc.isOpen, 'Proc remains available for coordinated cleanup')
+      t.equal(f.proc._fenced, expected !== 0)
     } finally { f.close() }
   }
   t.end()
@@ -141,7 +196,7 @@ test('SYNC membership takes precedence over the unlisted digest comparison', (t)
 test('early and stale reports remain isolated from later command decisions', (t) => {
   const f = protocol().leader()
   try {
-    const r = ack(f, page(f.input('append', { clientId: 'user', items: [Buffer.from('item')] })))
+    const r = ack(f, page(f.input('append', { clientId: rpcId('user'), items: [Buffer.from('item')] })))
     f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest })
     t.equal(f.proc.log.seq, 1n, 'remote outcome cannot decide before local receipt')
     for (const msg of [
@@ -170,7 +225,7 @@ test('early and stale reports remain isolated from later command decisions', (t)
 test('five-member quorum remains possible until all matching groups are exhausted', (t) => {
   const f = protocol({}, ['a', 'b', 'c', 'd', 'e']).leader()
   try {
-    const submitted = f.input('append', { clientId: 'user', items: [Buffer.from('item')] })
+    const submitted = f.input('append', { clientId: rpcId('user'), items: [Buffer.from('item')] })
     let applied
     for (const from of ['b', 'c']) applied = ack(f,
       messages(submitted, 'append', from).find((msg) => msg.data), from)
@@ -190,9 +245,9 @@ test('five-member quorum remains possible until all matching groups are exhauste
 test('forwarded responses validate complete tuples and settle only their correlated request', (t) => {
   const f = protocol().setup()
   try {
-    const sent = f.input('append', { clientId: 'client', items: [Buffer.from('one'), Buffer.from('two')] })
+    const sent = f.input('append', { clientId: rpcId('client'), items: [Buffer.from('one'), Buffer.from('two')] })
     const request = messages(sent, 'fwd_cmd')[0]
-    t.notEqual(request.cid, 'client', 'forwarding uses its own RPC call ID')
+    t.notEqual(request.cid, rpcId('client'), 'forwarding uses its own RPC call ID')
     t.notOk(Object.hasOwn(request, 'clientId'), 'the original client ID stays on its originating node')
     const valid = { type: 'ack', cid: request.cid, term: 1n, cmdSeq: 1n,
       results: [[0, 42], [1, 'failure', 17, 19, 'shared trace']] }
@@ -225,7 +280,7 @@ test('forwarded responses validate complete tuples and settle only their correla
     const result = outputs(f.rpc(valid)).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type)).message
     t.deepEqual(result.results, valid.results)
-    t.equal(result.clientId, 'client', 'local result preserves the original client ID')
+    t.equal(result.clientId, rpcId('client'), 'local result preserves the original client ID')
     t.notOk(Object.hasOwn(result, 'cid'), 'local result does not rename the client ID')
     t.notOk(f.proc.engine.requests.has(request.cid))
     t.equal(outputs(f.rpc(valid)).filter(({ to, message }) =>
@@ -233,7 +288,7 @@ test('forwarded responses validate complete tuples and settle only their correla
     const noStack = { ...valid, results: [[0, 42], [1, 'failure', 17, 19]] }
     t.ok(isFwdCmdAck(noStack, 2), 'missing optional stack is valid')
 
-    const later = messages(f.input('append', { clientId: 'later', items: [Buffer.from('x')] }), 'fwd_cmd')[0]
+    const later = messages(f.input('append', { clientId: rpcId('later'), items: [Buffer.from('x')] }), 'fwd_cmd')[0]
     const timed = f.tick(f.proc.executor.timems + 500)
     t.equal(outputs(timed).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type)).message.code, Err.APPEND_TIMEOUT)
@@ -248,25 +303,25 @@ test('forwarding preserves state rejections and shared remote error stacks', (t)
   const f = protocol()
   try {
     const response = (r, cid) => outputs(r).find(({ message }) => message.cid === cid)?.message
-    const rejected = messages(f.input('append', { clientId: 'no-leader', items: [Buffer.from('x')] }), 'err', 'gate')[0]
+    const rejected = messages(f.input('append', { clientId: rpcId('no-leader'), items: [Buffer.from('x')] }), 'err', 'gate')[0]
     t.equal(rejected.code, Err.NO_LEADER)
-    t.equal(rejected.clientId, 'no-leader')
+    t.equal(rejected.clientId, rpcId('no-leader'))
     t.notOk(Object.hasOwn(rejected, 'cid'))
-    const request = { type: 'fwd_cmd', cid: 'forward', term: 0n, items: [Buffer.from('x')] }
+    const request = { type: 'fwd_cmd', cid: rpcId('forward'), term: 0n, items: [Buffer.from('x')] }
     t.equal(response(f.rpc(request), request.cid).code, Err.NOT_LEADER)
     f.leader()
     t.equal(response(f.rpc(request), request.cid).code, Err.TERM_DIFF)
-    f.input('drain', { clientId: 'drain' })
+    f.input('drain', { clientId: rpcId('drain') })
     t.equal(response(f.rpc({ ...request, term: 1n }), request.cid).code, Err.DRAINING)
   } finally { f.close() }
   const receiver = protocol().setup()
   try {
-    const request = messages(receiver.input('append', { clientId: 'user', items: [Buffer.from('x')] }), 'fwd_cmd')[0]
+    const request = messages(receiver.input('append', { clientId: rpcId('user'), items: [Buffer.from('x')] }), 'fwd_cmd')[0]
     const r = receiver.rpc({ type: 'err', term: 2n, cid: request.cid, message: 'remote failure',
       code: Err.SQLITE_ERROR, sqlCode: 5, stack: 'shared remote trace' })
     const result = outputs(r).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type)).message
-    t.equal(result.clientId, 'user', 'forwarding errors retain the original client ID')
+    t.equal(result.clientId, rpcId('user'), 'forwarding errors retain the original client ID')
     t.notOk(Object.hasOwn(result, 'cid'))
     t.equal(receiver.proc.engine.term, 2n, 'valid higher-term reply advances election')
     t.deepEqual([result.message, result.code, result.sqlCode, result.stack],
@@ -280,7 +335,7 @@ test('leadership loss rejects queued work and recovery decides without replay', 
     const f = protocol().leader()
     try {
       active(f)
-      f.input('append', { clientId: 'queued', items: [Buffer.from('must not run')] })
+      f.input('append', { clientId: rpcId('queued'), items: [Buffer.from('must not run')] })
       const lost = f.rpc(append({ term: 2n, seqP: 1n, termP: 1n, commitSeq: 1n }))
       t.deepEqual(outputs(lost).filter(({ to, message }) =>
         to === 'gate' && ['ack', 'err'].includes(message.type)).map(({ message }) => message.code),
@@ -294,7 +349,7 @@ test('leadership loss rejects queued work and recovery decides without replay', 
         digest: Buffer.alloc(16, outcome === 'outside' ? 8 : 9) }, 'c')
       if (outcome === 'outside') {
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
-        t.notOk(f.proc.isOpen)
+        t.ok(f.proc.isOpen && f.proc._fenced, 'the fenced Proc awaits coordinated cleanup')
       } else {
         t.equal(unpack(f.proc.log.head).quorum, outcome === 'agree')
       }
@@ -322,7 +377,7 @@ test('SYNC insertion failure discards buffered success; later timeout cannot rep
       if (failure === 'timeout') {
         const results = messages(r, 'ack', 'gate')
         t.equal(results.length, 1)
-        t.equal(results[0].clientId, 'user', 'leader result retains the client ID')
+        t.equal(results[0].clientId, rpcId('user'), 'leader result retains the client ID')
         t.notOk(Object.hasOwn(results[0], 'cid'))
         const timed = f.tick(f.proc.executor.timems + 60)
         t.equal(outputs(timed).filter(({ to, message }) =>

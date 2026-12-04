@@ -19,7 +19,7 @@ pub fn endpoints(role: &str) -> (String, String) {
 }
 
 pub async fn run(role: &str, args: &[String]) -> Result<()> {
-    if args.len() != 5 || !NODES.contains(&args[0].as_str()) {
+    if args.len() != 6 || !NODES.contains(&args[0].as_str()) {
         return Err(error("invalid child arguments"));
     }
     let id = args[0].clone();
@@ -89,18 +89,31 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
             "procC" => ProcRole::C,
             _ => return Err(error("invalid owner role")),
         };
+        let mut options = Options::default();
+        options.protocol.append_timeout = args[5]
+            .parse()
+            .map_err(|_| error("invalid append timeout"))?;
         let mut proc = Proc::new(
             proc_role,
             &id,
             NODES.iter().map(|n| (*n).into()).collect(),
             local_send,
             database_path,
-            Options::default(),
+            options,
         )?;
-        let stopped = proc.stop_handle();
+        let mut repair_exit_scheduled = false;
         proc.diagnostics.on_error(move |e| {
             eprintln!("{id}/{}: {e}", proc_role.as_str());
-            if e.code != Some(Code::RepairNoQuorum) || stopped.is_stopped() {
+            if matches!(e.code, Some(Code::RepairNoQuorum | Code::RepairOutside)) {
+                // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
+                if !repair_exit_scheduled {
+                    repair_exit_scheduled = true;
+                    tokio::task::spawn_local(async {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        std::process::exit(1);
+                    });
+                }
+            } else {
                 std::process::exit(1);
             }
         });

@@ -1,7 +1,8 @@
 //! Local RPCs carry the same frames in process and through shared memory.
 use crate::{
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Seed},
+    protocol::{ApplyCompletion, ApplyReply, Seed},
+    repair::types::{RepairInput, RepairSettings},
     storage::{Capture, Receipt},
 };
 use bytes::Bytes;
@@ -64,7 +65,10 @@ impl StartupRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Input {
-    Start,
+    Start {
+        #[serde(rename = "pageCount")]
+        page_count: u32,
+    },
     Tick,
     ClusterMessage {
         #[serde(deserialize_with = "crate::binary::bytes")]
@@ -81,8 +85,10 @@ pub enum Input {
         client_id: String,
     },
     ApplyResult {
-        reply: ApplyCompletion,
+        reply: ApplyReply,
     },
+    #[serde(untagged)]
+    Repair(RepairInput),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,20 +101,31 @@ pub struct OrderedInput {
 }
 impl OrderedInput {
     pub fn validate(&self) -> Result<()> {
-        if self.cid.is_empty() || self.tick_count < 0 || self.timems > i64::MAX as u64 {
+        if !crate::repair::types::is_cid(&self.cid)
+            || self.tick_count < 0
+            || self.timems > i64::MAX as u64
+        {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "Proc input fields are illegal",
             ));
         }
         match &self.input {
-            Input::Append { client_id, items } if client_id.is_empty() || items.is_empty() => Err(
-                Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
+            Input::Repair(input) => input.validate(),
+            Input::Start { page_count } if !(1..=0xffff_fffe).contains(page_count) => Err(
+                Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"),
             ),
-            Input::Drain { client_id } if client_id.is_empty() => Err(Error::new(
-                Code::RpcIllegal,
-                "Proc drain clientId is illegal",
-            )),
+            Input::Append { client_id, items }
+                if !crate::repair::types::is_cid(client_id) || items.is_empty() =>
+            {
+                Err(Error::new(
+                    Code::RpcIllegal,
+                    "Proc append fields are illegal",
+                ))
+            }
+            Input::Drain { client_id } if !crate::repair::types::is_cid(client_id) => Err(
+                Error::new(Code::RpcIllegal, "Proc drain clientId is illegal"),
+            ),
             _ => Ok(()),
         }
     }
@@ -129,13 +146,31 @@ pub enum LocalReply {
         outputs: Option<Vec<Bytes>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<Capture>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::storage::optional_digest"
+        )]
+        state: Option<crate::storage::Digest>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcomes: Option<Vec<crate::protocol::Outcome>>,
+        #[serde(rename = "pageCount", default, skip_serializing_if = "Option::is_none")]
+        page_count: Option<u32>,
+        #[serde(
+            rename = "appendTimeout",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        append_timeout: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<RepairSettings>,
     },
     Err {
         cid: String,
+        #[serde(rename = "tickCount", default, skip_serializing_if = "Option::is_none")]
+        tick_count: Option<i64>,
         #[serde(flatten)]
         error: Error,
     },
@@ -147,8 +182,12 @@ impl LocalReply {
             tick_count: None,
             outputs: None,
             selection: None,
+            state: None,
             receipt: None,
             outcomes: None,
+            page_count: None,
+            append_timeout: None,
+            repair: None,
         }
     }
     pub fn cid(&self) -> &str {
@@ -162,8 +201,12 @@ impl LocalReply {
             tick_count: Some(completion.tick_count),
             outputs: None,
             selection: None,
+            state: None,
             receipt: Some(completion.receipt),
             outcomes: Some(completion.outcomes),
+            page_count: None,
+            append_timeout: None,
+            repair: None,
         }
     }
 }

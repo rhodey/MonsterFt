@@ -4,8 +4,27 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, ErrorWithCode, wrapError } from '../src/error.js'
+import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, REPAIR_NO_REPL, LOCAL_DISAGREE, ErrorWithCode, wrapError } from '../src/error.js'
+import { ErrorCodes } from '../src/index.js'
 import { normalizeKeepOptions } from '../src/utilm.js'
+import { encodeFrame, decodeFrame, errorToWire, errorFromWire } from '../src/wire.js'
+
+test('cancelled replication repair errors survive the public and wire boundaries', (t) => {
+  t.equal(ErrorCodes.REPAIR_NO_REPL, REPAIR_NO_REPL)
+  t.equal(REPAIR_NO_REPL, 10021)
+  t.equal(ErrorCodes.LOCAL_DISAGREE, LOCAL_DISAGREE)
+  t.equal(LOCAL_DISAGREE, 10028)
+  t.notOk(Object.hasOwn(ErrorCodes, 'LOCAL_DIVERGENCE'))
+  t.ok(Object.isFrozen(ErrorCodes))
+  const error = new ErrorWithCode('repair required', ErrorCodes.REPAIR_NO_REPL)
+  const message = decodeFrame(encodeFrame(errorToWire(error, false)))
+  t.deepEqual(message, { message: 'repair required', code: REPAIR_NO_REPL, sqlCode: null })
+  const received = errorFromWire(message)
+  t.ok(received instanceof ErrorWithCode)
+  t.equal(received.code, ErrorCodes.REPAIR_NO_REPL)
+  t.equal(received.message, error.message)
+  t.end()
+})
 
 test('uncaught Apply failures keep their original header and callback frame', (t) => {
   const helper = new URL('./helper.js', import.meta.url).href
@@ -182,7 +201,18 @@ test('wrapError preserves a native SQLite exception stack and numeric codes', (t
 })
 
 test('normalizeKeepOptions disables or normalizes automatic retention', (t) => {
-  t.equal(normalizeKeepOptions({}), null, 'omitted options disable retention')
+  t.deepEqual(normalizeKeepOptions({}), { target: 100_000n, trigger: 102_000n },
+    'omitted options enable the default retention window')
+  t.deepEqual(normalizeKeepOptions({ keepTarget: undefined, keepTrigger: undefined }),
+    { target: 100_000n, trigger: 102_000n }, 'explicit undefined options use defaults')
+  t.deepEqual(normalizeKeepOptions({ keepTarget: 2 }), { target: 2n, trigger: 102_000n },
+    'an omitted trigger keeps its default')
+  t.deepEqual(normalizeKeepOptions({ keepTrigger: 200_000 }), { target: 100_000n, trigger: 200_000n },
+    'an omitted target keeps its default')
+  for (const keepTrigger of [undefined, 0, 102_000, -1, null]) {
+    t.equal(normalizeKeepOptions({ keepTarget: 0, keepTrigger }), null,
+      'zero target disables retention regardless of the trigger')
+  }
 
   const keep = normalizeKeepOptions({
     keepTarget: 2,
@@ -196,14 +226,18 @@ test('normalizeKeepOptions disables or normalizes automatic retention', (t) => {
 
 test('normalizeKeepOptions validates both retention boundaries', (t) => {
   const invalid = [
-    [{ keepTarget: 2 }, /must be supplied together/,
-      'partial configuration'],
-    [{ keepTrigger: 3 }, /must be supplied together/,
-      'missing target'],
+    [{ keepTarget: 102_000 }, /keepTarget must be < keepTrigger/,
+      'target must remain below the default trigger'],
+    [{ keepTrigger: 3 }, /keepTarget must be < keepTrigger/,
+      'trigger must exceed the default target'],
     [{ keepTarget: 2n, keepTrigger: 3 },
       /keepTarget must be a safe integer/, 'non-integer configuration'],
     [{ keepTarget: 1, keepTrigger: 3 },
       /keepTarget must be >= 2/, 'target minimum'],
+    [{ keepTarget: -1, keepTrigger: 3 },
+      /keepTarget must be >= 2/, 'negative target'],
+    [{ keepTarget: 2, keepTrigger: 0 },
+      /keepTarget must be < keepTrigger/, 'zero trigger cannot disable an enabled target'],
     [{ keepTarget: 3, keepTrigger: 3 },
       /keepTarget must be < keepTrigger/, 'target ordering'],
     [{ keepTarget: 4, keepTrigger: 3 },

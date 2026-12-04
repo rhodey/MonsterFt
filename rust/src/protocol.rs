@@ -84,9 +84,7 @@ impl Event {
         match self {
             Self::Change { .. } => {}
             Self::Commit { seq, .. } if *seq >= 0 => {}
-            Self::Cmd {
-                cmd_seq, cmd_count, ..
-            } if *cmd_seq >= 0 && *cmd_count > 0 => {}
+            Self::Cmd { cmd_seq, .. } if *cmd_seq >= 0 => {}
             Self::Sync {
                 cmd_seq,
                 sync_seq,
@@ -215,6 +213,48 @@ pub struct CommandResult {
     pub results: Vec<Outcome>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrubRange {
+    pub start: u32,
+    pub count: u32,
+    pub cycle_end: u32,
+}
+impl ScrubRange {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=0xffff_fffe).contains(&self.start)
+            || !(1..=0xffff_fffe).contains(&self.count)
+            || !(1..=0xffff_fffe).contains(&self.cycle_end)
+            || u64::from(self.start) + u64::from(self.count) - 1 > u64::from(self.cycle_end)
+        {
+            return Err(Error::new(Code::RpcIllegal, "scrub range is illegal"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrubResult {
+    pub page_count: u32,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub digest: Hash,
+}
+impl ScrubResult {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=0xffff_fffe).contains(&self.page_count) {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "scrub result pageCount is illegal",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
@@ -223,6 +263,19 @@ pub enum Entry {
         match_index: Vec<Seq>,
         #[serde(deserialize_with = "crate::binary::many")]
         items: Vec<Bytes>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scrub: Option<ScrubRange>,
+        #[serde(
+            rename = "repairComplete",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        repair_complete: Option<String>,
+    },
+    RepairBegin {
+        session: crate::repair::types::RepairSession,
+        #[serde(rename = "repairPages")]
+        repair_pages: u32,
     },
     Sync {
         #[serde(rename = "cmdSeq")]
@@ -238,12 +291,42 @@ impl Entry {
     pub fn validate(&self, nodes: &[String], quorum_size: usize, seq: Seq) -> Result<()> {
         let illegal = |s| Error::new(Code::MonsterCorrupt, s);
         match self {
-            Self::Cmd { match_index, items } => {
-                if items.is_empty()
+            Self::Cmd {
+                match_index,
+                items,
+                scrub,
+                repair_complete,
+            } => {
+                if items.is_empty() != (scrub.is_some() || repair_complete.is_some())
+                    || (scrub.is_some() && repair_complete.is_some())
+                    || repair_complete
+                        .as_ref()
+                        .is_some_and(|id| !nodes.contains(id))
                     || match_index.len() != nodes.len()
                     || match_index.iter().any(|p| *p < -1 || *p >= seq)
                 {
                     return Err(illegal("CMD entry items or matchIndex is corrupt"));
+                }
+                if let Some(scrub) = scrub {
+                    scrub
+                        .validate()
+                        .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
+                }
+            }
+            Self::RepairBegin {
+                session,
+                repair_pages,
+            } => {
+                session
+                    .validate(false)
+                    .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
+                if !nodes.contains(&session.target)
+                    || !nodes.contains(&session.leader)
+                    || session.target == session.leader
+                    || *repair_pages == 0
+                    || *repair_pages > 0xffff_fffe
+                {
+                    return Err(illegal("repair boundary is corrupt"));
                 }
             }
             Self::Sync {
@@ -282,14 +365,28 @@ pub struct Execute {
     #[serde(deserialize_with = "crate::binary::optional_many")]
     pub items: Option<Vec<Bytes>>,
     pub match_index: Option<Vec<Seq>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub: Option<ScrubRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_complete: Option<String>,
 }
 impl Execute {
     pub fn validate(&self) -> Result<()> {
-        let valid = !self.cid.is_empty() && self.tick_count >= 0 && self.term >= 0 && self.seq >= 0;
+        let valid = crate::repair::types::is_cid(&self.cid)
+            && self.tick_count >= 0
+            && self.term >= 0
+            && self.seq >= 0;
         let fields = if self.seq == 0 {
             self.items.is_none() && self.match_index.is_none()
         } else {
-            self.items.as_ref().is_some_and(|items| !items.is_empty())
+            self.items.as_ref().is_some_and(|items| {
+                items.is_empty() == (self.scrub.is_some() || self.repair_complete.is_some())
+            }) && !(self.scrub.is_some() && self.repair_complete.is_some())
+                && self
+                    .repair_complete
+                    .as_ref()
+                    .is_none_or(|id| !id.is_empty())
+                && self.scrub.is_none_or(|scrub| scrub.validate().is_ok())
                 && self
                     .match_index
                     .as_ref()
@@ -313,6 +410,26 @@ pub struct ApplyCompletion {
     pub tick_count: i64,
     pub receipt: crate::storage::Receipt,
     pub outcomes: Vec<Outcome>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyFailure {
+    pub cid: String,
+    pub tick_count: i64,
+    #[serde(flatten)]
+    pub error: Error,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApplyReply {
+    Completion(ApplyCompletion),
+    Failure(ApplyFailure),
+}
+impl From<ApplyCompletion> for ApplyReply {
+    fn from(value: ApplyCompletion) -> Self {
+        Self::Completion(value)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

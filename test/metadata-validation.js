@@ -3,7 +3,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 import { readDatabase } from '../src/storage.js'
-import { certify } from '../src/certify.js'
 import * as sql from '../src/utils.js'
 import * as Err from '../src/error.js'
 
@@ -45,20 +44,20 @@ test('stored repair states use only the shared repair error codes or zero', (t) 
   const f = protocol().setup()
   try {
     const update = f.proc.db.prepare('UPDATE monsterft_meta SET repair_state = ?')
-    for (const state of [0n, 10_019n, 10_020n]) {
+    for (const state of [0n, 10_019n, 10_020n, 10_021n]) {
       update.run(state)
       t.equal(sql.readMeta(f.proc.db).repair_state, state, `${state}: accepted by SQLite and metadata validation`)
     }
-    for (const state of [-1n, 1n, 2n, 3n, 5000n, 10_018n, 10_021n]) {
+    for (const state of [-1n, 1n, 2n, 3n, 5000n, 10_018n, 10_022n]) {
       t.throws(() => update.run(state), /CHECK constraint failed/, `${state}: rejected by SQLite`)
     }
   } finally { f.close() }
   t.end()
 })
 
-test('startup and certification reject malformed protocol meta without executing Apply', (t) => {
+test('startup rejects malformed protocol meta without executing Apply', (t) => {
   const cases = [
-    ...[-1, 1, 2, 3, 5000, 10_018, 10_021].map((state) => [`repair_state = ${state}`]),
+    ...[-1, 1, 2, 3, 5000, 10_018, 10_022].map((state) => [`repair_state = ${state}`]),
     ['pending_cmd_seq = -1'],
     ['pending_cmd_seq = applied_seq + 1'], ["pending_cmd_seq = 'bad'"],
     ['applied_entry_hash = NULL'], ["applied_entry_hash = 'bad'"],
@@ -80,8 +79,6 @@ test('startup and certification reject malformed protocol meta without executing
         proc.db.exec(`UPDATE monsterft_meta SET ${mutation}`)
       }
       f.stop()
-      t.throws(() => certify(f.base, true), (err) => err.code === Err.MONSTER_CORRUPT,
-        `certify: ${mutation}`)
       t.throws(() => f.reopen(), (err) => err.code === Err.MONSTER_CORRUPT,
         `startup: ${mutation}`)
       t.deepEqual(readDatabase(f.paths.apply, sql.readApply), receipt, 'DB2 unchanged')
@@ -107,7 +104,8 @@ test('damaged Apply meta is never reseeded beside established user state', (t) =
         if (damage === 'seq') f.db2.exec('UPDATE monsterft_meta_apply SET seq = -1')
       }
       f.stop()
-      t.throws(() => f.reopen(), (err) => err.code === Err.MONSTER_CORRUPT, damage)
+      t.throws(() => f.reopen(), (err) => err.code ===
+        (damage === 'empty log' ? Err.REPAIR_STARTUP : Err.MONSTER_CORRUPT), damage)
       t.equal(readDatabase(f.paths.apply, (db) => db.prepare('SELECT value FROM user_data').get().value), 'kept')
       if (damage === 'row') t.equal(readDatabase(f.paths.apply, (db) =>
         db.prepare('SELECT count(*) AS n FROM monsterft_meta_apply').get().n), 0n)
@@ -132,7 +130,7 @@ test('older retained receipts must match their own entry and pending sequence', 
       }
       const before = sql.readApply(f.db2)
       f.stop()
-      t.throws(() => f.reopen(), (err) => err.code === Err.MONSTER_CORRUPT, damage)
+      t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_STARTUP, damage)
       t.deepEqual(readDatabase(f.paths.apply, sql.readApply), before)
     } finally { f.close() }
   }
@@ -201,26 +199,14 @@ test('failed checkpoint and repair updates cannot publish a decision or clear pe
   t.end()
 })
 
-test('certification preserves unapplied suffixes and rejects a failed fence update', (t) => {
+test('startup preserves unapplied suffixes and executes them only after reaffirmed commitment', (t) => {
   const f = protocol().setup()
   try {
     f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())] }))
     const before = f.rows()
     f.stop()
-    t.equal(certify(f.base), 0n)
-    t.deepEqual(f.rows(), before, 'unapplied CMD remains byte-for-byte intact')
-    for (const role of ['procA', 'procB', 'procC']) edit(f.paths[role], (db) => db.exec(`
-      UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_QUORUM};
-      CREATE TRIGGER fail_cert BEFORE UPDATE OF repair_state ON monsterft_meta
-      BEGIN SELECT RAISE(ABORT, 'certification update failed'); END
-    `))
-    t.throws(() => certify(f.base), (err) => err.code === Err.SQLITE_ERROR && Number.isInteger(err.sqlCode))
-    for (const role of ['procA', 'procB', 'procC']) {
-      t.equal(readDatabase(f.paths[role], sql.readMeta).repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-      edit(f.paths[role], (db) => db.exec('DROP TRIGGER fail_cert'))
-    }
-    t.equal(certify(f.base), 0n)
     f.reopen()
+    t.deepEqual(f.rows(), before, 'unapplied CMD remains byte-for-byte intact')
     const r = f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 1n }))
     t.equal(messages(r, 'execute', 'apply').length, 1, 'ordinary recovery requests the unapplied command once')
     f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)

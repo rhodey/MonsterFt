@@ -1,14 +1,32 @@
 import type { Buffer } from 'node:buffer'
 import { EventEmitter } from 'node:events'
 import type { CommandOutcome, DiagnosticEvents, Send } from './types.js'
+import type { ErrorWithCode } from './error.js'
+
+export interface RepairContext {
+  id: string
+  reason: ErrorWithCode
+}
+
+/** Returned after the stopped node's beforeRepair callback permits an attempt. */
+export interface PreparedRepair extends RepairContext {
+  databasePath: string
+  repairPages: number
+  repairTimeout: number
+  rpcTimeout: number
+  retryms: number
+  deadline: number
+}
 
 export interface GateOptions {
   /** Milliseconds; defaults to 10. */
   tickInterval?: number
   /** Milliseconds; defaults to 1,000. */
   localTimeout?: number
-  /** Milliseconds; defaults to 5,000. */
+  /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
+  /** Runs after owner cleanup. Omission or true permits repair; false leaves the node stopped. */
+  beforeRepair?: (context: RepairContext) => boolean | Promise<boolean>
 }
 
 export interface ChangeEvent {
@@ -24,6 +42,7 @@ export interface ChangeEvent {
 export interface CmdEvent {
   type: 'cmd'
   cmdSeq: bigint
+  /** Application items in the CMD; zero denotes an internal command. */
   cmdCount: number
 }
 
@@ -55,9 +74,11 @@ export class Gate<Result = unknown> extends EventEmitter<GateEvents> {
   id: string
   nodes: string[]
   readonly isOpen: boolean
+  readonly repairNeeded: boolean
   tickInterval: number
   localTimeout: number
-  applyTimeout: number
+  /** Null until startup resolves the inherited timeout, unless explicitly configured. */
+  applyTimeout: number | null
   tickCount: bigint
   timems: number
   state: ChangeEvent['state']
@@ -69,6 +90,10 @@ export class Gate<Result = unknown> extends EventEmitter<GateEvents> {
   followers: string[]
 
   open(): Promise<void>
+  /** Call only after every old database owner has stopped and cleanup has completed. */
+  prepareAutoRepair(): Promise<PreparedRepair | null>
+  /** Run on a fresh Gate before launching replacement owners; then open normally. */
+  repair(context: PreparedRepair): Promise<void>
   close(): Promise<void>
   stop(): void
   drainCmd(): Promise<void>

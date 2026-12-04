@@ -132,44 +132,42 @@ same order. A command with error is rolled back without discarding
 successful commands; singular `append()` throws its application error
 instead.
 
-Useful public state includes `.id`, `.state`, and `.isOpen`.
+Useful public state includes `.id`, `.state`, and `.isOpen`. Public events include `change`, `warn`, and `error`.
 
-Public events include `change`, `warn`, and `error`.
+### Retention, Repair, Scrub
 
-### Retention
-
-MonsterFt can be configured to limit growth of the Raft log to target limits.
-Each MonsterFt command adds two log entries: one `CMD` and one `SYNC`. Raft
-also comes with post-election no-op entries but in general `keepTarget` of
-1,000 will retain 500 commands.
+MonsterFt can be configured to limit growth of the Raft log to target limits
+and this is called retention. MonsterFt also detects when nodes in a cluster
+disagree and then queues repair. Additionally [data scrubbing](https://en.wikipedia.org/wiki/Data_scrubbing)
+in the background can also queue repair:
 
 ```js
+// library defaults
 const opts = {
-  keepTarget: 1_000,
-  keepTrigger: 1_500,
+  keepTarget: 100_000,
+  keepTrigger: 102_000,
+  scrubPages: 1_024,
+  scrubIntervalCmd: 100,
+  scrubIntervalMs: 30_000,
+  repairPages: 256,
+  repairTimeout: 600_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
 )
 ```
 
-This author chose to not implement Raft "Log Compaction" and to not implement
-Raft membership changes because both were deemed too complicated to justify
-what they bring. Readers who consult the [Raft PDF](https://raft.github.io/raft.pdf)
-will agree that both Log Compaction and membership changes are extensions
-outside of core.
+At Raft log entry `102,000` nodes will shrink the logs so only `100,000`
+entries remain, and then again after the next `2,000`. Also every `100`
+commands (or batches) the next `1,024` SQLite pages will be scrubbed.
+Or every `30s` if `30s` is first. Also at repair time SQLite pages will
+be compared in groups of `256` and a total repair budget of `10min` is
+allowed.
 
-### Repair
-
-A node requires repair when an error with code `REPAIR_NO_QUORUM` or
-`REPAIR_OUTSIDE` is thrown or emit. Respectively these represent a
-command for which no quorum can agree (most likely your app failed to use
-SQLite deterministically) and a command in which only a minority of nodes
-disagree. A node also requires repair if it falls behind retention.
-
-The MonsterFt repair protocol is an "offline" procedure to be carried out by
-an operator. [REPAIR.md](REPAIR.md) documents the procedure, in summary its
-SQLite database copies from a healthy donor to an unhealthy node/nodes.
+Repair is an online protocol and commands don't stop being accepted or
+applied. SQLite `WAL` mode allows a reader to keep a read-only view of
+the pages needed for repair while writing moves on. `WAL` "checkpointing"
+is paused by read-only views and `repairTimeout` addresses this.
 
 ### Examples
 
@@ -177,18 +175,43 @@ SQLite database copies from a healthy donor to an unhealthy node/nodes.
 - [example2/](example2/): supervised child processes, Unix sockets, and TCP.
 - [example3/](example3/): supervised MonsterFt with HTTP side effects.
 
+```sh
+./nix/run.sh example1/entry.sh
+./nix/run.sh example2/entry.sh
+./nix/run.sh example3/entry.sh
+```
+
+SQLite needs `SQLITE_ENABLE_DBPAGE_VTAB` at compile time for page level
+repairs. Nodejs bundled SQLite lacks this and so Nix was added to close the
+gap. If you look in [run.sh](nix/run.sh) you'll see Docker is used to give
+Nix.
+
 ### Roadmap
 
-MonsterFt has **big** ambitions on Earth and in orbit. A thorough reading of
-[DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
+A thorough reading of [DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
 What we're aiming for is on the order of 1 error per 100 Billion server-years
-and we think our current direction can get us there.
+and we think our current direction can get us there. MonsterFt has these
+users in mind: space, aerospace, defense, fintech, ai (autonomy).
 
-MonsterFt has these users in mind: space, aerospace, defense, fintech, ai
-(autonomy). `0.8.0` saw many big changes, next up on path to 100 Billion:
-upgrades to repairs. Soon after: Rust implementation.
+#### Latency (rust (p95))
+
+| Batch size | Same-AZ | Multi-AZ |
+| ---: | ---: | ---: |
+| 1 | 0.948ms | 1.798ms |
+| 256 | 2.073ms | 2.840ms |
+| 512 | 3.113ms | 3.864ms |
+| 1024 | 5.293ms | 5.954ms |
+
+#### Throughput (rust)
+
+| Batch size | Same-AZ | Multi-AZ |
+| ---: | ---: | ---: |
+| 1 | 1,603/s | 906/s |
+| 256 | 146,533/s | 114,073/s |
+| 512 | 182,466/s | 156,168/s |
+| 1024 | 205,916/s | 188,450/s |
 
 ### Collaborations
 
@@ -200,7 +223,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-This software is on NPM with version `0.8.4` for educational purposes. The
+This software is on NPM with version `0.9.0` for educational purposes. The
 primary purpose of this README is introductory, not exhaustive. `1.0.0` will
 aim for exhaustive doc.
 

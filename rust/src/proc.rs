@@ -7,12 +7,18 @@ use crate::{
     executor::Executor,
     local::{self, Input, LocalReply, OrderedInput, Received, SendFrame, StartupRequest},
     protocol,
-    rpc::{Diagnostic, Output},
+    repair::{
+        RepairTask,
+        db1::RepairDb1,
+        types::{RepairIdentity, is_cid},
+    },
+    rpc::{Diagnostic, GateNotice, Output, OutputMessage},
     startup::{Startup, StartupAction},
     storage::{ProcRole, ProtocolStore},
     wire,
 };
 use bytes::Bytes;
+use futures_util::future::LocalBoxFuture;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -50,13 +56,17 @@ pub struct Proc {
     watchdog: Option<tokio::time::Instant>,
     stop: StopHandle,
     stopped: bool,
+    fenced: bool,
     close_error: Option<Error>,
     fatal_error: Option<Error>,
+    repair1: RepairDb1,
+    preparation: Option<(RepairIdentity, LocalBoxFuture<'static, bool>)>,
 }
 
 struct InputContext<'a> {
     engine: &'a mut Engine,
     store: &'a mut ProtocolStore,
+    repair1: &'a RepairDb1,
     outputs: &'a mut Vec<Output>,
     diagnostics: &'a mut Vec<Diagnostic>,
     tick_count: i64,
@@ -80,7 +90,9 @@ impl Proc {
                 "localTimeout must be positive milliseconds",
             ));
         }
-        let store = ProtocolStore::new(role, base, options.iter_step)?;
+        let store = ProtocolStore::new(role, base.as_ref(), options.iter_step)?;
+        let repair1 = RepairDb1::new(store.paths.proc(role));
+        let startup = Startup::new(base.as_ref(), &options.protocol);
         Ok(Self {
             role,
             id,
@@ -90,14 +102,17 @@ impl Proc {
             diagnostics: Diagnostics::default(),
             options,
             local_send,
-            startup: Some(Startup::new()),
+            startup: Some(startup),
             engine: None,
             executor: Executor::new(),
             watchdog: None,
             stop: StopHandle::default(),
             stopped: false,
+            fenced: false,
             close_error: None,
             fatal_error: None,
+            repair1,
+            preparation: None,
         })
     }
 
@@ -132,7 +147,12 @@ impl Proc {
             engine.stop();
         }
         self.executor.clear();
-        self.close_error = self.store.close().err();
+        self.preparation = None;
+        self.close_error = self.repair1.close().err();
+        let store_error = self.store.close().err();
+        if self.close_error.is_none() {
+            self.close_error = store_error;
+        }
         if let Some(error) = error {
             self.diagnostics.error(&error);
         }
@@ -177,14 +197,18 @@ impl Proc {
     }
 
     fn startup_request(&mut self, request: StartupRequest) -> Result<()> {
-        if request.cid().is_empty() {
+        if !is_cid(request.cid()) {
             return Err(Error::new(Code::RpcIllegal, "Proc request cid is illegal"));
         }
         if matches!(request, StartupRequest::Close { .. }) {
             let cid = request.cid().to_owned();
             let reply = match self.close() {
                 Ok(()) => LocalReply::ack(cid),
-                Err(error) => LocalReply::Err { cid, error },
+                Err(error) => LocalReply::Err {
+                    cid,
+                    error,
+                    tick_count: None,
+                },
             };
             self.send_reply(reply);
             return Ok(());
@@ -196,6 +220,9 @@ impl Proc {
             self.close()?;
             return Ok(());
         }
+        if self.fenced {
+            return Ok(());
+        }
         let startup = self
             .startup
             .as_mut()
@@ -204,12 +231,26 @@ impl Proc {
         let mut reply = LocalReply::ack(request.cid());
         match action {
             StartupAction::Ack => (),
+            StartupAction::Hello {
+                append_timeout,
+                repair,
+            } => {
+                if let LocalReply::Ack {
+                    append_timeout: timeout,
+                    repair: settings,
+                    ..
+                } = &mut reply
+                {
+                    *timeout = Some(append_timeout);
+                    *settings = Some(repair);
+                }
+            }
             StartupAction::Capture(capture) => {
                 if let LocalReply::Ack { selection, .. } = &mut reply {
                     *selection = Some(capture);
                 }
             }
-            StartupAction::ConstructEngine => {
+            StartupAction::ConstructEngine(digest) => {
                 self.engine = Some(Engine::new(
                     self.id.clone(),
                     self.nodes.clone(),
@@ -217,6 +258,9 @@ impl Proc {
                     self.options.protocol.clone(),
                     &self.store,
                 )?);
+                if let LocalReply::Ack { state, .. } = &mut reply {
+                    *state = Some(digest);
+                }
             }
         }
         self.send_reply(reply);
@@ -226,7 +270,9 @@ impl Proc {
     fn prepare_input(&self, input: &OrderedInput) -> Result<(Task, Option<Error>)> {
         input.validate()?;
         let task = match &input.input {
-            Input::Start => Task::Start,
+            Input::Start { page_count } => Task::Start {
+                page_count: *page_count,
+            },
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
                 client_id: client_id.clone(),
@@ -235,7 +281,15 @@ impl Proc {
             Input::Drain { client_id } => Task::Drain {
                 client_id: client_id.clone(),
             },
-            Input::ApplyResult { reply } => Task::Apply(reply.clone()),
+            Input::ApplyResult { reply } => match reply {
+                protocol::ApplyReply::Completion(reply) => Task::Apply(reply.clone()),
+                protocol::ApplyReply::Failure(reply) => Task::ApplyError {
+                    cid: reply.cid.clone(),
+                    tick_count: reply.tick_count,
+                    error: reply.error.clone(),
+                },
+            },
+            Input::Repair(input) => Task::Repair(RepairTask::Input(input.clone())),
             Input::ClusterMessage { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.
                 let payload = wire::verify_frame(frame)?;
@@ -283,7 +337,7 @@ impl Proc {
                 "Proc startup step is illegal",
             ));
         }
-        let starting = matches!(input.input, Input::Start);
+        let starting = matches!(input.input, Input::Start { .. });
         if self.startup.is_some() && !starting {
             return Err(Error::new(
                 Code::MonsterIllegal,
@@ -319,6 +373,7 @@ impl Proc {
         let mut context = InputContext {
             engine,
             store: &mut self.store,
+            repair1: &self.repair1,
             outputs: &mut outputs,
             diagnostics: &mut diagnostics,
             tick_count: input.tick_count,
@@ -332,6 +387,7 @@ impl Proc {
                     task,
                     &mut Context {
                         store: context.store,
+                        repair1: context.repair1,
                         executor,
                         outputs: context.outputs,
                         diagnostics: context.diagnostics,
@@ -342,6 +398,7 @@ impl Proc {
             |context, executor| {
                 context.engine.change(&mut Context {
                     store: context.store,
+                    repair1: context.repair1,
                     executor,
                     outputs: context.outputs,
                     diagnostics: context.diagnostics,
@@ -352,26 +409,46 @@ impl Proc {
         // Capture and encode while the transaction still belongs to this input.
         // Encoding failure must roll it back, just like a processing failure.
         let fatal_error = self.engine.as_ref().and_then(Engine::fatal_error).cloned();
-        let committed_outputs = if fatal_error.is_some() {
-            Vec::new()
-        } else {
-            outputs
-                .iter()
-                .map(|output| {
-                    let payload = wire::encode_payload(output)?;
-                    Ok(match self.role {
-                        ProcRole::A => payload.into(),
-                        ProcRole::B => Bytes::copy_from_slice(&wire::checksum(&payload)[..8]),
-                        ProcRole::C => Bytes::copy_from_slice(&wire::checksum(&payload)[8..]),
-                    })
+        let repair_code = fatal_error
+            .as_ref()
+            .and_then(|error| error.code)
+            .filter(|code| {
+                matches!(
+                    code,
+                    Code::RepairOutside | Code::RepairNoQuorum | Code::RepairNoRepl
+                )
+            });
+        if let Some(code) = repair_code {
+            outputs.push(Output {
+                to: "gate".into(),
+                message: OutputMessage::Notice(GateNotice::Fence { code }),
+            });
+        }
+        let committed_outputs = outputs
+            .iter()
+            .map(|output| {
+                let payload = wire::encode_payload(output)?;
+                Ok(match self.role {
+                    ProcRole::A => payload.into(),
+                    ProcRole::B => Bytes::copy_from_slice(&wire::checksum(&payload)[..8]),
+                    ProcRole::C => Bytes::copy_from_slice(&wire::checksum(&payload)[8..]),
                 })
-                .collect::<Result<Vec<_>>>()?
-        };
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.store.db()?.prepare_cached("COMMIT")?.execute([])?;
+        self.engine.as_mut().unwrap().after_commit(&self.repair1)?;
         if let Some(error) = fatal_error {
-            // Repair fences survive; final completion and protocol outputs do not.
-            self.fatal(error);
-            return Ok(());
+            if repair_code.is_none() {
+                self.fatal(error);
+                return Ok(());
+            }
+            // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
+            self.fenced = true;
+            self.engine.as_mut().unwrap().stop();
+            self.repair1.close()?;
+            self.preparation = None;
+            self.executor.clear();
+            diagnostics.push(Diagnostic::Error(error));
         }
         if starting {
             self.startup = None;
@@ -382,8 +459,12 @@ impl Proc {
             tick_count: Some(input.tick_count),
             outputs: Some(committed_outputs),
             selection: None,
+            state: None,
             receipt: None,
             outcomes: None,
+            page_count: None,
+            append_timeout: None,
+            repair: None,
         });
         // Local diagnostics can call user code only after committing and attempting ACK.
         for diagnostic in diagnostics {
@@ -415,13 +496,72 @@ impl Proc {
                 kind,
                 "hello" | "open" | "capture" | "adopt" | "reconcile" | "ready" | "close"
             ) {
-                return self.startup_request(local::decode_value(value)?);
+                let request: StartupRequest = local::decode_value(value)?;
+                let cid = request.cid().to_owned();
+                let repair_startup = self.startup.is_some()
+                    && matches!(
+                        request,
+                        StartupRequest::Open { .. }
+                            | StartupRequest::Capture { .. }
+                            | StartupRequest::Adopt { .. }
+                            | StartupRequest::Reconcile { .. }
+                    );
+                return self.startup_request(request).map_err(|error| {
+                    if repair_startup
+                        && is_cid(&cid)
+                        && matches!(
+                            error.code,
+                            Some(
+                                Code::SqliteError
+                                    | Code::FsError
+                                    | Code::LogCorrupt
+                                    | Code::MonsterCorrupt
+                            )
+                        )
+                    {
+                        // BUSY/LOCKED, including extended SQLite codes, need a
+                        // normal restart rather than database replacement.
+                        let locked = error.code == Some(Code::SqliteError)
+                            && error
+                                .sql_code
+                                .is_some_and(|code| matches!(code & 0xff, 5 | 6));
+                        let error = if locked {
+                            error
+                        } else {
+                            error.with_code(Code::RepairStartup)
+                        };
+                        let mut wire_error = error.clone();
+                        wire_error.stack = None;
+                        self.send_reply(LocalReply::Err {
+                            cid,
+                            error: wire_error,
+                            tick_count: None,
+                        });
+                        error
+                    } else {
+                        error
+                    }
+                });
             }
             if self.stopped {
                 return Ok(());
             }
             if self.stop.is_stopped() {
                 self.close()?;
+                return Ok(());
+            }
+            if self.fenced {
+                return Ok(());
+            }
+            if kind == "repair_db1_prepare" && self.is_open() {
+                let identity: RepairIdentity = local::decode_value(value)?;
+                if !is_cid(&identity.cid) {
+                    return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
+                }
+                identity.session.validate(true)?;
+                let work = self.repair1.prepare(&identity.session);
+                self.send_reply(LocalReply::ack(&identity.cid));
+                self.preparation = Some((identity, work));
                 return Ok(());
             }
             self.input(local::decode_value(value)?)
@@ -453,6 +593,19 @@ impl Proc {
                     None=>{self.close()?;break;},
                 },
                 _=async {match deadline {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>self.check_watchdog(tokio::time::Instant::now()),
+                ready=async {match &mut self.preparation {Some((_, work))=>work.await,None=>std::future::pending().await}}=>{
+                    let (identity, _) = self.preparation.take().expect("preparation completed");
+                    if ready {
+                        let message = Value::Map(vec![
+                            ("type".into(), "repair_db1_prepare_result".into()),
+                            ("cid".into(), identity.cid.into()),
+                            ("session".into(), wire::decode_payload(&wire::encode_payload(&identity.session)?)?),
+                        ]);
+                        if let Err(error) = wire::encode_frame(&message).and_then(|frame| (self.local_send)("gate", frame)) {
+                            self.fatal(error.with_code(Code::SendError));
+                        }
+                    }
+                },
             }
             if self.stopped {
                 break;

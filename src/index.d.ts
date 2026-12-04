@@ -1,10 +1,11 @@
 export { Gate } from './gate.js'
-export type { GateOptions, GateEvents, ChangeEvent, CmdEvent, SyncEvent } from './gate.js'
+export type {
+  GateOptions, GateEvents, ChangeEvent, CmdEvent, SyncEvent, RepairContext, PreparedRepair,
+} from './gate.js'
 export { MonsterProc } from './proc.js'
 export type { ProcOptions } from './proc.js'
 export { MonsterApply } from './apply.js'
 export type { ApplyCallback } from './apply.js'
-export { certify } from './certify.js'
 export { tcpServer, tcpClient } from './net/tcp.js'
 export type { TcpServerOptions } from './net/tcp.js'
 export { udxServer, udxClient } from './net/udx.js'

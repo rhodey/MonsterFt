@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { isDeepStrictEqual } from 'node:util'
 import { pack } from 'msgpackr'
@@ -79,13 +80,13 @@ test('candidate votes become sorted followers only when the final state is leade
     const election = f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
     t.deepEqual(messages(election, 'change', 'gate').map(({ status }) => [status.state, status.followers]),
       [['candidate', []]], 'starting an election reports no followers')
-    const term = f.proc.engine.term
-    const partial = f.rpc({ type: 'vote', term, voteGranted: true }, 'd')
+    const { term, termP, seqP } = messages(election, 'vote_request', 'd')[0]
+    const partial = f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, 'd')
     t.equal(messages(partial, 'change', 'gate').length, 0, 'a vote below quorum changes no public field')
     t.deepEqual(f.proc.engine.followers, [], 'a candidate does not expose voters as followers')
     const completions = new Map()
     f.onSend = (proc, reply) => completions.set(proc.role, reply)
-    const elected = f.rpc({ type: 'vote', term, voteGranted: true }, 'b')
+    const elected = f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, 'b')
     const expected = {
       state: 'leader', leader: 'a', term, seq: 0n,
       commitSeq: -1n, commitTerm: -1n, followers: ['b', 'd'],
@@ -249,14 +250,14 @@ test('paired SYNC and CMD report one final change with captured commit status', 
     type: 'ack', cid: message.cid, term: message.term, seq: message.seqP + 1n,
   })
   try {
-    const first = f.input('append', { clientId: 'first', items: [Buffer.from('first')] })
+    const first = f.input('append', { clientId: rpcId('first'), items: [Buffer.from('first')] })
     t.equal(messages(first, 'change', 'gate').at(-1).status.seq, 1n, 'CMD append reports its log head')
     const committed = ack(page(first))
     t.deepEqual(outputs(committed).filter(({ to, message }) =>
       to === 'gate' && ['change', 'commit', 'cmd', 'sync'].includes(message.type)).map(({ message }) => message.type),
       ['commit', 'change'], 'commit remains observable without a duplicate replication change')
     f.complete(messages(committed, 'execute', 'apply')[0])
-    f.input('append', { clientId: 'second', items: [Buffer.from('second')] })
+    f.input('append', { clientId: rpcId('second'), items: [Buffer.from('second')] })
     const decision = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.alloc(16) }, 'b')
     t.equal(messages(decision, 'change', 'gate').at(-1).status.seq, 3n,
       'the decision input appends both SYNC and the queued CMD')
@@ -374,7 +375,7 @@ for (const delay of [0, 2]) {
   })
 }
 
-test('dissenting follower stops without publishing its fatal repair input', async (t) => {
+test('dissenting follower publishes its committed SYNC before coordinated shutdown', async (t) => {
   let dissenter = null
   const c = cluster({
     apply(id, db, buffer, term, seq) {
@@ -394,18 +395,20 @@ test('dissenting follower stops without publishing its fatal repair input', asyn
     const waiting = gate.awaitEvent('sync', (event) => event.syncSeq > event.cmdSeq)
       .then(() => null, (err) => err)
     t.equal((await c.leader().append(Buffer.from('item')))[1], 'accepted')
-    await until(() => !gate.isOpen, 'Gate detects its stopped Procs')
-    t.deepEqual(syncs, [], 'the repair SYNC is not published without a completion')
+    await until(() => !gate.isOpen, 'Gate receives all three fence completions')
+    t.equal(syncs.length, 1, 'the committed repair SYNC is published')
+    t.ok(syncs[0].disagree.includes(dissenter), 'the published SYNC identifies the dissenter')
     t.notOk('appliedSeq' in gate)
-    t.equal((await waiting).code, Err.LOCAL_TIMEOUT,
-      'the progress wait rejects with Gate\'s missing-completion timeout')
+    t.equal(await waiting, null, 'the progress wait resolves before Gate closes')
+    t.ok(c.errors.some(({ id, role, error }) => id === dissenter && role === 'gate' &&
+      error.code === Err.REPAIR_OUTSIDE), 'Gate reports the agreed repair decision')
     t.ok(c.errors.some(({ id, role, error }) => id === dissenter && role === 'procA' &&
       error.code === Err.REPAIR_OUTSIDE), 'the owner still reports its repair decision')
   } finally { await c.close() }
   t.end()
 })
 
-test('a committed repair decision retains its fence without publishing any outputs', (t) => {
+test('a committed repair decision publishes its outputs and remains inert until cleanup', (t) => {
   const f = protocol().setup()
   try {
     const command = f.rpc(append({
@@ -422,12 +425,16 @@ test('a committed repair decision retains its fence without publishing any outpu
     const reply = f.rpc(append({
       seqP: 1n, termP: 1n, data: [record(1n, decision)], commitSeq: 2n,
     }))
-    t.equal(reply, undefined, 'fatal repair has no final completion')
-    t.deepEqual(completions, [], 'no Proc publishes replication ACKs or protocol events')
+    t.equal(reply.type, 'ack', 'repair has a normal final completion')
+    t.equal(completions.length, 3, 'all three owners publish their completions')
+    t.equal(messages(reply, 'ack', 'b').length, 1, 'the replication ACK is preserved')
+    t.equal(messages(reply, 'sync', 'gate').length, 1, 'the committed SYNC event is preserved')
+    t.equal(outputs(reply).at(-1).message.type, 'fence', 'the fence follows ordinary outputs')
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE), 'the repair fence is durable')
     t.equal(f.state().meta.applied_seq, 2n, 'the repair decision remains applied')
     t.equal(f.state().meta.pending_cmd_seq, null, 'the decision clears the pending command')
-    t.ok(f.procs.every((proc) => !proc.isOpen), 'all three owners stop after committing the decision')
+    t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced && proc._fatalError === null),
+      'all three owners remain alive and inert after committing the decision')
     t.equal(f.diagnostics.filter(({ type, error }) =>
       type === 'error' && error.code === Err.REPAIR_OUTSIDE).length, 3)
   } finally { f.close() }

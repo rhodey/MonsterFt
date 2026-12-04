@@ -5,6 +5,9 @@ import * as wire from './wire.js'
 import * as utilm from './utilm.js'
 import { oneShot } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
+import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
+import { readRepairMarker } from './repair/repair-pages.js'
+import * as utilr from './repair/utilr.js'
 
 const PROCS = ['procA', 'procB', 'procC']
 const COMPONENTS = [...PROCS, 'apply']
@@ -41,8 +44,14 @@ class Gate extends EventEmitter {
     this.id = id
     this.tickInterval = opts.tickInterval ?? 10
     this.localTimeout = opts.localTimeout ?? 1_000
-    this.applyTimeout = opts.applyTimeout ?? 5_000
+    this.applyTimeout = opts.applyTimeout ?? null
+    this._appendTimeout = null
+    if (opts.beforeRepair !== undefined && typeof opts.beforeRepair !== 'function') {
+      throw illegal('beforeRepair must be a function')
+    }
+    this._beforeRepair = opts.beforeRepair
     for (const name of ['tickInterval', 'localTimeout', 'applyTimeout']) {
+      if (name === 'applyTimeout' && this.applyTimeout === null) { continue }
       if (!Number.isSafeInteger(this[name]) || this[name] < 1) {
         throw illegal(`${name} must be a positive safe integer`)
       }
@@ -77,9 +86,50 @@ class Gate extends EventEmitter {
     this._tickQueued = false
     this._tickTimer = null
     this._seed = null
+    this._repairSettings = null
+    this._repairReason = null
+    this._repairTarget = null
+    this._repairWork = null
+    this._repairInstalled = null
+    this._repairSession = null
+    this._db1PrepareWork = new Map()
   }
 
   get isOpen() { return this._open && !this._stopped }
+  get repairNeeded() { return this._repairReason !== null }
+
+  async prepareAutoRepair() {
+    if (!this.repairNeeded || this._repairSettings?.repairPages === 0 || !this._repairSettings) {
+      return null
+    }
+    const context = { id: this.id, reason: this._repairReason }
+    if (this._beforeRepair !== undefined) {
+      const allowed = await this._beforeRepair(context)
+      if (typeof allowed !== 'boolean') { throw illegal('beforeRepair must return a boolean') }
+      if (!allowed) { return null }
+    }
+    return { ...context, ...this._repairSettings,
+      deadline: Date.now() + this._repairSettings.repairTimeout }
+  }
+
+  repair(context) {
+    if (this._repairWork !== null) { return this._repairWork }
+    if (this._opening || this._open || this._stopped || context?.id !== this.id) {
+      return Promise.reject(monsterIllegal('repair requires a fresh Gate for the same node'))
+    }
+    this._repairSettings = context
+    this._repairReason = context.reason
+    const target = new RepairTarget(this, context)
+    this._repairTarget = target
+    this._repairWork = target.run().then((session) => {
+      this._repairSession = session
+      this._repairReason = null
+    }).finally(() => {
+      target.close()
+      if (this._repairTarget === target) { this._repairTarget = null }
+    })
+    return this._repairWork
+  }
 
   _emitSafe(type, value) {
     for (const listener of this.rawListeners(type)) {
@@ -145,11 +195,17 @@ class Gate extends EventEmitter {
         reject(monsterIllegal('duplicate client id'))
         return
       }
+      let timer = null
       const finish = (err, result) => {
         if (!this._clients.delete(clientId)) { return }
+        clearTimeout(timer)
         err ? reject(err) : resolve(result)
       }
       this._clients.set(clientId, { finish, type, itemCount: fields.items?.length })
+      if (type === 'append') {
+        timer = setTimeout(() => finish(new Err.ErrorWithCode('append timeout', Err.APPEND_TIMEOUT)),
+          this._appendTimeout)
+      }
       this._enqueue({ type, clientId, ...fields })
     })
   }
@@ -219,6 +275,10 @@ class Gate extends EventEmitter {
     this._open = false
     this._opening = false
     this._shutdownError = err
+    this._repairTarget?.close(err)
+    this._repairInstalled?.close()
+    this._repairInstalled = null
+    this._db1PrepareWork.clear()
     clearTimeout(this._tickTimer)
     this._tickTimer = null
     for (const request of [...this._requests.values()]) { request.finish(err) }
@@ -234,6 +294,9 @@ class Gate extends EventEmitter {
   _fatal(error) {
     if (this._stopped) { return }
     const err = Err.wrapError(error)
+    if ([Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM, Err.REPAIR_NO_REPL, Err.REPAIR_STARTUP].includes(err.code)) {
+      this._repairReason = err
+    }
     this._stop(err)
     this._emitSafe('error', err)
   }
@@ -281,9 +344,9 @@ class Gate extends EventEmitter {
     while (!this._stopped) {
       try {
         const message = { type: 'hello', seed: this._seed }
-        await this._request(to, message)
+        const reply = await this._request(to, message)
         this._helloDone.add(to)
-        return
+        return reply
       } catch (err) {
         if (err.code !== Err.LOCAL_TIMEOUT || this._stopped) { throw err }
       }
@@ -295,6 +358,7 @@ class Gate extends EventEmitter {
     if (this._closeWork !== null) { return this._closeWork }
     // Publish the promise before synchronous owner listeners can call close again.
     this._closeWork = Promise.resolve().then(async () => {
+      if (this._repairWork !== null) { await this._repairWork.catch(noop) }
       const results = await Promise.allSettled([...this._helloDone].map((to) =>
         this._request(to, { type: 'close' })))
       const rejected = results.find((result) => result.status === 'rejected')
@@ -337,6 +401,27 @@ class Gate extends EventEmitter {
   _release(payload, hash) {
     const { to, message } = utilm.parseOutput(payload)
     if (to === 'apply') {
+      if (message.type.startsWith('repair_')) {
+        utilm.validateApplyRequest(message)
+        if (message.type === 'repair_db2_release') {
+          for (const [cid, work] of this._db1PrepareWork) {
+            if (utilr.sameAttempt(work.message.session, message.session)) { this._db1PrepareWork.delete(cid) }
+          }
+        }
+        this._request('apply', message, this.localTimeout,
+          wire.framePayload(payload, hash)).then((reply) => {
+          if (this._stopped || (message.type === 'repair_db2_inventory' && reply.type === 'ack')) { return }
+          const outcome = { cid: message.cid, session: message.session }
+          if (reply.type === 'err') {
+            outcome.error = wire.errorToWire(wire.errorFromWire(reply.error ?? reply), false)
+          } else {
+            const { type, cid, ...result } = reply
+            outcome.result = result
+          }
+          this._enqueue({ type: `${message.type}_result`, reply: outcome })
+        }, (err) => this._fatal(err))
+        return
+      }
       utilm.validateExecute(message)
       if (message.seq > 0n && message.matchIndex.length !== this.nodes.length) {
         throw rpcIllegal('Apply matchIndex has illegal length')
@@ -348,7 +433,13 @@ class Gate extends EventEmitter {
         this._enqueue({ type: 'apply_result', reply })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
-      if (message.type === 'ack' || message.type === 'err') { this._clientResult(message) }
+      if (message.type === 'repair_db1_prepare') {
+        this._db1PrepareWork.set(message.cid, { message, ready: new Set() })
+        Promise.all(PROCS.map((role) => this._request(role, message))).catch((err) => this._fatal(err))
+      } else if (message.type === 'fence') {
+        utilr.validateFence(message)
+        throw new Err.ErrorWithCode('repair required', message.code)
+      } else if (message.type === 'ack' || message.type === 'err') { this._clientResult(message) }
       else { this._emitEvent(message) }
     } else if (this.nodes.includes(to) && to !== this.id) {
       try {
@@ -362,6 +453,18 @@ class Gate extends EventEmitter {
     }
   }
 
+  _receiveRepairDb1Prepare(from, message) {
+    utilr.validateRepairProcResult(message)
+    const work = this._db1PrepareWork.get(message.cid)
+    if (!work) { return }
+    work.ready.add(from)
+    if (work.ready.size !== PROCS.length) { return }
+    this._db1PrepareWork.delete(message.cid)
+    this._enqueue({ type: 'repair_db1_prepare_finish', reply: {
+      cid: work.message.cid, session: work.message.session,
+    } })
+  }
+
   async _runInput(input) {
     let frame
     try { frame = wire.encodeFrame(input) }
@@ -371,14 +474,14 @@ class Gate extends EventEmitter {
         this._request(to, input, this.localTimeout, frame)))
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       if (a.outputs.length !== b.outputs.length || a.outputs.length !== c.outputs.length) {
-        throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DIVERGENCE)
+        throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DISAGREE)
       }
       // Check the complete list before releasing any output. The outgoing
       // checksum comes only from B and C, never from Gate's comparison hash.
       const hashes = a.outputs.map((payload, i) => {
         const hash = Buffer.concat([b.outputs[i], c.outputs[i]])
         if (!wire.checksum(payload).equals(hash)) {
-          throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DIVERGENCE)
+          throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DISAGREE)
         }
         return hash
       })
@@ -424,6 +527,8 @@ class Gate extends EventEmitter {
 
   onReceive(frame, from = null) {
     if (from !== null) { return this._receiveLocal(frame, from) }
+    if (this._repairTarget !== null) { this._repairTarget.receive(frame); return }
+    if (this._repairInstalled?.receive(frame)) { return }
     if (this._stopped || (!this._opening && !this._open)) { return }
     try {
       wire.verifyFrame(frame)
@@ -443,45 +548,98 @@ class Gate extends EventEmitter {
     }
     try {
       const message = wire.decodeFrame(frame)
+      if (from !== 'apply' && message.type === 'repair_db1_prepare_result') {
+        if (this._stopped) { return }
+        this._receiveRepairDb1Prepare(from, message)
+        return
+      }
+      if (from === 'apply' && message.type === 'repair_db2_inventory_result') {
+        if (this._stopped) { return }
+        utilr.validateRepairInventoryResult(message)
+        this._enqueue(message)
+        return
+      }
       utilm.validateAckErr(message)
       const request = this._requests.get(`${from}:${message.cid}`)
       if (!request) { return }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
-      request.finish(message.type === 'err'
-        ? wire.errorFromWire(message.error ?? message) : null, message)
+      if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
+        // Execution and repair ACK/ERR are replies for the ordered Proc input.
+        request.finish(null, message)
+        return
+      }
+      const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
+      if (error?.code === Err.REPAIR_STARTUP &&
+          ['open', 'capture', 'adopt', 'reconcile', 'ready'].includes(request.message.type)) {
+        this._repairReason = error
+      }
+      request.finish(error, message)
     } catch (err) {
       this._fatal(err)
     }
   }
 
   open() {
+    if (this._repairTarget !== null) {
+      return Promise.reject(monsterIllegal('repair installation has not completed'))
+    }
     if (this._stopped) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
     if (this._openWork !== null) { return this._openWork }
     this._opening = true
     do { this._seed = crypto.randomBytes(16) } while (this._seed.every((byte) => byte === 0))
     this._openWork = (async () => {
-      await Promise.all(COMPONENTS.map((to) => this._hello(to)))
+      const hellos = await Promise.all(COMPONENTS.map((to) => this._hello(to)))
+      const settings = hellos.slice(0, PROCS.length)
+      const encoded = settings.map(({ appendTimeout, repair }) => wire.encodePayload({ appendTimeout, repair }))
+      if (!encoded.every((value) => value.equals(encoded[0]))) {
+        throw new Err.ErrorWithCode('local startup settings disagree', Err.LOCAL_DISAGREE)
+      }
+      this._appendTimeout = settings[0].appendTimeout
+      this.applyTimeout ??= 2 * this._appendTimeout
+      if (settings[0].repair !== undefined) {
+        this._repairSettings = settings[0].repair
+        let marker
+        try { marker = readRepairMarker(this._repairSettings.databasePath) }
+        catch (err) {
+          this._repairReason = Err.wrapError(err)
+          throw err
+        }
+        if (marker !== null) {
+          const error = new Err.ErrorWithCode('incomplete repair requires retry', Err.REPAIR_OUTSIDE)
+          this._repairReason = error
+          throw error
+        }
+      }
       // Opening inspects peer files; do not overlap those reads with fresh
       // schema creation or another owner's switch into WAL mode.
       for (const to of COMPONENTS) { await this._request(to, { type: 'open' }) }
-      const captured = await this._startupRequest('capture')
+      // New readers can contend while SQLite recovers the shared WAL index.
+      const captured = []
+      for (const to of PROCS) { captured.push(await this._request(to, { type: 'capture' })) }
       const selections = captured.map((reply) => wire.encodePayload(reply.selection))
       if (!selections.every((selection) => selection.equals(selections[0]))) {
-        throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DIVERGENCE)
+        throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DISAGREE)
       }
       await this._startupRequest('adopt')
-      await this._startupRequest('reconcile')
-      await this._startupRequest('ready', ['apply'])
+      const reconciled = await this._startupRequest('reconcile')
+      if (!reconciled.every((reply) => reply.state.equals(reconciled[0].state))) {
+        throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DISAGREE)
+      }
+      const [ready] = await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       this._open = true
       await new Promise((resolve, reject) => {
-        this._queue.unshift({ input: { type: 'start' }, resolve, reject })
+        this._queue.unshift({ input: { type: 'start', pageCount: ready.pageCount }, resolve, reject })
         this._schedulePump()
       })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       this._opening = false
       this._scheduleTick()
+      if (this._repairSession !== null) {
+        this._repairInstalled = new RepairInstalled(this, this._repairSession, this._repairSettings)
+        this._repairInstalled.start()
+      }
     })().catch((err) => {
       this._fatal(err)
       throw err

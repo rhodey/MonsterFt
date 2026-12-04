@@ -125,7 +125,7 @@ class Smoke:
     def state(self, node):
         try:
             n = self.query(node, "2", "SELECT n FROM counter WHERE id=1")[0][0]
-            seq, generation = self.query(node, "2", "SELECT seq,hex(generation) FROM monsterft_meta_apply")[0]
+            seq, generation = self.query(node, "2", "SELECT seq,(SELECT hex(generation) FROM monsterft_generation WHERE id=1) FROM monsterft_meta_apply")[0]
             term, vote = self.query(node, "1a", "SELECT current_term,voted_for FROM raft_election")[0]
             applied, pending, repair = self.query(node, "1a", "SELECT applied_seq,pending_cmd_seq,repair_state FROM monsterft_meta")[0]
             return dict(n=n, receipt_seq=seq, generation=generation, term=term,
@@ -211,7 +211,8 @@ class Smoke:
         # any of those ten application callbacks again.
         self.kill_apply("2", current)
         after = {node: self.state(node) for node in ("1", "2", "3")}
-        assert all(s["n"] == 10 and s["receipt_seq"] == before[node]["receipt_seq"]
+        # Election scrubs can advance receipts without running application callbacks.
+        assert all(s["n"] == 10 and s["repair"] == 0 and s["receipt_seq"] >= before[node]["receipt_seq"]
                    for node, s in after.items()), after
         def copies_agree(node):
             query = "SELECT applied_seq,hex(applied_entry_hash),repair_state,pending_cmd_seq,hex(applied_local_digest) FROM monsterft_meta"

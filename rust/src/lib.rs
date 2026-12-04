@@ -6,16 +6,17 @@ pub use rmpv::Value;
 pub use rusqlite;
 
 pub mod apply;
+pub mod dbpage;
 pub mod diagnostics;
 pub mod error;
 pub mod executor;
+pub mod generation;
 pub mod log;
 pub mod protocol;
 pub mod random;
 pub mod storage;
 pub mod wire;
 
-pub mod certify;
 pub mod local;
 
 pub mod engine;
@@ -24,6 +25,7 @@ mod monster;
 pub mod net;
 pub mod proc;
 mod raft;
+pub mod repair;
 pub mod rpc;
 mod startup;
 

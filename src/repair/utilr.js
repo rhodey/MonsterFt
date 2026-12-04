@@ -1,0 +1,167 @@
+import { z } from 'zod'
+import * as Err from '../error.js'
+import { schemas, validate } from '../util.js'
+
+const page = z.number().int().min(1).max(0xfffffffe)
+const scrubSchema = z.object({
+  start: page, count: page, cycleEnd: page,
+}).refine((range) => range.start + range.count - 1 <= range.cycleEnd)
+const scrubResultSchema = z.object({
+  pageCount: page,
+  digest: schemas.digest,
+})
+const fenceSchema = z.looseObject({
+  type: z.literal('fence'),
+  code: z.union([z.literal(Err.REPAIR_NO_QUORUM), z.literal(Err.REPAIR_OUTSIDE), z.literal(Err.REPAIR_NO_REPL)]),
+})
+const format = z.looseObject({
+  pageCount: page, pageSize: z.number().int().min(512).max(65536),
+  autoVacuum: z.number().int().min(0).max(2),
+})
+const inventorySchema = format.extend({ hashes: z.array(schemas.digest) })
+const attemptSchema = z.object({
+  target: schemas.id, attempt: schemas.cid, leader: schemas.id, term: schemas.term,
+})
+const sessionSchema = attemptSchema.extend({ seq: schemas.nonnegativeSeq, hash: schemas.digest })
+const request = z.looseObject({ cid: schemas.cid })
+const sessionRequest = request.extend({ session: sessionSchema })
+const readRequest = sessionRequest.extend({ start: page, count: page })
+const groupRequest = sessionRequest.extend({ group: z.number().int().min(0) })
+const receiptSchema = z.object({
+  seq: schemas.nonnegativeSeq, entry_hash: schemas.digest, local_digest: schemas.digest,
+})
+const errorSchema = z.looseObject({
+  message: z.string(), code: z.number().int().nullable().optional(),
+  sqlCode: z.number().int().nullable().optional(),
+})
+const releaseRequest = request.extend({ session: z.union([sessionSchema, attemptSchema]) })
+const repairBeginSchema = z.object({
+  type: z.literal('repair_begin'), session: attemptSchema, repairPages: page,
+})
+const reportSchema = format.extend({
+  receipt: receiptSchema,
+  hashes: z.array(schemas.digest),
+})
+const clusterRequests = {
+  repair_discover: request,
+  repair_request: request.extend({ term: schemas.term, attempt: schemas.cid, repairPages: page, inventory: inventorySchema.nullable() }),
+  repair_status: request.extend({ attempt: schemas.cid, term: schemas.term }),
+  repair_read_db1: readRequest,
+  repair_read_db2: groupRequest,
+  repair_installed: sessionRequest,
+  repair_cancel: releaseRequest,
+  repair_release: releaseRequest,
+  repair_pinned: sessionRequest.extend({
+    receipt: receiptSchema,
+    pageCount: page,
+  }),
+  repair_report: sessionRequest.extend({ report: reportSchema.optional(), error: z.looseObject({ message: z.string() }).optional() })
+    .refine((message) => (message.report !== undefined) !== (message.error !== undefined)),
+  repair_fetch: groupRequest,
+}
+
+const localApplyRequests = {
+  repair_db2_pin: sessionRequest.extend({ receipt: receiptSchema, pages: page }),
+  repair_db2_inventory: sessionRequest,
+  repair_db2_read: groupRequest,
+  repair_db2_release: releaseRequest,
+}
+const localProcRequests = {
+  repair_db1_prepare: sessionRequest,
+}
+const resultReply = (identity, result) => z.union([
+  identity.extend({ result, error: z.undefined().optional() }),
+  identity.extend({ result: z.undefined().optional(), error: errorSchema }),
+])
+const inventoryResult = resultReply(sessionRequest, z.object({
+  pageCount: page, hashes: z.array(schemas.digest),
+}))
+const repairInputSchemas = {
+  repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
+  repair_db2_pin_result: z.object({
+    reply: resultReply(sessionRequest, format.extend({ receipt: receiptSchema })),
+  }),
+  repair_db2_inventory_result: z.object({ reply: inventoryResult }),
+  repair_db2_read_result: z.object({
+    reply: resultReply(sessionRequest, z.object({ pages: z.array(z.object({
+      pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
+    })) })),
+  }),
+  repair_db2_release_result: z.object({ reply: resultReply(releaseRequest, z.object({})) }),
+}
+const procResultSchema = sessionRequest.extend({ type: z.literal('repair_db1_prepare_result') })
+const inventoryResultSchema = repairInputSchemas.repair_db2_inventory_result.extend({
+  type: z.literal('repair_db2_inventory_result'),
+})
+
+const normalizeScrubOptions = (opts) => {
+  const { scrubPages = 1_024, scrubIntervalCmd = 100, scrubIntervalMs = 30_000 } = opts
+  if (scrubPages === 0) { return null }
+  for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Err.ErrorWithCode(`${name} must be a nonnegative safe integer`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  if (scrubPages > 0xfffffffe || (scrubIntervalCmd === 0 && scrubIntervalMs === 0)) {
+    throw new Err.ErrorWithCode(
+      'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
+    )
+  }
+  return {
+    pages: scrubPages,
+    intervalCmd: scrubIntervalCmd === 0 ? null : BigInt(scrubIntervalCmd),
+    intervalMs: scrubIntervalMs === 0 ? null : scrubIntervalMs,
+  }
+}
+
+const normalizeRepairOptions = ({ repairPages = 256, repairTimeout = 600_000 }) => {
+  if (!Number.isSafeInteger(repairPages) || repairPages < 0 || repairPages > 0xfffffffe ||
+      !Number.isSafeInteger(repairTimeout) || repairTimeout < 0 ||
+      (repairPages === 0) !== (repairTimeout === 0)) {
+    throw new Err.ErrorWithCode('repairPages and repairTimeout must both be positive or both zero', Err.ARGUMENT_ILLEGAL)
+  }
+  return { repairPages, repairTimeout }
+}
+
+const attemptKey = (session) => JSON.stringify([
+  session.target, session.attempt, session.leader, String(session.term),
+])
+const sameAttempt = (left, right) => left && right && attemptKey(left) === attemptKey(right)
+const sameSession = (left, right) => sameAttempt(left, right) && left.seq === right.seq &&
+  left.hash instanceof Uint8Array && right.hash instanceof Uint8Array &&
+  Buffer.from(left.hash).equals(Buffer.from(right.hash))
+const validateFence = (message) => validate(fenceSchema, message, 'repair fence')
+const validateRepairMessage = (message) => {
+  const schema = clusterRequests[message?.type]
+  if (!schema) { throw new Err.ErrorWithCode('unknown repair request', Err.RPC_ILLEGAL) }
+  return validate(schema, message, message.type)
+}
+const validateRepairApplyRequest = (message) => {
+  const schema = localApplyRequests[message?.type]
+  if (!schema) { throw new Err.ErrorWithCode('unknown Apply repair request', Err.RPC_ILLEGAL) }
+  return validate(schema, message, message.type)
+}
+const validateRepairProcRequest = (message) => {
+  const schema = localProcRequests[message?.type]
+  if (!schema) { throw new Err.ErrorWithCode('unknown Proc repair request', Err.RPC_ILLEGAL) }
+  return validate(schema, message, message.type)
+}
+const validateRepairProcResult = (message) =>
+  validate(procResultSchema, message, 'DB1 repair preparation result')
+const validateRepairInventoryResult = (message) =>
+  validate(inventoryResultSchema, message, 'DB2 repair inventory result')
+const validateRepairBegin = (entry, nodes, term) => {
+  validate(repairBeginSchema, entry, 'repair boundary', Err.MONSTER_CORRUPT)
+  if (!nodes.includes(entry.session.target) || !nodes.includes(entry.session.leader) ||
+      entry.session.target === entry.session.leader || entry.session.term !== term) {
+    throw new Err.ErrorWithCode('repair boundary membership or term is corrupt', Err.MONSTER_CORRUPT)
+  }
+  return entry
+}
+export {
+  normalizeScrubOptions, normalizeRepairOptions, scrubSchema, scrubResultSchema, validateFence,
+  attemptKey, sameAttempt, sameSession,
+  validateRepairMessage, validateRepairBegin, sessionSchema, inventorySchema, reportSchema,
+  validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
+  validateRepairInventoryResult, repairInputSchemas,
+}

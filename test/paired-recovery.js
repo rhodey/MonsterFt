@@ -1,6 +1,6 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
-import { certify } from '../src/certify.js'
 import { readApply, readMeta } from '../src/utils.js'
 import { readDatabase, readState, stateDigest } from '../src/storage.js'
 import { decodeFrame } from '../src/wire.js'
@@ -26,9 +26,9 @@ function pending(f) {
 test('a failed second paired insert rolls back SYNC and releases no outputs', (t) => {
   const f = protocol().leader()
   try {
-    const first = f.input('append', { clientId: 'first', items: [Buffer.from('one')] })
+    const first = f.input('append', { clientId: rpcId('first'), items: [Buffer.from('one')] })
     f.complete(messages(ack(f, page(first)), 'execute', 'apply')[0], [[0, 'one']], digest)
-    f.input('append', { clientId: 'second', items: [Buffer.from('two')] })
+    f.input('append', { clientId: rpcId('second'), items: [Buffer.from('two')] })
     const before = f.state()
     const rows = f.rows()
     for (const proc of f.procs) {
@@ -204,22 +204,21 @@ test('failed paired CMD commit preserves its SYNC checkpoint and retries only un
   t.end()
 })
 
-test('drain between paired records leaves a certifiable SYNC checkpoint and restartable CMD', (t) => {
+test('drain between paired records leaves a complete SYNC checkpoint and restartable CMD', (t) => {
   const f = protocol().setup()
   try {
     pending(f)
-    f.input('drain', { clientId: 'drain' })
+    f.input('drain', { clientId: rpcId('drain') })
     const reply = f.rpc(append({
       seqP: 1n, termP: 1n, commitSeq: 3n,
       data: [record(1n, sync(1n)), record(1n, cmd([Buffer.from('next')]))],
     }))
     t.equal(messages(reply, 'execute', 'apply').length, 0, 'drain does not start the paired command')
-    t.deepEqual(messages(reply, 'ack', 'gate').map(({ clientId }) => clientId), ['drain'])
+    t.deepEqual(messages(reply, 'ack', 'gate').map(({ clientId }) => clientId), [rpcId('drain')])
     t.equal(f.state().meta.applied_seq, 2n, 'SYNC is durably applied')
     t.equal(f.state().meta.pending_cmd_seq, null)
     t.equal(readApply(f.db2).seq, 1n, 'DB2 still identifies the already completed command')
     f.stop()
-    t.equal(certify(f.base), 2n, 'an unexecuted later CMD is not unresolved Apply work')
     f.reopen()
     t.equal(f.proc.engine.pendingApply, null, 'restart does not replay the old command')
     const committed = f.rpc(append({ seqP: 3n, termP: 1n, commitSeq: 3n }))

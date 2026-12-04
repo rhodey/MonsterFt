@@ -5,8 +5,15 @@ use crate::{
     error::{Code, Error, Result},
     executor::{Executor, TimerId},
     log::LogRow,
-    protocol::{self, ApplyCompletion, CommandResult, Hash, Outcome, State, Status},
+    protocol::{
+        self, ApplyCompletion, CommandResult, Entry, Hash, Outcome, ScrubRange, State, Status,
+    },
     random::Random,
+    repair::{
+        RepairState, RepairTask,
+        db1::RepairDb1,
+        types::{RepairOptions, RepairSession},
+    },
     rpc::{ClientReply, Diagnostic, Output, OutputMessage, Rpc, RpcEnvelope},
     storage::ProtocolStore,
 };
@@ -21,11 +28,36 @@ pub struct Options {
     pub rpc_max_bytes: usize,
     pub quorum: Option<usize>,
     pub keep: Option<Retention>,
+    pub scrub: Option<Scrub>,
+    pub repair: RepairOptions,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
     pub target: i64,
     pub trigger: i64,
+}
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            target: 100_000,
+            trigger: 102_000,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Scrub {
+    pub pages: u32,
+    pub interval_cmd: u64,
+    pub interval_ms: u64,
+}
+impl Default for Scrub {
+    fn default() -> Self {
+        Self {
+            pages: 1024,
+            interval_cmd: 100,
+            interval_ms: 30_000,
+        }
+    }
 }
 impl Default for Options {
     fn default() -> Self {
@@ -35,12 +67,15 @@ impl Default for Options {
             rpc_max: 1024,
             rpc_max_bytes: 67_108_864,
             quorum: None,
-            keep: None,
+            keep: Some(Retention::default()),
+            scrub: Some(Scrub::default()),
+            repair: RepairOptions::default(),
         }
     }
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
+        self.repair.validate()?;
         if self.election_timeout < 10 || self.election_timeout > i64::MAX as u64 {
             return Err(Error::new(
                 Code::ArgumentIllegal,
@@ -61,11 +96,23 @@ impl Options {
         }
         if self
             .keep
-            .is_some_and(|k| k.target < 2 || k.target >= k.trigger)
+            .is_some_and(|k| k.target != 0 && (k.target < 2 || k.target >= k.trigger))
         {
             return Err(Error::new(
                 Code::ArgumentIllegal,
                 "keepTarget must be >= 2 and < keepTrigger",
+            ));
+        }
+        if self.scrub.is_some_and(|s| {
+            s.pages != 0
+                && (s.pages > 0xffff_fffe
+                    || s.interval_cmd > i64::MAX as u64
+                    || s.interval_ms > i64::MAX as u64
+                    || (s.interval_cmd == 0 && s.interval_ms == 0))
+        }) {
+            return Err(Error::new(
+                Code::ArgumentIllegal,
+                "scrub requires pages <= 4294967294 and at least one valid interval",
             ));
         }
         Ok(())
@@ -74,6 +121,7 @@ impl Options {
 
 pub struct Context<'a> {
     pub store: &'a mut ProtocolStore,
+    pub repair1: &'a RepairDb1,
     pub executor: &'a mut Executor<Task>,
     pub outputs: &'a mut Vec<Output>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
@@ -82,7 +130,9 @@ pub struct Context<'a> {
 
 #[derive(Clone, Debug)]
 pub enum Task {
-    Start,
+    Start {
+        page_count: u32,
+    },
     Tick,
     Receive {
         from: String,
@@ -96,12 +146,19 @@ pub enum Task {
         client_id: String,
     },
     Apply(ApplyCompletion),
+    ApplyError {
+        cid: String,
+        tick_count: i64,
+        error: Error,
+    },
+    Repair(RepairTask),
     Election,
     Heartbeat,
     ApplyReady,
     PumpLeader,
     Decide,
     AskOutcomes,
+    ScrubDue,
     RetryNoop {
         term: i64,
     },
@@ -161,6 +218,7 @@ pub struct PendingRequest {
 pub enum AppendKind {
     Noop { term: i64 },
     Command { id: u64 },
+    RepairBegin { session: RepairSession },
 }
 #[derive(Clone, Debug)]
 pub struct CommandRequest {
@@ -168,6 +226,8 @@ pub struct CommandRequest {
     pub(crate) call_id: String,
     pub(crate) items: Vec<Bytes>,
     pub(crate) replied: bool,
+    pub(crate) scrub: Option<ScrubRange>,
+    pub(crate) repair_complete: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct AppendWaiter {
@@ -206,6 +266,8 @@ pub(crate) struct LeaderCommand {
 pub(crate) struct PendingCommand {
     pub seq: i64,
     pub digest: Hash,
+    pub scrub: Option<ScrubRange>,
+    pub repair_complete: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -214,6 +276,8 @@ pub(crate) struct PendingApply {
     pub hash: Hash,
     pub tick_count: i64,
     pub count: usize,
+    pub scrub: Option<ScrubRange>,
+    pub repair_complete: Option<String>,
 }
 
 pub struct Engine {
@@ -246,9 +310,16 @@ pub struct Engine {
     pub(crate) commands: VecDeque<CommandRequest>,
     pub(crate) leader_command: Option<LeaderCommand>,
     pub(crate) report_timer: Option<TimerId>,
+    pub(crate) scrub_next_page: i64,
+    pub(crate) scrub_cycle_end: i64,
+    pub(crate) scrub_cmd_count: i64,
+    pub(crate) scrub_page_count: i64,
+    pub(crate) scrub_timer: Option<TimerId>,
+    pub(crate) scrub_due: bool,
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<String>,
     pub(crate) fatal_error: Option<Error>,
+    pub(crate) repair: RepairState,
 }
 
 impl Engine {
@@ -256,10 +327,12 @@ impl Engine {
         id: String,
         nodes: Vec<String>,
         seed: [u8; 16],
-        opts: Options,
+        mut opts: Options,
         store: &ProtocolStore,
     ) -> Result<Self> {
         opts.validate()?;
+        opts.keep = opts.keep.filter(|keep| keep.target != 0);
+        opts.scrub = opts.scrub.filter(|scrub| scrub.pages != 0);
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
         let meta = store.load()?;
         let commit_seq = meta.applied_seq;
@@ -270,13 +343,38 @@ impl Engine {
                 .log
                 .range(commit_seq, commit_seq, 1)?
                 .first()
-                .ok_or_else(|| Error::new(Code::LogCorrupt, "applied entry is missing"))?
+                .ok_or_else(|| Error::new(Code::MonsterCorrupt, "applied entry is missing"))?
                 .term
         };
-        let pending_command = meta.pending_cmd_seq.map(|seq| PendingCommand {
-            seq,
-            digest: meta.applied_local_digest.expect("validated metadata"),
-        });
+        let pending_command = meta
+            .pending_cmd_seq
+            .map(|seq| -> Result<PendingCommand> {
+                let record = store
+                    .log
+                    .range(seq, seq, 1)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        Error::new(Code::MonsterCorrupt, "pending CMD entry is missing")
+                    })?;
+                let entry: Entry = crate::wire::decode_payload(&record.entry)
+                    .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
+                let (scrub, repair_complete) = match entry {
+                    Entry::Cmd {
+                        scrub,
+                        repair_complete,
+                        ..
+                    } => (scrub, repair_complete),
+                    _ => (None, None),
+                };
+                Ok(PendingCommand {
+                    seq,
+                    digest: meta.applied_local_digest.expect("validated metadata"),
+                    scrub,
+                    repair_complete,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             id,
             nodes,
@@ -307,9 +405,16 @@ impl Engine {
             commands: VecDeque::new(),
             leader_command: None,
             report_timer: None,
+            scrub_next_page: meta.scrub_next_page,
+            scrub_cycle_end: meta.scrub_cycle_end,
+            scrub_cmd_count: meta.scrub_cmd_count,
+            scrub_page_count: meta.scrub_page_count,
+            scrub_timer: None,
+            scrub_due: false,
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
+            repair: RepairState::new(store.captured_receipt()?),
         })
     }
     pub fn fatal_error(&self) -> Option<&Error> {
@@ -323,6 +428,9 @@ impl Engine {
         self.requests.clear();
         self.append_waiters.clear();
         self.replication.clear();
+        self.repair.requests.clear();
+        self.repair.reads.clear();
+        self.repair.releases.clear();
     }
     pub(crate) fn operation(&mut self) -> Result<u64> {
         self.next_operation = self
@@ -333,6 +441,9 @@ impl Engine {
     }
     pub(crate) fn retryms(&self) -> u64 {
         self.opts.election_timeout.div_ceil(10).max(2)
+    }
+    pub(crate) fn rpc_timeout(&self) -> u64 {
+        (self.opts.election_timeout / 10) * 3 + ((self.opts.election_timeout % 10) * 3).div_ceil(10)
     }
     pub(crate) fn entry(&self, ctx: &Context<'_>, seq: i64) -> Result<Option<LogRow>> {
         if seq < 0 || seq > ctx.store.log.seq || seq < ctx.store.log.begin {
@@ -426,7 +537,7 @@ impl Engine {
         seq: i64,
         outcomes: Option<Vec<Outcome>>,
     ) {
-        if request.replied {
+        if request.scrub.is_some() || request.repair_complete.is_some() || request.replied {
             return;
         }
         request.replied = true;
@@ -480,12 +591,18 @@ impl Engine {
             return Ok(());
         }
         match task {
-            Task::Start => self.start(ctx),
+            Task::Start { page_count } => self.start(ctx, page_count),
             Task::Tick => Ok(()),
             Task::Receive { from, message } => self.receive(ctx, from, message),
             Task::Submit { client_id, items } => self.submit(ctx, client_id, items),
             Task::Drain { client_id } => self.drain(ctx, client_id),
             Task::Apply(reply) => self.receive_apply(ctx, reply),
+            Task::ApplyError {
+                cid,
+                tick_count,
+                error,
+            } => self.receive_apply_error(ctx, cid, tick_count, error),
+            Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
                 self.vote_self(ctx)?;
                 if self.state != State::Leader {
@@ -501,6 +618,7 @@ impl Engine {
                 self.ask_outcomes(ctx);
                 Ok(())
             }
+            Task::ScrubDue => self.scrub_due(ctx),
             Task::RetryNoop { term } => {
                 if self.state == State::Leader && self.term == term {
                     self.append_noop(ctx)?;

@@ -4,7 +4,7 @@ Function notes for [src/startup.js](../src/startup.js), in source order.
 
 ## `constructor`
 
-Tracks a Proc's progress through startup.
+Configures and tracks a Proc’s startup and repair settings.
 
 ### findings
 
@@ -12,7 +12,7 @@ no findings
 
 ## `receive`
 
-Handles startup requests that prepare a Proc for protocol execution.
+Coordinates a Proc’s database reconciliation and readiness for protocol execution.
 
 ### findings
 

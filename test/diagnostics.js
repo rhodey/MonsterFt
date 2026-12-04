@@ -140,16 +140,22 @@ test('failed startup reports locally and leaves remaining owners for explicit cl
   try {
     const node = c.nodes.get('a')
     const original = new Err.ErrorWithCode('cannot open DB1', Err.SQLITE_ERROR, 14)
+    const stack = original.stack
     node.procB.store.open = () => { throw original }
     let closed = false
     node.gate.on('close', () => { closed = true })
     const rejection = await node.gate.open().then(() => null, (err) => err)
-    t.equal(rejection.code, Err.LOCAL_TIMEOUT, 'startup caller gets the missing ACK timeout')
+    t.equal(rejection.code, Err.REPAIR_STARTUP, 'startup caller receives the database failure immediately')
     t.deepEqual(c.errors.map(({ role, error }) => [role, error.code]),
-      [['procB', Err.SQLITE_ERROR], ['gate', Err.LOCAL_TIMEOUT]])
+      [['procB', Err.REPAIR_STARTUP], ['gate', Err.REPAIR_STARTUP]])
     t.equal(c.errors[0].error, original, 'the failing Proc preserves its original diagnostic')
-    t.notOk(messages.some(({ from, msg }) => from === 'procB' && msg.type === 'err'),
-      'unexpected startup failure does not send ERR')
+    t.equal(original.stack, stack, 'the local error retains the original stack')
+    t.equal(rejection.message, 'cannot open DB1', 'Gate retains the original message')
+    t.equal(rejection.sqlCode, 14, 'Gate retains the SQLite code')
+    t.ok(messages.some(({ from, msg }) => from === 'procB' && msg.type === 'err' && msg.code === Err.REPAIR_STARTUP),
+      'the explicit startup ERR allows Gate to choose online repair')
+    t.ok(node.gate.repairNeeded)
+    t.equal(original.code, Err.REPAIR_STARTUP, 'owner listeners can allow coordinated shutdown')
     t.notOk(messages.some(({ from, msg }) => from === 'gate' && msg.type === 'close'),
       'failed open does not request owner cleanup')
     t.notOk(closed)

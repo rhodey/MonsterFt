@@ -36,16 +36,19 @@ for (const delay of [0, 2]) {
       'empty follower supplies the genesis backtracking hint')
       t.ok(c.warnings.some(({ error }) => error.code === Err.REPL_FORGOT),
         'missing retained history is reported as REPL_FORGOT')
-      t.equal(c.errors.length, 0, 'healthy history is not reported as corrupt')
+      await until(() => !empty.gate.isOpen, 'empty follower fences after cancellation')
+      t.ok(c.errors.every(({ id, error }) => id === 'c' && error.code === Err.REPAIR_NO_REPL),
+        'healthy history is not reported as corrupt')
       t.ok(['a', 'b'].every((id) => c.nodes.get(id).gate.isOpen), 'both healthy members stay open')
-      if (c.errors.length === 0) {
+      if (['a', 'b'].every((id) => c.nodes.get(id).gate.isOpen)) {
         const current = await until(() => c.leader(['c']), 'healthy leader')
         t.equal((await current.append(Buffer.from('continued')))[1], 'continued',
           'the healthy quorum continues accepting commands')
         await until(() => ['a', 'b'].every((id) =>
           c.nodes.get(id).apply.db.prepare('SELECT count(*) AS n FROM items').get().n === 9n),
         'continued command on healthy members')
-        t.equal(c.errors.length, 0, 'continued replication remains healthy')
+        t.ok(c.errors.every(({ id, error }) => id === 'c' && error.code === Err.REPAIR_NO_REPL),
+          'continued replication remains healthy')
       }
     } finally { await c.close() }
     t.end()

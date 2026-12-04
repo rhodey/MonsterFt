@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -9,6 +10,8 @@ import {
 } from '../src/storage.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
+import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
+import { pack } from 'msgpackr'
 
 const roles = ['procA', 'procB', 'procC']
 const seed = Buffer.from('10111213202122233031323340414243', 'hex')
@@ -35,7 +38,7 @@ function fixture(opts={}) {
     const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], (to, frame) => {
       if (to !== 'gate') { throw new Error('unexpected destination') }
       replies[i].push(wire.decodeFrame(frame))
-    }, base, opts)
+    }, base, { scrubPages: 0, ...opts })
     for (const type of ['error', 'fatal', 'warn', 'close']) {
       proc.on(type, (value) => events[i].push({ type, value }))
     }
@@ -45,7 +48,7 @@ function fixture(opts={}) {
   return {
     base, procs, replies, events, paths: databasePaths(base),
     request(i, message) {
-      message = { cid: `request-${++cid}`, ...message }
+      message = { cid: rpcId(`request-${++cid}`), ...message }
       procs[i].onReceive(wire.encodeFrame(message), 'gate')
       return replies[i].find((reply) => reply.cid === message.cid)
     },
@@ -63,6 +66,7 @@ function fixture(opts={}) {
     input(i, type, fields={}) {
       return this.request(i, {
         type, tickCount: procs[i].tickCount + 1n,
+        ...(type === 'start' ? { pageCount: 3 } : {}),
         timems: procs[i].executor.timems, ...fields,
       })
     },
@@ -90,6 +94,25 @@ test('Proc hello retains one seed and initializes randomness only on leaving hel
     t.notOk(f.events[0].some((event) => event.type === 'fatal'), 'failure uses only the local error event')
     t.equal(f.request(0, { type: 'close' }).type, 'ack', 'already closed Proc acknowledges teardown')
   } finally { f.cleanup() }
+  t.end()
+})
+
+test('Proc startup locks retain their SQLite codes instead of requesting repair', (t) => {
+  for (const sqlCode of [5, 261, 517, 6, 262, 11]) {
+    const f = fixture().startup('open')
+    try {
+      f.procs[0].store.capture = () => {
+        throw Object.assign(new Error('SQLite capture failed'), { code: 'ERR_SQLITE_ERROR', errcode: sqlCode })
+      }
+      const reply = f.request(0, { type: 'capture' })
+      const code = sqlCode === 11 ? Err.REPAIR_STARTUP : Err.SQLITE_ERROR
+      t.equal(reply.type, 'err')
+      t.equal(reply.code, code, `SQLite ${sqlCode}: corruption requests repair, locks do not`)
+      t.equal(reply.sqlCode, sqlCode, 'Gate retains the extended SQLite result')
+      t.equal(f.events[0].find(({ type }) => type === 'error').value.code, code,
+        'the owner reports the same failure before closing')
+    } finally { f.cleanup() }
+  }
   t.end()
 })
 
@@ -194,16 +217,16 @@ test('Proc completes startup before synchronous ACK delivery can reenter', (t) =
     try {
       const proc = f.procs[0]
       const start = proc.engine.start.bind(proc.engine)
-      proc.engine.start = () => {
+      proc.engine.start = (pageCount) => {
         t.notOk(proc.isOpen, 'reconciliation alone does not expose runtime')
-        start()
+        start(pageCount)
         proc.log.election(4n, 'b')
       }
       const send = proc._localSend
       let delivered = 0
       proc._localSend = (to, frame) => {
         send(to, frame)
-        if (wire.decodeFrame(frame).cid !== 'start-completion') { return }
+        if (wire.decodeFrame(frame).cid !== rpcId('start-completion')) { return }
         delivered++
         t.ok(proc.isOpen, 'runtime is available before the start ACK is delivered')
         t.equal(proc._startup, null, 'startup helper has been released')
@@ -215,7 +238,7 @@ test('Proc completes startup before synchronous ACK delivery can reenter', (t) =
           ? f.input(0, 'tick') : f.request(0, { type: 'close' })
         t.equal(next.type, 'ack', `immediate ${action} is accepted`)
       }
-      t.equal(f.input(0, 'start', { cid: 'start-completion' }).type, 'ack')
+      t.equal(f.input(0, 'start', { cid: rpcId('start-completion') }).type, 'ack')
       t.equal(delivered, 1, 'start is acknowledged once')
       t.equal(proc.isOpen, action === 'tick', 'returning from start does not undo reentrant shutdown')
       if (action === 'tick') { t.equal(proc.tickCount, 2n, 'the immediate runtime input completes') }
@@ -404,8 +427,10 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
         frame: wire.encodeFrame({ to: 'a', message: { ...message, from: 'b' } }),
       })
       f.input(0, 'start')
-      f.input(0, 'tick', { timems: 10_000 })
-      const election = receive({ type: 'vote', term: 1n, voteGranted: true })
+      const started = f.input(0, 'tick', { timems: 10_000 })
+      const { term, termP, seqP } = started.outputs.map(wire.decodePayload)
+        .find(({ to, message }) => to === 'b' && message.type === 'vote_request').message
+      const election = receive({ type: 'vote', term, termP, seqP, voteGranted: true })
       const append = election.outputs.map(wire.decodePayload)
         .find(({ to, message }) => to === 'b' && message.type === 'append').message
       const committed = receive({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
@@ -422,8 +447,8 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
         BEGIN SELECT RAISE(ABORT, 'injected CMD insert'); END
       `)
       const response = forwarded ? receive({
-        type: 'fwd_cmd', cid: 'forwarded', term: 1n, items: [Buffer.from('cmd')],
-      }) : f.input(0, 'append', { clientId: 'local', items: [Buffer.from('cmd')] })
+        type: 'fwd_cmd', cid: rpcId('forwarded'), term: 1n, items: [Buffer.from('cmd')],
+      }) : f.input(0, 'append', { clientId: rpcId('local'), items: [Buffer.from('cmd')] })
       t.equal(response, undefined, `${forwarded ? 'forwarded' : 'local'} SQL failure aborts input without a reply`)
       t.notOk(proc.isOpen, 'node cannot keep a half-started command in runtime')
       t.match(f.events[0].find((event) => event.type === 'error').value.message, /injected CMD insert/,
@@ -441,7 +466,7 @@ test('Proc independently matches Apply replies to the original execution identit
     try {
       f.input(0, 'start')
       const committed = f.input(0, 'cluster_message', { frame: wire.encodeFrame({
-        to: 'a', message: { type: 'append', from: 'b', cid: 'setup', term: 1n,
+        to: 'a', message: { type: 'append', from: 'b', cid: rpcId('setup'), term: 1n,
           termP: -1n, seqP: -1n, commitSeq: 0n,
           data: [{ term: 1n, entry: Buffer.alloc(0) }],
         },
@@ -457,7 +482,7 @@ test('Proc independently matches Apply replies to the original execution identit
       if (kind === 'missing tick') { delete reply.tickCount }
       if (kind === 'delivery tick') { reply.tickCount = proc.tickCount + 1n }
       if (kind === 'number tick') { reply.tickCount = Number(execute.tickCount) }
-      if (kind === 'wrong cid') { reply.cid = 'unrelated-execution' }
+      if (kind === 'wrong cid') { reply.cid = rpcId('unrelated-execution') }
       if (kind === 'missing cid') { delete reply.cid }
       const completion = f.input(0, 'apply_result', { reply })
       const applied = readDatabase(f.paths.procA, (db) =>
@@ -479,38 +504,68 @@ test('Proc independently matches Apply replies to the original execution identit
   t.end()
 })
 
-test('Proc commits and reports intentional repair without a final completion', (t) => {
-  const f = fixture().startup()
-  try {
-    const proc = f.procs[0]
-    const err = new Err.ErrorWithCode('repair required', Err.REPAIR_OUTSIDE)
-    err.stack = 'original local repair trace'
-    proc.engine.start = () => {
-      proc.db.prepare('UPDATE monsterft_meta SET repair_state = ?').run(Err.REPAIR_OUTSIDE)
-      proc.engine.output('gate', { type: 'err', clientId: 'caller', ...wire.errorToWire(err, false) })
-      proc.engine.fatal(err)
-    }
-    const fatal = proc._fatal.bind(proc)
-    proc._fatal = (error) => {
-      t.notOk(proc.isOpen, 'a committed fatal fence does not complete startup')
-      fatal(error)
-    }
-    let sends = 0
-    proc._localSend = () => { sends++; throw new Error('send must not run') }
-    const reply = f.input(0, 'start')
-    t.equal(reply, undefined, 'terminal input publishes no buffered results or events')
-    t.equal(sends, 0, 'fatal repair makes no transport attempt')
-    t.equal(f.events[0].find((event) => event.type === 'error').value, err)
-    t.equal(err.stack, 'original local repair trace')
-    t.deepEqual(f.events[0].map(({ type }) => type), ['error', 'close'],
-      'the local error precedes successful resource closure')
-    t.equal(readDatabase(f.paths.procA, (db) => db.prepare('SELECT repair_state FROM monsterft_meta').get().repair_state),
-      BigInt(Err.REPAIR_OUTSIDE), 'repair fence retained through close')
-    t.notOk(proc.isOpen)
-    t.notOk(f.events[0].some((event) => event.type === 'fatal'), 'repair does not emit a redundant fatal event')
-  } finally { f.cleanup() }
-  t.end()
-})
+function repairDecision(f, code) {
+  const committed = f.rpc(append({ seqP: 0n, termP: 1n, commitSeq: 1n,
+    data: [record(1n, cmd())] }))
+  f.complete(messages(committed, 'execute', 'apply')[0])
+  const quorum = code === Err.REPAIR_OUTSIDE
+  return f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n,
+    data: [record(1n, pack({ type: 'sync', cmdSeq: 1n, quorum,
+      agree: quorum ? ['b', 'c'] : [], disagree: quorum ? ['a'] : ['a', 'b', 'c'],
+      ...(quorum ? { digest: Buffer.alloc(16, 1) } : {}),
+    }))],
+  }))
+}
+
+for (const code of [Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM]) {
+  test(`Proc repair ${code} commits, reports and waits alive for coordinated cleanup`, (t) => {
+    const f = protocol().setup()
+    try {
+      const proc = f.proc
+      const err = new Err.ErrorWithCode('repair required', code)
+      err.stack = 'original local repair trace'
+      proc.engine.repairError = () => err
+      const completions = []
+      let observed = null
+      f.onSend = (owner, reply) => {
+        if (reply.outputs && owner._fenced) {
+          t.notOk(owner.db.isTransaction, 'fence completion follows COMMIT')
+          completions.push(reply)
+        }
+      }
+      proc.on('error', (error) => {
+        observed = { error, open: proc.isOpen, fenced: proc._fenced,
+          sent: completions.length, state: readDatabase(f.paths.procA, readState) }
+      })
+      const reply = repairDecision(f, code)
+      const published = outputs(reply)
+      t.ok(published.some(({ message }) => message.type === 'ack'), 'replication ACK is preserved')
+      t.ok(published.some(({ message }) => message.type === 'sync'), 'SYNC event is preserved')
+      const notice = published.at(-1)
+      t.equal(notice.to, 'gate')
+      t.equal(notice.message.type, 'fence', 'repair control follows every ordinary output')
+      t.equal(notice.message.code, code)
+      assertOutputAgreement(t, completions)
+      t.equal(observed.error, err, 'listener keeps the original error and local trace')
+      t.equal(err.stack, 'original local repair trace')
+      t.ok(observed.open && observed.fenced, 'listener sees an inert owner with its database still open')
+      t.equal(observed.sent, 1, 'completion is sent before the listener runs')
+      t.equal(observed.state.meta.repair_state, BigInt(code), 'independent reader sees durable repair')
+      t.equal(observed.state.meta.applied_seq, 2n)
+      t.equal(observed.state.meta.pending_cmd_seq, null)
+      t.equal(proc._fatalError, null, 'repair bypasses fatal teardown')
+      const tick = proc.tickCount
+      t.equal(f.tick(proc.executor.timems + 10_000), undefined, 'inert owner ignores protocol work')
+      t.equal(proc.tickCount, tick)
+      t.ok(stateDigest(f.state()).equals(stateDigest(observed.state)), 'ignored input cannot mutate DB1')
+      t.equal(proc.executor.timers.size, 0, 'protocol timers are stopped')
+      t.ok(proc._watchdog, 'native watchdog remains active')
+      t.equal(f.request(proc, { type: 'close' }).type, 'ack', 'inert owner still acknowledges cleanup')
+      t.notOk(proc.isOpen)
+    } finally { f.close() }
+    t.end()
+  })
+}
 
 test('Proc keeps local diagnostics outside agreed outputs', (t) => {
   const f = fixture().startup()
@@ -528,25 +583,35 @@ test('Proc keeps local diagnostics outside agreed outputs', (t) => {
   t.end()
 })
 
-test('Proc reports quorum-impossible repair locally without stopping', (t) => {
-  const f = fixture().startup()
+test('Proc does not publish or report repair when its fence transaction fails', (t) => {
+  const f = protocol().setup()
   try {
-    const proc = f.procs[0]
-    const digest = Buffer.alloc(16, 1)
-    proc.engine.start = () => {
-      proc.db.prepare(`UPDATE monsterft_meta SET applied_seq = 1,
-        applied_entry_hash = ?, pending_cmd_seq = 1, applied_local_digest = ?`).run(digest, digest)
-      proc.engine.pendingCommand = { cmdSeq: 1n, localDigest: digest }
-      proc.engine.applySync({ type: 'sync', cmdSeq: 1n, quorum: false,
-        agree: [], disagree: ['a', 'b', 'c'] }, 2n, digest)
+    for (const proc of f.procs) proc.db.exec(`
+      CREATE TRIGGER fail_fence BEFORE UPDATE OF repair_state ON monsterft_meta
+      BEGIN SELECT RAISE(ABORT, 'failed fence'); END
+    `)
+    t.equal(repairDecision(f, Err.REPAIR_NO_QUORUM), undefined)
+    t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
+    t.equal(f.state().meta.applied_seq, 1n)
+    t.ok(f.procs.every((proc) => !proc.isOpen && !proc._fenced))
+    t.ok(f.diagnostics.filter(({ type }) => type === 'error').every(({ error }) => error.code === Err.SQLITE_ERROR),
+      'failed transaction reports its real fatal failure, not a durable repair')
+  } finally { f.close() }
+  t.end()
+})
+
+test('Proc repair waits retain the normal watchdog timeout', async (t) => {
+  const f = protocol({ localTimeout: 80 }).setup()
+  try {
+    repairDecision(f, Err.REPAIR_NO_QUORUM)
+    t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
+    await delay(120)
+    t.ok(f.procs.every((proc) => !proc.isOpen), 'Gate silence still makes each owner close itself')
+    for (const proc of f.procs) {
+      t.equal(proc._fatalError.code, Err.LOCAL_TIMEOUT)
+      t.equal(readDatabase(f.paths[proc.role], readState).meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
     }
-    const reply = f.input(0, 'start')
-    t.deepEqual(reply.outputs.map((output) => wire.decodePayload(output).message.type), ['sync', 'change'],
-      'SYNC and final change remain protocol events; repair error does not')
-    t.equal(f.events[0].find((event) => event.type === 'error').value.code, Err.REPAIR_NO_QUORUM)
-    t.equal(proc.db.prepare('SELECT repair_state FROM monsterft_meta').get().repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-    t.ok(proc.isOpen, 'quorum-impossible repair remains nonfatal')
-  } finally { f.cleanup() }
+  } finally { f.close() }
   t.end()
 })
 
@@ -555,7 +620,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
   try {
     f.input(0, 'start')
     const frame = wire.encodeFrame({ to: 'a', message: {
-      type: 'append', from: 'b', cid: 'replication', term: 9n,
+      type: 'append', from: 'b', cid: rpcId('replication'), term: 9n,
       seqP: -1n, termP: -1n, commitSeq: -1n,
       data: [{ term: 9n, entry: Buffer.from('must not write') }],
     } })
@@ -573,7 +638,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
 
 test('remote decode and envelope failures complete ordered inputs and still run due timers', (t) => {
   const envelope = { to: 'a', message: {
-    from: 'b', type: 'append', cid: 'remote', term: 9n,
+    from: 'b', type: 'append', cid: rpcId('remote'), term: 9n,
     seqP: -1n, termP: -1n, commitSeq: -1n,
     data: [{ term: 9n, entry: Buffer.from('must not write') }],
   } }
@@ -616,8 +681,8 @@ test('remote decode and envelope failures complete ordered inputs and still run 
           ['vote_request', 'vote_request', 'change'], 'due election and final change still publish')
       }
       const heartbeat = wire.encodeFrame({ to: 'a', message: {
-        from: 'b', type: 'append', cid: 'next-heartbeat', term: 2n,
-        seqP: -1n, termP: -1n, commitSeq: -1n,
+        from: 'b', type: 'append', cid: rpcId('next-heartbeat'), term: 2n,
+        seqP: -1n, termP: -1n, commitSeq: -1n, replCancelled: false,
       } })
       const continued = f.procs.map((proc, i) => {
         const reply = f.input(i, 'cluster_message', { frame: heartbeat, timems })

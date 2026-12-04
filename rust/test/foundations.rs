@@ -98,6 +98,24 @@ fn opaque_map_order_shared_stacks_and_unknown_error_codes_survive() -> Result<()
 }
 
 #[test]
+fn local_disagree_and_repair_no_repl_keep_numeric_wire_codes() -> Result<()> {
+    for (code, number) in [(Code::LocalDisagree, 10028), (Code::RepairNoRepl, 10021)] {
+        assert_eq!(code.number(), number);
+        assert_eq!(Code::from_number(number), code);
+        let error = Error::new(code, "repair required");
+        assert_eq!(
+            wire::decode_frame::<Error>(&wire::encode_frame(&error)?)?,
+            error
+        );
+        assert_eq!(
+            wire::decode_payload::<i64>(&wire::encode_payload(&code)?)?,
+            number
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn random_reference_vector_and_full_state() -> Result<()> {
     let seed = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
     let mut random = Random::new(seed)?;

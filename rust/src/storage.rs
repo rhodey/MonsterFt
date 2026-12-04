@@ -1,21 +1,24 @@
 //! Local database ownership, startup majority evidence, and Apply checkpoints.
 
 use crate::{
+    dbpage::{PageImage, read_db1_image, write_db1_image},
     error::{Code, Error, Result},
+    generation::{create_generation, read_generation},
     log::{
         Election, LogRow, SqliteLog, row_error, stored_row, valid_nonnegative, validate_election,
         validate_row,
     },
     wire::{checksum, encode_payload},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub type Digest = [u8; 16];
 pub const REPAIR_NONE: i64 = 0;
-pub const REPAIR_NO_QUORUM: i64 = 10019;
-pub const REPAIR_OUTSIDE: i64 = 10020;
+pub const REPAIR_OUTSIDE: i64 = 10019;
+pub const REPAIR_NO_QUORUM: i64 = 10020;
+pub const REPAIR_NO_REPL: i64 = 10021;
 const TABLES: [&str; 3] = ["raft_log", "raft_election", "monsterft_meta"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -103,6 +106,10 @@ pub struct Meta {
     pub pending_cmd_seq: Option<i64>,
     #[serde(with = "optional_digest")]
     pub applied_local_digest: Option<Digest>,
+    pub scrub_next_page: i64,
+    pub scrub_cycle_end: i64,
+    pub scrub_cmd_count: i64,
+    pub scrub_page_count: i64,
 }
 
 impl Meta {
@@ -110,14 +117,25 @@ impl Meta {
         let valid = if self.applied_seq == -1 {
             self.applied_entry_hash.is_none()
                 && self.applied_local_digest.is_none()
-                && self.repair_state == REPAIR_NONE
+                && [REPAIR_NONE, REPAIR_NO_REPL].contains(&self.repair_state)
         } else {
             self.applied_seq >= 0
                 && self.applied_entry_hash.is_some()
                 && self.applied_local_digest.is_some()
-                && [REPAIR_NONE, REPAIR_NO_QUORUM, REPAIR_OUTSIDE].contains(&self.repair_state)
+                && [
+                    REPAIR_NONE,
+                    REPAIR_NO_QUORUM,
+                    REPAIR_OUTSIDE,
+                    REPAIR_NO_REPL,
+                ]
+                .contains(&self.repair_state)
         };
-        if !valid {
+        if !valid
+            || !(1..=0xffff_fffe).contains(&self.scrub_next_page)
+            || !(0..=0xffff_fffe).contains(&self.scrub_cycle_end)
+            || self.scrub_cmd_count < 0
+            || !(0..=0xffff_fffe).contains(&self.scrub_page_count)
+        {
             return Err(corrupt("DB1 meta is illegal"));
         }
         if self
@@ -152,12 +170,14 @@ pub struct Capture {
     pub donor: ProcRole,
 }
 
-#[derive(Clone)]
 struct Captured {
-    own_digest: Digest,
     selected_digest: Digest,
-    donor: ProcRole,
     receipt: Receipt,
+}
+
+struct DonorSnapshot {
+    db: Connection,
+    image: PageImage,
 }
 
 pub struct ProtocolStore {
@@ -166,6 +186,7 @@ pub struct ProtocolStore {
     pub log: SqliteLog,
     generation: Option<Digest>,
     captured: Option<Captured>,
+    donor_snapshot: Option<DonorSnapshot>,
     adopted: bool,
 }
 
@@ -271,10 +292,10 @@ fn stored_generation(bytes: Vec<u8>, name: &str) -> Result<Digest> {
 }
 
 pub fn read_apply(db: &Connection) -> Result<Receipt> {
+    read_generation(db, "main")?;
     require_table(db, "monsterft_meta_apply", Code::MonsterCorrupt)?;
-    let mut statement = db.prepare_cached(
-        "SELECT id,generation,seq,entry_hash,local_digest FROM monsterft_meta_apply",
-    )?;
+    let mut statement =
+        db.prepare_cached("SELECT id,seq,entry_hash,local_digest FROM monsterft_meta_apply")?;
     let mut rows = statement.query([])?;
     let row = rows
         .next()?
@@ -282,21 +303,19 @@ pub fn read_apply(db: &Connection) -> Result<Receipt> {
     let fields = (|| -> rusqlite::Result<_> {
         Ok((
             row.get::<_, i64>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?,
             row.get::<_, Option<Vec<u8>>>(3)?,
-            row.get::<_, Option<Vec<u8>>>(4)?,
         ))
     })()
     .map_err(|e| row_error(e, Code::MonsterCorrupt, "apply receipt"))?;
     if fields.0 != 1 || rows.next()?.is_some() {
         return Err(corrupt("apply meta row is missing or not singleton"));
     }
-    stored_generation(fields.1, "DB2")?;
     let receipt = Receipt {
-        seq: fields.2,
-        entry_hash: digest_column(fields.3, "apply receipt entry hash")?,
-        local_digest: digest_column(fields.4, "apply receipt local digest")?,
+        seq: fields.1,
+        entry_hash: digest_column(fields.2, "apply receipt entry hash")?,
+        local_digest: digest_column(fields.3, "apply receipt local digest")?,
     };
     receipt.validate()?;
     Ok(receipt)
@@ -304,7 +323,7 @@ pub fn read_apply(db: &Connection) -> Result<Receipt> {
 
 pub fn read_meta(db: &Connection) -> Result<Meta> {
     require_table(db, "monsterft_meta", Code::MonsterCorrupt)?;
-    let mut statement = db.prepare("SELECT id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest FROM monsterft_meta")?;
+    let mut statement = db.prepare("SELECT id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count FROM monsterft_meta")?;
     let mut rows = statement.query([])?;
     let row = rows
         .next()?
@@ -318,6 +337,10 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
             row.get::<_, i64>(4)?,
             row.get::<_, Option<i64>>(5)?,
             row.get::<_, Option<Vec<u8>>>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
+            row.get::<_, i64>(10)?,
         ))
     })()
     .map_err(|e| row_error(e, Code::MonsterCorrupt, "DB1 meta"))?;
@@ -331,6 +354,10 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
         repair_state: fields.4,
         pending_cmd_seq: fields.5,
         applied_local_digest: digest_column(fields.6, "applied local digest")?,
+        scrub_next_page: fields.7,
+        scrub_cycle_end: fields.8,
+        scrub_cmd_count: fields.9,
+        scrub_page_count: fields.10,
     };
     meta.validate()?;
     Ok(meta)
@@ -432,6 +459,10 @@ pub fn state_digest(state: &State) -> Result<Digest> {
             .pending_cmd_seq
             .map_or(rmpv::Value::Nil, Into::into),
         binary(state.meta.applied_local_digest),
+        state.meta.scrub_next_page.into(),
+        state.meta.scrub_cycle_end.into(),
+        state.meta.scrub_cmd_count.into(),
+        state.meta.scrub_page_count.into(),
         head,
     ];
     Ok(checksum(&encode_payload(&rmpv::Value::Array(fields))?))
@@ -469,15 +500,22 @@ pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
                     && state.election.term == 0
                     && state.election.voted_for.is_none()
                     && state.meta.applied_seq == -1
+                    && state.meta.repair_state == REPAIR_NONE
+                    && state.meta.scrub_next_page == 1
+                    && state.meta.scrub_cycle_end == 0
+                    && state.meta.scrub_cmd_count == 0
+                    && state.meta.scrub_page_count == 0
                     && tables
                         .iter()
                         .all(|(name, kind)| kind == "table" && TABLES.contains(&name.as_str()));
             } else {
                 let receipt = read_apply(db)?;
                 pristine &= receipt.seq == -1
-                    && tables
-                        .iter()
-                        .all(|(name, kind)| kind == "table" && name == "monsterft_meta_apply");
+                    && tables.iter().all(|(name, kind)| {
+                        kind == "table"
+                            && ["monsterft_generation", "monsterft_meta_apply"]
+                                .contains(&name.as_str())
+                    });
             }
             Ok(())
         })?;
@@ -492,13 +530,17 @@ pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
 
 pub fn create_apply(db: &Connection, generation: &Digest) -> Result<()> {
     validate_generation(generation)?;
+    create_generation(db, generation)?;
     db.execute_batch("CREATE TABLE monsterft_meta_apply (
-        id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16),
+        id INTEGER PRIMARY KEY CHECK(id=1),
         seq INTEGER NOT NULL, entry_hash BLOB, local_digest BLOB,
         CHECK((seq=-1 AND entry_hash IS NULL AND local_digest IS NULL) OR
             (seq>=0 AND entry_hash IS NOT NULL AND length(entry_hash)=16 AND local_digest IS NOT NULL AND length(local_digest)=16))
     ) STRICT;")?;
-    db.execute("INSERT INTO monsterft_meta_apply(id,generation,seq,entry_hash,local_digest) VALUES(1,?,-1,NULL,NULL)", [generation.as_slice()])?;
+    db.execute(
+        "INSERT INTO monsterft_meta_apply(id,seq,entry_hash,local_digest) VALUES(1,-1,NULL,NULL)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -507,12 +549,16 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
     db.execute_batch("CREATE TABLE monsterft_meta (
         id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16),
         applied_seq INTEGER NOT NULL, applied_entry_hash BLOB,
-        repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020)), pending_cmd_seq INTEGER, applied_local_digest BLOB,
+        repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10021)), pending_cmd_seq INTEGER, applied_local_digest BLOB,
+        scrub_next_page INTEGER NOT NULL CHECK(scrub_next_page BETWEEN 1 AND 4294967294),
+        scrub_cycle_end INTEGER NOT NULL CHECK(scrub_cycle_end BETWEEN 0 AND 4294967294),
+        scrub_cmd_count INTEGER NOT NULL CHECK(scrub_cmd_count>=0),
+        scrub_page_count INTEGER NOT NULL CHECK(scrub_page_count BETWEEN 0 AND 4294967294),
         CHECK((applied_seq=-1 AND applied_entry_hash IS NULL AND applied_local_digest IS NULL) OR
             (applied_seq>=0 AND applied_entry_hash IS NOT NULL AND length(applied_entry_hash)=16 AND applied_local_digest IS NOT NULL AND length(applied_local_digest)=16)),
         CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq))
     ) STRICT;")?;
-    db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest) VALUES(1,?,-1,NULL,0,NULL,NULL)", [generation.as_slice()])?;
+    db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count) VALUES(1,?,-1,NULL,0,NULL,NULL,1,0,0,0)", [generation.as_slice()])?;
     Ok(())
 }
 
@@ -523,9 +569,9 @@ fn generation_queries(table: &str) -> Result<(&'static str, &'static str, &'stat
             "UPDATE monsterft_meta SET generation=? WHERE id=1",
             "DB1",
         )),
-        "monsterft_meta_apply" => Ok((
-            "SELECT generation FROM monsterft_meta_apply WHERE id=1",
-            "UPDATE monsterft_meta_apply SET generation=? WHERE id=1",
+        "monsterft_generation" => Ok((
+            "SELECT generation FROM monsterft_generation WHERE id=1",
+            "UPDATE monsterft_generation SET generation=? WHERE id=1",
             "DB2",
         )),
         _ => Err(Error::new(
@@ -537,6 +583,15 @@ fn generation_queries(table: &str) -> Result<(&'static str, &'static str, &'stat
 
 pub fn check_generation(db: &Connection, table: &str, generation: &Digest) -> Result<()> {
     let (query, _, name) = generation_queries(table)?;
+    check_generation_query(db, query, name, generation)
+}
+
+fn check_generation_query(
+    db: &Connection,
+    query: &str,
+    name: &str,
+    generation: &Digest,
+) -> Result<()> {
     // This SELECT is on every ordered input's hot path; reuse its prepared statement.
     let bytes: Vec<u8> = db
         .prepare_cached(query)?
@@ -582,7 +637,7 @@ pub fn open_apply_database(base: &Path, generation: &Digest) -> Result<Connectio
         create_apply(&db, generation)?;
     }
     read_apply(&db)?;
-    claim_generation(&db, "monsterft_meta_apply", generation)?;
+    claim_generation(&db, "monsterft_generation", generation)?;
     db.execute_batch("COMMIT")?;
     Ok(db)
 }
@@ -627,7 +682,7 @@ pub fn copy_apply_into(db: &Connection, receipt: &Receipt) -> Result<()> {
         .checked_sub(1)
         .ok_or_else(|| corrupt("apply receipt sequence is illegal"))?;
     let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,pending_cmd_seq=?,applied_local_digest=?
-        WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state=0")?
+        WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10021)")?
         .execute(params![receipt.seq, receipt.entry_hash.as_ref().map(|h| h.as_slice()), if receipt.seq == 0 {None} else {Some(receipt.seq)},
             receipt.local_digest.as_ref().map(|h| h.as_slice()), previous])?;
     if changed != 1 {
@@ -661,7 +716,7 @@ pub fn reconcile_receipt(db: &Connection, receipt: &Receipt) -> Result<Meta> {
                 "apply receipt is ahead of DB1 checkpoint while a CMD is pending",
             ));
         }
-        if meta.repair_state != REPAIR_NONE {
+        if ![REPAIR_NONE, REPAIR_NO_REPL].contains(&meta.repair_state) {
             return Err(corrupt(
                 "apply receipt is ahead of DB1 checkpoint while a repair fence is set",
             ));
@@ -738,8 +793,8 @@ pub fn copy_db1_into(db: &Connection, donor: &Connection, donor_digest: &Digest)
     )?;
     // Generation belongs to the destination owner, not the donor's protocol state.
     let meta = state.meta;
-    let changed = db.execute("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,repair_state=?,pending_cmd_seq=?,applied_local_digest=? WHERE id=1",
-        params![meta.applied_seq,meta.applied_entry_hash.as_ref().map(|h|h.as_slice()),meta.repair_state,meta.pending_cmd_seq,meta.applied_local_digest.as_ref().map(|h|h.as_slice())])?;
+    let changed = db.execute("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,repair_state=?,pending_cmd_seq=?,applied_local_digest=?,scrub_next_page=?,scrub_cycle_end=?,scrub_cmd_count=?,scrub_page_count=? WHERE id=1",
+        params![meta.applied_seq,meta.applied_entry_hash.as_ref().map(|h|h.as_slice()),meta.repair_state,meta.pending_cmd_seq,meta.applied_local_digest.as_ref().map(|h|h.as_slice()),meta.scrub_next_page,meta.scrub_cycle_end,meta.scrub_cmd_count,meta.scrub_page_count])?;
     if changed != 1 {
         return Err(corrupt("meta row is missing"));
     }
@@ -759,6 +814,7 @@ impl ProtocolStore {
             log,
             generation: None,
             captured: None,
+            donor_snapshot: None,
             adopted: false,
         })
     }
@@ -768,6 +824,12 @@ impl ProtocolStore {
     }
     pub fn load(&self) -> Result<Meta> {
         read_meta(self.db()?)
+    }
+    pub fn captured_receipt(&self) -> Result<Receipt> {
+        self.captured
+            .as_ref()
+            .map(|capture| capture.receipt.clone())
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply receipt has not been captured"))
     }
     pub fn check_generation(&self) -> Result<()> {
         let generation = self
@@ -798,86 +860,130 @@ impl ProtocolStore {
 
     pub fn capture(&mut self) -> Result<Capture> {
         self.db()?;
+        self.captured = None;
+        self.adopted = false;
+        self.release_donor()?;
         let generation = self
             .generation
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "generation has not been claimed"))?;
-        let mut digests = Vec::with_capacity(3);
-        for role in ProcRole::ALL {
-            digests.push(read_database(self.paths.proc(role), |db| {
-                check_generation(db, "monsterft_meta", &generation)?;
-                state_digest(&read_state(db)?)
-            })?);
+        let result = (|| {
+            let mut readers = Vec::with_capacity(3);
+            for role in ProcRole::ALL {
+                let path = self.paths.proc(role);
+                if !file_exists(path)? {
+                    return Err(corrupt(format!("database is missing: {}", path.display())));
+                }
+                let db = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                db.busy_timeout(std::time::Duration::ZERO)?;
+                db.execute_batch("BEGIN")?;
+                check_generation(&db, "monsterft_meta", &generation)?;
+                read_state(&db)?;
+                let image = read_db1_image(&db, "main")?;
+                readers.push(DonorSnapshot { db, image });
+            }
+            let winner = (0..3)
+                .find(|i| {
+                    readers
+                        .iter()
+                        .filter(|reader| reader.image.digest == readers[*i].image.digest)
+                        .count()
+                        >= 2
+                })
+                .ok_or_else(|| corrupt("DB1 states have no majority"))?;
+            let receipt = read_database(&self.paths.apply, |db| {
+                check_generation(db, "monsterft_generation", &generation)?;
+                read_apply(db)
+            })?;
+            let selected_digest = readers[winner].image.digest;
+            if readers[self.role.index()].image.digest != selected_digest {
+                // Adoption streams the image already approved by this capture.
+                self.donor_snapshot = Some(readers.remove(winner));
+            }
+            let mut cleanup = Ok(());
+            for reader in readers {
+                let closed = reader.db.close().map_err(|(_, error)| Error::from(error));
+                cleanup = cleanup.and(closed);
+            }
+            cleanup?;
+            let capture = Capture {
+                state: selected_digest,
+                receipt: receipt_digest(&receipt)?,
+                donor: ProcRole::ALL[winner],
+            };
+            self.captured = Some(Captured {
+                selected_digest,
+                receipt,
+            });
+            Ok(capture)
+        })();
+        if result.is_err() {
+            let _ = self.release_donor();
         }
-        let winner = (0..3)
-            .find(|i| {
-                digests
-                    .iter()
-                    .filter(|digest| **digest == digests[*i])
-                    .count()
-                    >= 2
-            })
-            .ok_or_else(|| corrupt("DB1 states have no majority"))?;
-        let receipt = read_database(&self.paths.apply, |db| {
-            check_generation(db, "monsterft_meta_apply", &generation)?;
-            read_apply(db)
-        })?;
-        let selected_digest = digests[winner];
-        let donor = ProcRole::ALL[winner];
-        let result = Capture {
-            state: selected_digest,
-            receipt: receipt_digest(&receipt)?,
-            donor,
-        };
-        self.captured = Some(Captured {
-            own_digest: digests[self.role.index()],
-            selected_digest,
-            donor,
-            receipt,
-        });
-        self.adopted = false;
-        Ok(result)
+        result
     }
 
     pub fn adopt(&mut self) -> Result<()> {
-        let captured = self
+        let selected_digest = self
             .captured
-            .clone()
-            .ok_or_else(|| Error::new(Code::MonsterIllegal, "DB1 state has not been captured"))?;
-        self.db()?.execute_batch("BEGIN IMMEDIATE")?;
-        self.check_generation()?;
-        if state_digest(&read_state(self.db()?)?)? != captured.own_digest {
-            return Err(corrupt("DB1 changed after capture"));
-        }
-        if captured.own_digest != captured.selected_digest {
-            if captured.donor == self.role {
-                return Err(Error::new(Code::MonsterIllegal, "DB1 donor is illegal"));
+            .as_ref()
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "DB1 state has not been captured"))?
+            .selected_digest;
+        let result = (|| {
+            if let Some(donor) = &self.donor_snapshot {
+                let installer = Connection::open_in_memory()?;
+                installer.busy_timeout(std::time::Duration::ZERO)?;
+                installer.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)?;
+                installer.execute(
+                    "ATTACH DATABASE ? AS repair",
+                    [rusqlite::types::ToSqlOutput::Borrowed(
+                        rusqlite::types::ValueRef::Text(
+                            self.paths.proc(self.role).as_os_str().as_encoded_bytes(),
+                        ),
+                    )],
+                )?;
+                installer.execute_batch(
+                    "PRAGMA repair.journal_mode=WAL; PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE",
+                )?;
+                check_generation_query(
+                    &installer,
+                    "SELECT generation FROM repair.monsterft_meta WHERE id=1",
+                    "DB1",
+                    &self.generation.expect("open generation"),
+                )?;
+                write_db1_image(&installer, &donor.db, &donor.image, "repair")?;
+                installer.execute_batch("COMMIT")?;
+                installer.close().map_err(|(_, error)| Error::from(error))?;
+                // Discard schema, prepared statements and log caches after page replacement.
+                self.log.close()?;
+                self.log.open(|_| Ok(()))?;
+                self.db()?
+                    .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
+                if self.page_digest()? != selected_digest {
+                    return Err(corrupt("adopted DB1 state does not match majority"));
+                }
+            } else {
+                self.check_generation()?;
             }
-            let other = ProcRole::ALL
-                .into_iter()
-                .find(|role| *role != self.role && *role != captured.donor)
-                .expect("three distinct Proc roles");
-            let generation = self.generation.expect("open generation");
-            read_database(self.paths.proc(captured.donor), |donor| {
-                check_generation(donor, "monsterft_meta", &generation)?;
-                read_database(self.paths.proc(other), |witness| {
-                    check_generation(witness, "monsterft_meta", &generation)?;
-                    if state_digest(&read_state(witness)?)? != captured.selected_digest {
-                        return Err(corrupt(format!(
-                            "DB1 {} does not match selected state",
-                            other.as_str()
-                        )));
-                    }
-                    copy_db1_into(self.db()?, donor, &captured.selected_digest)
-                })
-            })?;
+            self.log.read_head()
+        })();
+        if let Err(error) = result {
+            let _ = self.release_donor();
+            return Err(error);
         }
-        if state_digest(&read_state(self.db()?)?)? != captured.selected_digest {
-            return Err(corrupt("adopted DB1 state does not match majority"));
-        }
-        self.log.read_head()?;
-        self.db()?.execute_batch("COMMIT")?;
+        self.release_donor()?;
         self.adopted = true;
         Ok(())
+    }
+
+    pub fn page_digest(&self) -> Result<Digest> {
+        self.db()?.execute_batch("BEGIN")?;
+        self.check_generation()?;
+        let digest = read_db1_image(self.db()?, "main")?.digest;
+        self.db()?.execute_batch("COMMIT")?;
+        Ok(digest)
     }
 
     pub fn reconcile(&mut self) -> Result<Meta> {
@@ -896,10 +1002,19 @@ impl ProtocolStore {
     }
 
     pub fn close(&mut self) -> Result<()> {
+        let donor = self.release_donor();
+        let owner = self.log.close();
         self.captured = None;
         self.adopted = false;
         self.generation = None;
-        self.log.close()
+        donor.and(owner)
+    }
+
+    fn release_donor(&mut self) -> Result<()> {
+        match self.donor_snapshot.take() {
+            Some(donor) => donor.db.close().map_err(|(_, error)| error.into()),
+            None => Ok(()),
+        }
     }
 }
 

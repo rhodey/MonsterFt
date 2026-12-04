@@ -128,6 +128,15 @@ class Supervisor extends EventEmitter {
   }
 
   async _start(run, entries) {
+    if (run.repair !== null) {
+      run.repairWork = run.setup.gate.repair(run.repair)
+      await run.repairWork
+      if (run.stopping || this._stopped || run.error !== null) { throw run.error ?? closed() }
+      run.repair = null
+      run.timer = setTimeout(() => {
+        this._fail(run, failure('supervisor startup timeout'))
+      }, this.startupTimeout)
+    }
     for (const [role, entry] of entries) {
       if (run.stopping || this._stopped) { throw closed() }
       this._spawn(run, role, entry)
@@ -174,6 +183,7 @@ class Supervisor extends EventEmitter {
         record.ended ? null : Promise.race([record.exited.promise, record.killFailed.promise])))
       const err = results.find((result) => result !== null)
       if (err) { throw err }
+      if (run.repairWork !== null) { await run.repairWork.catch(noop) }
       if (typeof run.setup?.cleanup === 'function') { await run.setup.cleanup() }
       if (stopError !== null) { throw stopError }
       if (this._run === run) { this._run = null }
@@ -239,6 +249,7 @@ class Supervisor extends EventEmitter {
   }
 
   async _loop() {
+    let repair = null
     while (!this._stopped) {
       let setup
       try {
@@ -253,6 +264,7 @@ class Supervisor extends EventEmitter {
       const run = {
         setup, children: new Map(), records: new Map(), failed: oneShot(),
         error: null, stopping: false, stopWork: null, timer: null, onError: null,
+        repair, repairWork: null,
       }
       this._run = run
       if (setup?.failed !== undefined) {
@@ -266,9 +278,11 @@ class Supervisor extends EventEmitter {
           if (run.opened && !setup.gate.isOpen) { this._fail(run, err, false) }
         }
         setup.gate.on('error', run.onError)
-        run.timer = setTimeout(() => {
-          this._fail(run, failure('supervisor startup timeout'))
-        }, this.startupTimeout)
+        if (repair === null) {
+          run.timer = setTimeout(() => {
+            this._fail(run, failure('supervisor startup timeout'))
+          }, this.startupTimeout)
+        }
         const err = await Promise.race([
           this._start(run, entries).then(() => null, (error) => error),
           run.failed.promise,
@@ -282,6 +296,7 @@ class Supervisor extends EventEmitter {
           throw err
         }
         run.opened = true
+        repair = null
         this._openWait.resolve()
         this._emitSafe('open', setup.gate)
         await run.failed.promise
@@ -297,6 +312,22 @@ class Supervisor extends EventEmitter {
           return
         }
       }
+      if (!this._stopped && setup.gate.repairNeeded) {
+        try {
+          repair = await setup.gate.prepareAutoRepair()
+          if (repair === null) {
+            this._stopped = true
+            this._openWait.reject(run.error ?? closed())
+            return
+          }
+        } catch (err) {
+          this._stopped = true
+          const error = Err.wrapError(err)
+          this._openWait.reject(error)
+          this._emitSafe('error', error)
+          return
+        }
+      } else if (run.repair === null) { repair = null }
       await this._delay()
     }
   }

@@ -23,6 +23,10 @@ pub enum Rpc {
         term: i64,
         #[serde(rename = "voteGranted")]
         vote_granted: bool,
+        #[serde(rename = "termP")]
+        term_p: i64,
+        #[serde(rename = "seqP")]
+        seq_p: i64,
     },
     Append {
         cid: String,
@@ -35,6 +39,12 @@ pub enum Rpc {
         commit_seq: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<Vec<LogEntry>>,
+        #[serde(
+            rename = "replCancelled",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        repl_cancelled: Option<bool>,
     },
     Ack {
         cid: String,
@@ -78,6 +88,18 @@ pub enum Rpc {
 
 impl Rpc {
     pub fn parse(value: Value) -> Result<Self> {
+        if field(&value, "type").and_then(Value::as_str) == Some("append")
+            && if field(&value, "data").is_none() {
+                !matches!(field(&value, "replCancelled"), Some(Value::Boolean(_)))
+            } else {
+                field(&value, "replCancelled").is_some()
+            }
+        {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "append cancellation flag is illegal",
+            ));
+        }
         let binary = |v: &Value| matches!(v, Value::Binary(_));
         let valid_binary = match field(&value, "type").and_then(Value::as_str) {
             Some("append") => field(&value, "data").is_none_or(|data| {
@@ -108,7 +130,12 @@ impl Rpc {
                 term_p,
                 seq_p,
             } => *term >= 0 && *term_p >= -1 && *seq_p >= -1,
-            Self::Vote { term, .. } => *term >= 0,
+            Self::Vote {
+                term,
+                term_p,
+                seq_p,
+                ..
+            } => *term >= 0 && *term_p >= -1 && *seq_p >= -1,
             Self::Append {
                 cid,
                 term,
@@ -116,8 +143,9 @@ impl Rpc {
                 seq_p,
                 commit_seq,
                 data,
+                ..
             } => {
-                !cid.is_empty()
+                crate::repair::types::is_cid(cid)
                     && *term >= 0
                     && *term_p >= -1
                     && *seq_p >= -1
@@ -132,9 +160,11 @@ impl Rpc {
                     })
             }
             Self::Ack { cid, term, .. } | Self::Err { cid, term, .. } => {
-                !cid.is_empty() && *term >= 0
+                crate::repair::types::is_cid(cid) && *term >= 0
             }
-            Self::FwdCmd { cid, term, items } => !cid.is_empty() && *term >= 0 && !items.is_empty(),
+            Self::FwdCmd { cid, term, items } => {
+                crate::repair::types::is_cid(cid) && *term >= 0 && !items.is_empty()
+            }
             Self::MonsterOutcome { cmd_seq, .. } | Self::MonsterOutcomeRequest { cmd_seq } => {
                 *cmd_seq >= 0
             }
@@ -208,6 +238,12 @@ pub enum ApplyRequest {
     },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GateNotice {
+    Fence { code: Code },
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum OutputMessage {
@@ -215,6 +251,8 @@ pub enum OutputMessage {
     Apply(ApplyRequest),
     Event(Event),
     Client(ClientReply),
+    Notice(GateNotice),
+    Repair(Value),
 }
 
 #[derive(Clone, Debug, Serialize)]

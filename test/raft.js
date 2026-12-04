@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -14,13 +15,13 @@ function fixture() {
   const procs = ['procA', 'procB', 'procC'].map((role) => {
     const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], (to, frame) => {
       replies.push(wire.decodeFrame(frame))
-    }, base, { electionTimeout: 150, localTimeout: 10_000 })
+    }, base, { electionTimeout: 150, localTimeout: 10_000, scrubPages: 0 })
     proc.on('error', () => {})
     return proc
   })
   let cid = 0
   const request = (proc, message) => {
-    message = { cid: `local-${++cid}`, ...message }
+    message = { cid: rpcId(`local-${++cid}`), ...message }
     proc.onReceive(wire.encodeFrame(message), 'gate')
     const reply = replies.find((value) => value.cid === message.cid)
     return reply
@@ -44,14 +45,16 @@ function fixture() {
     timems, frame: wire.encodeFrame({ to: 'a', message: { from, ...message } }),
   })
   const outputs = (reply) => (reply.outputs ?? []).map(wire.decodePayload)
-  input('start')
+  input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
   return {
     proc, input, rpc, outputs,
     state: () => readDatabase(databasePaths(base).procA, readState),
     rows: () => [...proc.log.iter()].map((record) => ({ term: record.term, entry: record.entry })),
     elect() {
-      input('tick', { timems: 10_000 })
-      return rpc({ type: 'vote', term: proc.engine.term, voteGranted: true })
+      const election = input('tick', { timems: 10_000 })
+      const { term, termP, seqP } = outputs(election).find(({ to, message }) =>
+        to === 'b' && message.type === 'vote_request').message
+      return rpc({ type: 'vote', term, termP, seqP, voteGranted: true })
     },
     leader() {
       const election = this.elect()
@@ -74,8 +77,9 @@ function fixture() {
 }
 
 const append = (overrides = {}) => ({
-  type: 'append', cid: 'replication', term: 1n,
-  seqP: -1n, termP: -1n, commitSeq: -1n, ...overrides,
+  type: 'append', cid: rpcId('replication'), term: 1n,
+  seqP: -1n, termP: -1n, commitSeq: -1n,
+  ...(overrides.data === undefined ? { replCancelled: false } : {}), ...overrides,
 })
 const record = (term, payload) => ({ term, entry: Buffer.from(payload) })
 const response = (f, reply, cid) => f.outputs(reply).find(({ message }) => message.cid === cid)?.message
@@ -90,12 +94,12 @@ test('Raft rejects malformed replication and forwarding before changing durable 
       const role = f.proc.engine.state
       for (const incoming of [term, term + 9n]) {
         const cases = [
-          { type: 'append', cid: 'missing-fields', term: incoming, data: [Buffer.from('not replication')] },
-          append({ cid: 'buffer-data', term: incoming, data: Buffer.from('not records') }),
-          append({ cid: 'bad-term', term: incoming, data: [record(-1n, 'bad')] }),
-          append({ cid: 'bad-payload', term: incoming, data: [{ term: 0n, entry: 'bad' }] }),
-          append({ cid: 'bad-commit', term: incoming, commitSeq: 0 }),
-          { type: 'fwd_cmd', cid: 'bad-command', term: incoming, items: [1] },
+          { type: 'append', cid: rpcId('missing-fields'), term: incoming, data: [Buffer.from('not replication')] },
+          append({ cid: rpcId('buffer-data'), term: incoming, data: Buffer.from('not records') }),
+          append({ cid: rpcId('bad-term'), term: incoming, data: [record(-1n, 'bad')] }),
+          append({ cid: rpcId('bad-payload'), term: incoming, data: [{ term: 0n, entry: 'bad' }] }),
+          append({ cid: rpcId('bad-commit'), term: incoming, commitSeq: 0 }),
+          { type: 'fwd_cmd', cid: rpcId('bad-command'), term: incoming, items: [1] },
         ]
         for (const message of cases) {
           const reply = f.rpc(message)
@@ -116,11 +120,11 @@ test('Raft same-term valid APPEND steps down a leader; lower term cannot', (t) =
     const term = f.proc.engine.term
     const before = stateDigest(f.state())
     const old = f.rpc(append({ term: term - 1n, seqP: 0n, termP: term, commitSeq: 0n }))
-    t.equal(response(f, old, 'replication').code, Err.TERM_DIFF)
+    t.equal(response(f, old, rpcId('replication')).code, Err.TERM_DIFF)
     t.equal(f.proc.engine.state, 'leader')
     t.ok(stateDigest(f.state()).equals(before))
     const valid = f.rpc(append({ term, seqP: 0n, termP: term, commitSeq: 0n }))
-    t.equal(response(f, valid, 'replication').type, 'ack')
+    t.equal(response(f, valid, rpcId('replication')).type, 'ack')
     t.equal(f.proc.engine.state, 'follower')
     t.equal(f.proc.engine.leader, 'b')
     t.equal(f.proc.engine.term, term)
@@ -170,10 +174,10 @@ test('Raft reconciliation compares both terms and payload bytes', (t) => {
     const f = fixture()
     try {
       const original = [record(1n, 'prefix'), record(1n, 'same'), record(1n, 'old tail')]
-      t.equal(response(f, f.rpc(append({ data: original })), 'replication').type, 'ack')
+      t.equal(response(f, f.rpc(append({ data: original })), rpcId('replication')).type, 'ack')
       const replacement = [original[0], changed, record(3n, 'new tail')]
       const reply = f.rpc(append({ term: 3n, data: replacement }))
-      t.equal(response(f, reply, 'replication').type, 'ack')
+      t.equal(response(f, reply, rpcId('replication')).type, 'ack')
       t.deepEqual(f.rows(), replacement, 'only matching term-and-payload prefix survives')
       t.equal(f.proc.engine.term, 3n)
       t.equal(f.state().election.term, 3n, 'higher term and replacement committed together')

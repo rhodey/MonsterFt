@@ -1,6 +1,6 @@
 [package]
 name = "monsterft"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -50,6 +50,34 @@ name = "storage"
 path = "test/storage.rs"
 
 [[test]]
+name = "dbpage"
+path = "test/dbpage.rs"
+
+[[test]]
+name = "db1_pages"
+path = "test/db1_pages.rs"
+
+[[test]]
+name = "db2_pages"
+path = "test/db2_pages.rs"
+
+[[test]]
+name = "generation_pages"
+path = "test/generation_pages.rs"
+
+[[test]]
+name = "scrub_pages"
+path = "test/scrub_pages.rs"
+
+[[test]]
+name = "scrub_storage"
+path = "test/scrub_storage.rs"
+
+[[test]]
+name = "scrub"
+path = "test/scrub.rs"
+
+[[test]]
 name = "proc"
 path = "test/proc.rs"
 
@@ -78,10 +106,6 @@ name = "supervisor"
 path = "test/supervisor.rs"
 
 [[test]]
-name = "bench_delay"
-path = "test/bench_delay.rs"
-
-[[test]]
 name = "bench_audit"
 path = "test/bench_audit.rs"
 
@@ -104,6 +128,10 @@ path = "test/iceoryx.rs"
 [[test]]
 name = "protocol"
 path = "test/protocol.rs"
+
+[[test]]
+name = "repair_no_repl"
+path = "test/repair_no_repl.rs"
 
 [[test]]
 name = "example3"
@@ -161,6 +189,26 @@ path = "example3/server.rs"
 name = "monsterft-bench"
 path = "bench/entry.rs"
 
-[[example]]
-name = "monsterft-netprobe"
-path = "bench/probe.rs"
+[[test]]
+name = "repair_pages"
+path = "test/repair_pages.rs"
+
+[[test]]
+name = "repair_db1"
+path = "test/repair_db1.rs"
+
+[[test]]
+name = "repair_db2"
+path = "test/repair_db2.rs"
+
+[[test]]
+name = "online_repair"
+path = "test/online_repair.rs"
+
+[[test]]
+name = "repair_engine"
+path = "test/repair_engine.rs"
+
+[[test]]
+name = "repair_crash"
+path = "test/repair_crash.rs"

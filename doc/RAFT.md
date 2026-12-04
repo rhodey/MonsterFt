@@ -10,10 +10,7 @@ Prepares the Raft engine for a Proc and its cluster.
 
 ### findings
 
-- **Deferred: an explicit `undefined` does not select some defaults.**
-  `electionTimeout`, `appendTimeout`, `rpcMax`, and `rpcMaxBytes` override their
-  defaults with `undefined` and then fail validation. Leave this behavior
-  unchanged for now.
+no findings
 
 ## `followers`
 
@@ -139,7 +136,8 @@ no findings
 
 ## `voteReply`
 
-Processes peer votes to determine whether this node has won its election.
+Counts votes for the candidate’s current term and log state to determine
+whether it has won the election.
 
 ### findings
 
@@ -182,7 +180,8 @@ no findings
 
 ## `heartbeatFollower`
 
-Checks a follower's liveness and communicates the leader's log and commit positions.
+Checks follower liveness and communicates the leader’s log, commitment, and
+replication-cancellation status.
 
 ### findings
 
@@ -202,42 +201,13 @@ Replicates log entries to one follower.
 
 ### findings
 
-- **Deferred: retention can cancel replication to a caught-up follower after
-  a lost page ACK.** This behavior is reproduced in both v1 and v2. A missing
-  ACK causes a timeout and retry from the same position; only an explicit
-  `REPL_BACKTRACK` reply moves that position backward. If retention removes
-  the predecessor needed to construct the retry, the leader locally raises
-  `REPL_FORGOT` and cancels replication to that follower for the current
-  leadership, without receiving a rejection from it.
-
-  With `keepTarget: 2` and `keepTrigger: 5`, delayed delivery and a lost ACK
-  left all three nodes applied through 4 with identical retained entries 3–4.
-  Heartbeats had communicated the commit, but the leader's unconfirmed retry
-  still required deleted predecessor 2. Later appends advanced the other two
-  nodes while that follower stayed at 4.
-
-  Leave this unchanged for now. Retention settings should leave generous room
-  for replication delays and retries, reducing the risk of deleting history
-  before confirmation arrives. This is a mitigation, not a guarantee under
-  prolonged message loss; revisit the behavior with a broader retention
-  redesign.
-
-  A possible smaller fix is to include `matched` in heartbeat ACKs, reporting
-  the existing cached head sequence-and-term comparison without another SQL
-  read. A matching reply in the current leader term could advance `matchIndex`
-  and `nextIndex` using that heartbeat request's captured sequence and resume
-  replication cancelled by retention. A nonmatching reply would still confirm
-  only liveness. Older replies and retries must not undo the confirmed progress.
-  This could address the caught-up follower case, but would not recover missing
-  history or locate a shared prefix in divergent logs. This idea is also deferred;
-  no implementation change is planned now.
-
-- **Deferred: donor-copy repair can also require a leadership reset.** Once
-  retention cancels replication to a target, copying a donor's databases and
-  restarting only the donor and target does not reset the surviving leader's
-  cancelled state. The target can remain at the copied checkpoint until the
-  leader restarts or leadership changes. This requirement is still absent
-  from [REPAIR.md](../REPAIR.md); it remains deferred with retention redesign.
+- **Accepted limitation: retention can cancel replication to a caught-up
+  follower after a lost data-append ACK.** The leader may need a predecessor
+  that retention has already removed even though the follower has the data.
+  Cancellation then causes `REPAIR_NO_REPL`. Generous retention reduces this
+  risk but cannot eliminate it under prolonged loss. Broader retention changes
+  and using heartbeat acknowledgements to confirm replication progress remain
+  deferred. Online repair restores replication after successful installation.
 
 ## `appendRequest`
 
@@ -245,7 +215,9 @@ Processes incoming log replication and heartbeat requests.
 
 ### findings
 
-no findings
+- **Accepted limitation: a delayed same-term `replCancelled: true` heartbeat
+  can fence an already-repaired node again.** Repair does not require ordered
+  transports or a new transport epoch to reject this old notification.
 
 ## `receive`
 

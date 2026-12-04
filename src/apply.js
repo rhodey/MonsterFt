@@ -7,6 +7,8 @@ import {
 import { openApplyDatabase } from './storage.js'
 import { readApply, checkGeneration } from './utils.js'
 import { decodeFrame, encodeFrame, errorToWire } from './wire.js'
+import { readDb2Range } from './dbpage.js'
+import { RepairDb2 } from './repair/repair-db2.js'
 
 const noop = () => {}
 
@@ -39,6 +41,7 @@ class MonsterApply extends EventEmitter {
     this._closeWork = null
     this._work = null
     this._fatalError = null
+    this._repair = new RepairDb2(this)
   }
 
   get isOpen() { return this.db !== null && !this._stopped }
@@ -67,7 +70,10 @@ class MonsterApply extends EventEmitter {
     this._stopped = true
     this._ready = false
     const active = this._work
-    this._closeWork = Promise.resolve(active).catch(noop).then(() => {
+    this._closeWork = Promise.resolve().then(() => {
+      this._repair.close()
+      return Promise.resolve(active).catch(noop)
+    }).then(() => {
       if (this.db !== null) {
         try {
           this.db.close()
@@ -144,6 +150,21 @@ class MonsterApply extends EventEmitter {
       const session = db.createSession({ db: 'main' })
       let patchset = null
       try {
+        if (msg.scrub) {
+          let result
+          try {
+            result = readDb2Range(db, msg.scrub)
+          } catch (err) {
+            err = Err.wrapError(err)
+            if (err.code === Err.MONSTER_CORRUPT || err.code === Err.SQLITE_ERROR) {
+              throw Err.wrapError(err, Err.REPAIR_OUTSIDE, 'DB2 scrub ')
+            }
+            throw err
+          }
+          outcomes.push({ status: 'fulfilled', result })
+        } else if (msg.repairComplete !== undefined) {
+          outcomes.push({ status: 'fulfilled', result: this.id === msg.repairComplete ? 1 : 0 })
+        }
         for (let index = 0; index < msg.items.length; index++) {
           this._throwIfStopped()
           db.exec('SAVEPOINT monsterft_item')
@@ -196,8 +217,9 @@ class MonsterApply extends EventEmitter {
       ))
       return
     }
+    let msg = null
     try {
-      let msg = decodeFrame(frame)
+      msg = decodeFrame(frame)
       if (msg?.to === 'apply') { msg = msg.message }
       if (msg?.type === 'close' && isCid(msg.cid)) {
         try {
@@ -234,13 +256,17 @@ class MonsterApply extends EventEmitter {
         if (this.db === null || this._ready) {
           throw new Err.ErrorWithCode('Apply startup is illegal', Err.MONSTER_ILLEGAL)
         }
-        checkGeneration(this.db, 'monsterft_meta_apply', this._seed)
+        checkGeneration(this.db, 'monsterft_generation', this._seed)
         this._ready = true
-        this._ack(msg)
+        this._ack(msg, { pageCount: Number(this.db.prepare('PRAGMA page_count').get().page_count) })
         return
       }
       if (!this._ready) {
         throw new Err.ErrorWithCode('Apply is not ready', Err.MONSTER_ILLEGAL)
+      }
+      if (msg.type.startsWith('repair_')) {
+        this._repair.receive(msg)
+        return
       }
       if (this._work !== null) {
         throw new Err.ErrorWithCode('Apply is already executing', Err.MONSTER_ILLEGAL)
@@ -252,24 +278,42 @@ class MonsterApply extends EventEmitter {
       // Hold the generation check, receipt read, and callback in one write
       // transaction so a replacement cannot claim DB2 during execution.
       this.db.exec('BEGIN IMMEDIATE')
-      checkGeneration(this.db, 'monsterft_meta_apply', this._seed)
+      checkGeneration(this.db, 'monsterft_generation', this._seed)
       const previous = readApply(this.db)
       if (msg.seq <= previous.seq || (previous.seq === -1n && msg.seq !== 0n)) {
         throw new Err.ErrorWithCode('Apply sequence is not advancing', Err.MONSTER_ILLEGAL)
       }
       const work = Promise.resolve().then(() => this._execute(msg))
-        .catch((err) => { throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ') })
       this._work = work
       try {
         const result = await work
         this._throwIfStopped()
         this._work = null
         this._ack(msg, result)
+      } catch (err) {
+        this._throwIfStopped()
+        if (!msg.scrub || err.code !== Err.REPAIR_OUTSIDE) {
+          throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ')
+        }
+        // No scrub receipt is committed. Proc persists the repair fence before
+        // Gate coordinates shutdown, so Apply stays alive for that cleanup.
+        if (this.db.isTransaction) { this.db.exec('ROLLBACK') }
+        this._send({ type: 'err', cid: msg.cid, tickCount: msg.tickCount,
+          ...errorToWire(err, false) })
       } finally {
         if (this._work === work) { this._work = null }
       }
     } catch (err) {
       if (this._stopped) { return }
+      err = Err.wrapError(err)
+      if (!this._ready && ['open', 'ready'].includes(msg?.type) &&
+          [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(msg.cid)) {
+        // SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes,
+        // require an ordinary restart, not database replacement.
+        const locked = err.code === Err.SQLITE_ERROR && [5, 6].includes(err.sqlCode & 0xff)
+        if (!locked) { err = Err.wrapError(err, Err.REPAIR_STARTUP) }
+        this._send({ type: 'err', cid: msg.cid, ...errorToWire(err, false) })
+      }
       this._fatal(err)
     }
   }

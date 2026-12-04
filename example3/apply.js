@@ -1,4 +1,4 @@
-import { MonsterApply, udxClient } from '../src/index.js'
+import { MonsterApply, udxClient, ErrorCodes } from '../src/index.js'
 
 const [id, socketPath, databasePath, serverUrl] = process.argv.slice(2)
 
@@ -40,9 +40,13 @@ const localSend = (to, frame) => {
 
 const proc = new MonsterApply(id, localSend, databasePath, apply)
 
+let repairExit = null
 proc.on('error', (err) => {
   console.error(`${id}/apply`, err.message, err)
-  process.exit(1)
+  if (err.code === ErrorCodes.REPAIR_STARTUP) {
+    // Give Gate time to receive the startup failure and coordinate shutdown.
+    repairExit ??= setTimeout(() => process.exit(1), 5_000)
+  } else { process.exit(1) }
 })
 socket.on('data', (frame) => proc.onReceive(frame, 'gate'))
 socket.on('error', (err) => {

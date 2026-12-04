@@ -12,6 +12,23 @@ Prepares Gate for the cluster and its local components.
 
 no findings
 
+## `prepareAutoRepair`
+
+Determines whether automatic repair is enabled and permitted by the caller,
+and prepares its bounded attempt.
+
+### findings
+
+no findings
+
+## `repair`
+
+Installs a repaired database pair on a fresh Gate before normal startup.
+
+### findings
+
+no findings
+
 ## `_emitSafe`
 
 Delivers Gate events and handles listener failures.
@@ -38,7 +55,8 @@ no findings
 
 ## `_clientApiCall`
 
-Submits a public operation and returns a promise for its result.
+Submits a public operation and bounds the caller’s wait for an append result.
+An append timeout does not cancel the submitted work.
 
 ### findings
 
@@ -51,8 +69,8 @@ command error.
 
 ### findings
 
-- **Accepted input-ownership policy:** callers must leave a submitted Buffer
-  unchanged until the operation settles.
+- **Accepted input-ownership policy:** submission transfers ownership of the
+  Buffer. An append timeout does not return ownership or cancel execution.
 
 ## `appendBatch`
 
@@ -61,14 +79,10 @@ outcomes.
 
 ### findings
 
-- **Accepted input-ownership policy:** callers must leave the submitted array
-  and its Buffers unchanged until the operation settles. The queued request
-  retains the array, and the reply's result count is checked against the original
-  item count.
-- **Accepted: sparse arrays are unsupported.** The public `every` check skips
-  holes; encoding and Proc validation can subsequently reject the request.
-  Leave this JavaScript-specific case unchanged, as noted in
-  [AGENTS.md](../AGENTS.md).
+- **Accepted input-ownership policy:** submission transfers ownership of the
+  array and its Buffers, including after an append timeout.
+- **Accepted: sparse arrays are unsupported.** Encoding or Proc validation may
+  reject an array whose holes passed the public Buffer check.
 
 ## `awaitEvent`
 
@@ -105,7 +119,8 @@ no findings
 
 ## `_fatal`
 
-Stops Gate and reports an unrecoverable local error.
+Stops Gate and reports an unrecoverable local error, retaining repair reasons
+for automatic recovery.
 
 ### findings
 
@@ -175,6 +190,15 @@ Delivers agreed outputs to their local or remote destinations.
   a framing change. Destination and request identity must remain covered by
   output agreement; preserve the current forwarding of exact agreed bytes.
 
+## `_receiveRepairDb1Prepare`
+
+Accepts completion of local DB1 snapshot preparation and schedules the agreed
+protocol continuation once all three Procs are ready.
+
+### findings
+
+no findings
+
 ## `_runInput`
 
 Coordinates three-Proc execution and output agreement for one input.
@@ -193,10 +217,8 @@ no findings
 
 ## `onReceive`
 
-Pass the local sender role as the second argument to dispatch a reply to
-`_receiveLocal`. Omitting the role or passing `undefined` or `null` routes a remote
-frame. Gate checks its checksum and passes the original bytes to the three
-Procs. Each Proc reads the sender and destination from the frame.
+Routes incoming frames to local reply handling, active repair, or normal
+cluster processing.
 
 ### findings
 
@@ -204,7 +226,8 @@ no findings
 
 ## `_receiveLocal`
 
-Handles replies from the local Procs and Apply. The local transport supplies the role.
+Handles local request replies and asynchronous repair completions from Procs
+and Apply.
 
 ### findings
 
@@ -215,7 +238,8 @@ Handles replies from the local Procs and Apply. The local transport supplies the
 
 ## `open`
 
-Coordinates local startup and prepares the node for protocol processing.
+Coordinates database startup and local reconciliation before normal protocol
+processing and any repair-installed notification.
 
 ### findings
 

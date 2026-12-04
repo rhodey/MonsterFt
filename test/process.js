@@ -39,6 +39,7 @@ test('runs nine independent protocol processes against shared files with delayed
     tickInterval: 10, localTimeout: 1_000, applyTimeout: 5_000,
   }
   let stopped = false
+  let connected = false
   try {
     for (const id of ids) {
       const base = path.join(directory, id)
@@ -53,7 +54,7 @@ test('runs nine independent protocol processes against shared files with delayed
         node.children.get(to).send({ type: 'frame', frame })
       }
       node.gate = new Gate(id, ids, (to, frame) => {
-        if (!stopped) { members.get(to).gate.onReceive(frame) }
+        if (connected && !stopped) { members.get(to).gate.onReceive(frame) }
       }, localSend, opts)
       node.apply = new MonsterApply(id, (to, frame) => node.gate.onReceive(frame, 'apply'), base,
         async (db, data, term, seq) => {
@@ -104,10 +105,13 @@ test('runs nine independent protocol processes against shared files with delayed
     t.equal(children.length, 9)
     t.ok([...helloCounts].filter(([key]) => key.endsWith('/procC')).every(([, count]) => count >= 2),
       'late processes join through fresh hello retries')
+    // Prevent a leader from being elected until the no-leader path is checked,
+    // regardless of how long the independent owners take to become ready.
     const noLeader = await members.get('a').gate.append(Buffer.from('too early'))
       .then(() => null, (error) => error)
-    t.equal(noLeader.code, Err.NO_LEADER,
+    t.equal(noLeader?.code, Err.NO_LEADER,
       'independent Proc error stacks do not disrupt output agreement')
+    connected = true
     const leader = await until(() => [...members.values()].find(({ gate }) =>
       gate.state === 'leader' && gate.commitTerm === gate.term)?.gate, 'process cluster leader', 10_000)
     await until(() => calls.filter((call) => call.seq === 0n).length === 3, 'setup on each node')

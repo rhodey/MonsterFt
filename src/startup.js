@@ -1,14 +1,20 @@
 import * as Err from './error.js'
 import { isInputType } from './utilm.js'
 import { Random } from './random.js'
-import { MonsterEngine } from './monster.js'
+import * as util from './util.js'
+import * as utilr from './repair/utilr.js'
+import { RepairEngine } from './repair/repair-engine.js'
 
 const illegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
 
 class ProcStartup {
-  constructor(proc, opts) {
+  constructor(proc, databasePath, opts) {
     this.proc = proc
-    this.opts = opts
+    this.opts = util.normalizeRaftOptions(opts)
+    this.repairSettings = {
+      databasePath, ...utilr.normalizeRepairOptions(this.opts),
+      rpcTimeout: util.raftRpcTimeout(this.opts.electionTimeout), retryms: util.raftRetryMs(this.opts.electionTimeout),
+    }
     this.seed = null
     this.step = 'hello'
   }
@@ -20,7 +26,7 @@ class ProcStartup {
       if (this.step !== 'hello') { throw illegal('Proc received hello after startup') }
       // Hello can repeat until open, without advancing the shared generator.
       this.seed = message.seed
-      proc._ack(message)
+      proc._ack(message, { appendTimeout: this.opts.appendTimeout, repair: this.repairSettings })
       return
     }
     if (this.seed === null) { throw illegal('Proc has not received hello') }
@@ -39,9 +45,10 @@ class ProcStartup {
       proc._ack(message)
     } else if (message.type === 'reconcile' && this.step === 'adopted') {
       proc.store.reconcile()
-      proc.engine = new MonsterEngine(proc, this.opts)
+      const state = proc.store.pageDigest()
+      proc.engine = new RepairEngine(proc, this.opts)
       this.step = 'reconciled'
-      proc._ack(message)
+      proc._ack(message, { state })
     } else if (isInputType(message.type) && this.step === 'reconciled') {
       if (message.type !== 'start') { throw illegal('Proc runtime has not started') }
       proc._input(message, parsed.clusterMessage, parsed.warning)

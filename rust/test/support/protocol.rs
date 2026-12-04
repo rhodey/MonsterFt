@@ -55,11 +55,11 @@ impl Protocol {
             tick: 0,
             generation: 0,
         };
-        f.open();
+        assert!(f.open().is_some(), "fresh startup must complete");
         f
     }
 
-    fn open(&mut self) {
+    fn open(&mut self) -> Option<Outputs> {
         self.tick = 0;
         self.clock = 0;
         self.status = None;
@@ -94,6 +94,7 @@ impl Protocol {
                                     Rpc::Vote {
                                         term,
                                         vote_granted: true,
+                                        ..
                                     } => Some((term, out.to)),
                                     Rpc::VoteRequest { term, .. } => Some((term, id.clone())),
                                     _ => None,
@@ -126,10 +127,12 @@ impl Protocol {
             .unwrap();
             for request in [
                 StartupRequest::Hello {
-                    cid: "hello".into(),
+                    cid: rpc_id("hello"),
                     seed,
                 },
-                StartupRequest::Open { cid: "open".into() },
+                StartupRequest::Open {
+                    cid: rpc_id("open"),
+                },
             ] {
                 proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
                 assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
@@ -139,13 +142,13 @@ impl Protocol {
         self.apply = Some(storage::open_apply_database(&self.base, &seed).unwrap());
         for request in [
             StartupRequest::Capture {
-                cid: "capture".into(),
+                cid: rpc_id("capture"),
             },
             StartupRequest::Adopt {
-                cid: "adopt".into(),
+                cid: rpc_id("adopt"),
             },
             StartupRequest::Reconcile {
-                cid: "reconcile".into(),
+                cid: rpc_id("reconcile"),
             },
         ] {
             for proc in &mut self.procs {
@@ -153,11 +156,20 @@ impl Protocol {
                 assert!(!proc.is_stopped(), "{:?}", proc.fatal_error());
             }
         }
-        let out = self.input(Input::Start);
-        assert!(
-            executes(&out).is_empty(),
-            "restart must import receipts without executing Apply"
-        );
+        let page_count = self
+            .apply
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let out = self.try_input(Input::Start { page_count });
+        if let Some(out) = &out {
+            assert!(
+                executes(out).is_empty(),
+                "restart must import receipts without executing Apply"
+            );
+        }
+        out
     }
 
     pub fn stop(&mut self) {
@@ -171,15 +183,19 @@ impl Protocol {
     }
 
     pub fn reopen(&mut self) {
+        assert!(self.try_reopen().is_some(), "restart must complete");
+    }
+
+    pub fn try_reopen(&mut self) -> Option<Outputs> {
         self.stop();
-        self.open();
+        self.open()
     }
 
     pub fn try_input(&mut self, input: Input) -> Option<Outputs> {
         self.tick += 1;
         self.replies.borrow_mut().clear();
         let frame = wire::encode_frame(&OrderedInput {
-            cid: format!("input-{}", self.tick),
+            cid: rpc_id(format!("input-{}", self.tick)),
             tick_count: self.tick,
             timems: self.clock,
             input,
@@ -190,7 +206,16 @@ impl Protocol {
         }
         let replies = self.replies.borrow();
         if replies.is_empty() {
-            assert!(self.procs.iter().all(Proc::is_stopped));
+            assert!(
+                self.procs.iter().all(|proc| {
+                    proc.is_stopped()
+                        || storage::read_meta(proc.store.db().unwrap())
+                            .unwrap()
+                            .repair_state
+                            != storage::REPAIR_NONE
+                }),
+                "only stopped or durably fenced owners omit completion"
+            );
             return None;
         }
         assert_eq!(replies.len(), 3, "each Proc must complete exactly once");
@@ -268,12 +293,15 @@ impl Protocol {
             .cloned()
             .collect();
         let mut out = vec![];
+        let head = self.snapshot()[0].0.head.clone();
         for peer in peers {
             out = self.rpc(
                 &peer,
                 Rpc::Vote {
                     term,
                     vote_granted: true,
+                    term_p: head.as_ref().map_or(-1, |head| head.term),
+                    seq_p: head.as_ref().map_or(-1, |head| head.seq),
                 },
             );
         }
@@ -300,7 +328,8 @@ impl Protocol {
                     .iter()
                     .map(|_| Outcome::Fulfilled("ok".into()))
                     .collect(),
-            },
+            }
+            .into(),
         })
     }
     pub fn setup(&mut self) {
@@ -363,8 +392,10 @@ pub fn command() -> LogEntry {
     LogEntry {
         term: 1,
         entry: wire::encode_payload(&Entry::Cmd {
+            repair_complete: None,
             match_index: vec![0; 3],
             items: vec![Bytes::from_static(b"next")],
+            scrub: None,
         })
         .unwrap(),
     }
@@ -390,11 +421,12 @@ pub fn append(
     data: Option<Vec<LogEntry>>,
 ) -> Rpc {
     Rpc::Append {
-        cid: "page".into(),
+        cid: rpc_id("page"),
         term,
         seq_p,
         term_p,
         commit_seq,
+        repl_cancelled: data.is_none().then_some(false),
         data,
     }
 }
@@ -438,4 +470,8 @@ pub fn executes(out: &Outputs) -> Vec<Execute> {
             execute
         })
         .collect()
+}
+
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import xxhash from 'xxhash-addon'
 import fs from 'node:fs'
@@ -42,7 +43,7 @@ function fixture(apply) {
   let cid = 0
   let tick = 0n
   const request = async (msg) => {
-    msg = { cid: `request-${++cid}`, ...msg }
+    msg = { cid: rpcId(`request-${++cid}`), ...msg }
     await component.onReceive(encodeFrame(msg), 'gate')
     return replies.find((reply) => reply.cid === msg.cid)
   }
@@ -67,6 +68,21 @@ function fixture(apply) {
     },
   }
 }
+
+test('Apply startup reports a locked database without requesting repair', async (t) => {
+  const f = fixture(() => {})
+  const locked = new DatabaseSync(`${f.base}2`)
+  try {
+    locked.exec('BEGIN EXCLUSIVE')
+    await f.request({ type: 'hello', seed })
+    const reply = await f.request({ type: 'open' })
+    t.equal(reply.type, 'err')
+    t.equal(reply.code, Err.SQLITE_ERROR, 'a lock is an ordinary startup failure')
+    t.equal(reply.sqlCode & 0xff, 5, 'SQLite reports BUSY')
+    t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.SQLITE_ERROR)
+  } finally { locked.close(); await f.close() }
+  t.end()
+})
 
 test('Apply commits setup and CMD receipts without hashing receipt writes', async (t) => {
   const calls = []
@@ -271,9 +287,9 @@ test('Apply retains its failed close and never retries or acknowledges cleanup',
     close = db.close.bind(db)
     const original = new Err.ErrorWithCode('injected close failure', Err.SQLITE_ERROR, 10)
     db.close = () => { attempts++; throw original }
-    const reply = await f.request({ type: 'close', cid: 'failed-close' })
+    const reply = await f.request({ type: 'close', cid: rpcId('failed-close') })
     t.equal(reply?.type, 'err', 'failed teardown returns ERR instead of timing out')
-    t.equal(reply?.cid, 'failed-close', 'error refers to the close request')
+    t.equal(reply?.cid, rpcId('failed-close'), 'error refers to the close request')
     t.equal(reply?.message, 'DB2 close injected close failure')
     t.equal(reply?.code, Err.SQLITE_ERROR)
     t.equal(reply?.sqlCode, 10)
@@ -663,16 +679,16 @@ test('Apply preserves the correct receipt on either side of COMMIT failure', asy
         await reopened.onReceive(encodeFrame(msg), 'gate')
         return replies.find((reply) => reply.cid === msg.cid)
       }
-      await receive({ type: 'hello', cid: 'h', seed })
-      await receive({ type: 'open', cid: 'o' })
-      await receive({ type: 'ready', cid: 'r' })
+      await receive({ type: 'hello', cid: rpcId('h'), seed })
+      await receive({ type: 'open', cid: rpcId('o') })
+      await receive({ type: 'ready', cid: rpcId('r') })
       t.equal(readApply(reopened.db).seq, committed ? 1n : 0n)
       t.equal(reopened.db.prepare('SELECT count(*) AS count FROM items').get().count,
         committed ? 1n : 0n, 'data and receipt share the same commit boundary')
       t.equal(executions, 1, 'opening never executes old apply work')
       if (committed) {
         const duplicate = await receive({
-          type: 'execute', cid: 'duplicate', tickCount: 1n, term: 3n, seq: 1n,
+          type: 'execute', cid: rpcId('duplicate'), tickCount: 1n, term: 3n, seq: 1n,
           entryHash: digestEntry(3n, buf('1')), items: [buf('work')], matchIndex: [0n],
         })
         t.equal(duplicate, undefined, 'duplicate execution cannot produce a reply')
@@ -700,7 +716,7 @@ test('Apply validates execution and frame checksums before invoking user code', 
         t.equal(reply, undefined)
         t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.RPC_ILLEGAL)
       } else {
-        const frame = encodeFrame({ type: 'execute', cid: 'corrupt' })
+        const frame = encodeFrame({ type: 'execute', cid: rpcId('corrupt') })
         frame[0] ^= 1
         await f.component.onReceive(frame, 'gate')
         t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.FRAME_CORRUPT)

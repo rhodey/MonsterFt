@@ -4,6 +4,15 @@ Function notes for [src/utilm.js](../src/utilm.js), in source order.
 Trivial conversion and type-check helpers are omitted, and nested callbacks
 are covered with their enclosing function.
 
+## Local, command, and event schemas
+
+Define the accepted local startup, execution, completion, command, and event
+messages, including scrub and repair commands.
+
+### findings
+
+no findings
+
 ## `isInputType`
 
 Identifies local message types that require ordered Proc execution.
@@ -122,7 +131,16 @@ no findings
 
 ## `validateExecute`
 
-Validates Apply execution fields for setup or a command.
+Validates Apply execution fields for setup, application commands, scrub steps,
+or repair nominations.
+
+### findings
+
+no findings
+
+## `validateApplyRequest`
+
+Validates Apply startup, execution, cleanup, and repair requests.
 
 ### findings
 
@@ -147,7 +165,7 @@ no findings
 
 ## `decodeEntry`
 
-Decodes a CMD or SYNC log entry.
+Decodes a CMD, SYNC, or repair_begin log entry.
 
 ### findings
 

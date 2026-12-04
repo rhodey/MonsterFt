@@ -6,13 +6,15 @@ import { PassThrough } from 'node:stream'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   Gate, MonsterProc, MonsterApply, Supervisor, TcpCluster, UdxRouter,
-  tcpClient, tcpServer, udxClient, udxServer, certify, ErrorCodes, ErrorWithCode,
+  tcpClient, tcpServer, udxClient, udxServer, ErrorCodes, ErrorWithCode,
   type ApplyCallback, type ChangeEvent, type CmdEvent, type SyncEvent,
   type CommandOutcome, type FrameSocket, type FrameErrorHandler,
-  type GateOptions, type ProcOptions, type ProcRole, type LocalComponent,
+  type GateOptions, type RepairContext, type PreparedRepair, type ProcOptions, type ProcRole, type LocalComponent,
   type SupervisorSetup, type SupervisorOptions, type TcpPeer, type TcpClusterOptions,
   type UdxRouterOptions, type Send, type ErrorCode,
 } from 'monsterft'
+// @ts-expect-error Offline certification was removed in favor of online repair.
+import { certify } from 'monsterft'
 
 declare function expect<T>(value: T): void
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends
@@ -23,7 +25,15 @@ const frame = Buffer.from('increment')
 const send: Send = (_to, _frame) => {}
 const queued: Send = (_to, _frame) => true
 const asynchronous: Send = async (_to, _frame) => false
-const gateOptions: GateOptions = { tickInterval: 10, localTimeout: 1000, applyTimeout: 5000 }
+const gateOptions: GateOptions = {
+  tickInterval: 10, localTimeout: 1000, applyTimeout: 5000,
+  beforeRepair: async context => {
+    expect<Equal<typeof context, RepairContext>>(true)
+    expect<string>(context.id)
+    expect<ErrorWithCode>(context.reason)
+    return true
+  },
+}
 const gate = new Gate<bigint>('a', nodes, queued, asynchronous, () => gateOptions)
 
 expect<Promise<void>>(gate.open())
@@ -36,6 +46,19 @@ expect<void>(gate.onReceive(frame, 'procA'))
 expect<string>(gate.id)
 expect<string[]>(gate.nodes)
 expect<boolean>(gate.isOpen)
+expect<boolean>(gate.repairNeeded)
+expect<Promise<PreparedRepair | null>>(gate.prepareAutoRepair())
+declare const preparedRepair: PreparedRepair
+expect<Promise<void>>(gate.repair(preparedRepair))
+expect<number>(preparedRepair.deadline)
+expect<string>(preparedRepair.databasePath)
+expect<number>(preparedRepair.rpcTimeout)
+expect<number>(preparedRepair.retryms)
+expect<number | null>(gate.applyTimeout)
+// @ts-expect-error Prepared repair carries the resolved retry delay.
+preparedRepair.electionTimeout
+// @ts-expect-error beforeRepair must explicitly allow or decline the attempt.
+new Gate('a', nodes, send, send, { beforeRepair: () => undefined })
 expect<bigint>(gate.tickCount)
 expect<number>(gate.timems)
 expect<bigint>(gate.term)
@@ -135,7 +158,21 @@ const procOptions: ProcOptions = {
   localTimeout: 1000, electionTimeout: 1500, appendTimeout: 1500, quorum: 2,
   rpcMax: 1024, rpcMaxBytes: 1024 * 1024, iterStepSize: 64,
   keepTarget: 100, keepTrigger: 200,
+  scrubPages: 256, scrubIntervalCmd: 1000, scrubIntervalMs: 60_000,
+  repairPages: 256, repairTimeout: 600_000,
 }
+const disabledMaintenance: ProcOptions = { keepTarget: 0, scrubPages: 0, repairPages: 0, repairTimeout: 0 }
+const commandOnlyScrub: ProcOptions = { scrubIntervalMs: 0 }
+const timerOnlyScrub: ProcOptions = { scrubIntervalCmd: 0 }
+expect<ProcOptions>(disabledMaintenance)
+expect<ProcOptions>(commandOnlyScrub)
+expect<ProcOptions>(timerOnlyScrub)
+// @ts-expect-error Scrub page counts are numbers.
+const invalidScrubPages: ProcOptions = { scrubPages: '256' }
+// @ts-expect-error Scrub intervals are numbers.
+const invalidScrubInterval: ProcOptions = { scrubIntervalMs: 60n }
+// @ts-expect-error Repair timeouts are numbers of milliseconds.
+const invalidRepairTimeout: ProcOptions = { repairTimeout: '600000' }
 const role: ProcRole = 'procA'
 const proc = new MonsterProc(role, 'a', nodes, send, '/tmp/a', () => procOptions)
 expect<ProcRole>(proc.role)
@@ -301,11 +338,15 @@ const error = new ErrorWithCode('application failed', 42, null)
 new ErrorWithCode('message only')
 expect<number | null>(error.code)
 expect<ErrorCode>(ErrorCodes.REPAIR_NO_QUORUM)
+expect<ErrorCode>(ErrorCodes.REPAIR_NO_REPL)
+expect<10021>(ErrorCodes.REPAIR_NO_REPL)
+expect<ErrorCode>(ErrorCodes.REPAIR_STARTUP)
+expect<10022>(ErrorCodes.REPAIR_STARTUP)
+expect<ErrorCode>(ErrorCodes.LOCAL_DISAGREE)
+expect<10028>(ErrorCodes.LOCAL_DISAGREE)
+// @ts-expect-error renamed error code
+ErrorCodes.LOCAL_DIVERGENCE
 // @ts-expect-error ErrorCodes is frozen.
 ErrorCodes.NOT_LEADER = 0
 // @ts-expect-error Runtime classes stay values, but FrameSocket is only a root-level type export.
 new FrameSocket(socket.socket)
-expect<bigint>(certify('/tmp/a'))
-expect<bigint>(certify('/tmp/a', true))
-// @ts-expect-error Certification is synchronous.
-expect<Promise<bigint>>(certify('/tmp/a'))

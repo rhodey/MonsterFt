@@ -64,7 +64,7 @@ no findings
 
 ## `_start`
 
-Starts Gate and its child processes for a supervision attempt.
+Completes any approved repair before starting Gate and its database owners.
 
 ### findings
 
@@ -100,7 +100,8 @@ no findings
 
 ## `_loop`
 
-Retries failed Gate startup and runtime attempts while supervision remains active.
+Supervises node startup and runtime, arranging ordinary restarts or approved
+automatic repair after owner shutdown.
 
 ### findings
 

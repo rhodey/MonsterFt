@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -28,13 +29,14 @@ function fixture() {
   return {
     base, procs, errors,
     request(index, message) {
-      message = { cid: `request-${++cid}`, ...message }
+      message = { cid: rpcId(`request-${++cid}`), ...message }
       procs[index].onReceive(encodeFrame(message), 'gate')
       return replies[index].find((reply) => reply.cid === message.cid)
     },
     input(index, type) {
       return this.request(index, {
         type, tickCount: procs[index].tickCount + 1n,
+        ...(type === 'start' ? { pageCount: 3 } : {}),
         timems: procs[index].executor.timems,
       })
     },

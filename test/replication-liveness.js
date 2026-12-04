@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -14,13 +15,13 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   const procs = ['procA', 'procB', 'procC'].map((role) => {
     const proc = new MonsterProc(role, id, nodes, (to, frame) => {
       replies.push(wire.decodeFrame(frame))
-    }, base, { electionTimeout: 150, appendTimeout: 1000, localTimeout: 10_000 })
+    }, base, { electionTimeout: 150, appendTimeout: 1000, localTimeout: 10_000, scrubPages: 0 })
     proc.on('error', () => {})
     return proc
   })
   let cid = 0
   const request = (proc, message) => {
-    message = { cid: `local-${++cid}`, ...message }
+    message = { cid: rpcId(`local-${++cid}`), ...message }
     proc.onReceive(wire.encodeFrame(message), 'gate')
     const reply = replies.find((value) => value.cid === message.cid)
     if (reply?.type !== 'ack') { throw new Error(reply?.message ?? 'missing local reply') }
@@ -48,14 +49,16 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   const heartbeat = (reply, to = 'b') => outputs(reply)
     .find((output) => output.to === to && output.message.type === 'append' &&
       output.message.data === undefined)?.message
-  input('start')
+  input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
   return {
     proc, input, rpc, outputs, page, heartbeat,
     elect() {
-      input('tick', { timems: 10_000 })
+      const election = input('tick', { timems: 10_000 })
       let reply
       for (const from of nodes.filter((node) => node !== id).slice(0, Math.floor(nodes.length / 2))) {
-        reply = rpc({ type: 'vote', term: proc.engine.term, voteGranted: true }, from)
+        const { term, termP, seqP } = outputs(election)
+          .find(({ to, message }) => to === from && message.type === 'vote_request').message
+        reply = rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, from)
       }
       return reply
     },
@@ -87,7 +90,7 @@ test('heartbeat ACK commits an acknowledged CMD when it restores a live quorum',
       if (heartbeat) { f.rpc({ type: 'ack', cid: heartbeat.cid, term: 1n, seq: 1n }, to) }
     }
     const command = f.input('append', {
-      clientId: 'user-command', items: [Buffer.from('insert')], timems: 10_001,
+      clientId: rpcId('user-command'), items: [Buffer.from('insert')], timems: 10_001,
     })
     const b = f.page(command, 'b')
     const c = f.page(command, 'c')
@@ -118,7 +121,7 @@ test('backtracking handles equal, longer divergent and empty follower logs', (t)
       // These are legal uncommitted histories received from an earlier leader.
       for (const [f, term, length] of [[a, 2n, 100], [b, 1n, followerLength]]) {
         if (length === 0) { continue }
-        f.rpc({ type: 'append', cid: 'old-history', term: 3n, termP: -1n, seqP: -1n,
+        f.rpc({ type: 'append', cid: rpcId('old-history'), term: 3n, termP: -1n, seqP: -1n,
           commitSeq: -1n, data: Array.from({ length }, () => ({ term, entry: Buffer.alloc(0) })),
         }, 'c')
       }
@@ -166,7 +169,7 @@ test('backtracking handles equal, longer divergent and empty follower logs', (t)
 test('stale-term backtracking replies cannot keep a follower live', (t) => {
   const f = fixture()
   try {
-    f.rpc({ type: 'append', cid: 'old-history', term: 1n, termP: -1n, seqP: -1n,
+    f.rpc({ type: 'append', cid: rpcId('old-history'), term: 1n, termP: -1n, seqP: -1n,
       commitSeq: -1n, data: Array.from({ length: 9 }, () => ({ term: 1n, entry: Buffer.alloc(0) })),
     })
     let page = f.page(f.elect())
@@ -197,6 +200,7 @@ test('heartbeats continue while data and earlier heartbeat ACKs are missing', (t
     t.equal(second.seqP, f.proc.engine.seq, 'heartbeat identifies the current leader head')
     t.equal(second.termP, f.proc.log.term, 'heartbeat carries the current head term')
     t.equal(second.commitSeq, f.proc.engine.commitSeq, 'heartbeat carries the current commit boundary')
+    t.equal(second.replCancelled, false, 'missing data and heartbeat ACKs are not cancellation')
     t.equal(f.proc.engine.replication.get('b').cid, page.cid, 'data request remains independently pending')
     f.rpc({ type: 'ack', cid: second.cid, term: 1n, seq: 1n }, 'b', 10_091)
     t.ok(f.proc.engine.requests.has(first.cid), 'newer ACK does not discard the earlier heartbeat request')
@@ -227,6 +231,7 @@ test('heartbeat proceeds during a data retry delay without changing the retry', 
     const reply = f.input('tick', { timems: 10_045 })
     const heartbeat = f.heartbeat(reply)
     t.ok(heartbeat, 'heartbeat is sent before the data retry becomes due')
+    t.equal(heartbeat.replCancelled, false, 'ordinary retry delay is not cancellation')
     t.equal(f.page(reply), undefined, 'data page respects its retry delay')
     f.rpc({ type: 'ack', cid: heartbeat.cid, term: 1n, seq: 1n }, 'b', 10_046)
     t.equal(state.retryTimer, retryTimer, 'heartbeat success preserves the existing retry timer')

@@ -24,17 +24,22 @@ pub enum Code {
     ApplyError,
     ReplBacktrack,
     ReplForgot,
-    RepairNoQuorum,
     RepairOutside,
+    RepairNoQuorum,
+    RepairNoRepl,
+    RepairStartup,
     Draining,
     MonsterIllegal,
     MonsterCorrupt,
     LocalTimeout,
     ApplyTimeout,
-    LocalDivergence,
+    LocalDisagree,
     FrameCorrupt,
     GenerationDiff,
     SupervisorError,
+    RepairBusy,
+    RepairTimeout,
+    RepairFailed,
     Other(i64),
 }
 
@@ -64,17 +69,22 @@ impl Code {
             Self::ApplyError => 10_016,
             Self::ReplBacktrack => 10_017,
             Self::ReplForgot => 10_018,
-            Self::RepairNoQuorum => 10_019,
-            Self::RepairOutside => 10_020,
-            Self::Draining => 10_021,
-            Self::MonsterIllegal => 10_022,
-            Self::MonsterCorrupt => 10_023,
-            Self::LocalTimeout => 10_024,
-            Self::ApplyTimeout => 10_025,
-            Self::LocalDivergence => 10_026,
-            Self::FrameCorrupt => 10_027,
-            Self::GenerationDiff => 10_028,
-            Self::SupervisorError => 10_029,
+            Self::RepairOutside => 10_019,
+            Self::RepairNoQuorum => 10_020,
+            Self::RepairNoRepl => 10_021,
+            Self::RepairStartup => 10_022,
+            Self::Draining => 10_023,
+            Self::MonsterIllegal => 10_024,
+            Self::MonsterCorrupt => 10_025,
+            Self::LocalTimeout => 10_026,
+            Self::ApplyTimeout => 10_027,
+            Self::LocalDisagree => 10_028,
+            Self::FrameCorrupt => 10_029,
+            Self::GenerationDiff => 10_030,
+            Self::SupervisorError => 10_031,
+            Self::RepairBusy => 10_032,
+            Self::RepairTimeout => 10_033,
+            Self::RepairFailed => 10_034,
             Self::Other(number) => number,
         }
     }
@@ -102,17 +112,22 @@ impl From<i64> for Code {
             10_016 => Self::ApplyError,
             10_017 => Self::ReplBacktrack,
             10_018 => Self::ReplForgot,
-            10_019 => Self::RepairNoQuorum,
-            10_020 => Self::RepairOutside,
-            10_021 => Self::Draining,
-            10_022 => Self::MonsterIllegal,
-            10_023 => Self::MonsterCorrupt,
-            10_024 => Self::LocalTimeout,
-            10_025 => Self::ApplyTimeout,
-            10_026 => Self::LocalDivergence,
-            10_027 => Self::FrameCorrupt,
-            10_028 => Self::GenerationDiff,
-            10_029 => Self::SupervisorError,
+            10_019 => Self::RepairOutside,
+            10_020 => Self::RepairNoQuorum,
+            10_021 => Self::RepairNoRepl,
+            10_022 => Self::RepairStartup,
+            10_023 => Self::Draining,
+            10_024 => Self::MonsterIllegal,
+            10_025 => Self::MonsterCorrupt,
+            10_026 => Self::LocalTimeout,
+            10_027 => Self::ApplyTimeout,
+            10_028 => Self::LocalDisagree,
+            10_029 => Self::FrameCorrupt,
+            10_030 => Self::GenerationDiff,
+            10_031 => Self::SupervisorError,
+            10_032 => Self::RepairBusy,
+            10_033 => Self::RepairTimeout,
+            10_034 => Self::RepairFailed,
             number => Self::Other(number),
         }
     }
@@ -165,6 +180,10 @@ impl Error {
 
     pub fn with_code(mut self, code: Code) -> Self {
         self.code = Some(code);
+        self
+    }
+    pub fn without_stack(mut self) -> Self {
+        self.stack = None;
         self
     }
 

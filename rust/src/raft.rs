@@ -63,7 +63,7 @@ impl Engine {
         }
         self.leader_changed(ctx)
     }
-    fn advance_term(
+    pub(crate) fn advance_term(
         &mut self,
         ctx: &mut Context<'_>,
         term: i64,
@@ -139,6 +139,8 @@ impl Engine {
             Rpc::Vote {
                 term: self.term,
                 vote_granted: granted,
+                term_p,
+                seq_p,
             },
         );
         Ok(())
@@ -149,11 +151,16 @@ impl Engine {
         from: String,
         term: i64,
         granted: bool,
+        term_p: i64,
+        seq_p: i64,
     ) -> Result<()> {
         if self.advance_term(ctx, term, None, true)? {
             return Ok(());
         }
         if self.state != State::Candidate || term != self.term || !granted {
+            return Ok(());
+        }
+        if term_p != ctx.store.log.term || seq_p != ctx.store.log.seq {
             return Ok(());
         }
         self.votes.insert(from.clone());
@@ -270,6 +277,18 @@ impl Engine {
                     self.pump_leader(ctx)?;
                 }
             }
+            AppendKind::RepairBegin { session } => {
+                if self
+                    .repair
+                    .donor
+                    .as_ref()
+                    .is_some_and(|donor| donor.session.same_attempt(&session))
+                    && let Some(error) = error
+                {
+                    self.end_repair(ctx, false, Some(error))?;
+                    self.follower(ctx, None, true)?;
+                }
+            }
         }
         Ok(())
     }
@@ -357,7 +376,12 @@ impl Engine {
         self.send(ctx, to, message);
         Ok(cid)
     }
-    fn heartbeat_follower(&mut self, ctx: &mut Context<'_>, to: &str, id: u64) -> Result<()> {
+    pub(crate) fn heartbeat_follower(
+        &mut self,
+        ctx: &mut Context<'_>,
+        to: &str,
+        id: u64,
+    ) -> Result<()> {
         if self.state != State::Leader
             || !self
                 .replication
@@ -374,6 +398,7 @@ impl Engine {
             term_p: ctx.store.log.term,
             commit_seq: self.commit_seq,
             data: None,
+            repl_cancelled: Some(self.replication[to].cancelled),
         };
         let kind = RequestKind::Heartbeat {
             to: to.into(),
@@ -494,6 +519,7 @@ impl Engine {
             term_p: previous.map_or(-1, |r| r.term),
             commit_seq: self.commit_seq,
             data: Some(data),
+            repl_cancelled: None,
         };
         let kind = RequestKind::Replication {
             to: to.into(),
@@ -608,6 +634,7 @@ impl Engine {
                 let state = self.replication.get_mut(&to).unwrap();
                 state.match_index = state.match_index.max(matched);
                 state.next_index = state.next_index.max(next);
+                self.repair_replicated(ctx, &to);
                 self.check_commit(ctx)?;
                 ctx.executor.enqueue(Task::Replicate { to, id });
             }
@@ -703,6 +730,7 @@ impl Engine {
         seq_p: i64,
         commit_seq: i64,
         data: Option<Vec<LogEntry>>,
+        repl_cancelled: Option<bool>,
     ) -> Result<()> {
         if term < self.term {
             self.rpc_error(
@@ -719,6 +747,9 @@ impl Engine {
             self.follower(ctx, Some(from.clone()), true)?;
         }
         self.reset_election(ctx)?;
+        if repl_cancelled == Some(true) {
+            return self.replication_cancelled(ctx);
+        }
         let mut matched = ctx.store.log.seq == seq_p && ctx.store.log.term == term_p;
         let count = data.as_ref().map_or(0, Vec::len) as i64;
         if let Some(data) = data {
@@ -825,6 +856,9 @@ impl Engine {
         if self.stopped || from == self.id || !self.nodes.contains(&from) {
             return Ok(());
         }
+        if self.receive_repair(ctx, &from, &value)? {
+            return Ok(());
+        }
         let kind = rpc::field(&value, "type")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -845,6 +879,8 @@ impl Engine {
                             Rpc::Vote {
                                 term: self.term,
                                 vote_granted: false,
+                                term_p: -1,
+                                seq_p: -1,
                             },
                         );
                     }
@@ -892,7 +928,12 @@ impl Engine {
                 term_p,
                 seq_p,
             } => self.vote_request(ctx, from, term, term_p, seq_p)?,
-            Rpc::Vote { term, vote_granted } => self.vote_reply(ctx, from, term, vote_granted)?,
+            Rpc::Vote {
+                term,
+                vote_granted,
+                term_p,
+                seq_p,
+            } => self.vote_reply(ctx, from, term, vote_granted, term_p, seq_p)?,
             Rpc::Append {
                 cid,
                 term,
@@ -900,7 +941,18 @@ impl Engine {
                 seq_p,
                 commit_seq,
                 data,
-            } => self.append_request(ctx, from, cid, term, term_p, seq_p, commit_seq, data)?,
+                repl_cancelled,
+            } => self.append_request(
+                ctx,
+                from,
+                cid,
+                term,
+                term_p,
+                seq_p,
+                commit_seq,
+                data,
+                repl_cancelled,
+            )?,
             message => self.receive_monster(ctx, from, message)?,
         }
         Ok(())

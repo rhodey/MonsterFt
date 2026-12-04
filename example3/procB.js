@@ -1,4 +1,4 @@
-import { ErrorCodes, MonsterProc, udxClient } from '../src/index.js'
+import { MonsterProc, udxClient, ErrorCodes } from '../src/index.js'
 
 const nodeIds = ['1', '2', '3']
 const [id, socketPath, databasePath] = process.argv.slice(2)
@@ -13,11 +13,13 @@ const proc = new MonsterProc(
   'procB', id, nodeIds, localSend, databasePath, opts
 )
 
+let repairExit = null
 proc.on('error', (err) => {
   console.error(`${id}/procB`, err.message, err)
-  if (err.code !== ErrorCodes.REPAIR_NO_QUORUM || !proc.isOpen) {
-    process.exit(1)
-  }
+  if ([ErrorCodes.REPAIR_STARTUP, ErrorCodes.REPAIR_NO_QUORUM, ErrorCodes.REPAIR_OUTSIDE, ErrorCodes.REPAIR_NO_REPL].includes(err.code)) {
+    // Give Gate time to receive the repair and coordinate shutdown.
+    repairExit ??= setTimeout(() => process.exit(1), 5_000)
+  } else { process.exit(1) }
 })
 socket.on('data', (frame) => proc.onReceive(frame, 'gate'))
 socket.on('error', (err) => {

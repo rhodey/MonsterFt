@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
@@ -42,11 +43,17 @@ function harness(options = {}) {
     const message = decoded.to === 'apply' ? decoded.message : decoded
     requests.push({ to, message, frame })
     if (options.local?.({ to, message, frame, reply, complete })) { return }
-    if (message.type === 'capture') {
+    if (message.type === 'hello' && procs.includes(to)) {
+      reply(to, { type: 'ack', cid: message.cid, appendTimeout: options.appendTimeout ?? 1_500 })
+    } else if (message.type === 'capture') {
       reply(to, {
         type: 'ack', cid: message.cid,
         selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
       })
+    } else if (message.type === 'reconcile') {
+      reply(to, { type: 'ack', cid: message.cid, state: Buffer.alloc(16) })
+    } else if (message.type === 'ready') {
+      reply(to, { type: 'ack', cid: message.cid, pageCount: 4 })
     } else if (isInputType(message.type)) {
       complete(to, message, options.outputs?.(message) ?? [])
     } else {
@@ -70,10 +77,175 @@ const client = (input, values = input.items.map((buf) => [0, buf.toString()])) =
     to: 'gate', message: { type: 'ack', clientId: input.clientId, cmdSeq: 3n, results: values },
   })
 
-test('Gate defaults Apply timeout to five seconds and permits an override', (t) => {
-  const make = (opts) => new Gate('a', ['a', 'b', 'c'], () => {}, () => {}, opts)
-  t.equal(make().applyTimeout, 5_000)
-  t.equal(make({ applyTimeout: 12_000 }).applyTimeout, 12_000)
+const fence = (code = Err.REPAIR_NO_QUORUM) => wire.encodePayload({
+  to: 'gate', message: { type: 'fence', code },
+})
+
+test('Gate releases preserved outputs then stops on three matching repair completions', async (t) => {
+  for (const code of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
+    for (const order of [procs, [...procs].reverse()]) {
+      const pending = new Map()
+      const events = []
+      const h = harness({
+        local({ to, message, complete }) {
+          if (message.type !== 'append') { return false }
+          const outputs = [
+            wire.encodePayload({ to: 'b', message: { type: 'append', cid: rpcId('final-replication') } }),
+            wire.encodePayload({ to: 'gate', message: { type: 'commit', seq: 3n, status: status() } }),
+            wire.encodePayload({ to: 'gate', message: {
+              type: 'err', clientId: message.clientId,
+              error: wire.errorToWire(new Err.ErrorWithCode('original command repair error', code)),
+            } }),
+            fence(code),
+          ]
+          pending.set(to, { message, outputs, complete: () => complete(to, message, outputs) })
+          return true
+        },
+        send() { events.push('remote') },
+      })
+      h.gate.on('commit', () => events.push('commit'))
+      h.gate.on('error', () => {
+        t.notOk(h.gate.isOpen, 'Supervisor observes an already stopped Gate')
+        events.push('shutdown')
+      })
+      try {
+        await h.gate.open()
+        const work = h.gate.append(Buffer.from('one')).catch((err) => err)
+        const queued = h.gate.append(Buffer.from('two')).catch((err) => err)
+        await immediate()
+        const first = pending.get(order[0])
+        h.complete(order[0], { ...first.message, cid: rpcId('old-input') }, first.outputs)
+        await immediate()
+        t.deepEqual(events, [], 'stale fence completion does not count')
+        for (const role of order.slice(0, 2)) {
+          pending.get(role).complete()
+          pending.get(role).complete()
+          await immediate()
+          t.ok(h.gate.isOpen, 'one or two replies, including duplicates, cannot stop Gate')
+          t.deepEqual(events, [], 'ordinary outputs wait for all three too')
+        }
+        pending.get(order[2]).complete()
+        const result = await work
+        t.equal(result.code, code)
+        t.equal(result.message, 'original command repair error', 'preceding client result is preserved')
+        const stopped = await queued
+        t.equal(stopped.code, code, 'queued work fails with the agreed repair reason')
+        t.deepEqual(events, ['remote', 'commit', 'shutdown'], 'fence follows preserved outputs in order')
+        t.deepEqual(h.errors, [stopped], 'one agreed shutdown notification reaches Supervisor')
+        t.equal(h.requests.filter(({ message }) => message.type === 'append').length, 3,
+          'queued work never reaches the Procs')
+        t.notOk(h.requests.some(({ message }) => message.type === 'close'),
+          'the agreed stop does not require a local close acknowledgement')
+        await h.gate.close()
+        t.equal(h.requests.filter(({ message }) => message.type === 'close').length, 4,
+          'explicit cleanup remains available after the fence')
+      } finally { await h.gate.close() }
+    }
+  }
+  t.end()
+})
+
+test('Gate checks fence agreement before release and validates its code when routing', async (t) => {
+  const prefix = wire.encodePayload({ to: 'b', message: { type: 'append', cid: rpcId('ordinary-output') } })
+  const cases = [
+    ['invalid repair code', fence(Err.SQLITE_ERROR), Err.RPC_ILLEGAL, 1],
+    ['repair code disagreement', fence(), Err.LOCAL_DISAGREE, 0],
+  ]
+  for (const [name, notice, code, sentCount] of cases) {
+    const h = harness({ local({ to, message, complete }) {
+      if (message.type !== 'append') { return false }
+      const value = name === 'repair code disagreement' && to === 'procB'
+        ? fence(Err.REPAIR_OUTSIDE) : notice
+      complete(to, message, [prefix, value])
+      return true
+    } })
+    try {
+      await h.gate.open()
+      const err = await h.gate.append(Buffer.from('one')).catch((err) => err)
+      t.equal(err.code, code, name)
+      t.equal(h.sent.length, sentCount, name === 'repair code disagreement'
+        ? 'checksum disagreement prevents preceding output release'
+        : 'ordinary output precedes routing validation')
+      t.deepEqual(h.errors, [err], `${name}: one failure notification`)
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate rejects fenced startup through its ordinary three-Proc completion path', async (t) => {
+  for (const code of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
+    const h = harness({ outputs: (message) => message.type === 'start' ? [fence(code)] : [] })
+    try {
+      const err = await h.gate.open().catch((err) => err)
+      t.equal(err.code, code, 'startup returns the persisted repair reason')
+      t.notOk(h.gate.isOpen)
+      t.deepEqual(h.errors, [err])
+      t.equal(h.requests.filter(({ message }) => message.type === 'start').length, 3)
+      t.equal(h.gate._requests.size, 0, 'startup leaves no pending requests')
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate retains its normal timeout when fewer than three fence completions arrive', async (t) => {
+  for (const count of [1, 2]) {
+    const h = harness({ opts: { localTimeout: 30 }, local({ to, message, complete }) {
+      if (message.type !== 'append') { return false }
+      if (procs.indexOf(to) < count) { complete(to, message, [fence()]) }
+      return true
+    } })
+    try {
+      await h.gate.open()
+      const err = await h.gate.append(Buffer.from('one')).catch((err) => err)
+      t.equal(err.code, Err.LOCAL_TIMEOUT, `${count} replies: missing completion is an ordinary timeout`)
+      t.deepEqual(h.errors, [err])
+      t.equal(h.sent.length, 0)
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('a remote fence-shaped frame cannot directly shut down Gate', async (t) => {
+  const h = harness()
+  try {
+    await h.gate.open()
+    h.gate.onReceive(wire.encodeFrame({ to: 'gate', message: {
+      type: 'fence', code: Err.REPAIR_NO_QUORUM,
+    } }))
+    await immediate()
+    t.ok(h.gate.isOpen)
+    t.deepEqual(h.errors, [])
+    t.equal(h.requests.filter(({ message }) => message.type === 'cluster_message').length, 3,
+      'remote input is delegated to the Procs rather than treated as local agreement')
+  } finally { await h.gate.close() }
+  t.end()
+})
+
+test('Gate defaults Apply timeout to twice Proc appendTimeout and permits an override', async (t) => {
+  for (const applyTimeout of [undefined, 12_000]) {
+    const h = harness({ appendTimeout: 2_300, opts: { applyTimeout } })
+    try {
+      t.equal(h.gate.applyTimeout, applyTimeout ?? null, 'omitted timeout is unresolved before startup')
+      await h.gate.open()
+      t.equal(h.gate.applyTimeout, applyTimeout ?? 4_600,
+        'startup resolves the default without changing an explicit override')
+    } finally { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate requires local agreement on appendTimeout before opening databases', async (t) => {
+  const h = harness({ local({ to, message, reply }) {
+    if (to !== 'procC' || message.type !== 'hello') { return false }
+    reply(to, { type: 'ack', cid: message.cid, appendTimeout: 2_000 })
+    return true
+  } })
+  try {
+    await assert.rejects(h.gate.open(), { code: Err.LOCAL_DISAGREE })
+    t.notOk(h.requests.some(({ message }) => message.type === 'open'),
+      'disagreeing deadlines cannot select runtime settings or open a database')
+    t.equal(h.errors[0].code, Err.LOCAL_DISAGREE)
+  } finally { await h.gate.close() }
   t.end()
 })
 
@@ -85,8 +257,8 @@ test('Gate hello retries use fresh CIDs and one seed before opening', async (t) 
     local({ to, message, reply }) {
       if (to !== 'procB' || message.type !== 'hello') { return false }
       if (!old) { old = message; return true }
-      release = () => reply(to, { type: 'ack', cid: message.cid })
-      reply(to, { type: 'ack', cid: old.cid })
+      release = () => reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500 })
+      reply(to, { type: 'ack', cid: old.cid, appendTimeout: 1_500 })
       return true
     },
   })
@@ -135,6 +307,36 @@ test('Gate opens database owners one at a time before capture', async (t) => {
   t.end()
 })
 
+test('Gate finishes each capture before opening the next Proc reader', async (t) => {
+  const captures = []
+  const h = harness({
+    local({ to, message, reply }) {
+      if (message.type !== 'capture') { return false }
+      captures.push({ to, release: () => reply(to, {
+        type: 'ack', cid: message.cid,
+        selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
+      }) })
+      return true
+    },
+  })
+  try {
+    const opening = h.gate.open()
+    for (let index = 0; index < procs.length; index++) {
+      await immediate()
+      t.deepEqual(captures.map(({ to }) => to), procs.slice(0, index + 1),
+        'later readers wait for the current capture to finish')
+      t.notOk(h.requests.some(({ message }) => message.type === 'adopt'),
+        'adoption waits for all three independent selections')
+      captures[index].release()
+    }
+    await opening
+    t.ok(h.gate.isOpen)
+    t.deepEqual(h.errors, [])
+    await h.gate.close()
+  } finally { h.gate.stop() }
+  t.end()
+})
+
 test('Gate sends each ordered operation directly in its type field', async (t) => {
   const remote = wire.encodeFrame({ to: 'a', message: {
     type: 'vote_request', from: 'b', term: 1n, termP: -1n, seqP: -1n,
@@ -148,7 +350,7 @@ test('Gate sends each ordered operation directly in its type field', async (t) =
     },
     outputs(input) {
       if (input.type === 'append') {
-        return [wire.encodePayload({ to: 'apply', message: execution('operation-type', input.tickCount) }), client(input)]
+        return [wire.encodePayload({ to: 'apply', message: execution(rpcId('operation-type'), input.tickCount) }), client(input)]
       }
       if (input.type === 'drain') {
         return [wire.encodePayload({ to: 'gate', message: { type: 'ack', clientId: input.clientId } })]
@@ -208,6 +410,52 @@ test('Gate correlates later client results independently of input RPC calls', as
   t.end()
 })
 
+test('Gate append deadline includes its input queue while timed-out work keeps the supplied buffers', async (t) => {
+  let release
+  const h = harness({
+    appendTimeout: 30,
+    outputs: (input) => input.type === 'append' ? [client(input)] : [],
+    local({ to, message, complete }) {
+      if (to !== 'procC' || message.type !== 'cluster_message') { return false }
+      release = () => complete(to, message)
+      return true
+    },
+  })
+  try {
+    await h.gate.open()
+    h.gate.onReceive(wire.encodeFrame({ to: 'a', message: {
+      from: 'b', type: 'vote_request', term: 1n, termP: -1n, seqP: -1n,
+    } }))
+    await immediate()
+    t.equal(typeof release, 'function', 'an earlier input is held at the three-Proc barrier')
+    const bytes = Buffer.from('original')
+    const items = [bytes]
+    const error = await h.gate.appendBatch(items).catch((err) => err)
+    t.equal(error.code, Err.APPEND_TIMEOUT, 'the caller times out before its input can run')
+    t.equal(h.requests.filter(({ message }) => message.type === 'append').length, 0,
+      'no Proc has received the queued append')
+    t.equal(h.gate._queue.filter(({ input }) => input.type === 'append').length, 1,
+      'the timed-out append remains queued')
+    t.equal(h.gate._clients.size, 0, 'the expired caller no longer waits for a result')
+    t.ok(h.gate.isOpen, 'a public append deadline does not stop Gate')
+
+    const queued = h.gate._queue.find(({ input }) => input.type === 'append').input
+    t.equal(queued.items, items, 'the queued append retains ownership of the supplied array')
+    t.equal(queued.items[0], bytes, 'timeout does not copy the submitted buffer')
+    release()
+    await immediate()
+    const dispatched = h.requests.filter(({ message }) => message.type === 'append')
+    t.equal(dispatched.length, 3, 'the retained append executes once on each Proc')
+    t.ok(dispatched.every(({ message }) => message.items.length === 1 &&
+      message.items[0].equals(Buffer.from('original'))),
+    'the queued command still executes after its caller timed out')
+    t.deepEqual(h.errors, [], 'the late agreed result is ignored without a fatal error')
+    t.deepEqual(await h.gate.append(Buffer.from('next')), [3n, 'next'],
+      'a subsequent append still receives its own result')
+  } finally { await h.gate.close() }
+  t.end()
+})
+
 test('Gate duplicate client IDs reject the new call without replacing or queuing it', async (t) => {
   const completions = []
   const h = harness({
@@ -223,7 +471,7 @@ test('Gate duplicate client IDs reject the new call without replacing or queuing
     let duplicate
     const randomUUID = crypto.randomUUID
     try {
-      crypto.randomUUID = () => 'same-client-id'
+      crypto.randomUUID = () => rpcId('same-client-id')
       first = h.gate.append(Buffer.from('first'))
       duplicate = h.gate.appendBatch([Buffer.from('duplicate')])
     } finally { crypto.randomUUID = randomUUID }
@@ -249,14 +497,14 @@ test('Gate duplicate local CIDs reject the new request without replacing or send
   })
   try {
     await h.gate.open()
-    const message = execution('same-local-cid')
+    const message = execution(rpcId('same-local-cid'))
     const first = h.gate._request('apply', message)
     first.catch(() => {})
-    const pending = h.gate._requests.get('apply:same-local-cid')
+    const pending = h.gate._requests.get(`apply:${message.cid}`)
     await assert.rejects(h.gate._request('apply', message), {
       code: Err.MONSTER_ILLEGAL, message: 'duplicate local request cid',
     })
-    t.equal(h.gate._requests.get('apply:same-local-cid'), pending,
+    t.equal(h.gate._requests.get(`apply:${message.cid}`), pending,
       'the original request and timeout remain registered')
     t.equal(h.requests.filter(({ message }) => message.type === 'execute').length, 1,
       'the duplicate is never sent')
@@ -275,7 +523,7 @@ test('Gate duplicate Apply request CIDs from agreed outputs remain fatal', async
     local: ({ message }) => message.type === 'execute',
     outputs: (input) => input.type === 'append'
       ? [0, 1].map(() => wire.encodePayload({
-        to: 'apply', message: execution('same-output-cid', input.tickCount),
+        to: 'apply', message: execution(rpcId('same-output-cid'), input.tickCount),
       })) : [],
   })
   let closed = false
@@ -353,7 +601,7 @@ test('Gate holds every output until all three complete in any arrival order', as
           if (message.type !== 'append') { return false }
           outputs = [
             wire.encodePayload({ to: 'b', message: { type: 'append', data: Buffer.from('remote') } }),
-            wire.encodePayload({ to: 'apply', message: execution('barrier', message.tickCount) }),
+            wire.encodePayload({ to: 'apply', message: execution(rpcId('barrier'), message.tickCount) }),
             wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
             client(message),
           ]
@@ -442,7 +690,7 @@ test('Gate does not rehash output bytes damaged after agreement', async (t) => {
   for (const destination of ['b', 'apply']) {
     const marker = Buffer.from('amount=1')
     const original = wire.encodePayload({ to: destination, message: destination === 'apply'
-      ? { ...execution('damaged-after-agreement'), items: [marker] }
+      ? { ...execution(rpcId('damaged-after-agreement')), items: [marker] }
       : { type: 'append', data: marker } })
     const applyFrames = []
     let aPayload
@@ -509,8 +757,8 @@ test('Gate waits for A before comparing the independent checksum halves', async 
     t.deepEqual(h.errors, [], 'different halves alone cannot be compared')
     t.ok(h.gate.isOpen)
     releaseA()
-    t.equal((await pending).code, Err.LOCAL_DIVERGENCE)
-    t.equal(h.errors[0].code, Err.LOCAL_DIVERGENCE)
+    t.equal((await pending).code, Err.LOCAL_DISAGREE)
+    t.equal(h.errors[0].code, Err.LOCAL_DISAGREE)
     t.notOk(h.gate.isOpen)
   } finally { await h.gate.close() }
   t.end()
@@ -525,7 +773,7 @@ test('Gate rejects different output counts and preserves received error stacks',
     },
   })
   await h.gate.open()
-  await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.LOCAL_DIVERGENCE })
+  await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.LOCAL_DISAGREE })
   await h.gate.close()
   const second = harness({ outputs: (input) => input.type === 'append'
     ? [client(input, [[1, 'apply failed', Err.APPLY_ERROR, null, 'original application stack']])] : [] })
@@ -590,7 +838,7 @@ test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
 })
 
 test('Gate Apply watchdog expires while a later input waits for a third Proc', async (t) => {
-  const execute = wire.encodePayload({ to: 'apply', message: execution('apply-timeout') })
+  const execute = wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-timeout')) })
   const h = harness({
     opts: { applyTimeout: 30 },
     outputs: (input) => input.type === 'append' ? [execute] : [],
@@ -618,7 +866,7 @@ test('Gate cancels Apply timeout when reply arrives before queued delivery', asy
   let clientId
   let replyApply
   let releaseC
-  const execute = wire.encodePayload({ to: 'apply', message: execution('apply-fast') })
+  const execute = wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-fast')) })
   const h = harness({
     opts: { applyTimeout: 25 },
     outputs(input) {
@@ -709,7 +957,7 @@ test('Gate stop preserves an earlier fatal error', async (t) => {
 })
 
 test('Gate rejects corrupt or malformed local replies and closes pending public work', async (t) => {
-  const checksum = wire.encodeFrame({ type: 'ack', cid: 'corrupt-local-reply' })
+  const checksum = wire.encodeFrame({ type: 'ack', cid: rpcId('corrupt-local-reply') })
   checksum[checksum.length - 1] ^= 1
   const invalid = [
     ['checksum', checksum, Err.FRAME_CORRUPT],
@@ -1084,13 +1332,33 @@ test('Gate rejects differing startup selections before adoption', async (t) => {
       return true
     },
   })
-  await assert.rejects(h.gate.open(), { code: Err.LOCAL_DIVERGENCE })
+  await assert.rejects(h.gate.open(), { code: Err.LOCAL_DISAGREE })
   t.notOk(h.requests.some((r) => r.message.type === 'adopt'), 'no DB is changed by adoption')
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 0,
     'failed open leaves owner cleanup to the caller')
   await h.gate.close()
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4,
     'explicit close still coordinates all owners after failed open')
+  t.end()
+})
+
+test('Gate requires matching complete DB1 images after receipt reconciliation', async (t) => {
+  for (const malformed of [false, true]) {
+    const h = harness({ local({ to, message, reply }) {
+      if (message.type !== 'reconcile') { return false }
+      reply(to, { type: 'ack', cid: message.cid,
+        state: to === 'procC' ? Buffer.alloc(malformed ? 15 : 16, 1) : Buffer.alloc(16),
+      })
+      return true
+    } })
+    try {
+      await assert.rejects(h.gate.open(), {
+        code: malformed ? Err.RPC_ILLEGAL : Err.LOCAL_DISAGREE,
+      })
+      t.notOk(h.requests.some(({ message }) => message.type === 'ready' || message.type === 'start'),
+        'no Apply readiness or protocol execution precedes image agreement')
+    } finally { await h.gate.close() }
+  }
   t.end()
 })
 
@@ -1104,7 +1372,7 @@ test('Gate missing completion or stop releases none of the waiting outputs', asy
           if (message.type !== 'append') { return false }
           const outputs = [
             wire.encodePayload({ to: 'b', message: { type: 'append' } }),
-            wire.encodePayload({ to: 'apply', message: execution('missing') }),
+            wire.encodePayload({ to: 'apply', message: execution(rpcId('missing')) }),
             wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
             client(message),
           ]
@@ -1150,6 +1418,7 @@ test('Gate drain closes owners after agreed drain result and rejects new command
   let release
   const events = []
   const h = harness({
+    appendTimeout: 20,
     local({ to, message, complete }) {
       if (message.type !== 'drain') { return false }
       const outputs = [
@@ -1169,8 +1438,11 @@ test('Gate drain closes owners after agreed drain result and rejects new command
   h.gate.on('close', () => events.push('close'))
   await h.gate.open()
   const draining = h.gate.drainCmd()
+  let settled = false
+  draining.then(() => { settled = true }, () => { settled = true })
   await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.DRAINING })
-  await immediate()
+  await delay(40)
+  t.notOk(settled, 'the public append deadline does not expire a drain request')
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 0,
     'drain waits for the final completion before closing owners')
   release()
@@ -1206,7 +1478,7 @@ test('Gate warning listener may throw or close without dispatching later Apply w
       if (input.type !== 'append') { return [] }
       return [
         wire.encodePayload({ to: 'b', message: { type: 'append' } }),
-        wire.encodePayload({ to: 'apply', message: execution('warn-close') }),
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('warn-close')) }),
       ]
     },
     send() { throw new Error('transport failed') },
@@ -1326,7 +1598,7 @@ test('Gate preserves supported protocol events', async (t) => {
       ? [...messages.map((message) => wire.encodePayload({
         to: 'gate', message: { ...message, status },
       })), client(input), client(input), wire.encodePayload({
-        to: 'gate', message: { type: 'err', clientId: 'old-request', message: 'late failure', code: Err.NO_LEADER },
+        to: 'gate', message: { type: 'err', clientId: rpcId('old-request'), message: 'late failure', code: Err.NO_LEADER },
       })] : [],
   })
   const events = []
@@ -1414,7 +1686,7 @@ test('Gate does not release A/C outputs after synchronous A/B disagreement', asy
     },
   })
   await h.gate.open()
-  await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DIVERGENCE })
+  await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DISAGREE })
   t.equal(h.sent.length, 0, 'first disagreement prevents later matching evidence from releasing outputs')
   await h.gate.close()
   t.end()
@@ -1428,7 +1700,7 @@ test('Gate checks every output before releasing a matching prefix of the list', 
         if (message.type !== 'append') { return false }
         const outputs = [
           wire.encodePayload({ to: 'b', message: { type: 'append' } }),
-          wire.encodePayload({ to: 'apply', message: execution('late-disagreement') }),
+          wire.encodePayload({ to: 'apply', message: execution(rpcId('late-disagreement')) }),
           wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
           client(message),
         ]
@@ -1453,8 +1725,8 @@ test('Gate checks every output before releasing a matching prefix of the list', 
     h.gate.on('change', () => { changed = true })
     try {
       await h.gate.open()
-      await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DIVERGENCE })
-      t.equal(h.errors[0].code, Err.LOCAL_DIVERGENCE, `${mode}: disagreement is terminal`)
+      await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DISAGREE })
+      t.equal(h.errors[0].code, Err.LOCAL_DISAGREE, `${mode}: disagreement is terminal`)
       t.equal(h.sent.length, 0, 'matching earlier remote output is not released')
       t.notOk(h.requests.some(({ message }) => message.type === 'execute'), 'earlier Apply request is withheld')
       t.notOk(changed, 'earlier event is withheld')
@@ -1497,7 +1769,7 @@ test('Gate correlates Apply replies with the execution tick', async (t) => {
   ]) {
     const h = harness({
       outputs: (input) => input.type === 'append'
-        ? [wire.encodePayload({ to: 'apply', message: execution('apply-tick', input.tickCount) })] : [],
+        ? [wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-tick'), input.tickCount) })] : [],
       local({ to, message, reply }) {
         if (message.type !== 'execute') { return false }
         const completion = executionReply(message)
@@ -1572,7 +1844,7 @@ test('Gate validates complete event status before changing public properties', a
 test('Gate validates event-specific fields before delivery', async (t) => {
   const messages = [
     { type: 'commit' }, { type: 'commit', seq: -1n },
-    { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: 0 },
+    { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: -1 },
     { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [] },
     { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [] },
   ]
@@ -1594,7 +1866,7 @@ test('Gate validates event-specific fields before delivery', async (t) => {
 
 test('Gate invalid command results stop before releasing further outputs', async (t) => {
   const invalid = [
-    { clientId: undefined, cid: 'not-a-client-result' }, { clientId: '' },
+    { clientId: undefined, cid: rpcId('not-a-client-result') }, { clientId: '' },
     { clientId: null }, { clientId: 1 },
     { cmdSeq: undefined }, { cmdSeq: -1n }, { cmdSeq: 3 },
     { results: undefined }, { results: [[0]] },

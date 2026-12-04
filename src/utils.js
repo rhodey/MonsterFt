@@ -2,21 +2,27 @@ import { z } from 'zod'
 import * as Err from './error.js'
 import * as util from './util.js'
 import { digestEntry } from './utilm.js'
+import { createGeneration, readGeneration } from './generation.js'
 
 const generationSchema = z.custom((value) => value instanceof Uint8Array &&
   value.byteLength === 16 && value.some((byte) => byte !== 0))
 const metaFields = z.looseObject({
   generation: generationSchema,
   pending_cmd_seq: util.schemas.nonnegativeSeq.nullable(),
+  scrub_next_page: z.bigint().min(1n).max(0xfffffffen),
+  scrub_cycle_end: z.bigint().min(0n).max(0xfffffffen),
+  scrub_cmd_count: util.schemas.nonnegativeSeq,
+  scrub_page_count: z.bigint().min(0n).max(0xfffffffen),
 })
 const initialMetaSchema = metaFields.extend({
-  applied_seq: z.literal(-1n), repair_state: z.literal(BigInt(Err.REPAIR_NONE)),
+  applied_seq: z.literal(-1n),
+  repair_state: z.literal([BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_REPL)]),
   applied_entry_hash: z.null(), applied_local_digest: z.null(),
 })
 const appliedMetaSchema = metaFields.extend({
   applied_seq: util.schemas.nonnegativeSeq,
   repair_state: z.literal([
-    BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_QUORUM), BigInt(Err.REPAIR_OUTSIDE),
+    BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_QUORUM), BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_NO_REPL),
   ]),
   applied_entry_hash: util.schemas.digest, applied_local_digest: util.schemas.digest,
 })
@@ -36,8 +42,8 @@ const corrupt = (message) => {
 }
 
 function validateReceipt(receipt) {
-  return util.validate(receipt?.seq === -1n ? initialReceiptSchema : appliedReceiptSchema,
-    receipt, 'apply receipt', Err.MONSTER_CORRUPT)
+  const schema = receipt?.seq === -1n ? initialReceiptSchema : appliedReceiptSchema
+  return util.validate(schema, receipt, 'apply receipt', Err.MONSTER_CORRUPT)
 }
 
 function checkGeneration(db, table, generation, statement = null) {
@@ -71,10 +77,10 @@ function verifyEntry(db1, seq, hash, name='applied') {
 }
 
 function createApply(db2, generation) {
+  createGeneration(db2, generation)
   db2.exec(`
     CREATE TABLE monsterft_meta_apply (
       id INTEGER PRIMARY KEY CHECK (id = 1),
-      generation BLOB NOT NULL CHECK (length(generation) = 16),
       seq INTEGER NOT NULL,
       entry_hash BLOB,
       local_digest BLOB,
@@ -86,9 +92,9 @@ function createApply(db2, generation) {
     ) STRICT;
   `)
   db2.prepare(`
-    INSERT INTO monsterft_meta_apply (id, generation, seq, entry_hash, local_digest)
-    VALUES (1, ?, -1, NULL, NULL)
-  `).run(generation)
+    INSERT INTO monsterft_meta_apply (id, seq, entry_hash, local_digest)
+    VALUES (1, -1, NULL, NULL)
+  `).run()
 }
 
 function createMeta(db1, generation) {
@@ -98,9 +104,13 @@ function createMeta(db1, generation) {
       generation BLOB NOT NULL CHECK (length(generation) = 16),
       applied_seq INTEGER NOT NULL,
       applied_entry_hash BLOB,
-      repair_state INTEGER NOT NULL CHECK (repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_QUORUM}, ${Err.REPAIR_OUTSIDE})),
+      repair_state INTEGER NOT NULL CHECK (repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_QUORUM}, ${Err.REPAIR_OUTSIDE}, ${Err.REPAIR_NO_REPL})),
       pending_cmd_seq INTEGER,
       applied_local_digest BLOB,
+      scrub_next_page INTEGER NOT NULL CHECK (scrub_next_page BETWEEN 1 AND 4294967294),
+      scrub_cycle_end INTEGER NOT NULL CHECK (scrub_cycle_end BETWEEN 0 AND 4294967294),
+      scrub_cmd_count INTEGER NOT NULL CHECK (scrub_cmd_count >= 0),
+      scrub_page_count INTEGER NOT NULL CHECK (scrub_page_count BETWEEN 0 AND 4294967294),
       CHECK (
         (applied_seq = -1 AND applied_entry_hash IS NULL AND
          applied_local_digest IS NULL) OR
@@ -115,24 +125,25 @@ function createMeta(db1, generation) {
   db1.prepare(`
     INSERT INTO monsterft_meta
       (id, generation, applied_seq, applied_entry_hash, repair_state,
-       pending_cmd_seq, applied_local_digest)
-    VALUES (1, ?, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL)
+       pending_cmd_seq, applied_local_digest, scrub_next_page, scrub_cycle_end,
+       scrub_cmd_count, scrub_page_count)
+    VALUES (1, ?, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, 1, 0, 0, 0)
   `).run(generation)
 }
 
 function readApply(db2) {
+  readGeneration(db2)
   const table = db2.prepare(`
     SELECT type FROM sqlite_schema WHERE name = 'monsterft_meta_apply'
   `).get()
   if (table?.type !== 'table') { corrupt('apply meta table is missing') }
   const rows = db2.prepare(`
-    SELECT id, generation, seq, entry_hash, local_digest FROM monsterft_meta_apply
+    SELECT id, seq, entry_hash, local_digest FROM monsterft_meta_apply
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
     corrupt('apply meta row is missing or not singleton')
   }
-  const { id, generation, ...receipt } = rows[0]
-  util.validate(generationSchema, generation, 'DB2 generation', Err.MONSTER_CORRUPT)
+  const { id, ...receipt } = rows[0]
   return validateReceipt(receipt)
 }
 
@@ -143,14 +154,15 @@ function readMeta(db1) {
   if (table?.type !== 'table') { corrupt('meta table is missing') }
   const rows = db1.prepare(`
     SELECT id, generation, applied_seq, applied_entry_hash, repair_state,
-           pending_cmd_seq, applied_local_digest
+           pending_cmd_seq, applied_local_digest, scrub_next_page, scrub_cycle_end,
+           scrub_cmd_count, scrub_page_count
     FROM monsterft_meta
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
     corrupt('meta row is missing or not singleton')
   }
-  util.validate(rows[0].applied_seq === -1n ? initialMetaSchema : appliedMetaSchema,
-    rows[0], 'DB1 meta', Err.MONSTER_CORRUPT)
+  const schema = rows[0].applied_seq === -1n ? initialMetaSchema : appliedMetaSchema
+  util.validate(schema, rows[0], 'DB1 meta', Err.MONSTER_CORRUPT)
   const { generation, ...meta } = rows[0]
   const pending = meta.pending_cmd_seq
   if (pending !== null && pending > meta.applied_seq) {
@@ -166,7 +178,7 @@ function copyApplyInto(db1, receipt) {
       SET applied_seq = ?, applied_entry_hash = ?,
           pending_cmd_seq = ?, applied_local_digest = ?
       WHERE id = 1 AND applied_seq = ? AND pending_cmd_seq IS NULL
-        AND repair_state = ${Err.REPAIR_NONE}
+        AND repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_REPL})
     `).run(
       receipt.seq,
       receipt.entry_hash,
@@ -195,7 +207,9 @@ function reconcileReceipt(db1, receipt) {
     if (meta.pending_cmd_seq !== null) {
       corrupt('apply receipt is ahead of DB1 checkpoint while a CMD is pending')
     }
-    if (meta.repair_state !== BigInt(Err.REPAIR_NONE)) {
+    // Cancellation can fence DB1 while an already-dispatched Apply commits DB2.
+    // Import that receipt without changing the durable repair reason.
+    if (meta.repair_state !== BigInt(Err.REPAIR_NONE) && meta.repair_state !== BigInt(Err.REPAIR_NO_REPL)) {
       corrupt('apply receipt is ahead of DB1 checkpoint while a repair fence is set')
     }
     verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')

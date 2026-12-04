@@ -4,7 +4,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as utilm from './utilm.js'
 import * as sql from './utils.js'
-import { errorToWire } from './wire.js'
+import { errorFromWire, errorToWire } from './wire.js'
 
 const MONSTER_OUTCOME = 'monster_outcome'
 const MONSTER_OUTCOME_REQUEST = 'monster_outcome_request'
@@ -23,9 +23,11 @@ class MonsterEngine extends RaftEngine {
   constructor(proc, opts = {}) {
     super(proc, opts)
     const meta = this.store.load()
+    const pendingEntry = meta.pending_cmd_seq === null ? null : utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry)
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
+      scrub: pendingEntry.scrub ?? null, repairComplete: pendingEntry.repairComplete ?? null,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
     this.pendingApply = null
@@ -40,7 +42,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   repairError(state = this.repairState) {
-    if (state !== Err.REPAIR_NO_QUORUM && state !== Err.REPAIR_OUTSIDE) {
+    if (state !== Err.REPAIR_NO_QUORUM && state !== Err.REPAIR_OUTSIDE && state !== Err.REPAIR_NO_REPL) {
       throw failure('repair state is illegal', Err.MONSTER_ILLEGAL)
     }
     return failure('repair required', state)
@@ -86,13 +88,13 @@ class MonsterEngine extends RaftEngine {
   }
 
   start() {
-    if (this.repairState === Err.REPAIR_OUTSIDE) { throw this.repairError() }
+    if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
     this.prune()
     super.start()
   }
 
   reply(request, err, cmdSeq, outcomes) {
-    if (!request || request.replied) { return }
+    if (!request || request.scrub || request.repairComplete || request.replied) { return }
     request.replied = true
     const message = err ? {
       type: 'err', term: this.term, ...errorToWire(err, false),
@@ -103,7 +105,7 @@ class MonsterEngine extends RaftEngine {
 
   protocolFailure(leaderCommand, err) {
     if (this.leaderCommand !== leaderCommand) { return }
-    if (leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
+    if (leaderCommand.request?.scrub || leaderCommand.request?.repairComplete || leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
     this.reply(leaderCommand.request, err)
     if (this.state === LEADER && this.term === leaderCommand.term) { this.follower() }
   }
@@ -112,6 +114,12 @@ class MonsterEngine extends RaftEngine {
     this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
     this.repairState = Err.REPAIR_OUTSIDE
     this.follower()
+    this.fatal(this.repairError())
+  }
+
+  replicationCancelled() {
+    this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_REPL} WHERE id = 1`, [], 'write repair')
+    this.repairState = Err.REPAIR_NO_REPL
     this.fatal(this.repairError())
   }
 
@@ -132,11 +140,22 @@ class MonsterEngine extends RaftEngine {
     const cid = this.random.cid()
     // Reports belong to this execution, including any received before Apply finishes.
     this.reports.clear()
-    this.pendingApply = { cid, seq, hash, tickCount: this.tickCount, count: entry?.items.length ?? 0 }
+    this.pendingApply = {
+      cid, seq, hash, tickCount: this.tickCount,
+      count: entry?.scrub || entry?.repairComplete ? 1 : entry?.items.length ?? 0,
+      scrub: entry?.scrub ?? null, repairComplete: entry?.repairComplete ?? null,
+    }
     this.output('apply', {
       type: 'execute', cid, tickCount: this.tickCount, term: record.term, seq,
       entryHash: hash, items: entry?.items ?? null, matchIndex: entry?.matchIndex ?? null,
+      ...(entry?.scrub ? { scrub: entry.scrub } : {}),
+      ...(entry?.repairComplete ? { repairComplete: entry.repairComplete } : {}),
     })
+  }
+
+  nextCommand() {
+    if (this.draining) { return null }
+    return this.commands.shift() ?? null
   }
 
   syncAgrees(entry, digest) {
@@ -144,6 +163,12 @@ class MonsterEngine extends RaftEngine {
     if (entry.agree.includes(this.id)) { return true }
     if (entry.disagree.includes(this.id)) { return false }
     return utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+  }
+
+  writeCommandDecision(entry, seq, hash, repair) {
+    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
+      applied_seq = ?, applied_entry_hash = ?, repair_state = ?
+      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair, entry.cmdSeq], 'write CMD decision')
   }
 
   applySync(entry, seq, hash) {
@@ -154,16 +179,13 @@ class MonsterEngine extends RaftEngine {
     }
     const repair = !entry.quorum ? Err.REPAIR_NO_QUORUM :
       this.syncAgrees(entry, command.localDigest) ? Err.REPAIR_NONE : Err.REPAIR_OUTSIDE
-    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
-      applied_seq = ?, applied_entry_hash = ?, repair_state = ?
-      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair, entry.cmdSeq], 'write CMD decision')
+    this.writeCommandDecision(entry, seq, hash, repair)
     this.pendingCommand = null
     this.appliedSeq = seq
     this.repairState = repair
     this.reports.clear()
     this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree })
-    if (repair === Err.REPAIR_NO_QUORUM) { this.queueLocalEvent('error', this.repairError()) }
-    if (repair === Err.REPAIR_OUTSIDE) { this.fatal(this.repairError()) }
+    if (repair !== Err.REPAIR_NONE) { this.fatal(this.repairError()) }
   }
 
   rememberReport(from, digest) {
@@ -186,7 +208,10 @@ class MonsterEngine extends RaftEngine {
     this.leaderCommand = leaderCommand
     const previousSeq = this.seq + BigInt(entries.length)
     const matchIndex = this.nodes.map((id) => id === this.id ? previousSeq : this.replication.get(id)?.matchIndex ?? -1n)
-    entries.push(pack({ type: 'cmd', items: request.items, matchIndex }))
+    entries.push(pack({ type: 'cmd', items: request.items, matchIndex,
+      ...(request.scrub ? { scrub: request.scrub } : {}),
+      ...(request.repairComplete ? { repairComplete: request.repairComplete } : {}),
+    }))
     leaderCommand.cmdSeq = this.appendEntries(entries, (err) => {
       if (err) { this.protocolFailure(leaderCommand, err) }
       else { this.pumpLeader() }
@@ -223,8 +248,9 @@ class MonsterEngine extends RaftEngine {
       agrees ? null : this.repairError(sync.quorum ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_QUORUM),
       leaderCommand.cmdSeq, leaderCommand.outcomes)
     if (sync.quorum && !agrees) { this.fenceLeader(); return }
-    if (agrees && !this.draining && this.commands.length > 0) {
-      this.appendCommand(this.commands.shift(), sync)
+    const next = agrees ? this.nextCommand(this.pendingCommand) : null
+    if (next) {
+      this.appendCommand(next, sync)
       return
     }
     leaderCommand.phase = PHASE_SYNC
@@ -293,13 +319,16 @@ class MonsterEngine extends RaftEngine {
       return
     }
     if (this.finishDrain()) { return }
-    const request = this.commands.shift()
-    if (!request) { return }
-    this.appendCommand(request)
+    const command = this.nextCommand()
+    if (!command) { return }
+    this.appendCommand(command)
   }
 
-  applyReady() {
-    if (this.stopped || this.fatalError || this.pendingApply !== null) { return }
+  applyBlocked() { return false }
+  applyControl() { return false }
+
+  applyNextReady() {
+    if (this.stopped || this.fatalError || this.pendingApply !== null || this.applyBlocked()) { return }
     while (this.appliedSeq < this.commitSeq) {
       const seq = this.appliedSeq + 1n
       const record = this.entry(seq)
@@ -313,6 +342,7 @@ class MonsterEngine extends RaftEngine {
         this.advanceApplied(seq, hash)
       } else {
         const entry = utilm.decodeEntry(record.entry)
+        if (this.applyControl(record, seq, hash, entry)) { return }
         if (entry.type === 'cmd') {
           if (this.draining) { this.finishDrain(); return }
           if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
@@ -333,28 +363,51 @@ class MonsterEngine extends RaftEngine {
     this.finishDrain()
   }
 
+  recordApply(receipt, outcomes) {
+    sql.copyApplyInto(this.store.db, receipt)
+  }
+
   receiveApply(reply) {
     const pending = this.pendingApply
     if (!pending || reply.cid !== pending.cid || reply.tickCount !== pending.tickCount) {
       throw failure('Apply reply has no matching request', Err.MONSTER_ILLEGAL)
     }
-    const receipt = sql.validateReceipt(reply.receipt)
-    if (receipt.seq !== pending.seq || !utilm.asBuffer(receipt.entry_hash).equals(pending.hash) ||
-        !utilm.isOutcomes(reply.outcomes, pending.count) ||
-        (receipt.seq === 0n && !utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES)))) {
-      throw failure('Apply reply does not match execution', Err.MONSTER_CORRUPT)
+    if (reply.type === 'err') {
+      const error = errorFromWire(reply.error ?? reply)
+      if (!pending.scrub || error.code !== Err.REPAIR_OUTSIDE) { throw error }
+      this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
+      this.repairState = Err.REPAIR_OUTSIDE
+      this.fatal(error)
+      return
     }
-    sql.copyApplyInto(this.store.db, receipt)
+    const receipt = sql.validateReceipt(reply.receipt)
+    if (receipt.seq === 0n && !utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES))) {
+      throw failure('Apply setup receipt digest is not zero', Err.MONSTER_CORRUPT)
+    }
+    if (receipt.seq !== pending.seq) {
+      throw failure('Apply receipt sequence does not match execution', Err.MONSTER_ILLEGAL)
+    }
+    if (!utilm.asBuffer(receipt.entry_hash).equals(pending.hash)) {
+      throw failure('Apply receipt entry hash does not match execution', Err.MONSTER_ILLEGAL)
+    }
+    util.validate(utilm.monsterSchemas.outcomes, reply.outcomes, 'Apply outcomes', Err.RPC_ILLEGAL)
+    if (reply.outcomes.length !== pending.count) {
+      throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
+    }
+    this.recordApply(receipt, reply.outcomes)
     this.appliedSeq = receipt.seq
     this.pendingApply = null
     if (receipt.seq > 0n) {
-      this.pendingCommand = { cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest) }
+      this.pendingCommand = {
+        cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
+        repairComplete: pending.repairComplete,
+      }
       if (this.leaderCommand?.cmdSeq === receipt.seq) { this.leaderCommand.outcomes = reply.outcomes }
-      this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.count })
+      this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub || pending.repairComplete ? 0 : pending.count })
       this.announceOutcome()
     }
     this.prune()
-    this.applyReady()
+    this.applyNextReady()
   }
 
   submit(clientId, items) {

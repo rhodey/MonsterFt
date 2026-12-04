@@ -1,24 +1,353 @@
 //! Ports of JS raft-safety, replication-liveness, paired-recovery, retention,
-//! and certify regressions. See README.md for scope and remaining priorities.
+//! and recovery regressions. See README.md for scope and remaining priorities.
 #[path = "support/protocol.rs"]
 mod support;
 
 use bytes::Bytes;
 use monsterft::{
-    certify::certify,
     engine::{Options, Retention},
     error::{Code, Error},
-    local::Input,
-    protocol::{Event, State},
-    rpc::{ClientReply, Rpc, RpcEnvelope},
-    storage::{self, ProcRole},
+    local::{Input, OrderedInput},
+    protocol::{ApplyCompletion, Event, Outcome, State},
+    rpc::{ClientReply, GateNotice, Rpc, RpcEnvelope},
+    storage::{self, Receipt},
 };
 use std::collections::VecDeque;
 use support::*;
 
+fn options() -> Options {
+    Options {
+        keep: None,
+        scrub: None,
+        ..Default::default()
+    }
+}
+
+fn assert_fence(out: &Outputs, code: Code) {
+    assert!(executes(out).is_empty(), "repair does not execute Apply");
+    let final_output = out.last().expect("repair completion contains its fence");
+    assert_eq!(final_output.to, "gate");
+    assert!(matches!(
+        rmpv::ext::from_value::<GateNotice>(final_output.message.clone()).unwrap(),
+        GateNotice::Fence { code: seen } if seen == code
+    ));
+    assert_eq!(
+        out.iter()
+            .filter(|output| {
+                output.to == "gate"
+                    && rmpv::ext::from_value::<GateNotice>(output.message.clone()).is_ok()
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn apply_completion_failures_distinguish_receipt_corruption_from_execution_mismatch() {
+    for (case, code, message) in [
+        (
+            "missing entry hash",
+            Code::MonsterCorrupt,
+            "apply receipt is illegal",
+        ),
+        (
+            "missing local digest",
+            Code::MonsterCorrupt,
+            "apply receipt is illegal",
+        ),
+        (
+            "setup digest",
+            Code::MonsterCorrupt,
+            "Apply setup receipt digest is not zero",
+        ),
+        (
+            "sequence",
+            Code::MonsterIllegal,
+            "Apply receipt sequence does not match execution",
+        ),
+        (
+            "initial receipt",
+            Code::MonsterIllegal,
+            "Apply receipt sequence does not match execution",
+        ),
+        (
+            "entry hash",
+            Code::MonsterIllegal,
+            "Apply receipt entry hash does not match execution",
+        ),
+        (
+            "missing outcome",
+            Code::MonsterIllegal,
+            "Apply outcome count does not match execution",
+        ),
+        (
+            "extra outcome",
+            Code::MonsterIllegal,
+            "Apply outcome count does not match execution",
+        ),
+    ] {
+        let mut f = Protocol::new(options());
+        let out = if case == "setup digest" {
+            f.rpc("b", append(1, -1, -1, 0, Some(vec![noop(1)])))
+        } else {
+            f.setup();
+            f.rpc("b", append(1, 0, 1, 1, Some(vec![command()])))
+        };
+        let execute = executes(&out).remove(0);
+        let mut reply = ApplyCompletion {
+            cid: execute.cid,
+            tick_count: execute.tick_count,
+            receipt: Receipt {
+                seq: execute.seq,
+                entry_hash: Some(execute.entry_hash),
+                local_digest: Some(if execute.seq == 0 { [0; 16] } else { [7; 16] }),
+            },
+            outcomes: execute
+                .items
+                .unwrap_or_default()
+                .iter()
+                .map(|_| Outcome::Fulfilled("ok".into()))
+                .collect(),
+        };
+        match case {
+            "missing entry hash" => reply.receipt.entry_hash = None,
+            "missing local digest" => reply.receipt.local_digest = None,
+            "setup digest" => reply.receipt.local_digest = Some([1; 16]),
+            "sequence" => reply.receipt.seq += 1,
+            "initial receipt" => reply.receipt = Receipt::empty(),
+            "entry hash" => reply.receipt.entry_hash.as_mut().unwrap()[0] ^= 1,
+            "missing outcome" => reply.outcomes.clear(),
+            "extra outcome" => reply.outcomes.push(Outcome::Fulfilled("extra".into())),
+            _ => unreachable!(),
+        }
+        let before = f.snapshot();
+        let receipt = f.receipt();
+        assert!(
+            f.try_input(Input::ApplyResult {
+                reply: reply.into()
+            })
+            .is_none(),
+            "{case}"
+        );
+        for proc in &f.procs {
+            assert!(proc.is_stopped(), "{case}");
+            let error = proc.fatal_error().unwrap();
+            assert_eq!(error.code, Some(code), "{case}: {error:?}");
+            assert_eq!(error.message, message, "{case}");
+        }
+        assert_eq!(f.snapshot(), before, "{case}: DB1 must remain unchanged");
+        assert_eq!(f.receipt(), receipt, "{case}: no additional Apply work");
+    }
+
+    let mut valid = Protocol::new(options());
+    valid.setup();
+    for (state, _) in valid.snapshot() {
+        assert_eq!(state.meta.applied_seq, 0);
+        assert_eq!(state.meta.applied_local_digest, Some([0; 16]));
+    }
+    assert!(valid.procs.iter().all(|proc| proc.fatal_error().is_none()));
+}
+
+#[test]
+fn no_quorum_sync_stays_unfenced_until_commit_then_blocks_repeated_restart() {
+    let mut f = Protocol::new(options());
+    f.setup();
+    f.pending();
+    let decision = monsterft::log::LogEntry {
+        term: 1,
+        entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+            cmd_seq: 1,
+            quorum: false,
+            agree: vec![],
+            disagree: f.nodes.clone(),
+            digest: None,
+        })
+        .unwrap(),
+    };
+    f.rpc("b", append(1, 1, 1, 1, Some(vec![decision])));
+    assert!(f.procs.iter().all(|proc| proc.is_open()));
+    assert!(f.snapshot().iter().all(|(state, _)| {
+        state.meta.repair_state == storage::REPAIR_NONE && state.meta.pending_cmd_seq == Some(1)
+    }));
+    let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+    let out = f.input(input);
+    assert_fence(&out, Code::RepairNoQuorum);
+    assert!(
+        rpcs(&out, "b")
+            .iter()
+            .any(|rpc| matches!(rpc, Rpc::Ack { .. })),
+        "the append ACK is retained"
+    );
+    assert!(
+        out.iter().any(|output| {
+            output.to == "gate"
+                && matches!(
+                    rmpv::ext::from_value::<Event>(output.message.clone()),
+                    Ok(Event::Sync { cmd_seq: 1, .. })
+                )
+        }),
+        "the committed SYNC event is retained"
+    );
+    let receipt = f.receipt();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            let out = f
+                .try_reopen()
+                .expect("normal restart reports its existing fence");
+            assert_fence(&out, Code::RepairNoQuorum);
+        }
+        for proc in &f.procs {
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
+        }
+        for (state, _) in f.snapshot() {
+            assert_eq!(state.meta.repair_state, storage::REPAIR_NO_QUORUM);
+            assert_eq!(state.meta.applied_seq, 2);
+            assert_eq!(state.meta.pending_cmd_seq, None);
+        }
+        let before = f.snapshot();
+        assert!(
+            f.try_input(Input::Tick).is_none(),
+            "fenced owners ignore protocol input"
+        );
+        assert_eq!(f.snapshot(), before);
+        assert_eq!(f.receipt(), receipt, "restart does not execute Apply");
+    }
+}
+
+#[test]
+fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecutes_apply() {
+    for applied in [1, 2] {
+        let mut f = Protocol::new(options());
+        f.setup();
+        f.pending();
+        let decision = monsterft::log::LogEntry {
+            term: 1,
+            entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+                cmd_seq: 1,
+                quorum: false,
+                agree: vec![],
+                disagree: f.nodes.clone(),
+                digest: None,
+            })
+            .unwrap(),
+        };
+        f.rpc("b", append(1, 1, 1, 1, Some(vec![decision])));
+        let receipt = f.receipt();
+        let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+        let frame = monsterft::wire::encode_frame(&OrderedInput {
+            cid: rpc_id("partial-sync"),
+            tick_count: f.procs[0].tick_count + 1,
+            timems: f.clock,
+            input,
+        })
+        .unwrap();
+        // Interrupt Gate's delivery after only this many owners committed the
+        // fencing input. The remaining owners never receive that input.
+        for proc in f.procs.iter_mut().take(applied) {
+            proc.on_receive(frame.clone(), "gate");
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
+        }
+        assert_eq!(
+            f.snapshot()
+                .iter()
+                .filter(|(state, _)| { state.meta.repair_state == storage::REPAIR_NO_QUORUM })
+                .count(),
+            applied
+        );
+        let resumed = f.try_reopen().expect("restart completes local agreement");
+        if applied == 2 {
+            assert_fence(&resumed, Code::RepairNoQuorum);
+        } else {
+            assert!(
+                resumed
+                    .iter()
+                    .all(|out| rmpv::ext::from_value::<GateNotice>(out.message.clone()).is_err()),
+                "one local outlier cannot overrule two copies"
+            );
+            for (state, rows) in f.snapshot() {
+                assert_eq!(state.meta.repair_state, storage::REPAIR_NONE);
+                assert_eq!(state.meta.applied_seq, 1);
+                assert_eq!(state.meta.pending_cmd_seq, Some(1));
+                assert_eq!(rows.last().unwrap().seq, 2, "retain the no-quorum SYNC");
+            }
+            // Ordinary leader commitment re-applies the retained SYNC. No CMD
+            // is executed again while recovering the missing local fence.
+            let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+            assert_fence(&f.input(input), Code::RepairNoQuorum);
+        }
+        for proc in &f.procs {
+            assert!(proc.is_open());
+            assert!(!proc.is_stopped());
+            assert!(proc.fatal_error().is_none());
+        }
+        for (state, _) in f.snapshot() {
+            assert_eq!(state.meta.repair_state, storage::REPAIR_NO_QUORUM);
+            assert_eq!(state.meta.applied_seq, 2);
+            assert_eq!(state.meta.pending_cmd_seq, None);
+        }
+        assert_eq!(f.receipt(), receipt);
+    }
+}
+
+#[test]
+fn failed_repair_fence_write_rolls_back_without_publishing_completion() {
+    for (quorum, code) in [(true, Code::RepairOutside), (false, Code::RepairNoQuorum)] {
+        let mut f = Protocol::new(options());
+        f.setup();
+        f.pending();
+        let decision = monsterft::log::LogEntry {
+            term: 1,
+            entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+                cmd_seq: 1,
+                quorum,
+                agree: if quorum {
+                    vec!["b".into(), "c".into()]
+                } else {
+                    vec![]
+                },
+                disagree: if quorum {
+                    vec!["a".into()]
+                } else {
+                    f.nodes.clone()
+                },
+                digest: quorum.then_some([9; 16]),
+            })
+            .unwrap(),
+        };
+        f.rpc("b", append(1, 1, 1, 1, Some(vec![decision])));
+        let before = f.snapshot();
+        let receipt = f.receipt();
+        f.sql("CREATE TRIGGER reject_fence BEFORE UPDATE ON monsterft_meta WHEN NEW.repair_state != 0 BEGIN SELECT RAISE(ABORT,'repair fence write failed'); END;");
+        let input = f.rpc_input("b", append(1, 2, 1, 2, None));
+        assert!(f.try_input(input).is_none());
+        for proc in &f.procs {
+            assert!(proc.is_stopped());
+            let error = proc.fatal_error().unwrap();
+            assert_eq!(error.code, Some(Code::SqliteError));
+            assert!(error.message.contains("repair fence write failed"));
+        }
+        assert_eq!(
+            f.snapshot(),
+            before,
+            "a failed fence leaves the committed checkpoint unchanged"
+        );
+        assert_eq!(f.receipt(), receipt);
+        f.sql("DROP TRIGGER reject_fence");
+        f.reopen();
+        assert_eq!(f.snapshot(), before);
+        let out = f.rpc("b", append(1, 2, 1, 2, None));
+        assert_fence(&out, code);
+        assert_eq!(f.receipt(), receipt, "retry never re-executes the CMD");
+    }
+}
+
 #[test]
 fn votes_are_durable_before_publication_and_cannot_change_after_restart() {
-    let mut f = Protocol::new(Options::default());
+    let mut f = Protocol::new(options());
     let vote = Rpc::VoteRequest {
         term: 1,
         term_p: -1,
@@ -56,7 +385,7 @@ fn votes_are_durable_before_publication_and_cannot_change_after_restart() {
 #[test]
 fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
     for (term_p, seq_p, granted) in [(1, 9, false), (2, 0, false), (2, 1, true), (3, 0, true)] {
-        let mut f = Protocol::new(Options::default());
+        let mut f = Protocol::new(options());
         f.rpc("b", append(2, -1, -1, -1, Some(vec![noop(2); 2])));
         let out = f.rpc(
             "c",
@@ -73,7 +402,7 @@ fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
     let mut f = Protocol::with_members(
         Options {
             quorum: Some(4),
-            ..Default::default()
+            ..options()
         },
         "a",
         &["a", "b", "c", "d", "e"],
@@ -85,6 +414,8 @@ fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
             Rpc::Vote {
                 term: 1,
                 vote_granted: true,
+                term_p: -1,
+                seq_p: -1,
             },
         );
         assert_eq!(f.status.as_ref().unwrap().state, State::Candidate);
@@ -95,6 +426,8 @@ fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
         Rpc::Vote {
             term: 1,
             vote_granted: true,
+            term_p: -1,
+            seq_p: -1,
         },
     );
     assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
@@ -104,7 +437,7 @@ fn log_freshness_and_unique_votes_govern_configured_election_quorum() {
 #[test]
 fn election_sql_failures_publish_nothing_and_preserve_durable_state() {
     for action in ["self", "grant", "higher append"] {
-        let mut f = Protocol::new(Options::default());
+        let mut f = Protocol::new(options());
         let before = f.snapshot();
         f.sql("CREATE TRIGGER reject_vote BEFORE UPDATE ON raft_election BEGIN SELECT RAISE(ABORT,'vote write failed'); END;");
         let input = match action {
@@ -139,7 +472,7 @@ fn election_sql_failures_publish_nothing_and_preserve_durable_state() {
 fn old_term_majority_cannot_commit_until_current_term_entry_is_replicated() {
     let mut f = Protocol::new(Options {
         rpc_max: 1,
-        ..Default::default()
+        ..options()
     });
     f.rpc("b", append(1, -1, -1, -1, Some(vec![noop(1); 3])));
     let elected = f.elect();
@@ -156,7 +489,7 @@ fn old_term_majority_cannot_commit_until_current_term_entry_is_replicated() {
         },
     );
     f.input(Input::Append {
-        client_id: "queued".into(),
+        client_id: rpc_id("queued"),
         items: vec![Bytes::from_static(b"later")],
     });
     for _ in 0..3 {
@@ -181,7 +514,7 @@ fn old_term_majority_cannot_commit_until_current_term_entry_is_replicated() {
 
 #[test]
 fn duplicate_replication_preserves_suffix_and_commits_only_verified_history() {
-    let mut f = Protocol::new(Options::default());
+    let mut f = Protocol::new(options());
     f.setup();
     let original = vec![noop(1), noop(2), noop(2)];
     f.rpc("b", append(3, 0, 1, -1, Some(original.clone())));
@@ -202,7 +535,7 @@ fn duplicate_replication_preserves_suffix_and_commits_only_verified_history() {
 
 #[test]
 fn failed_replacement_rolls_back_trim_and_new_election_term_together() {
-    let mut f = Protocol::new(Options::default());
+    let mut f = Protocol::new(options());
     f.setup();
     f.rpc("b", append(1, 0, 1, -1, Some(vec![noop(1); 2])));
     let before = f.snapshot();
@@ -228,8 +561,210 @@ fn liveness_options() -> Options {
     Options {
         election_timeout: 150,
         append_timeout: 1000,
-        ..Default::default()
+        ..options()
     }
+}
+
+fn cancellation(term: i64) -> Rpc {
+    let mut message = append(term, -1, -1, -1, None);
+    if let Rpc::Append { repl_cancelled, .. } = &mut message {
+        *repl_cancelled = Some(true);
+    }
+    message
+}
+
+#[test]
+fn cancellation_rejects_stale_terms_and_malformed_messages_before_leader_adoption() {
+    let mut f = Protocol::new(options());
+    f.setup();
+    let before = f.snapshot();
+    let status = f.status.clone();
+    let stale = f.rpc("b", cancellation(0));
+    assert!(matches!(&rpcs(&stale, "b")[0], Rpc::Err { error, .. }
+        if error.code == Some(Code::TermDiff)));
+    for data in [None, Some(vec![noop(1)])] {
+        for flag in [
+            None,
+            Some(monsterft::Value::Nil),
+            Some(1.into()),
+            Some("true".into()),
+            Some(false.into()),
+            Some(true.into()),
+        ] {
+            if (data.is_some() && flag.is_none())
+                || (data.is_none() && matches!(flag, Some(monsterft::Value::Boolean(_))))
+            {
+                continue;
+            }
+            let mut message: monsterft::Value = monsterft::wire::decode_payload(
+                &monsterft::wire::encode_payload(&RpcEnvelope {
+                    from: "c".into(),
+                    rpc: append(9, -1, -1, -1, data.clone()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let monsterft::Value::Map(fields) = &mut message else {
+                unreachable!()
+            };
+            fields.retain(|(key, _)| key.as_str() != Some("replCancelled"));
+            if let Some(flag) = flag {
+                fields.push(("replCancelled".into(), flag));
+            }
+            let out = f.input(Input::ClusterMessage {
+                frame: monsterft::wire::encode_frame(&monsterft::protocol::Envelope {
+                    to: "a".into(),
+                    message,
+                })
+                .unwrap(),
+            });
+            assert!(matches!(&rpcs(&out, "c")[0], Rpc::Err { error, .. }
+                if error.code == Some(Code::RpcIllegal)));
+            assert_eq!(f.snapshot(), before);
+            assert_eq!(f.status, status);
+            assert!(f.procs.iter().all(|proc| !proc.is_stopped()));
+        }
+    }
+    let out = f.rpc("c", cancellation(2));
+    assert_fence(&out, Code::RepairNoRepl);
+    let status = f.status.as_ref().unwrap();
+    assert_eq!(status.term, 2);
+    assert_eq!(status.leader.as_deref(), Some("c"));
+    for (state, _) in f.snapshot() {
+        assert_eq!(state.meta.repair_state, storage::REPAIR_NO_REPL);
+    }
+}
+
+#[test]
+fn same_term_cancellation_follows_ordinary_leader_adoption_in_every_state() {
+    for state in ["fresh follower", "candidate", "follower", "leader"] {
+        let mut f = Protocol::new(options());
+        match state {
+            "candidate" => {
+                f.tick(10_000);
+            }
+            "follower" => f.setup(),
+            "leader" => {
+                let elected = f.elect();
+                let ready = f.rpc("b", ack(&page(&elected, "b", true)));
+                f.complete(executes(&ready).remove(0));
+            }
+            _ => {}
+        }
+        let term = f.status.as_ref().unwrap().term;
+        let out = f.rpc("c", cancellation(term));
+        assert_fence(&out, Code::RepairNoRepl);
+        let status = f.status.as_ref().unwrap();
+        assert_eq!(status.state, State::Follower, "{state}");
+        assert_eq!(status.leader.as_deref(), Some("c"));
+        assert_eq!(status.term, term);
+        for (stored, _) in f.snapshot() {
+            assert_eq!(stored.meta.repair_state, storage::REPAIR_NO_REPL);
+        }
+    }
+}
+
+#[test]
+fn heartbeats_report_each_followers_cancellation_without_marking_ordinary_retries() {
+    for terminal in [false, true] {
+        let mut f = Protocol::new(liveness_options());
+        let elected = f.elect();
+        let data = page(&elected, "b", true);
+        f.clock = 10_040;
+        f.rpc(
+            "b",
+            Rpc::Err {
+                cid: data.cid().unwrap().into(),
+                term: 1,
+                error: Error::new(
+                    if terminal {
+                        Code::ReplForgot
+                    } else {
+                        Code::RpcIllegal
+                    },
+                    "replication rejected",
+                ),
+                log_seq: None,
+            },
+        );
+        let out = f.tick(10_045);
+        for (peer, expected) in [("b", terminal), ("c", false)] {
+            assert!(matches!(page(&out, peer, false), Rpc::Append {
+                repl_cancelled: Some(cancelled), ..
+            } if cancelled == expected));
+        }
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert!(
+            f.snapshot()
+                .iter()
+                .all(|(state, _)| state.meta.repair_state == storage::REPAIR_NONE)
+        );
+    }
+}
+
+#[test]
+fn lost_page_ack_can_fence_a_caught_up_follower_after_retention_prunes_the_retry() {
+    let options = Options {
+        keep: Some(Retention {
+            target: 2,
+            trigger: 5,
+        }),
+        election_timeout: 1000,
+        append_timeout: 100,
+        ..options()
+    };
+    let mut a = Protocol::new(options.clone());
+    let mut b = Protocol::with_members(options.clone(), "b", &["a", "b", "c"]);
+    let mut c = Protocol::with_members(options, "c", &["a", "b", "c"]);
+    a.setup();
+    for follower in [&mut b, &mut c] {
+        let out = follower.rpc("a", append(1, -1, -1, 0, Some(vec![noop(1)])));
+        follower.complete(executes(&out).remove(0));
+    }
+    a.rpc("b", append(1, 0, 1, 0, Some(vec![noop(1); 3])));
+    let elected = a.elect();
+    let rejected = b.rpc("a", page(&elected, "b", true));
+    let retransmit = a.rpc("b", rpcs(&rejected, "a").remove(0));
+    let lost = b.rpc("a", page(&retransmit, "b", true));
+    assert!(matches!(rpcs(&lost, "a")[0], Rpc::Ack { .. }));
+    let rejected = c.rpc("a", page(&elected, "c", true));
+    let retransmit = a.rpc("c", rpcs(&rejected, "a").remove(0));
+    let confirmed = c.rpc("a", page(&retransmit, "c", true));
+    let committed = a.rpc("c", rpcs(&confirmed, "a").remove(0));
+    b.rpc("a", page(&committed, "b", false));
+    c.rpc("a", page(&committed, "c", false));
+    let expected = a.snapshot()[0].1.clone();
+    assert_eq!(expected.first().unwrap().seq, 3);
+    for f in [&a, &b, &c] {
+        assert_eq!(f.snapshot()[0].0.meta.applied_seq, 4);
+        assert_eq!(f.snapshot()[0].1, expected);
+    }
+    a.tick(10_100);
+    a.tick(10_200);
+    let notified = a.tick(10_300);
+    let message = page(&notified, "b", false);
+    assert!(matches!(
+        &message,
+        Rpc::Append {
+            repl_cancelled: Some(true),
+            ..
+        }
+    ));
+    assert!(matches!(
+        page(&notified, "c", false),
+        Rpc::Append {
+            repl_cancelled: Some(false),
+            ..
+        }
+    ));
+    let fenced = b.rpc("a", message);
+    assert_fence(&fenced, Code::RepairNoRepl);
+    assert_eq!(
+        b.snapshot()[0].1,
+        expected,
+        "the cancellation policy fences even matching history"
+    );
+    assert_eq!(a.status.as_ref().unwrap().state, State::Leader);
 }
 
 #[test]
@@ -249,7 +784,7 @@ fn heartbeat_restores_live_quorum_and_commits_an_already_acknowledged_command() 
     }
     f.clock = 10_001;
     let command = f.input(Input::Append {
-        client_id: "user-command".into(),
+        client_id: rpc_id("user-command"),
         items: vec![Bytes::from_static(b"insert")],
     });
     f.clock = 10_002;
@@ -407,12 +942,12 @@ fn backtracking_replaces_empty_equal_and_longer_divergent_logs_with_delayed_deli
 }
 
 #[test]
-fn drain_between_paired_entries_leaves_certifiable_sync_and_resumable_command() {
-    let mut f = Protocol::new(Options::default());
+fn drain_between_paired_entries_leaves_applied_sync_and_resumable_command() {
+    let mut f = Protocol::new(options());
     f.setup();
     f.pending();
     f.input(Input::Drain {
-        client_id: "drain".into(),
+        client_id: rpc_id("drain"),
     });
     let out = f.rpc("b", append(1, 1, 1, 3, Some(vec![sync(1), command()])));
     assert!(executes(&out).is_empty());
@@ -422,7 +957,7 @@ fn drain_between_paired_entries_leaves_certifiable_sync_and_resumable_command() 
         .filter_map(|o| rmpv::ext::from_value(o.message.clone()).ok())
         .collect();
     assert!(
-        matches!(&replies[..], [ClientReply::Ack { client_id, result: None }] if client_id == "drain")
+        matches!(&replies[..], [ClientReply::Ack { client_id, result: None }] if client_id == &rpc_id("drain"))
     );
     assert!(
         f.snapshot()
@@ -431,7 +966,6 @@ fn drain_between_paired_entries_leaves_certifiable_sync_and_resumable_command() 
     );
     assert_eq!(f.receipt().seq, 1);
     f.stop();
-    assert_eq!(certify(&f.base, false).unwrap(), 2);
     f.reopen();
     let out = f.rpc("b", append(1, 3, 1, 3, None));
     let execute = executes(&out).remove(0);
@@ -452,7 +986,7 @@ fn retention_and_sync_checkpoint_failures_rollback_input_without_repeating_apply
                 target: 3,
                 trigger: 6,
             }),
-            ..Default::default()
+            ..options()
         });
         f.setup();
         f.pending();
@@ -496,7 +1030,7 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
             target: 3,
             trigger: 6,
         }),
-        ..Default::default()
+        ..options()
     });
     f.setup();
     f.pending();
@@ -553,52 +1087,6 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
     );
 }
 
-#[test]
-fn certification_checks_every_matching_copy_before_adopting_or_clearing_fences() {
-    for (corrupt, outlier) in [
-        (ProcRole::B, None),
-        (ProcRole::C, None),
-        (ProcRole::C, Some(ProcRole::A)),
-    ] {
-        let mut f = Protocol::new(Options::default());
-        f.setup();
-        f.pending();
-        f.rpc("b", append(1, 1, 1, 2, Some(vec![sync(1)])));
-        f.rpc("b", append(1, 2, 1, 2, Some(vec![noop(1)])));
-        f.sql(&format!(
-            "UPDATE monsterft_meta SET repair_state={} WHERE id=1",
-            storage::REPAIR_NO_QUORUM
-        ));
-        f.db(corrupt)
-            .execute(
-                "UPDATE raft_log SET entry=? WHERE seq=2",
-                [b"damaged".as_slice()],
-            )
-            .unwrap();
-        if let Some(role) = outlier {
-            f.db(role)
-                .execute_batch("INSERT INTO raft_log(seq,term,entry) VALUES(4,2,x'01')")
-                .unwrap();
-        }
-        let receipt = f.receipt();
-        f.stop();
-        let before = f.snapshot();
-        let donor = if outlier == Some(ProcRole::A) { 1 } else { 0 };
-        assert_eq!(
-            storage::state_digest(&before[donor].0).unwrap(),
-            storage::state_digest(&before[corrupt.index()].0).unwrap(),
-            "corrupt checkpoint is below the matching captured head"
-        );
-        let error = certify(&f.base, false).unwrap_err();
-        assert_eq!(error.code, Some(Code::MonsterCorrupt));
-        assert!(error.message.contains("applied entry hash"));
-        assert_eq!(
-            f.snapshot(),
-            before,
-            "neither fence clearance nor adoption may commit"
-        );
-        let db2 =
-            rusqlite::Connection::open(storage::database_paths(&f.base).unwrap().apply).unwrap();
-        assert_eq!(storage::read_apply(&db2).unwrap(), receipt);
-    }
+fn rpc_id(value: impl AsRef<str>) -> String {
+    format!("{:0<32}", value.as_ref())
 }

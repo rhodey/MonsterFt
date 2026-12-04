@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { cluster, until, roles } from './helper.js'
 import { decodeFrame } from '../src/wire.js'
 import { readApply, readMeta } from '../src/utils.js'
+import { readDatabase } from '../src/storage.js'
 import * as Err from '../src/error.js'
 
 const buffer = (value) => Buffer.from(value)
@@ -15,7 +16,7 @@ const deferred = () => {
 const writes = (db) => db.prepare('SELECT value FROM items ORDER BY id').all()
   .map((row) => Buffer.from(row.value).toString())
 
-test('impossible command agreement persists a nonfatal fence on every node', async (t) => {
+test('impossible command agreement shuts down a durably fenced majority', async (t) => {
   const c = cluster({
     apply(id, db, data, term, seq) {
       if (seq === 0n) { db.exec(schema); return null }
@@ -29,23 +30,22 @@ test('impossible command agreement persists a nonfatal fence on every node', asy
       () => null, (err) => err,
     )
     t.equal(rejection.code, Err.REPAIR_NO_QUORUM)
-    await until(() => [...c.nodes.values()].every((node) => roles.every((role) =>
-      node[role].engine.repairState === Err.REPAIR_NO_QUORUM && node[role].engine.pendingCommand === null)),
-    'nonfatal repair fence on all protocol copies')
-    for (const node of c.nodes.values()) {
-      t.ok(node.gate.isOpen, `${node.gate.id} remains open to disseminate the repair decision`)
+    const fenced = () => [...c.nodes.values()].filter((node) => roles.every((role) =>
+      node[role]._fenced && node[role].engine.repairState === Err.REPAIR_NO_QUORUM))
+    await until(() => fenced().length >= 2, 'a majority applies the fence and stops')
+    for (const node of fenced()) {
       for (const role of roles) {
-        t.equal(readMeta(node[role].db).repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${role} fence is durable`)
+        t.ok(node[role].isOpen && node[role]._fenced, `${role} stays alive and inert awaiting cleanup`)
+        const meta = readDatabase(node[role].store.paths[role], readMeta)
+        t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${role} fence is durable`)
+        t.equal(meta.pending_cmd_seq, null, `${role} completed the SYNC`)
       }
-      const next = await node.gate.append(buffer('must not apply')).then(() => null, (err) => err)
-      t.equal(next.code, Err.REPAIR_NO_QUORUM)
       t.deepEqual(writes(node.apply.db), ['different outcomes'])
     }
-    t.ok(c.errors.every(({ error }) => error.code === Err.REPAIR_NO_QUORUM),
-      'repair errors surface without local divergence or fatal processing errors')
-    t.deepEqual(c.errors.map(({ id, role }) => `${id}/${role}`).sort(),
-      c.ids.flatMap((id) => roles.map((role) => `${id}/${role}`)).sort(),
-      'each Proc reports the nonfatal fence locally without Gate mirroring')
+    t.ok(c.errors.filter(({ role }) => roles.includes(role))
+      .every(({ error }) => error.code === Err.REPAIR_NO_QUORUM), 'Proc shutdown reports the repair reason')
+    t.ok(c.errors.some(({ role, error }) => role === 'gate' && error.code === Err.REPAIR_NO_QUORUM),
+      'Gate reports the agreed fence to its lifecycle owner')
     t.equal(c.warnings.filter(({ error }) => error.code === Err.APPLY_ERROR).length, 0,
       'successful callbacks do not warn merely because their results disagree')
   } finally { await c.close() }
@@ -76,11 +76,11 @@ for (const forwarded of [false, true]) {
       original.procA.on('error', (err) => events.push(['error', err]))
       const caller = forwarded ? c.gates().find((gate) => gate.id !== dissenter) : original.gate
       const rejection = await caller.append(buffer('first')).then(() => null, (err) => err)
-      t.equal(rejection.code, forwarded ? Err.APPEND_TIMEOUT : Err.LOCAL_TIMEOUT,
-        'the caller learns of missing progress because fatal repair sends no final result')
+      t.equal(rejection.code, Err.REPAIR_OUTSIDE,
+        'the preserved client result reports the repair reason before coordinated shutdown')
       await until(() => !original.gate.isOpen, 'dissenting leader closes')
       t.equal(c.errors.find(({ id, role }) => id === dissenter && role === 'gate')?.error.code,
-        Err.LOCAL_TIMEOUT, 'Gate detects stopped Procs through its own completion timeout')
+        Err.REPAIR_OUTSIDE, 'Gate shuts down from the agreed fence instead of a missing completion')
       t.equal(c.warnings.filter(({ role }) => role === 'gate').length, 0,
         'Apply warning is not mirrored at Gate')
       await original.gate.close()

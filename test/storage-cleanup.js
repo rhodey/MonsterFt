@@ -1,13 +1,16 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { MonsterProc } from '../src/proc.js'
-import { databasePaths, openApplyDatabase, readDatabase, readState, stateDigest } from '../src/storage.js'
+import { databasePaths, openApplyDatabase, readDatabase } from '../src/storage.js'
 import { digestEntry } from '../src/utilm.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
+import { interceptPageWrites } from './fixtures/dbpage-fault.js'
+import { readDb1Image } from '../src/dbpage.js'
 
 const roles = ['procA', 'procB', 'procC']
 const seed = Buffer.alloc(16, 1)
@@ -35,7 +38,7 @@ function fixture() {
       const group = {
         procs, replies, events,
         request(i, type, fields = {}) {
-          const message = { cid: `cleanup-${++cid}`, type, ...fields }
+          const message = { cid: rpcId(`cleanup-${++cid}`), type, ...fields }
           procs[i].onReceive(wire.encodeFrame(message), 'gate')
           return replies[i].find((reply) => reply.cid === message.cid)
         },
@@ -102,11 +105,15 @@ test('Proc startup preserves operation failures and attempts database cleanup on
       proc.on('error', () => {
         try { proc.close() } catch (err) { reentrant.push(err) }
       })
-      t.equal(group.request(0, phase), undefined, `${phase}: failure sends no completion`)
+      const response = group.request(0, phase)
+      if (phase === 'open') {
+        t.equal(response?.type, 'err', 'failed open never sends a successful completion')
+        t.equal(response?.code, Err.REPAIR_STARTUP, 'database startup failure is offered to repair')
+      } else { t.equal(response, undefined, `${phase}: stale generation sends no completion`) }
       t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'error'],
         `${phase}: reports original and cleanup failures without close`)
       const original = group.events[0][0].error
-      t.equal(original.code, phase === 'open' ? Err.SQLITE_ERROR : Err.GENERATION_DIFF,
+      t.equal(original.code, phase === 'open' ? Err.REPAIR_STARTUP : Err.GENERATION_DIFF,
         `${phase}: original failure is reported first`)
       t.ok(original.message.includes(phase === 'open' ? 'generation claim failed' : 'generation different'),
         `${phase}: original diagnostic is preserved`)
@@ -175,10 +182,15 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
     const group = f.group().open()
     const proc = group.procs[0]
     proc.log.append({ term: 1n, entry: Buffer.from('minority history') })
-    proc.db.exec(`CREATE TRIGGER reject_adoption BEFORE INSERT ON raft_election
-      BEGIN SELECT RAISE(ABORT, 'adoption rejected'); END`)
     group.phase('capture')
-    t.equal(group.request(0, 'adopt'), undefined, 'failed adoption sends no completion')
+    let writes = 0
+    const restore = interceptPageWrites((args, write) => {
+      if (++writes === 2) { throw new Error('adoption rejected') }
+      return write()
+    })
+    try { t.equal(group.request(0, 'adopt'), undefined, 'failed adoption sends no completion') }
+    finally { restore() }
+    t.equal(writes, 2, 'one page is written before the injected failure')
     t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
       'Proc reports the failure and closes its database')
     t.ok(group.events[0][0].error.message.includes('adoption rejected'))
@@ -189,7 +201,6 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
         'minority history', 'partial donor replacement rolls back the removed log row')
       t.equal(db.prepare('SELECT current_term FROM raft_election').get().current_term,
         0n, 'partial donor replacement rolls back the removed election row')
-      db.exec('DROP TRIGGER reject_adoption')
     } finally { db.close() }
     const replacement = f.group(replacementSeed).open()
     for (const phase of ['capture', 'adopt', 'reconcile']) { replacement.phase(phase) }
@@ -201,19 +212,10 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
   t.end()
 })
 
-test('adoption readback rejects wrong copied values before commit and preserves recovery', (t) => {
-  const faults = {
-    election: `AFTER INSERT ON raft_election BEGIN
-      UPDATE raft_election SET current_term = 99 WHERE id = NEW.id; END`,
-    meta: `AFTER UPDATE OF applied_local_digest ON monsterft_meta
-      WHEN NEW.applied_local_digest = zeroblob(16) BEGIN
-      UPDATE monsterft_meta SET applied_local_digest = X'01010101010101010101010101010101'
-        WHERE id = NEW.id; END`,
-    head: `AFTER INSERT ON raft_log BEGIN
-      UPDATE raft_log SET entry = X'ff' WHERE seq = NEW.seq; END`,
-  }
-  for (const [name, trigger] of Object.entries(faults)) {
+test('adoption readback rejects altered pages before commit and preserves recovery', (t) => {
+  for (const table of ['raft_election', 'monsterft_meta', 'raft_log']) {
     const f = fixture()
+    let restore = () => {}
     try {
       const group = f.group().open()
       const entryHash = digestEntry(1n, Buffer.alloc(0))
@@ -229,29 +231,46 @@ test('adoption readback rejects wrong copied values before commit and preserves 
           entry_hash = ?, local_digest = ?`).run(entryHash, Buffer.alloc(16))
       } finally { db2.close() }
       const snapshot = () => roles.map((role) =>
-        readDatabase(f.paths[role], (db) => stateDigest(readState(db))))
+        readDatabase(f.paths[role], (db) => readDb1Image(db).digest.toString('hex')))
       const before = snapshot()
-      group.procs[0].db.exec(`CREATE TRIGGER corrupt_copy ${trigger}`)
+      const pgno = Number(group.procs[1].db.prepare(
+        'SELECT rootpage FROM sqlite_schema WHERE name = ?').get(table).rootpage)
+      let injected = false
       group.phase('capture')
-      t.equal(group.request(0, 'adopt'), undefined, `${name}: failed copy sends no completion`)
+      restore = interceptPageWrites((args, write) => {
+        const index = args.findIndex((value) => ArrayBuffer.isView(value))
+        if (!injected && Number(args[0]) === pgno && index >= 0) {
+          injected = true
+          const page = Buffer.from(args[index])
+          const pointerEnd = 8 + 2 * page.readUInt16BE(3)
+          if (page[0] !== 13 || pointerEnd >= page.readUInt16BE(5)) {
+            throw new Error('fixture must leave unused bytes in a table leaf')
+          }
+          page[pointerEnd] ^= 1
+          args[index] = page
+        }
+        return write()
+      })
+      const response = group.request(0, 'adopt')
+      t.equal(response?.type, 'err', `${table}: failed copy cannot ACK adoption`)
+      t.equal(response?.code, Err.REPAIR_STARTUP)
+      restore()
+      t.ok(injected, 'the copied page was changed')
       t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
-        `${name}: original failure precedes owner shutdown`)
-      t.equal(group.events[0][0].error.code, Err.MONSTER_CORRUPT,
-        `${name}: structurally valid wrong content fails verification`)
-      t.match(group.events[0][0].error.message, /adopted DB1 state does not match majority/,
-        `${name}: destination readback detects the changed value`)
-      t.deepEqual(snapshot(), before, `${name}: rollback preserves every original protocol summary`)
-      const db1 = new DatabaseSync(f.paths.procA)
-      try { db1.exec('DROP TRIGGER corrupt_copy') } finally { db1.close() }
+        `${table}: original failure precedes owner shutdown`)
+      t.equal(group.events[0][0].error.code, Err.REPAIR_STARTUP,
+        `${table}: structurally valid wrong page fails verification`)
+      t.deepEqual(snapshot(), before, `${table}: rollback preserves every original page image`)
       for (const proc of group.procs) { proc.close() }
       const replacement = f.group(replacementSeed).open()
       for (const phase of ['capture', 'adopt', 'reconcile']) { replacement.phase(phase) }
       const after = snapshot()
-      t.ok(after.every((digest) => digest.equals(before[1])),
-        `${name}: reopening still adopts the original majority`)
+      t.ok(after.every((digest) => digest === after[0]),
+        `${table}: reopening still adopts the original majority`)
+      t.ok(replacement.procs.every((proc) => proc.log.elec.term === 5n), 'majority election preserved')
       t.ok(replacement.events.every((events) => events.length === 0),
-        `${name}: replacement finishes without diagnostics`)
-    } finally { f.cleanup() }
+        `${table}: replacement finishes without diagnostics`)
+    } finally { restore(); f.cleanup() }
   }
   t.end()
 })
@@ -293,5 +312,218 @@ test('readDatabase preserves read transaction failures but reports cleanup failu
       }
     }
   } finally { f.cleanup() }
+  t.end()
+})
+
+test('captured donor readers are released on adoption, cancellation, failure, and recapture', (t) => {
+  for (const action of ['adopt', 'close', 'failed adopt', 'recapture']) {
+    const f = fixture()
+    const nativeExec = DatabaseSync.prototype.exec
+    let restore = () => {}
+    try {
+      const group = f.group().open()
+      const proc = group.procs[0]
+      proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+      const readers = []
+      DatabaseSync.prototype.exec = function (sql) {
+        if (sql === 'BEGIN') { readers.push(this) }
+        return nativeExec.call(this, sql)
+      }
+      t.equal(group.request(0, 'capture').type, 'ack')
+      DatabaseSync.prototype.exec = nativeExec
+      const snapshot = proc.store._donorSnapshot
+      t.deepEqual(readers.filter((db) => db.isOpen), [snapshot.db],
+        `${action}: capture retains only the selected donor reader`)
+      t.ok(snapshot.db.isTransaction, 'the selected snapshot remains pinned')
+
+      if (action === 'close') {
+        proc.close()
+      } else if (action === 'recapture') {
+        proc.store.capture()
+        t.notEqual(proc.store._donorSnapshot.db, snapshot.db, 'recapture replaces the old reader')
+        t.ok(proc.store._donorSnapshot.db.isTransaction, 'the new capture pins its selected image')
+        const replacement = proc.store._donorSnapshot.db
+        proc.close()
+        t.notOk(replacement.isOpen, 'cancellation also releases the replacement reader')
+      } else if (action === 'failed adopt') {
+        let writes = 0
+        restore = interceptPageWrites((args, write) => {
+          if (++writes === 2) { throw new Error('interrupted install') }
+          return write()
+        })
+        t.equal(group.request(0, 'adopt'), undefined, 'failed installation sends no completion')
+        t.equal(writes, 2, 'the failure follows an actual page write')
+      } else {
+        t.equal(group.request(0, 'adopt').type, 'ack')
+        t.ok(proc.log.isOpen, 'successful adoption keeps the recipient owner open')
+        t.ok(proc.store._adopted)
+      }
+      t.notOk(snapshot.db.isOpen, `${action}: the original donor reader is closed`)
+      t.equal(proc.store._donorSnapshot, null, `${action}: no donor reader remains owned`)
+    } finally {
+      restore()
+      DatabaseSync.prototype.exec = nativeExec
+      f.cleanup()
+    }
+  }
+  t.end()
+})
+
+test('matching copies retain no donor reader after capture', (t) => {
+  const f = fixture()
+  const nativeExec = DatabaseSync.prototype.exec
+  try {
+    const group = f.group().open()
+    const readers = []
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql === 'BEGIN') { readers.push(this) }
+      return nativeExec.call(this, sql)
+    }
+    t.equal(group.request(0, 'capture').type, 'ack')
+    DatabaseSync.prototype.exec = nativeExec
+    t.ok(readers.length > 0, 'capture actually read the local databases')
+    t.ok(readers.every((db) => !db.isOpen), 'all temporary readers are closed')
+    t.equal(group.procs[0].store._donorSnapshot, null)
+  } finally {
+    DatabaseSync.prototype.exec = nativeExec
+    f.cleanup()
+  }
+  t.end()
+})
+
+test('partial capture failures release every reader already opened', (t) => {
+  for (const failAt of [1, 2, 3, 4]) {
+    const f = fixture()
+    const nativeExec = DatabaseSync.prototype.exec
+    try {
+      const group = f.group().open()
+      const readers = []
+      const failure = new Err.ErrorWithCode('capture read failed', Err.SQLITE_ERROR)
+      DatabaseSync.prototype.exec = function (sql) {
+        if (sql === 'BEGIN') {
+          readers.push(this)
+          if (readers.length === failAt) { throw failure }
+        }
+        return nativeExec.call(this, sql)
+      }
+      const response = group.request(0, 'capture')
+      t.equal(response?.type, 'err', `reader ${failAt}: failed capture cannot ACK`)
+      t.equal(response?.code, Err.REPAIR_STARTUP)
+      DatabaseSync.prototype.exec = nativeExec
+      t.equal(readers.length, failAt, 'the failure occurs at the intended reader')
+      t.ok(readers.every((db) => !db.isOpen), 'every opened reader is closed')
+      t.equal(group.events[0][0].error, failure, 'the original capture failure is reported')
+      t.notOk(group.procs[0].log.isOpen, 'Proc cleanup closes the owner too')
+      t.equal(group.procs[0].store._donorSnapshot, null)
+    } finally {
+      DatabaseSync.prototype.exec = nativeExec
+      f.cleanup()
+    }
+  }
+  t.end()
+})
+
+test('donor reader close failure does not prevent recipient owner cleanup', (t) => {
+  const f = fixture()
+  const nativeClose = DatabaseSync.prototype.close
+  let donorDb
+  try {
+    const group = f.group().open()
+    const proc = group.procs[0]
+    proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+    group.phase('capture')
+    donorDb = proc.store._donorSnapshot.db
+    const ownerDb = proc.db
+    const failure = new Err.ErrorWithCode('donor close failed', Err.SQLITE_ERROR)
+    let donorAttempts = 0
+    let ownerAttempts = 0
+    DatabaseSync.prototype.close = function () {
+      if (this === donorDb) { donorAttempts++; throw failure }
+      if (this === ownerDb) { ownerAttempts++ }
+      return nativeClose.call(this)
+    }
+    t.throws(() => proc.close(), (error) => error === failure)
+    t.equal(donorAttempts, 1, 'snapshot cleanup is attempted once')
+    t.equal(ownerAttempts, 1, 'owner cleanup is attempted despite the reader failure')
+    t.notOk(ownerDb.isOpen)
+    t.equal(proc.store._donorSnapshot, null, 'the failed close is not retried through a retained handle')
+    t.throws(() => proc.close(), (error) => error === failure)
+    t.equal(donorAttempts, 1, 'later close retains the first failure without retrying')
+  } finally {
+    DatabaseSync.prototype.close = nativeClose
+    if (donorDb?.isOpen) { nativeClose.call(donorDb) }
+    f.cleanup()
+  }
+  t.end()
+})
+
+test('capture cleanup failure releases the selected donor and every remaining reader', (t) => {
+  const f = fixture()
+  const nativeExec = DatabaseSync.prototype.exec
+  const nativeClose = DatabaseSync.prototype.close
+  const readers = []
+  try {
+    const group = f.group().open()
+    const proc = group.procs[0]
+    proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+    const failure = new Err.ErrorWithCode('unselected reader close failed', Err.SQLITE_ERROR)
+    const attempts = new Map()
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql === 'BEGIN') { readers.push(this) }
+      return nativeExec.call(this, sql)
+    }
+    DatabaseSync.prototype.close = function () {
+      attempts.set(this, (attempts.get(this) ?? 0) + 1)
+      if (this === readers[0]) { throw failure }
+      return nativeClose.call(this)
+    }
+    const response = group.request(0, 'capture')
+    t.equal(response?.type, 'err', 'cleanup failure prevents successful capture completion')
+    t.equal(response?.code, Err.REPAIR_STARTUP)
+    t.equal(group.events[0][0].error, failure)
+    t.ok(readers.every((db) => attempts.get(db) === 1), 'every reader receives one cleanup attempt')
+    t.ok(readers.slice(1).every((db) => !db.isOpen), 'selected donor and other readers are released')
+    t.equal(proc.store._donorSnapshot, null)
+    t.notOk(proc.log.isOpen, 'owner cleanup also completes')
+  } finally {
+    DatabaseSync.prototype.exec = nativeExec
+    DatabaseSync.prototype.close = nativeClose
+    for (const db of readers) { if (db.isOpen) { nativeClose.call(db) } }
+    f.cleanup()
+  }
+  t.end()
+})
+
+test('failed donor cleanup cannot replace an installation failure', (t) => {
+  const f = fixture()
+  const nativeClose = DatabaseSync.prototype.close
+  let donorDb
+  let restore = () => {}
+  try {
+    const group = f.group().open()
+    const proc = group.procs[0]
+    proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+    group.phase('capture')
+    donorDb = proc.store._donorSnapshot.db
+    const failure = new Err.ErrorWithCode('installation failed', Err.SQLITE_ERROR)
+    let attempts = 0
+    DatabaseSync.prototype.close = function () {
+      if (this === donorDb) { attempts++; throw new Error('donor cleanup failed') }
+      return nativeClose.call(this)
+    }
+    restore = interceptPageWrites(() => { throw failure })
+    const response = group.request(0, 'adopt')
+    t.equal(response?.type, 'err')
+    t.equal(response?.code, Err.REPAIR_STARTUP)
+    t.equal(group.events[0][0].error, failure, 'the original installation error reaches listeners')
+    t.equal(attempts, 1, 'donor cleanup is attempted only once')
+    t.notOk(proc.log.isOpen, 'owner cleanup still completes')
+    t.equal(proc.store._donorSnapshot, null)
+  } finally {
+    restore()
+    DatabaseSync.prototype.close = nativeClose
+    if (donorDb?.isOpen) { nativeClose.call(donorDb) }
+    f.cleanup()
+  }
   t.end()
 })

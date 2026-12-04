@@ -1,16 +1,25 @@
 //! Gate orders inputs and releases only outputs committed by all three Procs.
+pub use crate::repair::target::{PreparedRepair, RepairContext};
 use crate::{
     Value,
     diagnostics::{Diagnostics, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
     protocol::{
-        self, ApplyCompletion, CommandResult, Envelope, Event, Execute, Outcome, State, Status,
+        self, ApplyCompletion, ApplyFailure, ApplyReply, CommandResult, Envelope, Event, Execute,
+        Outcome, State, Status,
     },
-    storage::Capture,
+    repair::{
+        pages,
+        target::{Outgoing, RepairInstalled, RepairTarget},
+        types::*,
+    },
+    rpc::GateNotice,
+    storage::{Capture, Digest},
     wire,
 };
 use bytes::Bytes;
+use futures_util::{FutureExt, future::LocalBoxFuture};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -26,21 +35,36 @@ use tokio::{
     time::Instant,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GateOptions {
     pub tick_interval: Duration,
     pub local_timeout: Duration,
-    pub apply_timeout: Duration,
+    pub apply_timeout: Option<Duration>,
     pub mailbox_capacity: usize,
+    pub before_repair: Option<BeforeRepair>,
 }
 impl Default for GateOptions {
     fn default() -> Self {
         Self {
             tick_interval: Duration::from_millis(10),
             local_timeout: Duration::from_millis(1000),
-            apply_timeout: Duration::from_millis(5000),
+            apply_timeout: None,
             mailbox_capacity: 1024,
+            before_repair: None,
         }
+    }
+}
+
+pub type BeforeRepair = Rc<dyn Fn(RepairContext) -> LocalBoxFuture<'static, Result<bool>>>;
+impl std::fmt::Debug for GateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateOptions")
+            .field("tick_interval", &self.tick_interval)
+            .field("local_timeout", &self.local_timeout)
+            .field("apply_timeout", &self.apply_timeout)
+            .field("mailbox_capacity", &self.mailbox_capacity)
+            .field("before_repair", &self.before_repair.is_some())
+            .finish()
     }
 }
 
@@ -109,13 +133,17 @@ struct View {
     closed: bool,
     error: Option<Error>,
     notify: Rc<tokio::sync::Notify>,
+    repair_settings: Option<RepairSettings>,
+    repair_reason: Option<Error>,
+    before_repair: Option<BeforeRepair>,
 }
 enum Command {
     Open(Reply<()>),
+    Repair(PreparedRepair, Reply<()>),
     Close(Reply<()>),
     Stop,
     Drain(Reply<()>),
-    Append(Vec<Bytes>, Reply<CommandResult>),
+    Append(Vec<Bytes>, Instant, Reply<CommandResult>),
     Listen(EventKind, Listener),
     Wait(EventKind, Condition, Reply<GateEvent>),
     Leader(bool, Reply<()>),
@@ -143,7 +171,9 @@ impl Gate {
         let (nodes, _) = protocol::membership(&id, nodes, None)?;
         if options.tick_interval.is_zero()
             || options.local_timeout.is_zero()
-            || options.apply_timeout.is_zero()
+            || options
+                .apply_timeout
+                .is_some_and(|timeout| timeout.is_zero())
             || options.mailbox_capacity == 0
         {
             return Err(Error::new(
@@ -168,6 +198,9 @@ impl Gate {
             closed: false,
             error: None,
             notify: Rc::new(tokio::sync::Notify::new()),
+            repair_settings: None,
+            repair_reason: None,
+            before_repair: options.before_repair.clone(),
         }));
         let gate = Self {
             id: id.clone(),
@@ -176,6 +209,7 @@ impl Gate {
             incoming,
             view: view.clone(),
         };
+        let (repair_outgoing, repair_outgoing_rx) = mpsc::unbounded_channel();
         let runner = GateRunner {
             id,
             nodes,
@@ -187,10 +221,21 @@ impl Gate {
             incoming: incoming_rx,
             diagnostics: Diagnostics::default(),
             seed: [0; 16],
+            append_timeout: Duration::ZERO,
             stage: Stage::Idle,
             hello_done: BTreeSet::new(),
+            hello_settings: BTreeMap::new(),
+            repair_outgoing,
+            repair_outgoing_rx,
+            repair_target: None,
+            repair_work: None,
+            repair_reply: None,
+            repair_session: None,
+            repair_installed: None,
+            db1_prepare: BTreeMap::new(),
             phase_wait: BTreeSet::new(),
             captures: Vec::new(),
+            reconciled: Vec::new(),
             requests: BTreeMap::new(),
             queue: VecDeque::new(),
             current: None,
@@ -214,6 +259,50 @@ impl Gate {
             leader_waiters: Vec::new(),
         };
         Ok((gate, runner))
+    }
+    pub fn repair_needed(&self) -> bool {
+        self.view.borrow().repair_reason.is_some()
+    }
+    pub fn prepare_auto_repair(
+        &self,
+    ) -> impl Future<Output = Result<Option<PreparedRepair>>> + use<> {
+        let id = self.id.clone();
+        let (reason, settings, callback) = {
+            let view = self.view.borrow();
+            (
+                view.repair_reason.clone(),
+                view.repair_settings.clone(),
+                view.before_repair.clone(),
+            )
+        };
+        async move {
+            let (Some(reason), Some(settings)) = (reason, settings) else {
+                return Ok(None);
+            };
+            if settings.repair_pages == 0 {
+                return Ok(None);
+            }
+            let context = RepairContext { id, reason };
+            if let Some(callback) = callback {
+                let work = guarded(|| Ok(callback(context.clone())))?;
+                let allowed = AssertUnwindSafe(work)
+                    .catch_unwind()
+                    .await
+                    .map_err(panic_error)??;
+                if !allowed {
+                    return Ok(None);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_millis(settings.repair_timeout);
+            Ok(Some(PreparedRepair {
+                context,
+                settings,
+                deadline,
+            }))
+        }
+    }
+    pub fn repair(&self, prepared: PreparedRepair) -> Operation<()> {
+        self.operation(|reply| Command::Repair(prepared, reply))
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -305,7 +394,8 @@ impl Gate {
                 "data must be non-empty array of buffers",
             ));
         }
-        self.operation(|reply| Command::Append(items, reply))
+        let admitted = Instant::now();
+        self.operation(|reply| Command::Append(items, admitted, reply))
     }
     pub fn append(&self, item: Bytes) -> impl Future<Output = Result<(i64, Value)>> + use<> {
         let operation = self.append_batch(vec![item]);
@@ -343,7 +433,7 @@ enum Stage {
     Idle,
     Hello,
     Open(usize),
-    Capture,
+    Capture(usize),
     Adopt,
     Reconcile,
     Ready,
@@ -357,6 +447,8 @@ enum Purpose {
     Startup,
     Input(i64),
     Apply(Execute),
+    RepairApply(RepairApplyRequest),
+    RepairPrepare,
     Close,
 }
 struct Pending {
@@ -371,6 +463,7 @@ struct Client {
     items: usize,
     reply: Option<Reply<CommandResult>>,
     drain: bool,
+    deadline: Option<Instant>,
 }
 struct EventWait {
     kind: EventKind,
@@ -389,10 +482,21 @@ pub struct GateRunner {
     incoming: mpsc::Receiver<GateMessage>,
     diagnostics: Diagnostics,
     seed: [u8; 16],
+    append_timeout: Duration,
     stage: Stage,
     hello_done: BTreeSet<String>,
+    hello_settings: BTreeMap<String, (u64, Option<RepairSettings>)>,
+    repair_outgoing: mpsc::UnboundedSender<Outgoing>,
+    repair_outgoing_rx: mpsc::UnboundedReceiver<Outgoing>,
+    repair_target: Option<RepairTarget>,
+    repair_work: Option<LocalBoxFuture<'static, Result<RepairSession>>>,
+    repair_reply: Option<Reply<()>>,
+    repair_session: Option<RepairSession>,
+    repair_installed: Option<RepairInstalled>,
+    db1_prepare: BTreeMap<String, (RepairIdentity, BTreeSet<String>)>,
     phase_wait: BTreeSet<String>,
     captures: Vec<Capture>,
+    reconciled: Vec<Digest>,
     requests: BTreeMap<(String, String), Pending>,
     queue: VecDeque<Input>,
     current: Option<Flight>,
@@ -426,6 +530,13 @@ impl GateRunner {
                 .requests
                 .values()
                 .map(|p| p.deadline)
+                .chain(self.clients.values().filter_map(|client| client.deadline))
+                .chain(self.repair_target.as_ref().map(RepairTarget::deadline))
+                .chain(
+                    self.repair_installed
+                        .as_ref()
+                        .and_then(|installed| installed.deadline),
+                )
                 .chain(self.next_tick)
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400));
@@ -433,6 +544,8 @@ impl GateRunner {
                 message=self.incoming.recv(), if !self.incoming.is_closed()=>match message {Some(m)=>guarded(||self.receive(m)),None=>Ok(())},
                 command=self.commands.recv()=>match command {Some(c)=>guarded(||self.command(c)),None=>{self.stop_with(closed());break;}},
                 _=tokio::time::sleep_until(deadline)=>guarded(||self.on_time()),
+                outgoing=self.repair_outgoing_rx.recv()=>match outgoing {Some(outgoing)=>self.send_repair(outgoing),None=>Ok(())},
+                result=async {match self.repair_work.as_mut(){Some(work)=>work.await,None=>std::future::pending().await}}=>{self.finish_repair(result);Ok(())},
             };
             if let Err(error) = result {
                 self.fatal(error);
@@ -441,6 +554,29 @@ impl GateRunner {
             if let Err(error) = guarded(|| self.pump()) {
                 self.fatal(error);
             }
+        }
+    }
+    fn send_repair(&mut self, outgoing: Outgoing) -> Result<()> {
+        if let Err(error) = guarded(|| (self.send)(&outgoing.to, outgoing.frame)) {
+            if let Some(target) = &self.repair_target {
+                target.send_failed(&outgoing.cid, error);
+            } else if let Some(installed) = self.repair_installed.as_mut() {
+                installed.send_failed(&outgoing.cid);
+            }
+        }
+        Ok(())
+    }
+    fn finish_repair(&mut self, result: Result<RepairSession>) {
+        self.repair_work = None;
+        if let Some(target) = self.repair_target.take() {
+            target.close(result.as_ref().err().cloned().unwrap_or_else(closed));
+        }
+        if let Ok(session) = &result {
+            self.repair_session = Some(session.clone());
+            self.view.borrow_mut().repair_reason = None;
+        }
+        if let Some(reply) = self.repair_reply.take() {
+            let _ = reply.send(result.map(|_| ()));
         }
     }
     fn error(&self) -> Error {
@@ -469,6 +605,17 @@ impl GateRunner {
             v.notify.notify_waiters();
         }
         self.next_tick = None;
+        if let Some(target) = self.repair_target.take()
+            && let Some(outgoing) = target.cancel(error.clone())
+        {
+            let _ = self.send_repair(outgoing);
+        }
+        self.repair_work = None;
+        if let Some(reply) = self.repair_reply.take() {
+            let _ = reply.send(Err(error.clone()));
+        }
+        self.repair_installed = None;
+        self.db1_prepare.clear();
         self.requests.clear();
         self.queue.clear();
         self.current = None;
@@ -499,6 +646,17 @@ impl GateRunner {
             self.observe_stop();
             return;
         }
+        if matches!(
+            error.code,
+            Some(
+                Code::RepairOutside
+                    | Code::RepairNoQuorum
+                    | Code::RepairNoRepl
+                    | Code::RepairStartup
+            )
+        ) {
+            self.view.borrow_mut().repair_reason = Some(error.clone());
+        }
         self.stop_with(error.clone());
         self.diagnostics.error(&error);
     }
@@ -518,9 +676,44 @@ impl GateRunner {
     }
     fn command(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::Repair(prepared, reply) => {
+                if self.stage != Stage::Idle
+                    || self.stopped()
+                    || self.repair_work.is_some()
+                    || prepared.context.id != self.id
+                {
+                    let _ = reply.send(Err(Error::new(
+                        Code::MonsterIllegal,
+                        "repair requires a fresh Gate for the same node",
+                    )));
+                    return Ok(());
+                }
+                {
+                    let mut view = self.view.borrow_mut();
+                    view.repair_settings = Some(prepared.settings.clone());
+                    view.repair_reason = Some(prepared.context.reason.clone());
+                }
+                let target = RepairTarget::new(
+                    self.id.clone(),
+                    self.nodes.clone(),
+                    prepared,
+                    self.repair_outgoing.clone(),
+                )?;
+                let work = target.clone();
+                self.repair_work = Some(Box::pin(async move { work.run().await }));
+                self.repair_target = Some(target);
+                self.repair_reply = Some(reply);
+            }
             Command::Open(reply) => {
                 if self.stopped() {
                     let _ = reply.send(Err(self.error()));
+                    return Ok(());
+                }
+                if self.repair_work.is_some() {
+                    let _ = reply.send(Err(Error::new(
+                        Code::MonsterIllegal,
+                        "repair is still active",
+                    )));
                     return Ok(());
                 }
                 if self.stage == Stage::Running {
@@ -570,11 +763,12 @@ impl GateRunner {
                         items: 0,
                         reply: None,
                         drain: true,
+                        deadline: None,
                     },
                 );
                 self.enqueue(Input::Drain { client_id })?;
             }
-            Command::Append(items, reply) => {
+            Command::Append(items, admitted, reply) => {
                 if !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
                     return Ok(());
@@ -604,6 +798,7 @@ impl GateRunner {
                         items: items.len(),
                         reply: Some(reply),
                         drain: false,
+                        deadline: Some(admitted + self.append_timeout),
                     },
                 );
                 self.enqueue(Input::Append { client_id, items })?;
@@ -671,7 +866,9 @@ impl GateRunner {
             ));
         }
         let timeout = if matches!(purpose, Purpose::Apply(_)) {
-            self.options.apply_timeout
+            self.options
+                .apply_timeout
+                .expect("startup resolves Apply timeout")
         } else {
             self.options.local_timeout
         };
@@ -703,7 +900,7 @@ impl GateRunner {
             let cid = random_id()?;
             let message = match stage {
                 Stage::Open(_) => StartupRequest::Open { cid: cid.clone() },
-                Stage::Capture => StartupRequest::Capture { cid: cid.clone() },
+                Stage::Capture(_) => StartupRequest::Capture { cid: cid.clone() },
                 Stage::Adopt => StartupRequest::Adopt { cid: cid.clone() },
                 Stage::Reconcile => StartupRequest::Reconcile { cid: cid.clone() },
                 Stage::Ready => StartupRequest::Ready { cid: cid.clone() },
@@ -713,12 +910,23 @@ impl GateRunner {
         }
         Ok(())
     }
-    fn startup_reply(&mut self, from: &str, selection: Option<Capture>) -> Result<()> {
-        if self.stage == Stage::Capture {
+    fn startup_reply(
+        &mut self,
+        from: &str,
+        selection: Option<Capture>,
+        state: Option<Digest>,
+        page_count: Option<u32>,
+    ) -> Result<()> {
+        if matches!(self.stage, Stage::Capture(_)) {
             self.captures
                 .push(selection.ok_or_else(|| {
                     Error::new(Code::RpcIllegal, "capture ACK missing selection")
                 })?);
+        }
+        if self.stage == Stage::Reconcile {
+            self.reconciled.push(
+                state.ok_or_else(|| Error::new(Code::RpcIllegal, "reconcile ACK missing state"))?,
+            );
         }
         self.phase_wait.remove(from);
         if !self.phase_wait.is_empty() {
@@ -728,23 +936,44 @@ impl GateRunner {
             Stage::Open(index) if index + 1 < COMPONENTS.len() => {
                 self.startup(Stage::Open(index + 1), &[COMPONENTS[index + 1]])
             }
-            Stage::Open(_) => self.startup(Stage::Capture, &PROCS),
-            Stage::Capture => {
+            // New readers can contend while SQLite recovers the shared WAL index.
+            Stage::Open(_) => self.startup(Stage::Capture(0), &PROCS[..1]),
+            Stage::Capture(index) if index + 1 < PROCS.len() => {
+                self.startup(Stage::Capture(index + 1), &[PROCS[index + 1]])
+            }
+            Stage::Capture(_) => {
                 if self.captures.len() != 3 || !self.captures.iter().all(|c| c == &self.captures[0])
                 {
                     return Err(Error::new(
-                        Code::LocalDivergence,
+                        Code::LocalDisagree,
                         "startup selections disagree",
                     ));
                 }
                 self.startup(Stage::Adopt, &PROCS)
             }
             Stage::Adopt => self.startup(Stage::Reconcile, &PROCS),
-            Stage::Reconcile => self.startup(Stage::Ready, &["apply"]),
+            Stage::Reconcile => {
+                if !self
+                    .reconciled
+                    .iter()
+                    .all(|state| state == &self.reconciled[0])
+                {
+                    return Err(Error::new(
+                        Code::LocalDisagree,
+                        "reconciled DB1 pages disagree",
+                    ));
+                }
+                self.startup(Stage::Ready, &["apply"])
+            }
             Stage::Ready => {
+                let page_count = page_count
+                    .filter(|count| (1..=0xffff_fffe).contains(count))
+                    .ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
+                    })?;
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
-                self.queue.push_front(Input::Start);
+                self.queue.push_front(Input::Start { page_count });
                 Ok(())
             }
             _ => Err(Error::new(
@@ -817,6 +1046,32 @@ impl GateRunner {
     }
     fn on_time(&mut self) -> Result<()> {
         let now = Instant::now();
+        if let Some(target) = &self.repair_target
+            && target.deadline() <= now
+        {
+            target.close(Error::new(
+                Code::RepairTimeout,
+                "online repair deadline expired",
+            ));
+        }
+        if let Some(installed) = self.repair_installed.as_mut()
+            && let Some(outgoing) = installed.on_time()?
+        {
+            self.send_repair(outgoing)?;
+        }
+        let expired_clients: Vec<_> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.deadline.is_some_and(|deadline| deadline <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired_clients {
+            if let Some(client) = self.clients.remove(&id)
+                && let Some(reply) = client.reply
+            {
+                let _ = reply.send(Err(Error::new(Code::AppendTimeout, "append timeout")));
+            }
+        }
         let expired: Vec<_> = self
             .requests
             .iter()
@@ -901,6 +1156,17 @@ impl GateRunner {
         if let Some(role) = from {
             return self.receive_local(frame, role);
         }
+        if let Some(target) = &self.repair_target {
+            return match target.receive(&frame) {
+                Ok(()) => Ok(()),
+                Err(error) => self.warning(error),
+            };
+        }
+        if let Some(installed) = &mut self.repair_installed
+            && installed.receive(&frame)
+        {
+            return Ok(());
+        }
         if self.stopped() || self.stage == Stage::Idle {
             return Ok(());
         }
@@ -922,8 +1188,107 @@ impl GateRunner {
         if self.stopped() && self.requests.is_empty() {
             return Ok(());
         }
+        let message: Value = wire::decode_frame(&frame)?;
+        if local::kind(&message)? == "repair_db1_prepare_result" {
+            let reply: RepairIdentity = local::decode_value(message)?;
+            reply.session.validate(true)?;
+            if !is_cid(&reply.cid) || !PROCS.contains(&from.as_str()) {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "DB1 preparation result is illegal",
+                ));
+            }
+            if let Some((original, ready)) = self.db1_prepare.get_mut(&reply.cid) {
+                ready.insert(from);
+                if ready.len() == 3 {
+                    let reply = original.clone();
+                    self.db1_prepare.remove(&reply.cid);
+                    self.enqueue(Input::Repair(RepairInput::RepairDb1PrepareFinish { reply }))?;
+                }
+            }
+            return Ok(());
+        }
+        if local::kind(&message)? == "repair_db2_inventory_result" {
+            if from != "apply" {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "DB2 inventory sender is illegal",
+                ));
+            }
+            let input: RepairInput = local::decode_value(message)?;
+            input.validate()?;
+            return self.enqueue(Input::Repair(input));
+        }
+        let cid = local::field(&message, "cid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "local reply cid is illegal"))?;
+        let key = (from.clone(), cid.to_owned());
+        if let Some(Pending {
+            purpose: Purpose::RepairApply(request),
+            ..
+        }) = self.requests.get(&key)
+        {
+            let request = request.clone();
+            let identity = request.identity();
+            let kind = local::kind(&message)?;
+            let outcome = match kind {
+                "ack" => {
+                    self.requests.remove(&key);
+                    if matches!(request, RepairApplyRequest::RepairDb2Inventory { .. }) {
+                        return Ok(());
+                    }
+                    let Value::Map(fields) = message else {
+                        unreachable!()
+                    };
+                    RepairResult {
+                        cid: identity.cid,
+                        session: identity.session,
+                        error: None,
+                        result: Some(Value::Map(
+                            fields
+                                .into_iter()
+                                .filter(|(k, _)| !matches!(k.as_str(), Some("type" | "cid")))
+                                .collect(),
+                        )),
+                    }
+                }
+                "err" => {
+                    let error = local::decode_value(
+                        local::field(&message, "error").unwrap_or(&message).clone(),
+                    )?;
+                    self.requests.remove(&key);
+                    RepairResult {
+                        cid: identity.cid,
+                        session: identity.session,
+                        error: Some(error),
+                        result: None,
+                    }
+                }
+                _ => {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "Apply repair response is illegal",
+                    ));
+                }
+            };
+            let input = match request {
+                RepairApplyRequest::RepairDb2Pin { .. } => {
+                    RepairInput::RepairDb2PinResult { reply: outcome }
+                }
+                RepairApplyRequest::RepairDb2Inventory { .. } => {
+                    RepairInput::RepairDb2InventoryResult { reply: outcome }
+                }
+                RepairApplyRequest::RepairDb2Read { .. } => {
+                    RepairInput::RepairDb2ReadResult { reply: outcome }
+                }
+                RepairApplyRequest::RepairDb2Release { .. } => {
+                    RepairInput::RepairDb2ReleaseResult { reply: outcome }
+                }
+            };
+            return self.enqueue(Input::Repair(input));
+        }
         let reply: LocalReply = wire::decode_frame(&frame)?;
-        if reply.cid().is_empty() {
+        if !is_cid(reply.cid()) {
             return Err(Error::new(Code::RpcIllegal, "local ack_err cid is illegal"));
         }
         let key = (from.clone(), reply.cid().to_owned());
@@ -962,7 +1327,29 @@ impl GateRunner {
         }
         self.requests.remove(&key);
         match reply {
-            LocalReply::Err { error, .. } => {
+            LocalReply::Err {
+                cid,
+                tick_count,
+                error,
+            } => {
+                if let Purpose::Apply(request) = purpose {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != request.tick_count {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    return self.enqueue(Input::ApplyResult {
+                        reply: ApplyReply::Failure(ApplyFailure {
+                            cid,
+                            tick_count,
+                            error,
+                        }),
+                    });
+                }
                 if matches!(purpose, Purpose::Close) {
                     self.close_error.get_or_insert(error);
                     self.finish_close();
@@ -976,17 +1363,56 @@ impl GateRunner {
                 tick_count,
                 outputs,
                 selection,
+                state,
                 receipt,
                 outcomes,
+                page_count,
+                append_timeout,
+                repair,
             } => match purpose {
                 Purpose::Hello => {
+                    if PROCS.contains(&from.as_str()) {
+                        let timeout = append_timeout.ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc hello appendTimeout missing")
+                        })?;
+                        self.hello_settings.insert(from.clone(), (timeout, repair));
+                    }
                     self.hello_done.insert(from);
                     if self.hello_done.len() == 4 {
+                        let settings = self.hello_settings.get("procA").unwrap().clone();
+                        if self.hello_settings.values().any(|other| other != &settings) {
+                            return Err(Error::new(
+                                Code::LocalDisagree,
+                                "local startup settings disagree",
+                            ));
+                        }
+                        self.append_timeout = Duration::from_millis(settings.0);
+                        self.options
+                            .apply_timeout
+                            .get_or_insert(self.append_timeout.saturating_mul(2));
+                        self.view.borrow_mut().repair_settings = settings.1.clone();
+                        if let Some(settings) = settings.1 {
+                            match pages::read_repair_marker(&settings.database_path) {
+                                Ok(None) => {}
+                                Ok(Some(_)) => {
+                                    let error = Error::new(
+                                        Code::RepairOutside,
+                                        "incomplete repair requires retry",
+                                    );
+                                    self.view.borrow_mut().repair_reason = Some(error.clone());
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    self.view.borrow_mut().repair_reason = Some(error.clone());
+                                    return Err(error);
+                                }
+                            }
+                        }
                         self.startup(Stage::Open(0), &[COMPONENTS[0]])?;
                     }
                     Ok(())
                 }
-                Purpose::Startup => self.startup_reply(&from, selection),
+                Purpose::Startup => self.startup_reply(&from, selection, state, page_count),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
                 Purpose::Apply(_) => {
                     let reply = ApplyCompletion {
@@ -998,8 +1424,12 @@ impl GateRunner {
                             Error::new(Code::RpcIllegal, "Apply outcomes missing")
                         })?,
                     };
-                    self.enqueue(Input::ApplyResult { reply })
+                    self.enqueue(Input::ApplyResult {
+                        reply: reply.into(),
+                    })
                 }
+                Purpose::RepairPrepare => Ok(()),
+                Purpose::RepairApply(_) => unreachable!(),
                 Purpose::Close => {
                     self.finish_close();
                     Ok(())
@@ -1022,7 +1452,7 @@ impl GateRunner {
         let flight = self.current.take().unwrap();
         let [a, b, c] = flight.outputs.map(Option::unwrap);
         if a.len() != b.len() || a.len() != c.len() {
-            return Err(Error::new(Code::LocalDivergence, "Proc outputs disagree"));
+            return Err(Error::new(Code::LocalDisagree, "Proc outputs disagree"));
         }
         let mut hashes = Vec::with_capacity(a.len());
         for ((payload, b), c) in a.iter().zip(&b).zip(&c) {
@@ -1030,7 +1460,7 @@ impl GateRunner {
             hash[..8].copy_from_slice(b);
             hash[8..].copy_from_slice(c);
             if wire::checksum(payload) != hash {
-                return Err(Error::new(Code::LocalDivergence, "Proc outputs disagree"));
+                return Err(Error::new(Code::LocalDisagree, "Proc outputs disagree"));
             }
             hashes.push(hash);
         }
@@ -1040,8 +1470,16 @@ impl GateRunner {
             }
             self.release(payload, hash)?;
         }
-        if matches!(flight.input.input, Input::Start) && !self.stopped() {
+        if matches!(flight.input.input, Input::Start { .. }) && !self.stopped() {
             self.stage = Stage::Running;
+            if let Some(session) = self.repair_session.take()
+                && let Some(settings) = self.view.borrow().repair_settings.clone()
+            {
+                let mut installed =
+                    RepairInstalled::new(self.id.clone(), self.nodes.clone(), session, settings);
+                installed.change(&self.view.borrow().status);
+                self.repair_installed = Some(installed);
+            }
             self.next_tick = Some(Instant::now() + self.options.tick_interval);
             settle(&mut self.open_waiters, Ok(()));
         }
@@ -1055,6 +1493,21 @@ impl GateRunner {
         let envelope: Envelope<Value> = wire::decode_payload(&payload)?;
         let kind = local::kind(&envelope.message)?.to_owned();
         if envelope.to == "apply" {
+            if kind.starts_with("repair_") {
+                let request: RepairApplyRequest = local::decode_value(envelope.message)?;
+                request.validate()?;
+                if let RepairApplyRequest::RepairDb2Release { session, .. } = &request {
+                    self.db1_prepare
+                        .retain(|_, (work, _)| !work.session.same_attempt(session));
+                }
+                let cid = request.identity().cid;
+                return self.request(
+                    "apply",
+                    cid,
+                    Purpose::RepairApply(request),
+                    wire::frame_payload(&payload, &hash)?,
+                );
+            }
             if kind != "execute" {
                 return Err(Error::new(Code::RpcIllegal, "Apply request is not execute"));
             }
@@ -1073,12 +1526,39 @@ impl GateRunner {
                 wire::frame_payload(&payload, &hash)?,
             )
         } else if envelope.to == "gate" {
-            if kind == "ack" || kind == "err" {
+            if kind == "repair_db1_prepare" {
+                let identity: RepairIdentity = local::decode_value(envelope.message.clone())?;
+                identity.session.validate(true)?;
+                self.db1_prepare
+                    .insert(identity.cid.clone(), (identity.clone(), BTreeSet::new()));
+                let frame = wire::encode_frame(&envelope.message)?;
+                for role in PROCS {
+                    self.request(
+                        role,
+                        identity.cid.clone(),
+                        Purpose::RepairPrepare,
+                        frame.clone(),
+                    )?;
+                }
+                Ok(())
+            } else if kind == "fence" {
+                let GateNotice::Fence { code } = local::decode_value(envelope.message)?;
+                if !matches!(
+                    code,
+                    Code::RepairNoQuorum | Code::RepairOutside | Code::RepairNoRepl
+                ) {
+                    return Err(Error::new(Code::RpcIllegal, "repair fence code is illegal"));
+                }
+                Err(Error::new(code, "repair required"))
+            } else if kind == "ack" || kind == "err" {
                 self.client_result(envelope.message)
             } else {
                 let event: Event = local::decode_value(envelope.message)?;
                 event.validate(&self.nodes, &self.id)?;
                 self.view.borrow_mut().status = event.status().clone();
+                if let Some(installed) = self.repair_installed.as_mut() {
+                    installed.change(event.status());
+                }
                 let event = match event {
                     Event::Change { status } => GateEvent::Change(status),
                     Event::Commit { seq, .. } => GateEvent::Commit(seq),

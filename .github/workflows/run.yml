@@ -14,14 +14,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
+      - name: Build and verify pinned SQLite runtime
+        run: ./nix/run.sh node nix/test-runtime.mjs
+
+      - name: Dependencies
+        run: ./nix/run.sh npm ci
 
       - name: Test
-        run: |
-          npm install
-          npm run test
+        run: ./nix/run.sh npm test
 
       - name: Types
-        run: npm run test:types
+        run: ./nix/run.sh npm run test:types

@@ -5,6 +5,7 @@ import { pack } from 'msgpackr'
 import { MonsterProc } from '../../src/proc.js'
 import { openApplyDatabase, readDatabase, readState, databasePaths } from '../../src/storage.js'
 import { encodeFrame, decodeFrame, decodePayload } from '../../src/wire.js'
+import { rpcId } from './rpc-id.js'
 
 const roles = ['procA', 'procB', 'procC']
 const seed = Buffer.alloc(16, 1)
@@ -12,7 +13,8 @@ const record = (term=1n, entry='') => ({ term, entry: Buffer.from(entry) })
 const cmd = (items=[Buffer.from('item')], matchIndex=[0n, 0n, 0n]) =>
   pack({ type: 'cmd', items, matchIndex })
 const append = (fields={}) => ({
-  type: 'append', cid: 'page', term: 1n, termP: -1n, seqP: -1n, commitSeq: -1n, ...fields,
+  type: 'append', cid: rpcId('page'), term: 1n, termP: -1n, seqP: -1n, commitSeq: -1n,
+  ...(fields.data === undefined ? { replCancelled: false } : {}), ...fields,
 })
 const outputs = (reply) => (reply?.outputs ?? []).map(decodePayload)
 const messages = (reply, type, to) => outputs(reply).filter((item) =>
@@ -38,7 +40,7 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
     state() { return readDatabase(paths.procA, readState) },
     rows() { return readDatabase(paths.procA, (db) => db.prepare('SELECT * FROM raft_log ORDER BY seq').all()) },
     request(proc, msg) {
-      const request = { cid: `local-${++cid}`, ...msg }
+      const request = { cid: rpcId(`local-${++cid}`), ...msg }
       proc.onReceive(encodeFrame(request), 'gate')
       return sent.find((item) => item.role === proc.role && item.reply.cid === request.cid)?.reply
     },
@@ -49,7 +51,10 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
           const reply = decodeFrame(frame)
           sent.push({ role, reply })
           f.onSend?.(proc, reply)
-        }, base, { electionTimeout: 150, appendTimeout: 500, localTimeout: 60_000, ...opts })
+        }, base, {
+          electionTimeout: 150, appendTimeout: 500, localTimeout: 60_000,
+          scrubPages: 0, keepTarget: 0, ...opts,
+        })
         for (const type of ['warn', 'error']) {
           proc.on(type, (error) => diagnostics.push({ role, type, error }))
         }
@@ -63,7 +68,7 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
           if (f.request(proc, { type })?.type !== 'ack') throw proc._fatalError ?? new Error(type)
         }
       }
-      f.input('start')
+      f.input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
       return f
     },
     input(type, fields={}) {
@@ -80,10 +85,11 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
     },
     tick(timems) { return f.input('tick', { timems }) },
     elect() {
-      f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
+      const election = f.tick(f.proc.executor.timers.get(f.proc.engine.electionTimer).due)
       let reply
       for (const from of nodes.filter((peer) => peer !== id).slice(0, f.proc.engine.quorum - 1)) {
-        reply = f.rpc({ type: 'vote', term: f.proc.engine.term, voteGranted: true }, from)
+        const { term, termP, seqP } = messages(election, 'vote_request', from)[0]
+        reply = f.rpc({ type: 'vote', term, termP, seqP, voteGranted: true }, from)
       }
       return reply
     },

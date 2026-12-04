@@ -1,3 +1,4 @@
+import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { unpack } from 'msgpackr'
 import { protocol, append, messages, outputs } from './fixtures/protocol.js'
@@ -16,8 +17,8 @@ const queries = (reply) => outputs(reply).filter(({ message }) =>
 const begin = (f, forwarded=false) => {
   const items = [Buffer.from('one')]
   const reply = forwarded
-    ? f.rpc({ type: 'fwd_cmd', cid: 'caller', term: f.proc.engine.term, items }, 'c')
-    : f.input('append', { clientId: 'caller', items })
+    ? f.rpc({ type: 'fwd_cmd', cid: rpcId('caller'), term: f.proc.engine.term, items }, 'c')
+    : f.input('append', { clientId: rpcId('caller'), items })
   return messages(ack(f, page(reply)), 'execute', 'apply')[0]
 }
 
@@ -35,8 +36,8 @@ for (const forwarded of [false, true]) {
       t.deepEqual(queries(decided), [], 'a ready announcement needs no retry, even at the deadline')
       t.equal(unpack(page(decided).data[0].entry).type, 'sync')
       t.ok(!f.proc.executor.timers.has(timer))
-      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === 'caller')
-        : messages(decided, 'ack', 'gate').find((m) => m.clientId === 'caller')
+      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === rpcId('caller'))
+        : messages(decided, 'ack', 'gate').find((m) => m.clientId === rpcId('caller'))
       t.deepEqual(result.results, [[0, 'ok']])
       t.ok(f.procs.every((proc) => proc.engine.leaderCommand.phase === 'sync'))
     } finally { f.close() }
@@ -48,7 +49,7 @@ test('lost announcements retry only missing peers until agreement', (t) => {
   const f = protocol({}, ['a', 'b', 'c', 'd', 'e']).leader()
   try {
     // Five members require two remote reports; retain one before local Apply finishes.
-    const first = f.input('append', { clientId: 'caller', items: [Buffer.from('one')] })
+    const first = f.input('append', { clientId: rpcId('caller'), items: [Buffer.from('one')] })
     ack(f, page(first))
     const other = messages(first, 'append', 'c').find((msg) => msg.data)
     const committed = f.rpc({ type: 'ack', cid: other.cid, term: other.term, seq: 1n }, 'c')
@@ -85,7 +86,7 @@ test('early reports keep their first digest and cannot decide before the local r
 })
 
 for (const dissent of [false, true]) {
-  test(`early reports preserve ${dissent ? 'fatal leader dissent' : 'live no-quorum repair'}`, (t) => {
+  test(`early reports preserve ${dissent ? 'leader dissent fencing' : 'commit-before-notify no-quorum repair'}`, (t) => {
     const f = protocol().leader()
     try {
       const execute = begin(f)
@@ -94,14 +95,18 @@ for (const dissent of [false, true]) {
       t.ok(f.procs.every((proc) => proc.isOpen), 'remote reports alone cannot fence the leader')
       const decided = f.complete(execute)
       if (dissent) {
-        t.equal(decided, undefined, 'fatal repair publishes no completion')
+        t.equal(messages(decided, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
+          'leader reports its durable fence in the completion')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
         t.equal(f.diagnostics.filter(({ type }) => type === 'error').length, 3)
       } else {
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
-        ack(f, page(decided))
+        t.ok(f.procs.every((proc) => proc.isOpen), 'early error and uncommitted SYNC do not close')
+        t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
+        t.equal(messages(ack(f, page(decided)), 'fence', 'gate')[0].code, Err.REPAIR_NO_QUORUM,
+          'committed SYNC publishes the fence after durable application')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM))
-        t.ok(f.procs.every((proc) => proc.isOpen))
+        t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
       }
     } finally { f.close() }
     t.end()

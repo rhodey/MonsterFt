@@ -37,14 +37,30 @@ async fn run() -> Result<()> {
         common::timeouts::proc_options(),
     )?;
 
-    let stopped = proc.stop_handle();
     let id = args.id.clone();
+    let mut repair_exit_scheduled = false;
 
     proc.diagnostics.on_error(move |error| {
         eprintln!("{id}/procA: {error}");
 
-        // A live no-quorum repair state is allowed to keep replicating.
-        if error.code != Some(Code::RepairNoQuorum) || stopped.is_stopped() {
+        if matches!(
+            error.code,
+            Some(
+                Code::RepairNoQuorum
+                    | Code::RepairOutside
+                    | Code::RepairNoRepl
+                    | Code::RepairStartup
+            )
+        ) {
+            // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
+            if !repair_exit_scheduled {
+                repair_exit_scheduled = true;
+                tokio::task::spawn_local(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    std::process::exit(1);
+                });
+            }
+        } else {
             std::process::exit(1);
         }
     });
@@ -55,7 +71,13 @@ async fn run() -> Result<()> {
     let (incoming, receiver) = mpsc::channel(64);
 
     let owner = async {
-        proc.run(receiver).await?;
+        if let Err(error) = proc.run(receiver).await {
+            if error.code != Some(Code::RepairStartup) {
+                return Err(error);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            return Err(error);
+        }
 
         // After a graceful close, Supervisor still owns this child's lifetime.
         std::future::pending::<Result<()>>().await

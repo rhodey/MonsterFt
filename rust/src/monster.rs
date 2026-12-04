@@ -3,8 +3,8 @@ use crate::{
     engine::*,
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
-    rpc::{ApplyRequest, ClientReply, Diagnostic, Output, OutputMessage, Rpc},
-    storage::{self, REPAIR_NO_QUORUM, REPAIR_NONE, REPAIR_OUTSIDE},
+    rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
+    storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
 };
 use bytes::Bytes;
@@ -35,13 +35,13 @@ impl Engine {
         }
         Ok(())
     }
-    fn fatal(&mut self, ctx: &mut Context<'_>, error: Error) {
+    pub(crate) fn fatal(&mut self, ctx: &mut Context<'_>, error: Error) {
         if self.fatal_error.is_none() {
             self.fatal_error = Some(error);
             ctx.executor.clear();
         }
     }
-    fn write_one(
+    pub(crate) fn write_one(
         &self,
         ctx: &Context<'_>,
         sql: &str,
@@ -62,7 +62,12 @@ impl Engine {
         }
         Ok(())
     }
-    fn advance_applied(&mut self, ctx: &mut Context<'_>, seq: i64, hash: Hash) -> Result<()> {
+    pub(crate) fn advance_applied(
+        &mut self,
+        ctx: &mut Context<'_>,
+        seq: i64,
+        hash: Hash,
+    ) -> Result<()> {
         self.write_one(
             ctx,
             "UPDATE monsterft_meta SET applied_seq=?, applied_entry_hash=? WHERE id=1",
@@ -90,10 +95,12 @@ impl Engine {
         ctx.store.log.read_head()?;
         Ok(())
     }
-    pub(crate) fn start(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if self.repair_state == REPAIR_OUTSIDE {
-            return Err(self.repair_error(None));
+    pub(crate) fn start(&mut self, ctx: &mut Context<'_>, page_count: u32) -> Result<()> {
+        if self.repair_state != REPAIR_NONE {
+            self.fatal(ctx, self.repair_error(None));
+            return Ok(());
         }
+        self.cache_scrub_page_count(ctx, page_count)?;
         self.prune(ctx)?;
         self.reset_election(ctx)
     }
@@ -107,7 +114,11 @@ impl Engine {
             return Ok(());
         }
         let mut command = self.leader_command.take().expect("identity checked");
-        if command.request.as_ref().is_none_or(|r| r.replied) {
+        if command
+            .request
+            .as_ref()
+            .is_none_or(|r| r.scrub.is_some() || r.repair_complete.is_some() || r.replied)
+        {
             self.warn(ctx, error.clone());
         }
         if let Some(request) = &mut command.request {
@@ -118,6 +129,17 @@ impl Engine {
         if self.state == State::Leader && self.term == term {
             self.follower(ctx, None, true)?;
         }
+        Ok(())
+    }
+    pub(crate) fn replication_cancelled(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        self.write_one(
+            ctx,
+            "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
+            [REPAIR_NO_REPL],
+            "write repair",
+        )?;
+        self.repair_state = REPAIR_NO_REPL;
+        self.fatal(ctx, self.repair_error(None));
         Ok(())
     }
     fn fence_leader(&mut self, ctx: &mut Context<'_>) -> Result<()> {
@@ -149,6 +171,7 @@ impl Engine {
     }
     pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: String) -> Result<()> {
         self.draining = true;
+        self.cancel_scrub_timer(ctx);
         self.drain_requests.push(client_id);
         while let Some(mut request) = self.commands.pop_front() {
             self.reply(
@@ -171,9 +194,14 @@ impl Engine {
         entry: Option<Entry>,
     ) -> Result<()> {
         let cid = self.random.cid();
-        let (items, match_index) = match entry {
-            Some(Entry::Cmd { items, match_index }) => (Some(items), Some(match_index)),
-            None => (None, None),
+        let (items, match_index, scrub, repair_complete) = match entry {
+            Some(Entry::Cmd {
+                items,
+                match_index,
+                scrub,
+                repair_complete,
+            }) => (Some(items), Some(match_index), scrub, repair_complete),
+            None => (None, None, None, None),
             _ => return Err(Error::new(Code::MonsterIllegal, "Apply entry is not CMD")),
         };
         // Reports belong to this execution, including any received before Apply finishes.
@@ -183,7 +211,13 @@ impl Engine {
             seq,
             hash,
             tick_count: ctx.tick_count,
-            count: items.as_ref().map_or(0, Vec::len),
+            count: if scrub.is_some() || repair_complete.is_some() {
+                1
+            } else {
+                items.as_ref().map_or(0, Vec::len)
+            },
+            scrub,
+            repair_complete: repair_complete.clone(),
         });
         ctx.outputs.push(Output {
             to: "apply".into(),
@@ -196,6 +230,8 @@ impl Engine {
                     entry_hash: hash,
                     items,
                     match_index,
+                    scrub,
+                    repair_complete,
                 },
             }),
         });
@@ -246,7 +282,7 @@ impl Engine {
         } else {
             REPAIR_OUTSIDE
         };
-        self.write_one(ctx,"UPDATE monsterft_meta SET pending_cmd_seq=NULL, applied_seq=?, applied_entry_hash=?, repair_state=? WHERE id=1 AND pending_cmd_seq=?",params![seq,hash.as_slice(),repair,cmd_seq],"write CMD decision")?;
+        self.write_command_decision(ctx, command.clone(), seq, hash, repair)?;
         self.pending_command = None;
         self.applied_seq = seq;
         self.repair_state = repair;
@@ -262,11 +298,7 @@ impl Engine {
                 disagree: disagree.clone(),
             },
         );
-        if repair == REPAIR_NO_QUORUM {
-            ctx.diagnostics
-                .push(Diagnostic::Error(self.repair_error(None)));
-        }
-        if repair == REPAIR_OUTSIDE {
+        if repair != REPAIR_NONE {
             self.fatal(ctx, self.repair_error(None));
         }
         Ok(())
@@ -329,6 +361,8 @@ impl Engine {
         entries.push(wire::encode_payload(&Entry::Cmd {
             items: request.items.clone(),
             match_index,
+            scrub: request.scrub,
+            repair_complete: request.repair_complete.clone(),
         })?);
         self.leader_command = Some(LeaderCommand {
             id,
@@ -421,11 +455,8 @@ impl Engine {
         if has_quorum && !agrees {
             return self.fence_leader(ctx);
         }
-        if agrees
-            && !self.draining
-            && let Some(request) = self.commands.pop_front()
-        {
-            return self.append_command(ctx, request, Some(sync));
+        if agrees && let Some(command) = self.next_command(self.pending_command.clone()) {
+            return self.append_command(ctx, command, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();
         command.phase = Phase::Sync;
@@ -492,6 +523,8 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn leader_changed(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        self.repair_leader_changed(ctx)?;
+        self.scrub_leader_changed(ctx);
         if self.state != State::Leader
             || self
                 .leader_command
@@ -516,6 +549,12 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn pump_leader(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if self.pump_repair(ctx)? {
+            return Ok(());
+        }
+        self.pump_commands(ctx)
+    }
+    pub(crate) fn pump_commands(&mut self, ctx: &mut Context<'_>) -> Result<()> {
         if self.stopped || self.fatal_error.is_some() || self.state != State::Leader {
             return Ok(());
         }
@@ -569,13 +608,21 @@ impl Engine {
         if self.finish_drain(ctx) {
             return Ok(());
         }
-        if let Some(request) = self.commands.pop_front() {
-            self.append_command(ctx, request, None)?;
+        if let Some(command) = self.next_command(None) {
+            self.append_command(ctx, command, None)?;
         }
         Ok(())
     }
     pub(crate) fn apply_ready(&mut self, ctx: &mut Context<'_>) -> Result<()> {
-        if self.stopped || self.fatal_error.is_some() || self.pending_apply.is_some() {
+        if self.stopped
+            || self.fatal_error.is_some()
+            || self.pending_apply.is_some()
+            || self
+                .repair
+                .local
+                .as_ref()
+                .is_some_and(|local| local.blocked)
+        {
             return Ok(());
         }
         while self.applied_seq < self.commit_seq {
@@ -595,6 +642,20 @@ impl Engine {
             } else {
                 let entry: Entry = wire::decode_payload(&record.entry)
                     .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
+                if let Entry::RepairBegin {
+                    session,
+                    repair_pages,
+                } = entry
+                {
+                    return self.apply_repair_begin(
+                        ctx,
+                        record.term,
+                        seq,
+                        hash,
+                        session,
+                        repair_pages,
+                    );
+                }
                 if matches!(entry, Entry::Cmd { .. }) {
                     if self.draining {
                         self.finish_drain(ctx);
@@ -627,6 +688,33 @@ impl Engine {
         self.finish_drain(ctx);
         Ok(())
     }
+    pub(crate) fn receive_apply_error(
+        &mut self,
+        ctx: &mut Context<'_>,
+        cid: String,
+        tick_count: i64,
+        error: Error,
+    ) -> Result<()> {
+        let pending = self
+            .pending_apply
+            .as_ref()
+            .filter(|pending| pending.cid == cid && pending.tick_count == tick_count)
+            .ok_or_else(|| {
+                Error::new(Code::MonsterIllegal, "Apply reply has no matching request")
+            })?;
+        if pending.scrub.is_none() || error.code != Some(Code::RepairOutside) {
+            return Err(error);
+        }
+        self.write_one(
+            ctx,
+            "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
+            [REPAIR_OUTSIDE],
+            "write repair",
+        )?;
+        self.repair_state = REPAIR_OUTSIDE;
+        self.fatal(ctx, error);
+        Ok(())
+    }
     pub(crate) fn receive_apply(
         &mut self,
         ctx: &mut Context<'_>,
@@ -639,17 +727,32 @@ impl Engine {
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply reply has no matching request"))?
             .clone();
         reply.receipt.validate()?;
-        if reply.receipt.seq != pending.seq
-            || reply.receipt.entry_hash != Some(pending.hash)
-            || reply.outcomes.len() != pending.count
-            || (reply.receipt.seq == 0 && reply.receipt.local_digest != Some([0; 16]))
-        {
+        if reply.receipt.seq == 0 && reply.receipt.local_digest != Some([0; 16]) {
             return Err(Error::new(
                 Code::MonsterCorrupt,
-                "Apply reply does not match execution",
+                "Apply setup receipt digest is not zero",
             ));
         }
-        storage::copy_apply_into(ctx.store.db()?, &reply.receipt)?;
+        if reply.receipt.seq != pending.seq {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply receipt sequence does not match execution",
+            ));
+        }
+        if reply.receipt.entry_hash != Some(pending.hash) {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply receipt entry hash does not match execution",
+            ));
+        }
+        if reply.outcomes.len() != pending.count {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply outcome count does not match execution",
+            ));
+        }
+        self.record_apply(ctx, &reply, pending.scrub)?;
+        self.repair.last_receipt = reply.receipt.clone();
         self.applied_seq = reply.receipt.seq;
         self.pending_apply = None;
         if reply.receipt.seq > 0 {
@@ -657,6 +760,8 @@ impl Engine {
             self.pending_command = Some(PendingCommand {
                 seq: reply.receipt.seq,
                 digest,
+                scrub: pending.scrub,
+                repair_complete: pending.repair_complete.clone(),
             });
             if let Some(command) = self
                 .leader_command
@@ -670,7 +775,11 @@ impl Engine {
                 Event::Cmd {
                     status: self.status(ctx),
                     cmd_seq: reply.receipt.seq,
-                    cmd_count: pending.count,
+                    cmd_count: if pending.scrub.is_some() || pending.repair_complete.is_some() {
+                        0
+                    } else {
+                        pending.count
+                    },
                 },
             );
             self.announce_outcome(ctx);
@@ -689,6 +798,8 @@ impl Engine {
             call_id: client_id,
             items,
             replied: false,
+            scrub: None,
+            repair_complete: None,
         };
         let validation = self.available().and_then(|()| {
             if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
@@ -741,6 +852,8 @@ impl Engine {
                     call_id: cid,
                     items,
                     replied: false,
+                    scrub: None,
+                    repair_complete: None,
                 };
                 let validation =
                     if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
