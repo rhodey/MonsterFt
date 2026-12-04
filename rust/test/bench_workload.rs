@@ -2,9 +2,6 @@
 #[path = "../bench/config.rs"]
 mod config;
 #[allow(dead_code)]
-#[path = "../bench/delay.rs"]
-mod delay;
-#[allow(dead_code)]
 #[path = "../bench/workload.rs"]
 mod workload;
 
@@ -51,7 +48,7 @@ fn benchmark_configuration_bounds_batch_sizes() {
     for size in [0, 1, 128, 1024, 2048, 4096, 8192, 8193] {
         let value = serde_json::json!({
             "run_dir": file.path().parent().unwrap(), "base_port": 45000,
-            "rtt_us": 0, "window": 32, "batch_size": size,
+            "hosts": ["10.0.0.1", "10.0.0.2", "10.0.0.3"], "window": 32, "batch_size": size,
             "warmup_ms": 0, "measure_ms": 10,
         });
         std::fs::write(file.path(), serde_json::to_vec(&value).unwrap()).unwrap();
@@ -67,7 +64,7 @@ fn benchmark_append_timeout_defaults_and_override() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut value = serde_json::json!({
         "run_dir": file.path().parent().unwrap(), "base_port": 45000,
-        "rtt_us": 0, "window": 32, "batch_size": 8192,
+        "hosts": ["10.0.0.1", "10.0.0.2", "10.0.0.3"], "window": 32, "batch_size": 8192,
         "warmup_ms": 0, "measure_ms": 10,
     });
     std::fs::write(file.path(), serde_json::to_vec(&value).unwrap()).unwrap();

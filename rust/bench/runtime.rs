@@ -1,7 +1,6 @@
 use crate::{
     children,
     config::{Config, NODES, Shared, error, io_error},
-    delay::DelaySender,
 };
 
 use futures_util::FutureExt;
@@ -38,10 +37,7 @@ fn peers(config: &Config) -> Result<BTreeMap<String, TcpPeer>> {
             Ok((
                 (*id).to_owned(),
                 TcpPeer {
-                    host: config
-                        .hosts
-                        .as_ref()
-                        .map_or_else(|| "127.0.0.1".into(), |hosts| hosts[index].clone()),
+                    host: config.hosts[index].clone(),
                     port,
                 },
             ))
@@ -133,27 +129,6 @@ pub async fn setup(
             .try_into()
             .map_err(|_| error("expected four child roles"))?;
         let remote = tcp_sender.clone();
-        let transport_stats = shared.clone();
-        let delay_us = config
-            .one_way_delay_us
-            .unwrap_or(config.rtt_us as f64 / 2.0);
-        let (delayed, delay_pump) = DelaySender::new(
-            std::time::Duration::from_secs_f64(delay_us / 1_000_000.0),
-            move |to, frame| {
-                let delivered = remote.send(to, frame)?;
-                if !delivered {
-                    transport_stats
-                        .dropped
-                        .set(transport_stats.dropped.get() + 1);
-                    if transport_stats.active.get() {
-                        return Err(std::io::Error::other("TCP dropped a benchmark frame"));
-                    }
-                }
-                // The initial TCP connection attempts are intentionally asynchronous.
-                Ok(true)
-            },
-        );
-        let outbound = delayed.clone();
         let statistics = shared.clone();
         let send: SendFrame = Box::new(move |to, frame| {
             if statistics.audit.get() {
@@ -175,7 +150,17 @@ pub async fn setup(
                     .sent_bytes
                     .set(statistics.sent_bytes.get() + frame.len() as u64);
             }
-            outbound.send(to, frame).map_err(io_error)
+            let delivered = remote.send(to, frame).map_err(io_error)?;
+            if !delivered {
+                statistics.dropped.set(statistics.dropped.get() + 1);
+                if statistics.active.get() {
+                    return Err(io_error(std::io::Error::other(
+                        "TCP dropped a benchmark frame",
+                    )));
+                }
+            }
+            // The initial TCP connection attempts are intentionally asynchronous.
+            Ok(())
         });
         let local = senders.clone();
         let local_send: SendFrame = Box::new(move |to, frame| {
@@ -222,44 +207,29 @@ pub async fn setup(
                 sync.last_sync_cmd.set(*cmd_seq);
             }
         })?;
-        Ok((
-            endpoints, senders, lifetime, children, gate, driver, delayed, delay_pump,
-        ))
+        Ok((endpoints, senders, lifetime, children, gate, driver))
     })();
-    let (endpoints, senders, lifetime, children, gate, driver, delayed, delay_pump) =
-        match construction {
-            Ok(resources) => resources,
-            Err(failure) => {
-                // A failed factory cleans its own partial resources. Failed cleanup
-                // prevents safe replacement, so this example exits in that case.
-                let cleaned = tcp
-                    .close()
-                    .await
-                    .map_err(Error::from)
-                    .and_then(|()| cleanup_namespace(&namespace).map_err(Error::from))
-                    .and_then(|()| directory.close().map_err(Error::from));
-                if let Err(cleanup) = cleaned {
-                    eprintln!("{id}/cleanup: {cleanup}");
-                    std::process::exit(1);
-                }
-                return Err(failure);
+    let (endpoints, senders, lifetime, children, gate, driver) = match construction {
+        Ok(resources) => resources,
+        Err(failure) => {
+            // A failed factory cleans its own partial resources. Failed cleanup
+            // prevents safe replacement, so this example exits in that case.
+            let cleaned = tcp
+                .close()
+                .await
+                .map_err(Error::from)
+                .and_then(|()| cleanup_namespace(&namespace).map_err(Error::from))
+                .and_then(|()| directory.close().map_err(Error::from));
+            if let Err(cleanup) = cleaned {
+                eprintln!("{id}/cleanup: {cleanup}");
+                std::process::exit(1);
             }
-        };
+            return Err(failure);
+        }
+    };
 
-    *shared.delay.borrow_mut() = Some(delayed.clone());
     let stopping = Rc::new(Cell::new(false));
     let (failed, mut failure) = mpsc::unbounded_channel::<Error>();
-    let delay_failed = failed.clone();
-    let delay_stopping = stopping.clone();
-    let delay_statistics = shared.clone();
-    let delay_task = tokio::task::spawn_local(async move {
-        if let Err(error) = delay_pump.run().await
-            && !delay_stopping.get()
-        {
-            delay_statistics.fail(format!("network delay: {error}"));
-            let _ = delay_failed.send(io_error(error));
-        }
-    });
     let mut readiness = Vec::new();
     let mut pumps = Vec::new();
     for (role, mut endpoint) in endpoints {
@@ -374,7 +344,6 @@ pub async fn setup(
         })
         .stop(move || {
             stopping.set(true);
-            delayed.stop();
             tcp_sender.stop();
             for sender in senders.values() {
                 sender.stop();
@@ -384,9 +353,6 @@ pub async fn setup(
         .cleanup(move || async move {
             // Supervisor has already waited for all four child processes to exit.
             let mut failure = None;
-            if let Err(error) = delay_task.await {
-                failure.get_or_insert_with(|| join_error(error));
-            }
             for pump in pumps {
                 if let Err(error) = pump.await {
                     failure.get_or_insert_with(|| join_error(error));

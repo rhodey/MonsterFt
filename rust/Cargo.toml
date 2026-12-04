@@ -106,10 +106,6 @@ name = "supervisor"
 path = "test/supervisor.rs"
 
 [[test]]
-name = "bench_delay"
-path = "test/bench_delay.rs"
-
-[[test]]
 name = "bench_audit"
 path = "test/bench_audit.rs"
 
@@ -192,10 +188,6 @@ path = "example3/server.rs"
 [[example]]
 name = "monsterft-bench"
 path = "bench/entry.rs"
-
-[[example]]
-name = "monsterft-netprobe"
-path = "bench/probe.rs"
 
 [[test]]
 name = "repair_pages"

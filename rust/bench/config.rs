@@ -12,11 +12,7 @@ pub const NODES: [&str; 3] = ["1", "2", "3"];
 pub struct Config {
     pub run_dir: PathBuf,
     pub base_port: u16,
-    #[serde(default)]
-    pub hosts: Option<[String; 3]>,
-    pub rtt_us: u64,
-    #[serde(default)]
-    pub one_way_delay_us: Option<f64>,
+    pub hosts: [String; 3],
     pub window: usize,
     #[serde(default = "batch_size")]
     pub batch_size: usize,
@@ -47,10 +43,7 @@ impl Config {
             serde_json::from_slice(&std::fs::read(path)?).map_err(|e| error(e.to_string()))?;
         if !config.run_dir.is_absolute()
             || !(1..=65533).contains(&config.base_port)
-            || config
-                .hosts
-                .as_ref()
-                .is_some_and(|hosts| hosts.iter().any(String::is_empty))
+            || config.hosts.iter().any(String::is_empty)
             || config.window == 0
             || config.window > 256
             || config.batch_size == 0
@@ -60,9 +53,6 @@ impl Config {
             || config.measure_ms == 0
             || config.warmup_ms > 3_600_000
             || config.measure_ms > 3_600_000
-            || config
-                .one_way_delay_us
-                .is_some_and(|v| !v.is_finite() || v < 0.0)
             || config.tick_ms == 0
             || config.tick_ms > 1000
             || config.audit_batches < 2
@@ -80,7 +70,6 @@ pub struct Shared {
     pub active: Cell<bool>,
     pub measuring: Cell<bool>,
     pub audit: Cell<bool>,
-    pub delay: RefCell<Option<crate::delay::DelaySender>>,
     pub data_appends: Cell<u64>,
     pub paired_appends: Cell<u64>,
     pub sent_frames: Cell<u64>,
