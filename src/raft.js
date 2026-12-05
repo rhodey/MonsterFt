@@ -136,7 +136,7 @@ class RaftEngine {
     const delay = this.opts.electionTimeout + this.random.int(0, Math.max(0, Math.floor(this.opts.electionTimeout * 0.2) - 1))
     this.electionTimer = this.executor.after(delay, () => {
       this.voteSelf()
-      if (this.state !== LEADER) { this.resetElection() }
+      this.resetElection()
     })
   }
 
