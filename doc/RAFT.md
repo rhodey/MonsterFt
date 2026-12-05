@@ -69,7 +69,8 @@ a more specific timeout code.
 
 ### findings
 
-no findings
+- **Accepted:** an incoming reply can win over an already-due timeout; see
+  [Executor.run](EXECUTOR.md#run).
 
 ## `stop`
 
