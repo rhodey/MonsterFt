@@ -890,6 +890,96 @@ fn heartbeat_does_not_change_data_retry_deadline_and_new_term_cancels_old_work()
 }
 
 #[test]
+fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() {
+    for paired in [false, true] {
+        let mut f = Protocol::new(Options {
+            election_timeout: 1000,
+            append_timeout: 100,
+            ..options()
+        });
+        let out = f.elect();
+        let out = f.rpc("b", ack(&page(&out, "b", true)));
+        f.complete(executes(&out).remove(0));
+        let term = f.status.as_ref().unwrap().term;
+        let first_id = rpc_id("first");
+        let next_id = rpc_id("next");
+        let mut out = f.input(Input::Append {
+            client_id: first_id.clone(),
+            items: vec![Bytes::from_static(b"first")],
+        });
+        let client_id = if paired {
+            let committed = f.rpc("b", ack(&page(&out, "b", true)));
+            f.input(Input::Append {
+                client_id: next_id.clone(),
+                items: vec![Bytes::from_static(b"next")],
+            });
+            f.complete(executes(&committed).remove(0));
+            out = f.rpc(
+                "b",
+                Rpc::MonsterOutcome {
+                    cmd_seq: 1,
+                    digest: [7; 16],
+                },
+            );
+            next_id
+        } else {
+            first_id
+        };
+        let original = page(&out, "b", true);
+        let before = f.snapshot();
+        let start = f.clock;
+        let timed_out = f.tick(start + 100);
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(f.status.as_ref().unwrap().term, term);
+        assert!(timed_out.iter().any(|output| output.to == "gate"
+            && matches!(rmpv::ext::from_value::<ClientReply>(output.message.clone()),
+                Ok(ClientReply::Err { client_id: seen, error, .. })
+                if seen == client_id && error.code == Some(Code::AppendTimeout))));
+        assert_eq!(
+            f.snapshot(),
+            before,
+            "timeout preserves the pending log and receipt"
+        );
+
+        let retry = page(&f.tick(start + 200), "b", true);
+        if let (Rpc::Append { data: original, .. }, Rpc::Append { data: retry, .. }) =
+            (&original, &retry)
+        {
+            assert_eq!(original, retry, "replication retries the same entries");
+        }
+        let applied = f.rpc("b", ack(&retry));
+        let execute = executes(&applied).remove(0);
+        let cmd_seq = if paired { 3 } else { 1 };
+        assert_eq!(execute.seq, cmd_seq);
+        f.complete(execute);
+        let decision = f.rpc(
+            "b",
+            Rpc::MonsterOutcome {
+                cmd_seq,
+                digest: [7; 16],
+            },
+        );
+        assert!(
+            !decision.iter().any(|output| output.to == "gate"
+                && rmpv::ext::from_value::<ClientReply>(output.message.clone()).is_ok()),
+            "late agreement does not reply to the timed-out caller again"
+        );
+        f.rpc("b", ack(&page(&decision, "b", true)));
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(f.status.as_ref().unwrap().term, term);
+        assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+        let final_state = f.snapshot();
+        assert_eq!(final_state[0].0.meta.pending_cmd_seq, None);
+        assert_eq!(final_state[0].0.meta.applied_seq, cmd_seq + 1);
+        assert_eq!(
+            final_state[0].1.len(),
+            (cmd_seq + 2) as usize,
+            "each CMD and SYNC appears only once"
+        );
+    }
+}
+
+#[test]
 fn backtracking_replaces_empty_equal_and_longer_divergent_logs_with_delayed_delivery() {
     for delay in [0, 4] {
         for length in [0, 20, 30] {

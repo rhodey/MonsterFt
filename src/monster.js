@@ -107,7 +107,6 @@ class MonsterEngine extends RaftEngine {
     if (this.leaderCommand !== leaderCommand) { return }
     if (leaderCommand.request?.scrub || leaderCommand.request?.repairComplete || leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
     this.reply(leaderCommand.request, err)
-    if (this.state === LEADER && this.term === leaderCommand.term) { this.follower() }
   }
 
   fenceLeader() {

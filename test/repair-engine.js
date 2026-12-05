@@ -69,6 +69,48 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   })
 }
 
+for (const expire of [false, true]) {
+  test(`repair marker commit timeout preserves leadership (${expire ? 'repair expires' : 'late commitment'})`, t => {
+    const f = fixture(['a', 'b', 'c'], { appendTimeout: 60, electionTimeout: 1000, repairTimeout: 300 })
+    try {
+      f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('slow-marker'),
+        repairPages: 2, inventory: f.report() })
+      const engine = f.proc.engine
+      const donor = engine.donor
+      const deadline = f.proc.executor.timers.get(donor.timer).due
+      const seq = engine.seq
+      const waiter = [...engine.appendWaiters].find(waiter => waiter.seq === seq)
+      f.tick(f.proc.executor.timers.get(waiter.timer).due)
+      t.equal(engine.state, 'leader')
+      t.equal(engine.donor, donor, 'commit timeout retains the repair attempt')
+      t.equal(f.proc.executor.timers.get(donor.timer).due, deadline, 'commit timeout does not renew repair')
+      t.ok(f.diagnostics.some(({ type, error }) => type === 'warn' && error.code === Err.APPEND_TIMEOUT))
+      let retry = page(f.tick(f.proc.executor.timems + engine.retryms), 'b')
+      if (expire) {
+        f.tick(deadline)
+        t.equal(engine.donor, null, 'the original repair deadline retires the attempt')
+        t.equal(engine.state, 'leader', 'repair expiry does not require a leadership change')
+        retry = page(f.tick(f.proc.executor.timems + engine.retryms), 'b')
+      }
+      const committed = f.rpc({ type: 'ack', cid: retry.cid, term: engine.term, seq }, 'b')
+      t.equal(engine.appliedSeq, seq, 'the original marker can still commit')
+      t.equal(engine.seq, seq, 'no replacement marker was appended')
+      if (expire) {
+        t.equal(engine.localRepair, null, 'late commitment cannot recreate retired readers')
+        t.equal(messages(committed, 'repair_db2_pin', 'apply').length, 0)
+        t.equal(messages(committed, 'repair_db1_prepare', 'gate').length, 0)
+      } else {
+        t.equal(engine.donor, donor)
+        t.equal(engine.donor.session.seq, seq)
+        t.equal(messages(committed, 'repair_db2_pin', 'apply').length, 1)
+        t.equal(messages(committed, 'repair_db1_prepare', 'gate').length, 1)
+      }
+      t.notOk(f.diagnostics.some(({ type }) => type === 'error'))
+    } finally { f.close() }
+    t.end()
+  })
+}
+
 test('DB1 preparation keeps each Proc outcome until ordinary output agreement', async (t) => {
   for (const fails of [false, true]) {
     const f = fixture()

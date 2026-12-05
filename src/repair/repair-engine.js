@@ -389,7 +389,7 @@ class RepairEngine extends MonsterEngine {
       donor.phase = PHASE_COMMITTING
       this.appendEntry(pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages }), (error) => {
         if (this.donor !== donor) { return }
-        if (error) { this.endRepair(false, error); this.follower() }
+        if (error) { this.warn(error) }
       })
       return
     }

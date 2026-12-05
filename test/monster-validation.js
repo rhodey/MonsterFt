@@ -382,7 +382,7 @@ test('SYNC insertion failure discards buffered success; later timeout cannot rep
         const timed = f.tick(f.proc.executor.timems + 60)
         t.equal(outputs(timed).filter(({ to, message }) =>
           to === 'gate' && ['ack', 'err'].includes(message.type)).length, 0, 'no second caller settlement')
-        t.equal(f.proc.engine.state, 'follower')
+        t.equal(f.proc.engine.state, 'leader', 'SYNC commit timeout does not step down')
         t.ok(f.diagnostics.some(({ type, error }) => type === 'warn' && error.code === Err.APPEND_TIMEOUT))
       } else {
         t.equal(r, undefined)

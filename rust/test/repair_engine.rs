@@ -8,7 +8,7 @@ use monsterft::{
     error::{Code, Error},
     local::Input,
     log::LogEntry,
-    protocol::{Entry, Envelope},
+    protocol::{Entry, Envelope, State},
     repair::types::{RepairInput, RepairMessage, RepairOptions, RepairResult, RepairSession},
     rpc::{self, Rpc},
     wire,
@@ -109,6 +109,68 @@ fn admission_holds_replication_and_duplicate_does_not_extend_total_deadline() {
     assert_eq!(error(&out, "c").code, Some(Code::RepairFailed));
     let out = request(&mut f, "c", "new-attempt");
     assert_eq!(named(&out, "c", "ack").len(), 1);
+}
+
+#[test]
+fn boundary_commit_timeout_keeps_the_attempt_until_commit_or_repair_expiry() {
+    for expire in [false, true] {
+        let mut opts = options();
+        opts.election_timeout = 1000;
+        opts.append_timeout = 50;
+        opts.repair.timeout = 500;
+        let mut f = Protocol::new(opts);
+        let out = f.elect();
+        let out = f.rpc("b", ack(&page(&out, "b", true)));
+        f.complete(executes(&out).remove(0));
+        let term = f.status.as_ref().unwrap().term;
+        let start = f.clock;
+        let requested = request(&mut f, "c", "attempt");
+        let original = page(&requested, "b", true);
+        f.tick(start + 50);
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(f.status.as_ref().unwrap().term, term);
+        assert_eq!(
+            named(&request(&mut f, "c", "attempt"), "c", "ack").len(),
+            1,
+            "the original attempt remains admitted after its append timeout"
+        );
+
+        let out: Outputs = f
+            .tick(start + if expire { 501 } else { 150 })
+            .into_iter()
+            .filter(|output| kind(&output.message) == "append")
+            .collect();
+        let retry = page(&out, "b", true);
+        if let (Rpc::Append { data: original, .. }, Rpc::Append { data: retry, .. }) =
+            (&original, &retry)
+        {
+            assert_eq!(original, retry, "the same repair marker is retried");
+        }
+        let committed = f.rpc("b", ack(&retry));
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(f.status.as_ref().unwrap().term, term);
+        assert_eq!(f.snapshot()[0].0.meta.applied_seq, 1);
+        assert_eq!(
+            f.snapshot()[0].1.len(),
+            2,
+            "no duplicate repair marker is appended"
+        );
+        assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+        if expire {
+            assert!(
+                named(&committed, "apply", "repair_db2_pin").is_empty(),
+                "a late committed marker cannot reopen the expired snapshot"
+            );
+            let out = request(&mut f, "c", "attempt");
+            assert_eq!(error(&out, "c").code, Some(Code::RepairFailed));
+        } else {
+            let pin = named(&committed, "apply", "repair_db2_pin").remove(0);
+            let session: RepairSession =
+                rmpv::ext::from_value(rpc::field(&pin, "session").unwrap().clone()).unwrap();
+            assert_eq!(session.attempt, cid("attempt"));
+            assert_eq!(session.seq, Some(1));
+        }
+    }
 }
 
 #[test]
