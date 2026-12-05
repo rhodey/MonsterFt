@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, REPAIR_NO_REPL, LOCAL_DISAGREE, ErrorWithCode, wrapError } from '../src/error.js'
+import { APPLY_ERROR, ARGUMENT_ILLEGAL, SQLITE_ERROR, REPAIR_NO_REPL, RPC_TIMEOUT, LOCAL_DISAGREE, ErrorWithCode, wrapError } from '../src/error.js'
 import { ErrorCodes } from '../src/index.js'
 import { normalizeKeepOptions } from '../src/utilm.js'
 import { encodeFrame, decodeFrame, errorToWire, errorFromWire } from '../src/wire.js'
@@ -22,6 +22,16 @@ test('cancelled replication repair errors survive the public and wire boundaries
   const received = errorFromWire(message)
   t.ok(received instanceof ErrorWithCode)
   t.equal(received.code, ErrorCodes.REPAIR_NO_REPL)
+  t.equal(received.message, error.message)
+  t.end()
+})
+
+test('RPC timeout errors survive the public and wire boundaries', (t) => {
+  t.equal(RPC_TIMEOUT, 10035)
+  t.equal(ErrorCodes.RPC_TIMEOUT, RPC_TIMEOUT)
+  const error = new ErrorWithCode('repair_status timeout', RPC_TIMEOUT)
+  const received = errorFromWire(decodeFrame(encodeFrame(errorToWire(error, false))))
+  t.equal(received.code, RPC_TIMEOUT)
   t.equal(received.message, error.message)
   t.end()
 })

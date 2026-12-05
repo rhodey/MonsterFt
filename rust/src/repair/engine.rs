@@ -18,7 +18,7 @@ fn failed(message: impl Into<String>) -> Error {
     Error::new(Code::RepairFailed, message)
 }
 fn transient(error: &Error) -> bool {
-    matches!(error.code, Some(Code::AppendTimeout | Code::SendError))
+    matches!(error.code, Some(Code::RpcTimeout | Code::SendError))
 }
 fn value<T: Serialize>(item: &T) -> Result<Value> {
     wire::decode_payload(&wire::encode_payload(item)?)
@@ -362,7 +362,7 @@ impl Engine {
                     self.complete_repair_request(
                         ctx,
                         pending,
-                        Some(Error::new(Code::AppendTimeout, "repair RPC timeout")),
+                        Some(Error::new(Code::RpcTimeout, "repair RPC timeout")),
                         None,
                     )?;
                 }

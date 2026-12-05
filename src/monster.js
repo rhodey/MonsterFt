@@ -439,7 +439,8 @@ class MonsterEngine extends RaftEngine {
         return true
       }
       this.request(this.leader, { type: 'fwd_cmd', term: this.term, items },
-        this.opts.appendTimeout, onReply, validateReply)
+        this.opts.appendTimeout, onReply, validateReply,
+        failure('fwd_cmd timeout', Err.APPEND_TIMEOUT))
     }
   }
 

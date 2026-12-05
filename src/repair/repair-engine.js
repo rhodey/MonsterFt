@@ -294,7 +294,7 @@ class RepairEngine extends MonsterEngine {
       this.request(local.session.leader, { type, session: local.session, ...fields }, this.rpcTimeout,
         (error) => {
           if (!error || this.localRepair !== local) { return }
-          if (error.code === Err.APPEND_TIMEOUT || error.code === Err.SEND_ERROR) {
+          if (error.code === Err.RPC_TIMEOUT || error.code === Err.SEND_ERROR) {
             this.executor.after(this.retryms, send)
           } else {
             // A restarted follower may replay an old boundary after forgetting
@@ -526,7 +526,7 @@ class RepairEngine extends MonsterEngine {
       const received = (error, result) => {
         if (this.donor !== donor) { return }
         if (error) {
-          if ([Err.APPEND_TIMEOUT, Err.SEND_ERROR].includes(error.code)) { transientError = error }
+          if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(error.code)) { transientError = error }
           else { donor.unavailable.add(source) }
           next(index + 1)
         } else { callback(null, result) }

@@ -64,7 +64,8 @@ no findings
 
 ## `request`
 
-Sends an RPC and reports its reply or timeout to the caller.
+Sends an RPC and reports its reply or `RPC_TIMEOUT`, unless the caller specifies
+a more specific timeout code.
 
 ### findings
 

@@ -240,7 +240,7 @@ fn release_before_boundary_replay_prevents_reopening_retired_snapshot() {
 }
 
 #[test]
-fn terminal_rejection_of_pin_report_closes_followers_replayed_snapshot() {
+fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
     let mut f = Protocol::new(options());
     f.setup();
     let session = RepairSession {
@@ -280,7 +280,21 @@ fn terminal_rejection_of_pin_report_closes_followers_replayed_snapshot() {
         },
     }));
     let report = named(&out, "b", "repair_pinned").remove(0);
-    let cid = rpc::field(&report, "cid")
+    let now = f.clock;
+    let expired = f.tick(now + 450);
+    assert!(named(&expired, "apply", "repair_db2_release").is_empty());
+    assert!(named(&expired, "b", "repair_pinned").is_empty());
+    let retry = named(&f.tick(now + 600), "b", "repair_pinned").remove(0);
+    assert_eq!(
+        rpc::field(&retry, "session"),
+        rpc::field(&report, "session")
+    );
+    assert_eq!(
+        rpc::field(&retry, "receipt"),
+        rpc::field(&report, "receipt")
+    );
+    assert_ne!(rpc::field(&retry, "cid"), rpc::field(&report, "cid"));
+    let cid = rpc::field(&retry, "cid")
         .unwrap()
         .as_str()
         .unwrap()

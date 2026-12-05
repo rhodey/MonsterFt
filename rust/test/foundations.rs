@@ -98,8 +98,12 @@ fn opaque_map_order_shared_stacks_and_unknown_error_codes_survive() -> Result<()
 }
 
 #[test]
-fn local_disagree_and_repair_no_repl_keep_numeric_wire_codes() -> Result<()> {
-    for (code, number) in [(Code::LocalDisagree, 10028), (Code::RepairNoRepl, 10021)] {
+fn library_error_codes_keep_numeric_wire_values() -> Result<()> {
+    for (code, number) in [
+        (Code::LocalDisagree, 10028),
+        (Code::RepairNoRepl, 10021),
+        (Code::RpcTimeout, 10035),
+    ] {
         assert_eq!(code.number(), number);
         assert_eq!(Code::from_number(number), code);
         let error = Error::new(code, "repair required");

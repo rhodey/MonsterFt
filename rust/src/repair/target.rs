@@ -105,7 +105,7 @@ fn response_error(message: &Value) -> Result<Error> {
     decode(field(message, "error").unwrap_or(message).clone())
 }
 fn transient(error: &Error) -> bool {
-    matches!(error.code, Some(Code::AppendTimeout | Code::SendError))
+    matches!(error.code, Some(Code::RpcTimeout | Code::SendError))
 }
 
 impl RepairTarget {
@@ -264,7 +264,7 @@ impl RepairTarget {
             let result = match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(failure(Code::NodeNotOpen, "repair request retired")),
-                Err(_) => Err(Error::new(Code::AppendTimeout, format!("{kind} timeout"))),
+                Err(_) => Err(Error::new(Code::RpcTimeout, format!("{kind} timeout"))),
             };
             self.0.borrow_mut().requests.remove(&cid);
             self.check()?;

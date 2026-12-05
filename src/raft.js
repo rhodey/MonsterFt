@@ -116,7 +116,7 @@ class RaftEngine {
     const cid = message.cid ?? this.random.cid()
     const timer = this.executor.after(timeout, () => {
       if (!this.requests.delete(cid)) { return }
-      callback(timeoutError ?? failure(`${message.type} timeout`, Err.APPEND_TIMEOUT))
+      callback(timeoutError ?? failure(`${message.type} timeout`, Err.RPC_TIMEOUT))
     })
     this.requests.set(cid, { to, timer, callback, validate })
     this.send(to, { ...message, cid })
@@ -407,7 +407,8 @@ class RaftEngine {
       util.validate(util.schemas.nonnegativeSeq, reply.seq, 'append ACK seq')
       return true
     }
-    state.cid = this.request(state.to, msg, this.opts.appendTimeout, onReply, validateReply)
+    state.cid = this.request(state.to, msg, this.opts.appendTimeout, onReply, validateReply,
+      failure('append timeout', Err.APPEND_TIMEOUT))
   }
 
   appendRequest(from, msg) {

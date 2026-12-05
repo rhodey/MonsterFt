@@ -439,7 +439,7 @@ test('restart before a retired boundary cannot leave a reader held after the lea
 })
 
 test('repair reports retry only transient failures and use a new request CID', (t) => {
-  for (const code of [Err.APPEND_TIMEOUT, Err.SEND_ERROR]) {
+  for (const code of [Err.RPC_TIMEOUT, Err.SEND_ERROR]) {
     const f = fixture()
     const d = protocol({ repairPages: 2 }, f.nodes, 'd').setup()
     try {
@@ -636,7 +636,7 @@ test('winning groups may use different quorums and failed byte providers are ski
   t.end()
 })
 
-for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Err.SEND_ERROR]]) {
+for (const [name, code] of [['timeout', Err.RPC_TIMEOUT], ['send failure', Err.SEND_ERROR]]) {
   test(`repair fetch ${name} preserves providers and the repair deadline`, (t) => {
     const f = fixture(undefined, { electionTimeout: 10_000, appendTimeout: 100 })
     try {
@@ -647,7 +647,7 @@ for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Er
       const { session } = donor
       const deadline = f.proc.executor.timers.get(donor.timer).due
       const fail = (request, from) => {
-        if (code === Err.APPEND_TIMEOUT) {
+        if (code === Err.RPC_TIMEOUT) {
           for (const id of ['b', 'c', 'd']) {
             for (const cid of [...engine.replication.get(id).heartbeatCids]) {
               f.rpc({ type: 'ack', cid, term: engine.term, seq: engine.seq }, id)
