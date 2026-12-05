@@ -180,7 +180,7 @@ impl Default for SupervisorOptions {
     fn default() -> Self {
         Self {
             restart_delay: Duration::from_millis(1000),
-            startup_timeout: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(5),
             mailbox_capacity: 128,
         }
     }
