@@ -568,7 +568,8 @@ class RepairEngine extends MonsterEngine {
         if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
         const donor = this.donor
         if (!donor || donor.session.target !== from || donor.session.attempt !== message.attempt || message.term !== this.term) {
-          throw this.readyRepair?.error ?? failed('repair attempt is not active')
+          this.rpcError(from, cid, this.readyRepair?.error ?? failed('repair attempt is not active'))
+          return
         }
         if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }
         this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
@@ -618,6 +619,9 @@ class RepairEngine extends MonsterEngine {
         this.repairAck(from, cid, { session, ...result })
       } else { this.readRepairDb2(from, message, donor) }
     } catch (error) {
+      if (![Err.RPC_ILLEGAL, Err.NOT_LEADER, Err.TERM_DIFF, Err.REPAIR_BUSY, Err.REPAIR_FAILED].includes(error.code)) {
+        throw error
+      }
       if (util.isCid(message.cid)) { this.rpcError(from, message.cid, error) }
       else { this.warn(error) }
     }

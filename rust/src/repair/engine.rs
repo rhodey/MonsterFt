@@ -1294,10 +1294,24 @@ impl Engine {
         }
         let handled = (|| -> Result<()> {
             let request: RepairMessage = decode(message.clone())?;
-            request.validate()?;
+            request
+                .validate()
+                .map_err(|error| error.with_code(Code::RpcIllegal))?;
             self.handle_repair(ctx, from, request)
         })();
         if let Err(error) = handled {
+            if !matches!(
+                error.code,
+                Some(
+                    Code::RpcIllegal
+                        | Code::NotLeader
+                        | Code::TermDiff
+                        | Code::RepairBusy
+                        | Code::RepairFailed
+                )
+            ) {
+                return Err(error);
+            }
             if let Some(cid) = cid.filter(|id| is_cid(id)) {
                 self.rpc_error(ctx, from.into(), cid.into(), error, None);
             } else {
@@ -1352,12 +1366,14 @@ impl Engine {
                 let Some(donor) = self.repair.donor.as_ref().filter(|d| {
                     d.session.target == from && d.session.attempt == attempt && term == self.term
                 }) else {
-                    return Err(self
+                    let error = self
                         .repair
                         .ready
                         .as_ref()
                         .and_then(|r| r.error.clone())
-                        .unwrap_or_else(|| failed("repair attempt is not active")));
+                        .unwrap_or_else(|| failed("repair attempt is not active"));
+                    self.rpc_error(ctx, from.into(), cid, error, None);
+                    return Ok(());
                 };
                 if donor.phase != Phase::Ready {
                     return self.repair_ack(ctx, from, &cid, fields([("pending", true.into())]));
