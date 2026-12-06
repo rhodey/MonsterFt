@@ -10,6 +10,15 @@ IPC on linux uses [shmem-ipc](https://github.com/diwic/shmem-ipc). IPC on macOS 
 
 The Rust crate will version match the JS upon closer scrutiny.
 
+## Build
+
+Add to .cargo/config.toml:
+
+```toml
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_DBPAGE_VTAB SQLITE_DEFAULT_DEFENSIVE"
+```
+
 ## Tests
 
 ```sh
@@ -24,7 +33,7 @@ python3 test/supervised_fault_smoke.py --no-build
 
 ## Bench
 
-[bench/README.md](bench/README.md) (complete)
+[bench/README.md](/rust/bench/README.md) (complete)
 
 #### Latency (p95)
 
