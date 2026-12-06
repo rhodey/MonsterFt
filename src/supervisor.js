@@ -104,7 +104,7 @@ class Supervisor extends EventEmitter {
   }
 
   _spawn(run, role, entry) {
-    const child = spawn(process.execPath, [entry.file, ...entry.args], {
+    const child = spawn(process.execPath, [entry.file, role, ...entry.args], {
       stdio: ['ignore', 'inherit', 'inherit'],
     })
     const record = { child, ended: false, exited: oneShot(), killFailed: oneShot() }

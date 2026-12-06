@@ -415,7 +415,7 @@ test('Supervisor graceful close releases real SQLite owners and reopens retained
         return {
           gate,
           children: Object.fromEntries(roles.map((role) => [role, {
-            file: owner, args: [role, id, base, local.paths[role]],
+            file: owner, args: [id, base, local.paths[role]],
           }])),
           ready: async (children) => { run.children = children; await local.ready() },
           failed: local.failed,
@@ -512,7 +512,7 @@ test('real startup database failures reach Gate over IPC before coordinated owne
       return {
         gate,
         children: Object.fromEntries(roles.map((role) => [role, {
-          file: owner, args: [role, 'a', base, local.paths[role]],
+          file: owner, args: ['a', base, local.paths[role]],
         }])),
         ready: async (owners) => { children = owners; await local.ready() },
         failed: local.failed,

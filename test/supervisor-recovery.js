@@ -97,7 +97,7 @@ async function processCluster(options = {}) {
         return {
           gate,
           children: Object.fromEntries(allRoles.map((role) => [role, {
-            file: owner, args: [role, id, base, local ? local.paths[role] : path.join(attempt, role)],
+            file: owner, args: [id, base, local ? local.paths[role] : path.join(attempt, role)],
           }])),
           ready: async (children) => {
             run.children = children

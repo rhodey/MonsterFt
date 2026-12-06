@@ -1,6 +1,6 @@
 import { MonsterApply, udxClient, ErrorCodes } from '../src/index.js'
 
-const [id, socketPath, databasePath, serverUrl] = process.argv.slice(2)
+const [id, socketPath, databasePath, serverUrl] = process.argv.slice(3)
 
 const requestJson = async (url, options) => {
   const response = await fetch(url, options)

@@ -7,6 +7,7 @@ import type { EmitterEvents, LocalComponent, MaybePromise } from './types.js'
 
 export interface ChildSpec {
   file: string | URL
+  /** Passed after the child role. */
   args?: readonly string[]
 }
 
