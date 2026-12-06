@@ -103,7 +103,6 @@ pub async fn setup(
         let mut children = Vec::new();
         for role in COMPONENTS {
             let args = vec![
-                OsString::from(role),
                 OsString::from(&id),
                 database_path.as_os_str().to_owned(),
                 namespace.directory.as_os_str().to_owned(),

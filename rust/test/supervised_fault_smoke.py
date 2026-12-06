@@ -107,7 +107,7 @@ class Smoke:
             if parent != self.parents[node].pid:
                 continue
             for role in ROLES:
-                prefix = str(self.binaries / f"example2-{role}") + f" {node} "
+                prefix = str(self.binaries / f"example2-{role}") + f" {role} {node} "
                 if command.startswith(prefix):
                     found[role] = pid
                     self.owned.add(pid)

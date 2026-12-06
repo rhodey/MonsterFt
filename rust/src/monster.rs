@@ -124,11 +124,7 @@ impl Engine {
         if let Some(request) = &mut command.request {
             self.reply(ctx, request, Some(error), -1, None);
         }
-        let term = command.term;
         self.leader_command = Some(command);
-        if self.state == State::Leader && self.term == term {
-            self.follower(ctx, None, true)?;
-        }
         Ok(())
     }
     pub(crate) fn replication_cancelled(&mut self, ctx: &mut Context<'_>) -> Result<()> {

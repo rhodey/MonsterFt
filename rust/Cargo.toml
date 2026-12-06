@@ -1,9 +1,11 @@
 [package]
 name = "monsterft"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
+repository = "https://github.com/rhodey/MonsterFt"
+include = ["/src/**", "/README.md", "/LICENSE"]
 description = "Write apps that survive cosmic radiation"
 autotests = false
 autoexamples = false

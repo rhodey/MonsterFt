@@ -56,7 +56,7 @@ no findings
 ## `RepairTarget.request`
 
 Sends a repair request with a bounded response wait and optional retry for
-transient transport failures.
+`RPC_TIMEOUT` and send failures.
 
 ### findings
 

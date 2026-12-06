@@ -107,7 +107,6 @@ class MonsterEngine extends RaftEngine {
     if (this.leaderCommand !== leaderCommand) { return }
     if (leaderCommand.request?.scrub || leaderCommand.request?.repairComplete || leaderCommand.request?.replied || !leaderCommand.request) { this.warn(err) }
     this.reply(leaderCommand.request, err)
-    if (this.state === LEADER && this.term === leaderCommand.term) { this.follower() }
   }
 
   fenceLeader() {
@@ -440,7 +439,8 @@ class MonsterEngine extends RaftEngine {
         return true
       }
       this.request(this.leader, { type: 'fwd_cmd', term: this.term, items },
-        this.opts.appendTimeout, onReply, validateReply)
+        this.opts.appendTimeout, onReply, validateReply,
+        failure('fwd_cmd timeout', Err.APPEND_TIMEOUT))
     }
   }
 

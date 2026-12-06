@@ -8,7 +8,7 @@ use monsterft::{
     error::{Code, Error},
     local::Input,
     log::LogEntry,
-    protocol::{Entry, Envelope},
+    protocol::{Entry, Envelope, State},
     repair::types::{RepairInput, RepairMessage, RepairOptions, RepairResult, RepairSession},
     rpc::{self, Rpc},
     wire,
@@ -40,20 +40,23 @@ fn named(out: &Outputs, to: &str, name: &str) -> Vec<Value> {
         .map(|o| o.message.clone())
         .collect()
 }
-fn send(f: &mut Protocol, from: &str, message: RepairMessage) -> Outputs {
+fn repair_input(f: &Protocol, from: &str, message: RepairMessage) -> Input {
     let mut message: Value =
         wire::decode_payload(&wire::encode_payload(&message).unwrap()).unwrap();
     let Value::Map(fields) = &mut message else {
         unreachable!()
     };
     fields.push(("from".into(), from.into()));
-    f.input(Input::ClusterMessage {
+    Input::ClusterMessage {
         frame: wire::encode_frame(&Envelope {
             to: f.id.clone(),
             message,
         })
         .unwrap(),
-    })
+    }
+}
+fn send(f: &mut Protocol, from: &str, message: RepairMessage) -> Outputs {
+    f.input(repair_input(f, from, message))
 }
 fn leader() -> Protocol {
     let mut f = Protocol::new(options());
@@ -88,6 +91,147 @@ fn boundary(f: &mut Protocol) -> (RepairSession, Value) {
 }
 
 #[test]
+fn local_append_failure_during_repair_pinned_stops_all_three_procs() {
+    use monsterft::repair::{pages::ImageInfo, types::PinInfo};
+
+    let mut f = leader();
+    let (session, pin) = boundary(&mut f);
+    let result = PinInfo {
+        info: ImageInfo {
+            page_count: 3,
+            page_size: 4096,
+            auto_vacuum: 0,
+        },
+        receipt: f.receipt(),
+    };
+    f.input(Input::Repair(RepairInput::RepairDb2PinResult {
+        reply: RepairResult {
+            cid: rpc::field(&pin, "cid").unwrap().as_str().unwrap().into(),
+            session: session.clone(),
+            result: Some(wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap()),
+            error: None,
+        },
+    }));
+    let queued = f.input(Input::Append {
+        client_id: cid("queued-command"),
+        items: vec![bytes::Bytes::from_static(b"one")],
+    });
+    assert!(named(&queued, "b", "append").is_empty());
+    f.sql(
+        "CREATE TRIGGER fail_append BEFORE INSERT ON raft_log
+         BEGIN SELECT RAISE(ABORT, 'injected append fault'); END;",
+    );
+    let input = repair_input(
+        &f,
+        "b",
+        RepairMessage::RepairPinned {
+            cid: cid("pinned"),
+            session,
+            receipt: f.receipt(),
+            page_count: 3,
+        },
+    );
+    assert!(f.try_input(input).is_none(), "no peer error is published");
+    for proc in &f.procs {
+        assert!(proc.is_stopped());
+        let error = proc.fatal_error().unwrap();
+        assert_eq!(error.code, Some(Code::SqliteError));
+        assert!(error.message.contains("injected append fault"));
+    }
+}
+
+#[test]
+fn malformed_stale_and_inactive_repair_requests_remain_peer_errors() {
+    let mut f = leader();
+    let term = f.status.as_ref().unwrap().term;
+    let out = f.input(Input::ClusterMessage {
+        frame: wire::encode_frame(&Envelope {
+            to: f.id.clone(),
+            message: Value::Map(vec![
+                ("from".into(), "b".into()),
+                ("type".into(), "repair_read_db1".into()),
+                ("cid".into(), cid("malformed").into()),
+            ]),
+        })
+        .unwrap(),
+    });
+    assert_eq!(error(&out, "b").code, Some(Code::RpcIllegal));
+    let out = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairRequest {
+            cid: cid("stale"),
+            term: term - 1,
+            attempt: cid("stale-attempt"),
+            repair_pages: 256,
+            inventory: None,
+        },
+    );
+    assert_eq!(error(&out, "b").code, Some(Code::TermDiff));
+    let out = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairStatus {
+            cid: cid("status"),
+            attempt: cid("inactive"),
+            term,
+        },
+    );
+    assert_eq!(error(&out, "b").code, Some(Code::RepairFailed));
+    let session = RepairSession {
+        target: "c".into(),
+        attempt: cid("malformed-receipt"),
+        leader: "a".into(),
+        term,
+        seq: Some(1),
+        hash: Some([1; 16]),
+    };
+    let mut receipt = f.receipt();
+    receipt.entry_hash = None;
+    let out = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairPinned {
+            cid: cid("invalid-receipt"),
+            session,
+            receipt,
+            page_count: 3,
+        },
+    );
+    assert_eq!(error(&out, "b").code, Some(Code::RpcIllegal));
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+
+    let mut follower = Protocol::new(options());
+    follower.setup();
+    let out = request(&mut follower, "c", "not-leader");
+    assert_eq!(error(&out, "c").code, Some(Code::NotLeader));
+    assert!(
+        follower
+            .procs
+            .iter()
+            .all(|proc| proc.fatal_error().is_none())
+    );
+}
+
+#[test]
+fn polling_an_expired_repair_returns_its_saved_failure_without_stopping_donor() {
+    let mut f = leader();
+    let (session, _) = boundary(&mut f);
+    f.tick(f.clock + 201);
+    let out = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("expired-status"),
+            attempt: session.attempt,
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&out, "c").code, Some(Code::RepairTimeout));
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+}
+
+#[test]
 fn admission_holds_replication_and_duplicate_does_not_extend_total_deadline() {
     let mut f = leader();
     let start = f.clock;
@@ -109,6 +253,68 @@ fn admission_holds_replication_and_duplicate_does_not_extend_total_deadline() {
     assert_eq!(error(&out, "c").code, Some(Code::RepairFailed));
     let out = request(&mut f, "c", "new-attempt");
     assert_eq!(named(&out, "c", "ack").len(), 1);
+}
+
+#[test]
+fn boundary_commit_timeout_keeps_the_attempt_until_commit_or_repair_expiry() {
+    for expire in [false, true] {
+        let mut opts = options();
+        opts.election_timeout = 1000;
+        opts.append_timeout = 50;
+        opts.repair.timeout = 500;
+        let mut f = Protocol::new(opts);
+        let out = f.elect();
+        let out = f.rpc("b", ack(&page(&out, "b", true)));
+        f.complete(executes(&out).remove(0));
+        let term = f.status.as_ref().unwrap().term;
+        let start = f.clock;
+        let requested = request(&mut f, "c", "attempt");
+        let original = page(&requested, "b", true);
+        f.tick(start + 50);
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(f.status.as_ref().unwrap().term, term);
+        assert_eq!(
+            named(&request(&mut f, "c", "attempt"), "c", "ack").len(),
+            1,
+            "the original attempt remains admitted after its append timeout"
+        );
+
+        let out: Outputs = f
+            .tick(start + if expire { 501 } else { 150 })
+            .into_iter()
+            .filter(|output| kind(&output.message) == "append")
+            .collect();
+        let retry = page(&out, "b", true);
+        if let (Rpc::Append { data: original, .. }, Rpc::Append { data: retry, .. }) =
+            (&original, &retry)
+        {
+            assert_eq!(original, retry, "the same repair marker is retried");
+        }
+        let committed = f.rpc("b", ack(&retry));
+        assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(f.status.as_ref().unwrap().term, term);
+        assert_eq!(f.snapshot()[0].0.meta.applied_seq, 1);
+        assert_eq!(
+            f.snapshot()[0].1.len(),
+            2,
+            "no duplicate repair marker is appended"
+        );
+        assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+        if expire {
+            assert!(
+                named(&committed, "apply", "repair_db2_pin").is_empty(),
+                "a late committed marker cannot reopen the expired snapshot"
+            );
+            let out = request(&mut f, "c", "attempt");
+            assert_eq!(error(&out, "c").code, Some(Code::RepairFailed));
+        } else {
+            let pin = named(&committed, "apply", "repair_db2_pin").remove(0);
+            let session: RepairSession =
+                rmpv::ext::from_value(rpc::field(&pin, "session").unwrap().clone()).unwrap();
+            assert_eq!(session.attempt, cid("attempt"));
+            assert_eq!(session.seq, Some(1));
+        }
+    }
 }
 
 #[test]
@@ -178,7 +384,7 @@ fn release_before_boundary_replay_prevents_reopening_retired_snapshot() {
 }
 
 #[test]
-fn terminal_rejection_of_pin_report_closes_followers_replayed_snapshot() {
+fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
     let mut f = Protocol::new(options());
     f.setup();
     let session = RepairSession {
@@ -218,7 +424,21 @@ fn terminal_rejection_of_pin_report_closes_followers_replayed_snapshot() {
         },
     }));
     let report = named(&out, "b", "repair_pinned").remove(0);
-    let cid = rpc::field(&report, "cid")
+    let now = f.clock;
+    let expired = f.tick(now + 450);
+    assert!(named(&expired, "apply", "repair_db2_release").is_empty());
+    assert!(named(&expired, "b", "repair_pinned").is_empty());
+    let retry = named(&f.tick(now + 600), "b", "repair_pinned").remove(0);
+    assert_eq!(
+        rpc::field(&retry, "session"),
+        rpc::field(&report, "session")
+    );
+    assert_eq!(
+        rpc::field(&retry, "receipt"),
+        rpc::field(&report, "receipt")
+    );
+    assert_ne!(rpc::field(&retry, "cid"), rpc::field(&report, "cid"));
+    let cid = rpc::field(&retry, "cid")
         .unwrap()
         .as_str()
         .unwrap()

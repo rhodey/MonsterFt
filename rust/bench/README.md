@@ -28,9 +28,10 @@ for each run. See `--help` for options.
 
 ## Results
 
-December 3, 2026, Rust 0.5.2: three AWS `i8g.2xlarge` hosts (8 cores, 64 GiB
-each), local NVMe/ext4/noatime, SQLite WAL/FULL, and private TCP. Same-AZ uses
-`us-east-2b`; multi-AZ uses `2a`, `2b`, and `2c`. The same `2b` host leads both.
+On December 6, 2026, three AWS `i8g.2xlarge` hosts (8 cores, 64 GiB each) ran
+Rust 0.5.3 (`7cca76a`) with local NVMe/ext4/noatime, SQLite WAL/FULL, private
+TCP, and `XT_IPC_POLL_US=60`. The same `us-east-2b` host led both runs.
+Its followers were both in `2b` for same-AZ and in `2a` and `2c` for multi-AZ.
 
 Retention, scrub, and repair use library defaults; append timeout is 10 seconds.
 One run per configuration: 5-second warmup, then 30 seconds for latency or
@@ -43,17 +44,17 @@ One outstanding batch. Times are milliseconds until the **whole batch** returns.
 
 | CMDs per batch | Same-AZ p50 | Same-AZ p95 | Same-AZ p99 | Multi-AZ p50 | Multi-AZ p95 | Multi-AZ p99 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.873 | 0.948 | 1.250 | 1.579 | 1.798 | 2.186 |
-| 16 | 0.932 | 1.028 | 1.309 | 1.662 | 1.792 | 2.243 |
-| 32 | 1.012 | 1.121 | 1.421 | 1.717 | 1.838 | 2.306 |
-| 64 | 1.165 | 1.267 | 1.642 | 1.870 | 2.002 | 2.490 |
-| 128 | 1.518 | 1.831 | 2.226 | 2.120 | 2.271 | 2.873 |
-| 256 | 1.933 | 2.073 | 3.056 | 2.658 | 2.840 | 3.773 |
-| 512 | 2.972 | 3.113 | 4.461 | 3.661 | 3.864 | 5.184 |
-| 1024 | 5.131 | 5.293 | 7.380 | 5.728 | 5.954 | 8.011 |
-| 2048 | 9.307 | 9.528 | 15.304 | 9.994 | 10.226 | 15.999 |
-| 4096 | 17.602 | 17.879 | 25.153 | 18.189 | 18.528 | 25.806 |
-| 8192 | 34.108 | 34.640 | 42.806 | 35.102 | 35.546 | 43.846 |
+| 1 | 0.841 | 0.931 | 1.211 | 1.522 | 1.637 | 2.118 |
+| 16 | 0.875 | 0.946 | 1.260 | 1.567 | 1.704 | 2.175 |
+| 32 | 0.991 | 1.100 | 1.396 | 1.590 | 1.725 | 2.166 |
+| 64 | 1.095 | 1.220 | 1.581 | 1.802 | 1.983 | 2.408 |
+| 128 | 1.347 | 1.427 | 2.040 | 2.040 | 2.176 | 2.719 |
+| 256 | 1.875 | 1.974 | 3.005 | 2.575 | 2.716 | 3.665 |
+| 512 | 2.930 | 3.040 | 4.473 | 3.633 | 3.964 | 5.095 |
+| 1024 | 5.147 | 5.341 | 7.367 | 5.614 | 5.785 | 7.873 |
+| 2048 | 9.334 | 9.516 | 15.517 | 9.657 | 9.844 | 15.686 |
+| 4096 | 17.757 | 18.024 | 25.165 | 18.005 | 18.277 | 25.523 |
+| 8192 | 34.955 | 35.332 | 43.684 | 35.017 | 35.502 | 43.913 |
 
 ### Throughput
 
@@ -62,30 +63,28 @@ drain submitted batches. A backlog exercises paired SYNC/CMD replication.
 
 | CMDs per batch | Same-AZ CMD/s | Multi-AZ CMD/s |
 | ---: | ---: | ---: |
-| 1 | 1,603 | 906 |
-| 16 | 22,652 | 13,418 |
-| 32 | 41,230 | 25,306 |
-| 64 | 69,953 | 45,048 |
-| 128 | 106,652 | 75,618 |
-| 256 | 146,533 | 114,073 |
-| 512 | 182,466 | 156,168 |
-| 1024 | 205,916 | 188,450 |
-| 2048 | 223,200 | 215,263 |
-| 4096 | 234,048 | 228,003 |
-| 8192 | 238,598 | 237,057 |
+| 1 | 1,710 | 934 |
+| 16 | 23,987 | 14,002 |
+| 32 | 42,153 | 26,234 |
+| 64 | 71,884 | 46,586 |
+| 128 | 108,451 | 79,386 |
+| 256 | 149,868 | 117,315 |
+| 512 | 184,222 | 158,443 |
+| 1024 | 208,714 | 191,659 |
+| 2048 | 224,979 | 215,540 |
+| 4096 | 237,224 | 230,866 |
+| 8192 | 236,203 | 236,060 |
 
 ### Private-network RTT
 
-A separate 256-byte TCP_NODELAY echo probe: 1,000 samples after warmup, including
-Python processing and scheduling overhead. Dates and regions match the results
-above. `b1`–`b3` are same-AZ hosts; the multi-AZ deployment uses `a`, `c`,
-and the same leader `b3`.
+A 256-byte TCP_NODELAY echo probe took 1,000 samples per pair after warmup.
+Times include Python processing and scheduling overhead. `b3` is the shared leader.
 
 | Deployment | Pair | p50 RTT, ms | p95 RTT, ms |
 | --- | --- | ---: | ---: |
-| same-az | b1–b2 | 0.068 | 0.070 |
+| same-az | b1–b2 | 0.055 | 0.057 |
 | same-az | b1–b3 | 0.068 | 0.069 |
-| same-az | b2–b3 | 0.053 | 0.056 |
-| multi-az | a–c | 1.001 | 1.005 |
-| multi-az | a–b3 | 0.597 | 0.600 |
-| multi-az | c–b3 | 0.280 | 0.285 |
+| same-az | b2–b3 | 0.262 | 0.264 |
+| multi-az | a–c | 0.997 | 1.000 |
+| multi-az | a–b3 | 0.616 | 0.618 |
+| multi-az | c–b3 | 0.262 | 0.266 |

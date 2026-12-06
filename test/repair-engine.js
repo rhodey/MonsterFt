@@ -69,6 +69,116 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   })
 }
 
+for (const type of ['repair_pinned', 'repair_report']) {
+  test(`${type} cannot hide a local command append failure`, (t) => {
+    const f = fixture(['a', 'b', 'c'])
+    try {
+      f.begin()
+      f.input('append', { clientId: rpcId('queued-command'), items: [Buffer.from('next')] })
+      t.equal(f.proc.engine.commands.length, 1, 'the command waits for the repair pin quorum')
+      const rows = f.rows()
+      const seq = f.proc.engine.seq + 1n
+      for (const proc of f.procs) {
+        proc.db.exec(`CREATE TEMP TRIGGER fail_append BEFORE INSERT ON raft_log
+          WHEN NEW.seq = ${seq} BEGIN SELECT RAISE(ABORT, 'repair append failed'); END`)
+      }
+      const reply = type === 'repair_pinned' ? f.pinned('b') : f.vote('b')
+      t.equal(reply, undefined, 'the failed input publishes no peer reply')
+      for (const proc of f.procs) {
+        t.notOk(proc.isOpen, `${proc.role} stops instead of remaining a stalled leader`)
+        t.equal(proc._fatalError.code, Err.SQLITE_ERROR)
+        t.match(proc._fatalError.message, /repair append failed/)
+      }
+      t.equal(f.diagnostics.filter(({ type, error }) =>
+        type === 'error' && error.code === Err.SQLITE_ERROR).length, 3,
+      'all three Procs report the local storage failure')
+      t.notOk(f.diagnostics.some(({ type, error }) =>
+        type === 'warn' && error.code === Err.SQLITE_ERROR), 'storage failure is not downgraded to a warning')
+      t.deepEqual(f.rows(), rows, 'the failed input leaves no partial log append')
+    } finally { f.close() }
+    t.end()
+  })
+}
+
+test('repair request rejections leave protocol processing available', (t) => {
+  const f = fixture()
+  const follower = protocol({ repairPages: 2 }, f.nodes, 'd').setup()
+  try {
+    f.begin()
+    const session = f.getSession()
+    const checks = [
+      [f.rpcRepair('repair_read_db2', { session, group: -1 }), Err.RPC_ILLEGAL],
+      [f.rpcRepair('repair_request', { term: session.term + 1n, attempt: rpcId('stale-term'),
+        repairPages: 2, inventory: null }), Err.TERM_DIFF],
+      [f.rpcRepair('repair_request', { term: session.term, attempt: rpcId('busy'),
+        repairPages: 2, inventory: null }), Err.REPAIR_BUSY],
+      [f.rpcRepair('repair_report', { session, report: f.report() }), Err.REPAIR_FAILED],
+      [follower.rpc({ type: 'repair_request', cid: rpcId('not-leader'), term: session.term,
+        attempt: rpcId('follower-attempt'), repairPages: 2, inventory: null }, 'e'), Err.NOT_LEADER],
+    ]
+    for (const [reply, code] of checks) { t.equal(envelope(reply, 'err', 'e').code, code) }
+    t.ok([...f.procs, ...follower.procs].every((proc) => proc.isOpen), 'bad peer requests do not stop Procs')
+    t.notOk([...f.diagnostics, ...follower.diagnostics].some(({ type }) => type === 'error'))
+  } finally { f.close(); follower.close() }
+  t.end()
+})
+
+test('repair status returns a recorded timeout without stopping the donor', (t) => {
+  const f = fixture(['a', 'b', 'c'], { electionTimeout: 5000, repairTimeout: 300 })
+  try {
+    f.begin()
+    const session = f.getSession()
+    f.tick(f.proc.executor.timers.get(f.proc.engine.donor.timer).due)
+    const reply = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt })
+    t.equal(envelope(reply, 'err', 'c').code, Err.REPAIR_TIMEOUT)
+    t.ok(f.procs.every((proc) => proc.isOpen))
+    t.notOk(f.diagnostics.some(({ type }) => type === 'error'))
+  } finally { f.close() }
+  t.end()
+})
+
+for (const expire of [false, true]) {
+  test(`repair marker commit timeout preserves leadership (${expire ? 'repair expires' : 'late commitment'})`, t => {
+    const f = fixture(['a', 'b', 'c'], { appendTimeout: 60, electionTimeout: 1000, repairTimeout: 300 })
+    try {
+      f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('slow-marker'),
+        repairPages: 2, inventory: f.report() })
+      const engine = f.proc.engine
+      const donor = engine.donor
+      const deadline = f.proc.executor.timers.get(donor.timer).due
+      const seq = engine.seq
+      const waiter = [...engine.appendWaiters].find(waiter => waiter.seq === seq)
+      f.tick(f.proc.executor.timers.get(waiter.timer).due)
+      t.equal(engine.state, 'leader')
+      t.equal(engine.donor, donor, 'commit timeout retains the repair attempt')
+      t.equal(f.proc.executor.timers.get(donor.timer).due, deadline, 'commit timeout does not renew repair')
+      t.ok(f.diagnostics.some(({ type, error }) => type === 'warn' && error.code === Err.APPEND_TIMEOUT))
+      let retry = page(f.tick(f.proc.executor.timems + engine.retryms), 'b')
+      if (expire) {
+        f.tick(deadline)
+        t.equal(engine.donor, null, 'the original repair deadline retires the attempt')
+        t.equal(engine.state, 'leader', 'repair expiry does not require a leadership change')
+        retry = page(f.tick(f.proc.executor.timems + engine.retryms), 'b')
+      }
+      const committed = f.rpc({ type: 'ack', cid: retry.cid, term: engine.term, seq }, 'b')
+      t.equal(engine.appliedSeq, seq, 'the original marker can still commit')
+      t.equal(engine.seq, seq, 'no replacement marker was appended')
+      if (expire) {
+        t.equal(engine.localRepair, null, 'late commitment cannot recreate retired readers')
+        t.equal(messages(committed, 'repair_db2_pin', 'apply').length, 0)
+        t.equal(messages(committed, 'repair_db1_prepare', 'gate').length, 0)
+      } else {
+        t.equal(engine.donor, donor)
+        t.equal(engine.donor.session.seq, seq)
+        t.equal(messages(committed, 'repair_db2_pin', 'apply').length, 1)
+        t.equal(messages(committed, 'repair_db1_prepare', 'gate').length, 1)
+      }
+      t.notOk(f.diagnostics.some(({ type }) => type === 'error'))
+    } finally { f.close() }
+    t.end()
+  })
+}
+
 test('DB1 preparation keeps each Proc outcome until ordinary output agreement', async (t) => {
   for (const fails of [false, true]) {
     const f = fixture()
@@ -397,7 +507,7 @@ test('restart before a retired boundary cannot leave a reader held after the lea
 })
 
 test('repair reports retry only transient failures and use a new request CID', (t) => {
-  for (const code of [Err.APPEND_TIMEOUT, Err.SEND_ERROR]) {
+  for (const code of [Err.RPC_TIMEOUT, Err.SEND_ERROR]) {
     const f = fixture()
     const d = protocol({ repairPages: 2 }, f.nodes, 'd').setup()
     try {
@@ -594,7 +704,7 @@ test('winning groups may use different quorums and failed byte providers are ski
   t.end()
 })
 
-for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Err.SEND_ERROR]]) {
+for (const [name, code] of [['timeout', Err.RPC_TIMEOUT], ['send failure', Err.SEND_ERROR]]) {
   test(`repair fetch ${name} preserves providers and the repair deadline`, (t) => {
     const f = fixture(undefined, { electionTimeout: 10_000, appendTimeout: 100 })
     try {
@@ -605,7 +715,7 @@ for (const [name, code] of [['timeout', Err.APPEND_TIMEOUT], ['send failure', Er
       const { session } = donor
       const deadline = f.proc.executor.timers.get(donor.timer).due
       const fail = (request, from) => {
-        if (code === Err.APPEND_TIMEOUT) {
+        if (code === Err.RPC_TIMEOUT) {
           for (const id of ['b', 'c', 'd']) {
             for (const cid of [...engine.replication.get(id).heartbeatCids]) {
               f.rpc({ type: 'ack', cid, term: engine.term, seq: engine.seq }, id)
@@ -691,6 +801,9 @@ test('leader DB2 read failures may use follower quorum but DB1 donation must rem
       if (owner === 'db1') {
         t.equal(f.proc.engine.donor, null, 'DB1 has no alternate donor and aborts the attempt')
         t.equal(f.proc.engine.readyRepair.error.code, Err.SQLITE_ERROR)
+        const status = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt })
+        t.equal(envelope(status, 'err', 'e').code, Err.SQLITE_ERROR, 'status returns the recorded snapshot failure')
+        t.ok(f.procs.every((proc) => proc.isOpen), 'reporting an earlier repair failure does not stop the donor')
       } else {
         t.ok(f.proc.engine.donor, 'a failed leader DB2 inventory is an unavailable vote')
         for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }

@@ -605,9 +605,7 @@ impl Engine {
             Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
                 self.vote_self(ctx)?;
-                if self.state != State::Leader {
-                    self.reset_election(ctx)?;
-                }
+                self.reset_election(ctx)?;
                 Ok(())
             }
             Task::Heartbeat => self.heartbeat(ctx),

@@ -1,7 +1,7 @@
 import { MonsterProc, udxClient, ErrorCodes } from '../src/index.js'
 
 const nodeIds = ['1', '2', '3']
-const [id, socketPath, databasePath] = process.argv.slice(2)
+const [id, socketPath, databasePath] = process.argv.slice(3)
 const socket = await udxClient(socketPath)
 const localSend = (to, frame) => {
   if (to !== 'gate') { throw new Error(`unexpected local destination: ${to}`) }

@@ -57,6 +57,22 @@ fn ack(target: &RepairTarget, outgoing: &Outgoing, fields: Vec<(&str, Value)>) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn one_rpc_timeout_leaves_the_total_repair_deadline_active() {
+    let (target, mut outgoing) = target(1000);
+    let deadline = target.deadline();
+    let error = target
+        .request("b", "repair_discover", vec![], false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(Code::RpcTimeout));
+    assert!(outgoing.try_recv().is_ok());
+    assert!(outgoing.try_recv().is_err());
+    assert!(target.0.borrow().requests.is_empty());
+    assert_eq!(target.deadline(), deadline);
+    assert!(target.check().is_ok());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retries_keep_one_deadline_and_retire_pending_requests() {
     let (target, mut outgoing) = target(65);
     let requests = target.request("b", "repair_status", vec![], true);

@@ -12,6 +12,7 @@ export const NOT_COMMIT: 10010
 export const HEARTBEAT_TIMEOUT: 10011
 export const APPEND_TIMEOUT: 10012
 export const RPC_ILLEGAL: 10013
+export const RPC_TIMEOUT: 10035
 export const RAFT_ILLEGAL: 10014
 export const SEND_ERROR: 10015
 export const APPLY_ERROR: 10016
@@ -50,6 +51,7 @@ export const ErrorCodes: Readonly<{
   HEARTBEAT_TIMEOUT: typeof HEARTBEAT_TIMEOUT
   APPEND_TIMEOUT: typeof APPEND_TIMEOUT
   RPC_ILLEGAL: typeof RPC_ILLEGAL
+  RPC_TIMEOUT: typeof RPC_TIMEOUT
   RAFT_ILLEGAL: typeof RAFT_ILLEGAL
   SEND_ERROR: typeof SEND_ERROR
   APPLY_ERROR: typeof APPLY_ERROR

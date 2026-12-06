@@ -64,6 +64,6 @@ Keep tests under `test/`, registered in `Cargo.toml`. Use focused regressions,
 then formatting, Clippy, the full suite, and all three examples for runtime changes.
 [CI](../.github/workflows/rust.yml) lists the full checks. Isolate test databases
 and IPC resources; prefer deterministic fault injection over timing thresholds.
-See [test/README.md](test/README.md) and [bench/README.md](bench/README.md) for commands.
+See [README.md](README.md#tests) and [bench/README.md](bench/README.md) for commands.
 Keep dependencies pinned, README introductory, and review notes focused on what
 functions do and their accepted or deferred findings.

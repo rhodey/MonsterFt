@@ -8,6 +8,10 @@ state or transaction requirements. `MONSTER_ILLEGAL` covers violations of
 startup, execution order, pending work, or local coordination state, including
 the Proc executor. These categories do not determine warn or fatal handling.
 
+`RPC_TIMEOUT` covers individual peer request deadlines. Append waits and data
+replication retain `APPEND_TIMEOUT`; heartbeats retain `HEARTBEAT_TIMEOUT`.
+The complete repair attempt uses `REPAIR_TIMEOUT`.
+
 `MONSTER_CORRUPT` covers invalid Monster records and protocol or Apply metadata.
 `LOG_CORRUPT` covers invalid log rows, sequences, terms, and election fields.
 `GENERATION_DIFF` stops an owner superseded by another startup.

@@ -708,7 +708,7 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
 }
 
 #[test]
-fn failed_scrub_cmd_and_sync_appends_warn_and_step_down_without_a_caller_reply() {
+fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
     for sync in [false, true] {
         let mut driver = Driver::new(Scrub {
             pages: 1,
@@ -739,7 +739,7 @@ fn failed_scrub_cmd_and_sync_appends_warn_and_step_down_without_a_caller_reply()
             .map(|(role, _)| *role)
             .collect();
         assert_eq!(reports, ProcRole::ALL);
-        assert_eq!(driver.f.status.as_ref().unwrap().state, State::Follower);
+        assert_eq!(driver.f.status.as_ref().unwrap().state, State::Leader);
         assert!(
             driver
                 .f
@@ -753,6 +753,24 @@ fn failed_scrub_cmd_and_sync_appends_warn_and_step_down_without_a_caller_reply()
                     key.as_str() == Some("type") && matches!(value.as_str(), Some("ack" | "err"))
                 })
             })));
+        driver.hold_replication_seq = None;
+        driver.advance(100);
+        assert_eq!(driver.f.status.as_ref().unwrap().state, State::Leader);
+        assert_eq!(driver.f.snapshot()[0].0.meta.pending_cmd_seq, None);
+        assert_eq!(driver.f.snapshot()[0].0.meta.applied_seq, 2);
+        assert_eq!(
+            driver
+                .executed
+                .iter()
+                .filter(|execute| execute.seq > 0)
+                .count(),
+            1
+        );
+        assert_eq!(
+            driver.f.snapshot()[0].1.len(),
+            3,
+            "the original CMD and SYNC finish without duplicate entries"
+        );
     }
 }
 

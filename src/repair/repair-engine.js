@@ -294,7 +294,7 @@ class RepairEngine extends MonsterEngine {
       this.request(local.session.leader, { type, session: local.session, ...fields }, this.rpcTimeout,
         (error) => {
           if (!error || this.localRepair !== local) { return }
-          if (error.code === Err.APPEND_TIMEOUT || error.code === Err.SEND_ERROR) {
+          if (error.code === Err.RPC_TIMEOUT || error.code === Err.SEND_ERROR) {
             this.executor.after(this.retryms, send)
           } else {
             // A restarted follower may replay an old boundary after forgetting
@@ -389,7 +389,7 @@ class RepairEngine extends MonsterEngine {
       donor.phase = PHASE_COMMITTING
       this.appendEntry(pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages }), (error) => {
         if (this.donor !== donor) { return }
-        if (error) { this.endRepair(false, error); this.follower() }
+        if (error) { this.warn(error) }
       })
       return
     }
@@ -526,7 +526,7 @@ class RepairEngine extends MonsterEngine {
       const received = (error, result) => {
         if (this.donor !== donor) { return }
         if (error) {
-          if ([Err.APPEND_TIMEOUT, Err.SEND_ERROR].includes(error.code)) { transientError = error }
+          if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(error.code)) { transientError = error }
           else { donor.unavailable.add(source) }
           next(index + 1)
         } else { callback(null, result) }
@@ -568,7 +568,8 @@ class RepairEngine extends MonsterEngine {
         if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
         const donor = this.donor
         if (!donor || donor.session.target !== from || donor.session.attempt !== message.attempt || message.term !== this.term) {
-          throw this.readyRepair?.error ?? failed('repair attempt is not active')
+          this.rpcError(from, cid, this.readyRepair?.error ?? failed('repair attempt is not active'))
+          return
         }
         if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }
         this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
@@ -618,6 +619,9 @@ class RepairEngine extends MonsterEngine {
         this.repairAck(from, cid, { session, ...result })
       } else { this.readRepairDb2(from, message, donor) }
     } catch (error) {
+      if (![Err.RPC_ILLEGAL, Err.NOT_LEADER, Err.TERM_DIFF, Err.REPAIR_BUSY, Err.REPAIR_FAILED].includes(error.code)) {
+        throw error
+      }
       if (util.isCid(message.cid)) { this.rpcError(from, message.cid, error) }
       else { this.warn(error) }
     }

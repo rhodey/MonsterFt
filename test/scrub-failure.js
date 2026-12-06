@@ -5,7 +5,7 @@ import { readDatabase, readState } from '../src/storage.js'
 import * as Err from '../src/error.js'
 
 for (const phase of ['cmd', 'sync']) {
-  test(`failed scrub ${phase.toUpperCase()} append warns before leader step-down`, (t) => {
+  test(`timed out scrub ${phase.toUpperCase()} append warns while replication continues`, (t) => {
     const f = protocol({
       scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
       keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
@@ -35,8 +35,10 @@ for (const phase of ['cmd', 'sync']) {
         error.code === Err.APPEND_TIMEOUT && error.message === 'quorum append timeout')
       t.deepEqual(warnings.map(({ role }) => role), ['procA', 'procB', 'procC'],
         'each local Proc reports the failed quorum append')
-      t.ok(f.procs.every((proc) => proc.engine.state === 'follower'),
-        'the failed scrub append relinquishes leadership')
+      t.ok(f.procs.every((proc) => proc.engine.state === 'leader'),
+        'the timed out scrub append retains leadership')
+      t.equal(engine.leaderCommand, command, 'the same command remains pending')
+      t.equal(engine.seq, entry.seq, 'the timeout does not append another entry')
       t.notOk(outputs(result).some(({ message }) => message.type === 'ack' || message.type === 'err'),
         'an internal scrub sends no result to a nonexistent caller')
       t.notOk(f.diagnostics.some(({ type }) => type === 'error'),

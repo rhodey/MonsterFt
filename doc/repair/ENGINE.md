@@ -198,7 +198,8 @@ no findings
 
 ## `reportToLeader`
 
-Delivers a local pin or inventory report to the active repair leader.
+Delivers a local pin or inventory report to the active repair leader, retrying
+`RPC_TIMEOUT` and send failures.
 
 ### findings
 
@@ -324,7 +325,8 @@ no findings
 
 ## `fetchGroup`
 
-Retrieves a winning DB2 group from an available agreeing provider.
+Retrieves a winning DB2 group from an available agreeing provider; `RPC_TIMEOUT`
+and send failures leave that provider eligible for later requests.
 
 ### findings
 

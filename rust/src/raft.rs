@@ -285,8 +285,7 @@ impl Engine {
                     .is_some_and(|donor| donor.session.same_attempt(&session))
                     && let Some(error) = error
                 {
-                    self.end_repair(ctx, false, Some(error))?;
-                    self.follower(ctx, None, true)?;
+                    self.warn(ctx, error);
                 }
             }
         }

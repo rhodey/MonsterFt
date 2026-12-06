@@ -22,7 +22,7 @@ class Supervisor extends EventEmitter {
       throw new Err.ErrorWithCode('Supervisor arguments are illegal', Err.ARGUMENT_ILLEGAL)
     }
     this.restartDelay = opts.restartDelay ?? 1_000
-    this.startupTimeout = opts.startupTimeout ?? 30_000
+    this.startupTimeout = opts.startupTimeout ?? 5_000
     if (!Number.isSafeInteger(this.restartDelay) || this.restartDelay < 0 ||
         !Number.isSafeInteger(this.startupTimeout) || this.startupTimeout < 1) {
       throw new Err.ErrorWithCode('Supervisor timeouts are illegal', Err.ARGUMENT_ILLEGAL)
@@ -104,7 +104,7 @@ class Supervisor extends EventEmitter {
   }
 
   _spawn(run, role, entry) {
-    const child = spawn(process.execPath, [entry.file, ...entry.args], {
+    const child = spawn(process.execPath, [entry.file, role, ...entry.args], {
       stdio: ['ignore', 'inherit', 'inherit'],
     })
     const record = { child, ended: false, exited: oneShot(), killFailed: oneShot() }

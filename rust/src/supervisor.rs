@@ -54,6 +54,7 @@ impl ChildRole {
 #[derive(Debug)]
 pub struct ChildSpec {
     pub program: PathBuf,
+    /// Arguments passed after the child role.
     pub args: Vec<OsString>,
     pub fd_mappings: Vec<FdMapping>,
 }
@@ -180,7 +181,7 @@ impl Default for SupervisorOptions {
     fn default() -> Self {
         Self {
             restart_delay: Duration::from_millis(1000),
-            startup_timeout: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(5),
             mailbox_capacity: 128,
         }
     }
@@ -836,6 +837,7 @@ fn spawn_child(
     }
     let mut command = ProcessCommand::new(spec.program);
     command
+        .arg(role.as_str())
         .args(spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())

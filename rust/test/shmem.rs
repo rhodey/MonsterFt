@@ -15,6 +15,27 @@ async fn pair(options: ShmemOptions) -> (ShmemEndpoint, ShmemEndpoint) {
     (a, b)
 }
 #[test]
+fn ready_sender_publishes_before_its_receive_loop_runs() {
+    rt().block_on(async {
+        let (a, mut b) = pair(ShmemOptions::default()).await;
+        let sender = a.sender();
+        let data = Bytes::from_static(b"already in the ring");
+        sender.send(data.clone()).unwrap();
+        assert_eq!(sender.queued_bytes(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), b.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            data
+        );
+        drop(a);
+        assert!(sender.is_stopped());
+        assert!(sender.send(Bytes::new()).is_err());
+    });
+}
+
+#[test]
 fn exact_frames_across_ring_wraps_and_large_then_small() {
     rt().block_on(async {
         let (mut a, mut b) = pair(ShmemOptions {
@@ -173,6 +194,37 @@ fn dropped_peer_and_stop_wake_readiness_and_receive() {
             stop_task
         );
         assert!(result.unwrap().is_err());
+    });
+}
+#[test]
+fn polling_still_observes_peer_close() {
+    // Isolate the process-wide setting from tests running on other threads.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "peer_close_during_poll", "--ignored"])
+        .env("XT_IPC_POLL_US", "5000000")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "subprocess fixture"]
+fn peer_close_during_poll() {
+    rt().block_on(async {
+        let (mut a, b) = pair(ShmemOptions::default()).await;
+        a.sender().send(Bytes::from_static(b"request")).unwrap();
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(b);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), a.recv()),
+            close
+        );
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     });
 }
 #[test]

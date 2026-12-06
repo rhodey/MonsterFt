@@ -69,7 +69,7 @@ test('repair page requests allow relay time while control requests use the short
     try {
       const result = await target.request('b', type, {}, false).catch((error) => error)
       if (type === 'repair_status') {
-        t.equal(result.code, Err.APPEND_TIMEOUT, 'control delivery does not wait for a whole group budget')
+        t.equal(result.code, Err.RPC_TIMEOUT, 'control delivery does not wait for a whole group budget')
       } else {
         t.equal(result.marker, 'delayed reply', `${type} permits a response after the per-peer timeout`)
       }

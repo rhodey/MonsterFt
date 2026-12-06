@@ -25,12 +25,12 @@ pub struct ChildArgs {
 
 impl ChildArgs {
     pub fn parse() -> Result<Self> {
-        let args: Vec<_> = std::env::args().skip(1).collect();
+        let args: Vec<_> = std::env::args().skip(2).collect();
 
         if args.len() != 5 || !NODES.contains(&args[0].as_str()) {
             return Err(Error::new(
                 Code::ArgumentIllegal,
-                "expected nodeId databasePath ipcDirectory ipcPrefix parentFd",
+                "expected role nodeId databasePath ipcDirectory ipcPrefix parentFd",
             ));
         }
 

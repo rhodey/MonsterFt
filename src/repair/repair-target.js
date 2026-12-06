@@ -115,7 +115,7 @@ class RepairTarget {
             clearTimeout(pending.timer)
             err ? reject(err) : resolve(reply)
           }
-          const timer = setTimeout(() => finish(error(`${type} timeout`, Err.APPEND_TIMEOUT)),
+          const timer = setTimeout(() => finish(error(`${type} timeout`, Err.RPC_TIMEOUT)),
             Math.min(timeout, this.settings.deadline - Date.now()))
           this.requests.set(cid, { to, finish, timer })
           try {
@@ -125,7 +125,7 @@ class RepairTarget {
           } catch (err) { finish(Err.wrapError(err, Err.SEND_ERROR)) }
         })
       } catch (err) {
-        if (!retry || ![Err.APPEND_TIMEOUT, Err.SEND_ERROR].includes(err.code)) { throw err }
+        if (!retry || ![Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code)) { throw err }
         await this.wait()
       }
     }

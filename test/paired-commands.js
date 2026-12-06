@@ -224,7 +224,21 @@ for (const cause of ['term', 'timeout']) {
       t.equal(messages(failed, 'execute', 'apply').length, 0)
       const late = ack(f, page(decided))
       t.equal(clientReplies(late, 'second').length, 0, 'the stale ACK cannot settle the new caller again')
-      t.equal(f.proc.engine.state, 'follower')
+      t.equal(f.proc.engine.state, cause === 'term' ? 'follower' : 'leader')
+      if (cause === 'timeout') {
+        const engine = f.proc.engine
+        const retry = f.tick(f.proc.executor.timems + engine.retryms)
+        const committed = ack(f, page(retry))
+        const execute = messages(committed, 'execute', 'apply')[0]
+        t.equal(execute.seq, 3n, 'a later retry commits the original pair')
+        f.complete(execute, [[0, 'second']])
+        const completed = decision(f, 3n)
+        t.equal(clientReplies(completed, 'second').length, 0, 'later agreement cannot settle the timed-out caller twice')
+        ack(f, page(completed))
+        t.equal(engine.leaderCommand, null, 'ordinary application completes the pending command')
+        t.deepEqual(f.rows().slice(1).map(({ entry }) => unpack(entry).type),
+          ['cmd', 'sync', 'cmd', 'sync'], 'neither CMD nor SYNC is appended twice')
+      }
       t.deepEqual(errors(f), [])
     } finally { f.close() }
     t.end()
