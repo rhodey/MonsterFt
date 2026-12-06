@@ -1,6 +1,6 @@
 # MonsterFt
 
-MonsterFt for Rust lives here. The Rust crate is given version `0.5.x` even though it follows JS `0.9.x`.
+[MonsterFt](https://github.com/rhodey/MonsterFt) for Rust lives here. The Rust crate is given version `0.5.x` even though it follows JS `0.9.x`.
 
 MonsterFt is architected around 5 processes: Gate, Proc A/B/C, Apply and `send` and `localSend` for IPC.
 
