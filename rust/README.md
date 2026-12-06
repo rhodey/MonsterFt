@@ -12,13 +12,14 @@ The Rust crate will version match the JS upon closer scrutiny.
 
 ## Tests
 
-[test/README.md](test/README.md)
-
 ```sh
-cargo test --all-targets
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
 ./example1/entry.sh
 ./example2/entry.sh
 ./example3/entry.sh
+python3 test/supervised_fault_smoke.py --no-build
 ```
 
 ## Bench
