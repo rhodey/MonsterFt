@@ -1,5 +1,7 @@
 //! Linux SPSC byte rings. Only readiness/lifetime bytes use a socket;
 //! complete MonsterFt frames travel through the rings, without re-encoding.
+//! Set `XT_IPC_POLL_US` to poll cooperatively for a reply for that many microseconds
+//! after sending. The default of zero waits for readiness notifications.
 use bytes::Bytes;
 use shmem_ipc::sharedring;
 use std::{
@@ -12,6 +14,7 @@ use std::{
         unix::net::UnixStream,
     },
     rc::{Rc, Weak},
+    time::{Duration, Instant},
 };
 use tokio::{io::unix::AsyncFd, sync::Notify};
 
@@ -48,6 +51,22 @@ impl ShmemOptions {
         Ok(())
     }
 }
+fn poll_window() -> io::Result<Duration> {
+    match std::env::var("XT_IPC_POLL_US") {
+        Err(std::env::VarError::NotPresent) => return Ok(Duration::ZERO),
+        Ok(value) => {
+            if let Ok(us) = value.parse::<u64>() {
+                return Ok(Duration::from_micros(us));
+            }
+        }
+        Err(_) => {}
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "XT_IPC_POLL_US must be a nonnegative integer in microseconds",
+    ))
+}
+
 fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -165,6 +184,7 @@ impl ShmemHandles {
     }
 }
 struct Queue {
+    poll_until: Option<Instant>,
     tx: sharedring::Sender<u8>,
     ready: bool,
     sent: usize,
@@ -227,6 +247,7 @@ impl Queue {
     }
 }
 struct Outbound {
+    poll_window: Duration,
     queue: RefCell<Queue>,
     options: ShmemOptions,
     wake: Notify,
@@ -274,6 +295,9 @@ impl ShmemSender {
         // receive loop drains partial frames and the queue in FIFO order.
         let publish =
             q.ready && q.frames.is_empty() && frame.len() + 4 <= outbound.options.ring_bytes;
+        if !outbound.poll_window.is_zero() {
+            q.poll_until = Some(Instant::now() + outbound.poll_window);
+        }
         q.bytes += frame.len();
         q.frames.push_back(frame);
         if publish {
@@ -282,7 +306,7 @@ impl ShmemSender {
                 outbound.stop();
                 return Err(error);
             }
-            if q.frames.is_empty() {
+            if q.frames.is_empty() && outbound.poll_window.is_zero() {
                 return Ok(());
             }
         }
@@ -342,6 +366,7 @@ impl ShmemEndpoint {
         control: UnixStream,
         options: ShmemOptions,
     ) -> io::Result<Self> {
+        let poll_window = poll_window()?;
         for fd in [
             tx.empty_signal(),
             tx.full_signal(),
@@ -364,8 +389,10 @@ impl ShmemEndpoint {
             header_len: 0,
             payload: Vec::new(),
             outbound: Rc::new(Outbound {
+                poll_window,
                 options,
                 queue: RefCell::new(Queue {
+                    poll_until: None,
                     tx,
                     ready: false,
                     sent: 0,
@@ -484,11 +511,15 @@ impl ShmemEndpoint {
             if let Some(frame) = self.read_frame()? {
                 return Ok(frame);
             }
-            let (pending, writable) = {
+            let (pending, writable, polling) = {
                 let mut q = self.outbound.queue.borrow_mut();
                 let pending = !q.frames.is_empty();
                 let writable = pending && q.tx.sender_mut().write_count().map_err(other)? > 0;
-                (pending, writable)
+                let polling = q.poll_until.is_some_and(|end| Instant::now() < end);
+                if !polling {
+                    q.poll_until = None;
+                }
+                (pending, writable, polling)
             };
             // A budget, not readiness, may have ended the turn. Recheck the rings
             // before sleeping; counters and eventfds cover concurrent transitions.
@@ -497,6 +528,7 @@ impl ShmemEndpoint {
                 continue;
             }
             tokio::select! {
+                _=tokio::task::yield_now(),if polling=>{},
                 _=self.outbound.wake.notified()=>{},
                 result=signal(&self.readable)=>result?,
                 result=signal(&self.writable),if pending=>result?,

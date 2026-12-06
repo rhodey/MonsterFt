@@ -197,6 +197,37 @@ fn dropped_peer_and_stop_wake_readiness_and_receive() {
     });
 }
 #[test]
+fn polling_still_observes_peer_close() {
+    // Isolate the process-wide setting from tests running on other threads.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "peer_close_during_poll", "--ignored"])
+        .env("XT_IPC_POLL_US", "5000000")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "subprocess fixture"]
+fn peer_close_during_poll() {
+    rt().block_on(async {
+        let (mut a, b) = pair(ShmemOptions::default()).await;
+        a.sender().send(Bytes::from_static(b"request")).unwrap();
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(b);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), a.recv()),
+            close
+        );
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    });
+}
+#[test]
 fn corrupt_length_rejected_before_payload_allocation() {
     rt().block_on(async {
         use shmem_ipc::sharedring;
