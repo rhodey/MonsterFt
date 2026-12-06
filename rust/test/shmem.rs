@@ -15,6 +15,27 @@ async fn pair(options: ShmemOptions) -> (ShmemEndpoint, ShmemEndpoint) {
     (a, b)
 }
 #[test]
+fn ready_sender_publishes_before_its_receive_loop_runs() {
+    rt().block_on(async {
+        let (a, mut b) = pair(ShmemOptions::default()).await;
+        let sender = a.sender();
+        let data = Bytes::from_static(b"already in the ring");
+        sender.send(data.clone()).unwrap();
+        assert_eq!(sender.queued_bytes(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), b.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            data
+        );
+        drop(a);
+        assert!(sender.is_stopped());
+        assert!(sender.send(Bytes::new()).is_err());
+    });
+}
+
+#[test]
 fn exact_frames_across_ring_wraps_and_large_then_small() {
     rt().block_on(async {
         let (mut a, mut b) = pair(ShmemOptions {

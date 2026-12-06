@@ -11,7 +11,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 use tokio::{io::unix::AsyncFd, sync::Notify};
 
@@ -165,30 +165,98 @@ impl ShmemHandles {
     }
 }
 struct Queue {
+    tx: sharedring::Sender<u8>,
+    ready: bool,
+    sent: usize,
     frames: VecDeque<Bytes>,
     bytes: usize,
     stopped: bool,
+}
+impl Queue {
+    fn publish(&mut self, mut budget: usize) -> io::Result<()> {
+        // Bound each turn even if the consumer continuously frees ring space.
+        while budget > 0 {
+            if self.stopped {
+                return Err(stopped());
+            }
+            let Some(frame) = self.frames.front() else {
+                return Ok(());
+            };
+            let header = (frame.len() as u32).to_be_bytes();
+            let mut written = 0;
+            let offset = self.sent;
+            self.tx
+                .send_raw(|ptr, available| {
+                    let mut count = available.min(budget).min(4 + frame.len() - offset);
+                    let first = if offset < 4 {
+                        (4 - offset).min(count)
+                    } else {
+                        0
+                    };
+                    // SAFETY: The ring grants this contiguous writable region. Our source
+                    // slices are owned, disjoint, and copies are bounded by that region.
+                    unsafe {
+                        if first > 0 {
+                            std::ptr::copy_nonoverlapping(header.as_ptr().add(offset), ptr, first);
+                        }
+                        count -= first;
+                        if count > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                frame.as_ptr().add(offset + first - 4),
+                                ptr.add(first),
+                                count,
+                            );
+                        }
+                    }
+                    written = first + count;
+                    written
+                })
+                .map_err(other)?;
+            if written == 0 {
+                break;
+            }
+            budget -= written;
+            self.sent += written;
+            if self.sent == 4 + frame.len() {
+                self.bytes -= frame.len();
+                self.frames.pop_front();
+                self.sent = 0;
+            }
+        }
+        Ok(())
+    }
 }
 struct Outbound {
     queue: RefCell<Queue>,
     options: ShmemOptions,
     wake: Notify,
 }
+impl Outbound {
+    fn stop(&self) {
+        let mut q = self.queue.borrow_mut();
+        q.stopped = true;
+        q.frames.clear();
+        q.bytes = 0;
+        drop(q);
+        self.wake.notify_one();
+    }
+}
 #[derive(Clone)]
-pub struct ShmemSender(Rc<Outbound>);
+pub struct ShmemSender(Weak<Outbound>);
 impl ShmemSender {
     pub fn send(&self, frame: Bytes) -> io::Result<()> {
-        let mut q = self.0.queue.borrow_mut();
+        let outbound = self.0.upgrade().ok_or_else(stopped)?;
+        let mut q = outbound.queue.borrow_mut();
         if q.stopped {
             return Err(stopped());
         }
-        let error = if frame.len() > self.0.options.max_frame_bytes {
+        let error = if frame.len() > outbound.options.max_frame_bytes {
             Some(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "shmem frame is too large",
             ))
-        } else if q.frames.len() >= self.0.options.max_queued_messages
-            || frame.len() > self.0.options.max_queued_bytes.saturating_sub(q.bytes)
+        } else if q.frames.len() >= outbound.options.max_queued_messages
+            || frame.len() > outbound.options.max_queued_bytes.saturating_sub(q.bytes)
         {
             Some(io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -198,46 +266,55 @@ impl ShmemSender {
             None
         };
         if let Some(error) = error {
-            q.stopped = true;
-            q.frames.clear();
-            q.bytes = 0;
             drop(q);
-            self.0.wake.notify_one();
+            outbound.stop();
             return Err(error);
         }
+        // Give an immediately writable frame to the peer in this turn. The
+        // receive loop drains partial frames and the queue in FIFO order.
+        let publish =
+            q.ready && q.frames.is_empty() && frame.len() + 4 <= outbound.options.ring_bytes;
         q.bytes += frame.len();
         q.frames.push_back(frame);
+        if publish {
+            if let Err(error) = q.publish(outbound.options.ring_bytes) {
+                drop(q);
+                outbound.stop();
+                return Err(error);
+            }
+            if q.frames.is_empty() {
+                return Ok(());
+            }
+        }
         drop(q);
-        self.0.wake.notify_one();
+        outbound.wake.notify_one();
         Ok(())
     }
     pub fn stop(&self) {
-        let mut q = self.0.queue.borrow_mut();
-        q.stopped = true;
-        q.frames.clear();
-        q.bytes = 0;
-        drop(q);
-        self.0.wake.notify_one();
+        if let Some(outbound) = self.0.upgrade() {
+            outbound.stop();
+        }
     }
     pub fn is_stopped(&self) -> bool {
-        self.0.queue.borrow().stopped
+        self.0
+            .upgrade()
+            .is_none_or(|outbound| outbound.queue.borrow().stopped)
     }
     pub fn queued_bytes(&self) -> usize {
-        self.0.queue.borrow().bytes
+        self.0
+            .upgrade()
+            .map_or(0, |outbound| outbound.queue.borrow().bytes)
     }
 }
 
 /// Drive recv continuously on the owner thread. Partial ring reads/writes survive
 /// future cancellation. A large frame can span many wraps of the bounded ring.
 pub struct ShmemEndpoint {
-    sender: ShmemSender,
-    tx: sharedring::Sender<u8>,
+    outbound: Rc<Outbound>,
     rx: sharedring::Receiver<u8>,
     writable: AsyncFd<File>,
     readable: AsyncFd<File>,
     control: AsyncFd<UnixStream>,
-    ready: bool,
-    sent: usize,
     header: [u8; 4],
     header_len: usize,
     payload: Vec<u8>,
@@ -279,111 +356,53 @@ impl ShmemEndpoint {
         // Fresh socket: one byte cannot fill it. This confirms successful attachment.
         control.get_ref().write_all(&[1])?;
         Ok(Self {
-            tx,
             rx,
             writable,
             readable,
             control,
-            ready: false,
-            sent: 0,
             header: [0; 4],
             header_len: 0,
             payload: Vec::new(),
-            sender: ShmemSender(Rc::new(Outbound {
+            outbound: Rc::new(Outbound {
                 options,
                 queue: RefCell::new(Queue {
+                    tx,
+                    ready: false,
+                    sent: 0,
                     frames: VecDeque::new(),
                     bytes: 0,
                     stopped: false,
                 }),
                 wake: Notify::new(),
-            })),
+            }),
         })
     }
     pub fn sender(&self) -> ShmemSender {
-        self.sender.clone()
+        ShmemSender(Rc::downgrade(&self.outbound))
     }
     pub async fn ready(&mut self) -> io::Result<()> {
-        while !self.ready {
-            if self.sender.is_stopped() {
+        while !self.outbound.queue.borrow().ready {
+            if self.outbound.queue.borrow().stopped {
                 return Err(stopped());
             }
             tokio::select! {
                 byte = control_byte(&self.control) => {
                     match byte {
-                        Ok(1) => self.ready = true,
+                        Ok(1) => self.outbound.queue.borrow_mut().ready = true,
                         Ok(_) => {
-                            self.sender.stop();
+                            self.outbound.stop();
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "illegal shmem handshake"));
                         }
-                        Err(error) => { self.sender.stop(); return Err(error); }
+                        Err(error) => { self.outbound.stop(); return Err(error); }
                     }
                 },
-                _ = self.sender.0.wake.notified() => {},
-            }
-        }
-        Ok(())
-    }
-    fn publish(&mut self) -> io::Result<()> {
-        // Bound each turn even if the consumer continuously frees ring space.
-        let mut budget = self.sender.0.options.ring_bytes;
-        while budget > 0 {
-            let frame = {
-                let q = self.sender.0.queue.borrow();
-                if q.stopped {
-                    return Err(stopped());
-                }
-                q.frames.front().cloned()
-            };
-            let Some(frame) = frame else {
-                return Ok(());
-            };
-            let header = (frame.len() as u32).to_be_bytes();
-            let mut written = 0;
-            let offset = self.sent;
-            self.tx
-                .send_raw(|ptr, available| {
-                    let mut count = available.min(budget).min(4 + frame.len() - offset);
-                    let first = if offset < 4 {
-                        (4 - offset).min(count)
-                    } else {
-                        0
-                    };
-                    // SAFETY: The ring grants this contiguous writable region. Our source
-                    // slices are owned, disjoint, and copies are bounded by that region.
-                    unsafe {
-                        if first > 0 {
-                            std::ptr::copy_nonoverlapping(header.as_ptr().add(offset), ptr, first);
-                        }
-                        count -= first;
-                        if count > 0 {
-                            std::ptr::copy_nonoverlapping(
-                                frame.as_ptr().add(offset + first - 4),
-                                ptr.add(first),
-                                count,
-                            );
-                        }
-                    }
-                    written = first + count;
-                    written
-                })
-                .map_err(other)?;
-            if written == 0 {
-                break;
-            }
-            budget -= written;
-            self.sent += written;
-            if self.sent == 4 + frame.len() {
-                let mut q = self.sender.0.queue.borrow_mut();
-                q.frames.pop_front();
-                q.bytes -= frame.len();
-                self.sent = 0;
+                _ = self.outbound.wake.notified() => {},
             }
         }
         Ok(())
     }
     fn read_frame(&mut self) -> io::Result<Option<Bytes>> {
-        let mut budget = self.sender.0.options.ring_bytes;
+        let mut budget = self.outbound.options.ring_bytes;
         while budget > 0 {
             let mut consumed = 0;
             let header_needed = self.header_len < 4;
@@ -430,7 +449,7 @@ impl ShmemEndpoint {
                 self.header_len += consumed;
                 if self.header_len == 4
                     && u32::from_be_bytes(self.header) as usize
-                        > self.sender.0.options.max_frame_bytes
+                        > self.outbound.options.max_frame_bytes
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -451,28 +470,34 @@ impl ShmemEndpoint {
         std::mem::take(&mut self.payload).into()
     }
     async fn receive(&mut self) -> io::Result<Bytes> {
-        if !self.ready {
+        if !self.outbound.queue.borrow().ready {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "shmem is not ready",
             ));
         }
         loop {
-            self.publish()?;
+            self.outbound
+                .queue
+                .borrow_mut()
+                .publish(self.outbound.options.ring_bytes)?;
             if let Some(frame) = self.read_frame()? {
                 return Ok(frame);
             }
-            let pending = !self.sender.0.queue.borrow().frames.is_empty();
+            let (pending, writable) = {
+                let mut q = self.outbound.queue.borrow_mut();
+                let pending = !q.frames.is_empty();
+                let writable = pending && q.tx.sender_mut().write_count().map_err(other)? > 0;
+                (pending, writable)
+            };
             // A budget, not readiness, may have ended the turn. Recheck the rings
             // before sleeping; counters and eventfds cover concurrent transitions.
-            if self.rx.receiver_mut().read_count().map_err(other)? > 0
-                || (pending && self.tx.sender_mut().write_count().map_err(other)? > 0)
-            {
+            if writable || self.rx.receiver_mut().read_count().map_err(other)? > 0 {
                 tokio::task::yield_now().await;
                 continue;
             }
             tokio::select! {
-                _=self.sender.0.wake.notified()=>{},
+                _=self.outbound.wake.notified()=>{},
                 result=signal(&self.readable)=>result?,
                 result=signal(&self.writable),if pending=>result?,
                 result = control_byte(&self.control) => {
@@ -485,13 +510,13 @@ impl ShmemEndpoint {
     pub async fn recv(&mut self) -> io::Result<Bytes> {
         let result = self.receive().await;
         if result.is_err() {
-            self.sender.stop();
+            self.outbound.stop();
         }
         result
     }
 }
 impl Drop for ShmemEndpoint {
     fn drop(&mut self) {
-        self.sender.stop();
+        self.outbound.stop();
     }
 }
