@@ -8,7 +8,7 @@ This design lends itself to a very literal JS-to-Rust port with one current-thre
 
 IPC on linux uses [shmem-ipc](https://github.com/diwic/shmem-ipc). IPC on macOS uses [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2).
 
-The Rust crate will version match the JS upon closer scrutiny.
+The Rust crate will version match the JS upon closer review.
 
 ## Build
 
