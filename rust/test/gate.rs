@@ -1315,7 +1315,7 @@ async fn rejected_shutdown_admission_does_not_mark_gate_stopped() {
         mailbox_capacity: 1,
         ..Default::default()
     });
-    h.gate.on(EventKind::Change, |_| {}).unwrap();
+    drop(h.gate.open());
     assert_eq!(
         h.gate.close().await.unwrap_err().code,
         Some(Code::SendError)
@@ -1323,6 +1323,65 @@ async fn rejected_shutdown_admission_does_not_mark_gate_stopped() {
     assert!(!h.gate.is_stopped());
     assert!(h.gate.stop().is_err());
     assert!(!h.gate.is_stopped());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn synchronous_listener_and_waiter_registration_sees_queued_incoming_events() {
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            for seq in 1..=32_i64 {
+                let status = monsterft::protocol::Status {
+                    state: monsterft::protocol::State::Follower,
+                    leader: Some("b".into()),
+                    term: 1,
+                    seq,
+                    commit_seq: seq,
+                    commit_term: 1,
+                    followers: vec![],
+                };
+                let payloads = vec![Bytes::from(
+                    wire::encode_payload(&monsterft::protocol::Envelope {
+                        to: "gate".into(),
+                        message: monsterft::protocol::Event::Commit { status, seq },
+                    })
+                    .unwrap(),
+                )];
+                h.trigger();
+                let inputs = h.next_input().await;
+                for (to, input) in inputs {
+                    h.complete(&to, &input, outputs(&payloads, &to));
+                }
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                h.gate
+                    .on(EventKind::Commit, move |event| {
+                        if let GateEvent::Commit(seen) = event
+                            && *seen == seq
+                        {
+                            let _ = tx.send(*seen);
+                        }
+                    })
+                    .unwrap();
+                let wait = h.gate.await_event(EventKind::Commit, move |event| {
+                    Ok(matches!(event, GateEvent::Commit(seen) if *seen == seq))
+                });
+                let observed = tokio::time::timeout(Duration::from_millis(500), wait)
+                    .await
+                    .expect("waiter should not miss already-queued incoming commit")
+                    .unwrap();
+                assert_eq!(observed, GateEvent::Commit(seq));
+                let notified = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+                    .await
+                    .expect("listener should not miss already-queued incoming commit")
+                    .unwrap();
+                assert_eq!(notified, seq);
+            }
+            h.close().await;
+            driver.abort();
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
