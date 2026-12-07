@@ -8,7 +8,7 @@ change and the return value.
 
 MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
 MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
-plus faulty hard drives.
+plus hard drive faults.
 
 ## Minimal example
 
