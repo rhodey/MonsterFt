@@ -220,6 +220,9 @@ Processes incoming log replication and heartbeat requests.
 - **Accepted limitation: a delayed same-term `replCancelled: true` heartbeat
   can fence an already-repaired node again.** Repair does not require ordered
   transports or a new transport epoch to reject this old notification.
+- **Accepted:** a malformed heartbeat with `seqP = MAX_INT` overflows `seqP + 1`
+  when building the ACK and crashes the Proc instead of replying `RPC_ILLEGAL`.
+  Proc crashes are non-catastrophic and handled by supervision.
 
 ## `receive`
 
