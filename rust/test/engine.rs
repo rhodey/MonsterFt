@@ -1377,3 +1377,351 @@ fn network_floor_uses_fast_quorum_path_and_excludes_final_sync_from_first_reply(
 fn rpc_id(value: impl AsRef<str>) -> String {
     format!("{:0<32}", value.as_ref())
 }
+
+#[test]
+fn raft_rejects_mismatched_vote_sentinels_future_entry_terms_and_preserves_vote_reply_deadline()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let members = vec!["a".into(), "b".into(), "c".into()];
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &members,
+        Options {
+            election_timeout: 150,
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 1 })?;
+
+    // #3: Mismatched empty-log sentinels in vote_request are rejected without advancing term.
+    for (term_p, seq_p) in [(10_i64, -1_i64), (-1, 0)] {
+        let msg = Value::Map(vec![
+            ("type".into(), "vote_request".into()),
+            ("term".into(), 10.into()),
+            ("termP".into(), term_p.into()),
+            ("seqP".into(), seq_p.into()),
+        ]);
+        let outputs = node.input(Task::Receive {
+            from: "b".into(),
+            message: msg,
+        })?;
+        assert_eq!(node.engine.term, 0);
+        assert!(outputs.iter().any(|out| matches!(
+            &out.message,
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Vote {
+                    term: 0,
+                    vote_granted: false,
+                    term_p: -1,
+                    seq_p: -1,
+                },
+                ..
+            })
+        )));
+    }
+
+    // #6: append data entries with term > message term are rejected with RPC_ILLEGAL.
+    let cid = rpc_id("future-entry-term");
+    let bad_append = Value::Map(vec![
+        ("type".into(), "append".into()),
+        ("cid".into(), cid.clone().into()),
+        ("term".into(), 2.into()),
+        ("termP".into(), (-1).into()),
+        ("seqP".into(), (-1).into()),
+        ("commitSeq".into(), (-1).into()),
+        (
+            "data".into(),
+            Value::Array(vec![Value::Map(vec![
+                ("term".into(), 3.into()),
+                ("entry".into(), Value::Binary(b"future".to_vec())),
+            ])]),
+        ),
+    ]);
+    let outputs = node.input(Task::Receive {
+        from: "b".into(),
+        message: bad_append,
+    })?;
+    assert_eq!(node.engine.term, 0);
+    assert_eq!(node.store.log.seq, -1);
+    assert!(outputs.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::Err {
+                cid: reply_cid,
+                error,
+                ..
+            },
+            ..
+        }) if reply_cid == &cid && error.code == Some(Code::RpcIllegal)
+    )));
+
+    // #4: Higher-term vote reply preserves the existing election deadline on a follower.
+    node.clock = 149;
+    let vote_reply = Value::Map(vec![
+        ("type".into(), "vote".into()),
+        ("term".into(), 6.into()),
+        ("voteGranted".into(), false.into()),
+        ("termP".into(), (-1).into()),
+        ("seqP".into(), (-1).into()),
+    ]);
+    node.input(Task::Receive {
+        from: "c".into(),
+        message: vote_reply,
+    })?;
+    assert_eq!(node.engine.term, 6);
+    assert_eq!(node.engine.state, State::Follower);
+    // Max election timeout is 150 + 29 = 179; if deadline was preserved it fires by 179.
+    // If reset at t=149, it would not fire until >= 299.
+    node.clock = 180;
+    let outputs = node.input(Task::Tick)?;
+    assert_eq!(node.engine.term, 7);
+    assert_eq!(node.engine.state, State::Candidate);
+    assert!(outputs.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::VoteRequest { term: 7, .. },
+            ..
+        })
+    )));
+    Ok(())
+}
+
+#[test]
+fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let members = vec!["a".into(), "b".into(), "c".into()];
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &members,
+        Options {
+            election_timeout: 150,
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 1 })?;
+    node.clock = 10_000;
+    let election = node.input(Task::Tick)?;
+    let (term, term_p, seq_p) = election
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::VoteRequest { term, term_p, seq_p },
+                ..
+            }) => Some((*term, *term_p, *seq_p)),
+            _ => None,
+        })
+        .unwrap();
+    let elected = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "vote".into()),
+            ("term".into(), term.into()),
+            ("voteGranted".into(), true.into()),
+            ("termP".into(), term_p.into()),
+            ("seqP".into(), seq_p.into()),
+        ]),
+    })?;
+    let noop_cid_b = elected
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append { cid, data: Some(_), .. },
+                ..
+            }) if out.to == "b" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let noop_cid_c = elected
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append { cid, data: Some(_), .. },
+                ..
+            }) if out.to == "c" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let count_hb = |outputs: &[Output], to: &str| {
+        outputs
+            .iter()
+            .filter(|out| {
+                out.to == to
+                    && matches!(
+                        &out.message,
+                        OutputMessage::Cluster(RpcEnvelope {
+                            rpc: Rpc::Append { data: None, .. },
+                            ..
+                        })
+                    )
+            })
+            .count()
+    };
+    // Commit seq 0 via b: b gets commit heartbeat, offline c (not in followers) gets 0.
+    let commit0 = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), noop_cid_b.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    assert_eq!(count_hb(&commit0, "b"), 1);
+    assert_eq!(count_hb(&commit0, "c"), 0, "offline c receives no commit heartbeat");
+
+    // Complete setup Apply; leave b's initial commit heartbeat unacknowledged (1 lost ACK).
+    let exec0 = commit0
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    node.input(Task::Apply(ApplyCompletion {
+        cid: exec0.cid,
+        tick_count: exec0.tick_count,
+        receipt: Receipt {
+            seq: 0,
+            entry_hash: Some(exec0.entry_hash),
+            local_digest: Some([0; 16]),
+        },
+        outcomes: vec![],
+    }))?;
+
+    // Bring c into live followers via its seq-0 ACK, then commit 5 commands via b while
+    // c ignores all commit heartbeats and b keeps ACKing its new heartbeats.
+    node.input(Task::Receive {
+        from: "c".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), noop_cid_c.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    let mut c_heartbeats = 0;
+    for index in 0..5 {
+        let submitted = node.input(Task::Submit {
+            client_id: format!("c{index}"),
+            items: vec![Bytes::from_static(b"one")],
+        })?;
+        let cmd_cid = submitted
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { cid, data: Some(_), .. },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let cmd_seq = (index * 2 + 1) as i64;
+        let commit_cmd = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), cmd_cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), cmd_seq.into()),
+            ]),
+        })?;
+        assert_eq!(count_hb(&commit_cmd, "b"), 1, "b keeps getting commit heartbeats");
+        c_heartbeats += count_hb(&commit_cmd, "c");
+        let hb_b = commit_cmd
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { cid, data: None, .. },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), hb_b.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), (cmd_seq + 1).into()),
+            ]),
+        })?;
+        let exec = commit_cmd
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Apply(ApplyCompletion {
+            cid: exec.cid,
+            tick_count: exec.tick_count,
+            receipt: Receipt {
+                seq: cmd_seq,
+                entry_hash: Some(exec.entry_hash),
+                local_digest: Some([7; 16]),
+            },
+            outcomes: vec![Outcome::Fulfilled(Value::Nil)],
+        }))?;
+        let decided = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "monster_outcome".into()),
+                ("cmdSeq".into(), cmd_seq.into()),
+                ("digest".into(), Value::Binary(vec![7; 16])),
+            ]),
+        })?;
+        let sync_cid = decided
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { cid, data: Some(_), .. },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let sync_seq = cmd_seq + 1;
+        let commit_sync = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), sync_cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), sync_seq.into()),
+            ]),
+        })?;
+        assert_eq!(count_hb(&commit_sync, "b"), 1);
+        c_heartbeats += count_hb(&commit_sync, "c");
+        let hb_b = commit_sync
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { cid, data: None, .. },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), hb_b.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), (sync_seq + 1).into()),
+            ]),
+        })?;
+    }
+    assert_eq!(
+        c_heartbeats, 4,
+        "live but silent c is capped at 4 commit heartbeats across 10 commits"
+    );
+    // Periodic heartbeat still probes c even at the commit-heartbeat cap.
+    node.clock += 45;
+    let periodic = node.input(Task::Tick)?;
+    assert_eq!(count_hb(&periodic, "c"), 1, "periodic heartbeat still probes c");
+    Ok(())
+}

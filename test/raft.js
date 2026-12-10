@@ -330,3 +330,122 @@ test('RaftEngine request always generates a fresh CID rather than reusing messag
   t.equal(sent[1].message.cid, secondCid)
   t.end()
 })
+
+test('Raft vote_request rejects mismatched empty-log sentinels without advancing term', (t) => {
+  const f = fixture()
+  try {
+    const before = stateDigest(f.state())
+    for (const fields of [
+      { term: 10n, termP: 10n, seqP: -1n },
+      { term: 10n, termP: -1n, seqP: 0n },
+    ]) {
+      const reply = f.rpc({ type: 'vote_request', ...fields }, 'b')
+      const vote = f.outputs(reply).find(({ message }) => message.type === 'vote')?.message
+      t.equal(vote.voteGranted, false, `rejected ${fields.termP}/${fields.seqP}`)
+      t.equal(vote.term, 0n, 'term stays unchanged')
+      t.equal(vote.termP, -1n)
+      t.equal(vote.seqP, -1n)
+      t.equal(f.proc.engine.term, 0n)
+      t.ok(stateDigest(f.state()).equals(before), 'durable state stays unchanged')
+    }
+  } finally { f.close() }
+  t.end()
+})
+
+test('Raft higher-term vote reply preserves election deadline for non-leaders', (t) => {
+  const f = fixture()
+  try {
+    const before = f.proc.executor.timers.get(f.proc.engine.electionTimer).due
+    f.rpc({ type: 'vote', term: 6n, termP: -1n, seqP: -1n, voteGranted: false }, 'c', before - 1)
+    t.equal(f.proc.engine.term, 6n, 'higher term is persisted')
+    t.equal(f.proc.executor.timers.get(f.proc.engine.electionTimer).due, before,
+      'follower keeps existing election deadline')
+    const expired = f.input('tick', { timems: before })
+    t.equal(f.proc.engine.term, 7n)
+    t.equal(f.proc.engine.state, 'candidate')
+    t.ok(f.outputs(expired).some(({ message }) => message.type === 'vote_request'),
+      'original deadline still starts election')
+  } finally { f.close() }
+  t.end()
+})
+
+test('Raft replicate throws RAFT_ILLEGAL when log rows for a page are missing', (t) => {
+  const f = fixture().leader()
+  try {
+    const engine = f.proc.engine
+    const state = engine.replication.get('b')
+    state.nextIndex = 0n
+    state.cid = null
+    state.retryTimer = null
+    const origSizes = engine.log.sizes.bind(engine.log)
+    engine.log.sizes = () => []
+    t.throws(() => engine.replicate(state),
+      (err) => err instanceof Err.ErrorWithCode && err.code === Err.RAFT_ILLEGAL,
+      'empty sizes throws RAFT_ILLEGAL instead of ARGUMENT_ILLEGAL')
+    engine.log.sizes = origSizes
+    engine.log.iter = () => [][Symbol.iterator]()
+    t.throws(() => engine.replicate(state),
+      (err) => err instanceof Err.ErrorWithCode && err.code === Err.RAFT_ILLEGAL,
+      'empty iter throws RAFT_ILLEGAL instead of sending empty data')
+  } finally { f.close() }
+  t.end()
+})
+
+test('Raft append rejects data entries whose term exceeds message term', (t) => {
+  const f = fixture()
+  try {
+    const before = stateDigest(f.state())
+    const cid = rpcId('future-entry-term')
+    const reply = f.rpc(append({ cid, term: 2n, data: [record(3n, 'future')] }))
+    t.equal(response(f, reply, cid).code, Err.RPC_ILLEGAL, 'rejects entry term > message term')
+    t.equal(f.proc.engine.term, 0n, 'term stays unchanged')
+    t.equal(f.proc.log.seq, -1n, 'entry is not appended')
+    t.ok(stateDigest(f.state()).equals(before), 'durable state stays unchanged')
+  } finally { f.close() }
+  t.end()
+})
+
+test('Raft checkCommit skips offline followers and caps in-flight commit heartbeats', (t) => {
+  const f = fixture().leader()
+  try {
+    const engine = f.proc.engine
+    const term = engine.term
+    // Leader setup committed seq 0 via b; c never responded so c is not in followers.
+    t.equal(engine.replication.get('c').heartbeatCids.size, 0, 'offline c receives no commit heartbeat')
+    // Leave b's initial seq-0 commit heartbeat unacknowledged (simulating 1 dropped heartbeat ACK).
+    t.equal(engine.replication.get('b').heartbeatCids.size, 1)
+    // Commit via b while b ACKs subsequent commit heartbeats: b keeps getting commit heartbeats despite 1 lost ACK.
+    let seq
+    f.proc.executor.enqueue(() => { seq = engine.appendEntry(Buffer.alloc(0), () => {}) })
+    let page = f.outputs(f.input('tick')).find(({ to, message }) => to === 'b' && message.type === 'append' && message.data).message
+    let committed = f.rpc({ type: 'ack', cid: page.cid, term, seq: page.seqP + 1n }, 'b')
+    let hbB = f.outputs(committed).filter(({ to, message }) => to === 'b' && message.type === 'append' && !message.data)
+    let hbC = f.outputs(committed).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
+    t.equal(hbB.length, 1, 'healthy b still receives commit heartbeat after one dropped heartbeat ACK')
+    t.equal(hbC.length, 0, 'offline c still receives no commit heartbeat')
+    f.rpc({ type: 'ack', cid: hbB[0].message.cid, term, seq: seq + 1n }, 'b')
+    t.equal(engine.replication.get('b').heartbeatCids.size, 1)
+
+    // Now make c live, then let c stop ACKing heartbeats across 6 commits: c is capped at 4 in flight.
+    const cInit = engine.replication.get('c')
+    f.rpc({ type: 'ack', cid: cInit.cid, term, seq: 0n }, 'c')
+    let cHeartbeats = 0
+    for (let i = 0; i < 6; i++) {
+      f.proc.executor.enqueue(() => { seq = engine.appendEntry(Buffer.alloc(0), () => {}) })
+      page = f.outputs(f.input('tick')).find(({ to, message }) => to === 'b' && message.type === 'append' && message.data).message
+      committed = f.rpc({ type: 'ack', cid: page.cid, term, seq: page.seqP + 1n }, 'b')
+      hbB = f.outputs(committed).filter(({ to, message }) => to === 'b' && message.type === 'append' && !message.data)
+      hbC = f.outputs(committed).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
+      cHeartbeats += hbC.length
+      if (hbB.length === 1) { f.rpc({ type: 'ack', cid: hbB[0].message.cid, term, seq: seq + 1n }, 'b') }
+    }
+    t.equal(cHeartbeats, 4, 'live but silent c is capped at 4 commit heartbeats')
+    t.equal(engine.replication.get('c').heartbeatCids.size, 4)
+    // Periodic heartbeat still probes c even at the commit-heartbeat cap.
+    const periodic = f.input('tick', { timems: f.proc.executor.timems + Math.ceil(engine.opts.electionTimeout * 0.3) })
+    const periodicC = f.outputs(periodic).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
+    t.equal(periodicC.length, 1, 'periodic heartbeat still probes c')
+    t.equal(engine.replication.get('c').heartbeatCids.size, 5)
+  } finally { f.close() }
+  t.end()
+})

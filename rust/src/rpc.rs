@@ -129,7 +129,7 @@ impl Rpc {
                 term,
                 term_p,
                 seq_p,
-            } => *term >= 0 && *term_p >= -1 && *seq_p >= -1,
+            } => *term >= 0 && *term_p >= -1 && *seq_p >= -1 && (*seq_p == -1) == (*term_p == -1),
             Self::Vote {
                 term,
                 term_p,
@@ -152,7 +152,7 @@ impl Rpc {
                     && *commit_seq >= -1
                     && data.as_ref().is_none_or(|rows| {
                         !rows.is_empty()
-                            && rows.iter().all(|r| r.term >= 0)
+                            && rows.iter().all(|r| r.term >= 0 && r.term <= *term)
                             && i64::try_from(rows.len())
                                 .ok()
                                 .and_then(|n| seq_p.checked_add(n))

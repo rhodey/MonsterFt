@@ -230,7 +230,7 @@ class RaftEngine {
   voteReply(from, msg) {
     try { util.validate(util.raftSchemas.vote, msg, `vote from ${from}`) }
     catch (err) { this.warn(err); return }
-    if (this.advanceTerm(msg.term)) { return }
+    if (this.advanceTerm(msg.term, null, this.state === LEADER)) { return }
     if (this.state !== CANDIDATE || msg.term !== this.term || !msg.voteGranted) { return }
     if (msg.termP !== this.log.term || msg.seqP !== this.seq) { return }
     this.votes.add(from)
@@ -284,7 +284,8 @@ class RaftEngine {
 
   checkCommit() {
     if (this.state !== LEADER) { return }
-    const matches = [this.seq, ...this.followers.map((id) => this.replication.get(id)?.matchIndex ?? -1n)]
+    const followers = this.followers
+    const matches = [this.seq, ...followers.map((id) => this.replication.get(id)?.matchIndex ?? -1n)]
       .sort((a, b) => a > b ? -1 : a < b ? 1 : 0)
     const seq = matches[this.quorum - 1] ?? -1n
     if (seq <= this.commitSeq) { return }
@@ -298,7 +299,10 @@ class RaftEngine {
     for (const waiter of [...this.appendWaiters]) {
       if (waiter.seq <= seq) { this.finishAppend(waiter) }
     }
-    for (const state of this.replication.values()) { this.heartbeatFollower(state) }
+    for (const id of followers) {
+      const state = this.replication.get(id)
+      if (state && state.heartbeatCids.size < 4) { this.heartbeatFollower(state) }
+    }
   }
 
   heartbeatFollower(state) {
@@ -365,10 +369,12 @@ class RaftEngine {
       bytes += size
       rows++
     }
+    if (rows === 0) { throw failure('replication page is missing', Err.RAFT_ILLEGAL) }
     for (const record of this.log.iter(begin, { iterStepSize: rows })) {
       data.push(record)
       if (data.length >= rows) { break }
     }
+    if (data.length === 0) { throw failure('replication page is missing', Err.RAFT_ILLEGAL) }
     const term = this.term
     const msg = { type: 'append', term, seqP, termP: previous?.term ?? -1n, commitSeq: this.commitSeq, data }
     const matched = seqP + BigInt(data.length)
@@ -423,6 +429,9 @@ class RaftEngine {
       util.validate(util.raftSchemas.append, msg, 'append')
       if (data !== undefined && !util.isSeq(seqP + BigInt(data.length))) {
         throw failure('append sequence is illegal', Err.RPC_ILLEGAL)
+      }
+      if (data !== undefined && data.some((record) => record.term > term)) {
+        throw failure('append entry term is illegal', Err.RPC_ILLEGAL)
       }
     } catch (err) {
       if (util.isCid(cid)) { this.rpcError(from, cid, err) }

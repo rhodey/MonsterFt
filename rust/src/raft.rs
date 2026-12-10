@@ -154,7 +154,7 @@ impl Engine {
         term_p: i64,
         seq_p: i64,
     ) -> Result<()> {
-        if self.advance_term(ctx, term, None, true)? {
+        if self.advance_term(ctx, term, None, self.state == State::Leader)? {
             return Ok(());
         }
         if self.state != State::Candidate || term != self.term || !granted {
@@ -295,9 +295,10 @@ impl Engine {
         if self.state != State::Leader {
             return Ok(());
         }
+        let followers = self.followers(ctx.executor.timems());
         let mut matches = vec![ctx.store.log.seq];
         matches.extend(
-            self.followers(ctx.executor.timems())
+            followers
                 .iter()
                 .map(|id| self.replication.get(id).map_or(-1, |s| s.match_index)),
         );
@@ -331,10 +332,14 @@ impl Engine {
         for id in ids {
             self.finish_append(ctx, id, None);
         }
-        let states: Vec<_> = self
-            .replication
-            .iter()
-            .map(|(to, s)| (to.clone(), s.id))
+        let states: Vec<_> = followers
+            .into_iter()
+            .filter_map(|to| {
+                self.replication
+                    .get(&to)
+                    .filter(|s| s.heartbeat_cids.len() < 4)
+                    .map(|s| (to, s.id))
+            })
             .collect();
         for (to, id) in states {
             self.heartbeat_follower(ctx, &to, id)?;

@@ -54,7 +54,7 @@ const raftSchemas = {
   voteRequest: z.looseObject({
     type: z.literal('vote_request'), term: schemas.term,
     termP: schemas.seq, seqP: schemas.seq,
-  }),
+  }).refine((msg) => (msg.seqP === -1n) === (msg.termP === -1n), { path: ['seqP'] }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
     termP: schemas.seq, seqP: schemas.seq,
