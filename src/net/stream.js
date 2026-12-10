@@ -230,7 +230,7 @@ class FrameSocket extends Duplex {
 
 function listenFrames(address, onConnection, errCb, opts = {}) {
   frameOptions(opts)
-  const isTcp = Boolean(address && typeof address === 'object')
+  const isTcp = Boolean(address && typeof address === 'object' && !('path' in address))
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     socket.setNoDelay(true)
     if (isTcp) { socket.setKeepAlive(true, KEEPALIVE_MS) }
@@ -314,7 +314,7 @@ function connectFrames(address, opts = {}) {
       if (settled) { return }
       try {
         socket.setNoDelay(true)
-        if (address && typeof address === 'object') { socket.setKeepAlive(true, KEEPALIVE_MS) }
+        if (address && typeof address === 'object' && !('path' in address)) { socket.setKeepAlive(true, KEEPALIVE_MS) }
         const connection = new FrameSocket(socket, opts)
         settled = true
         cleanup()

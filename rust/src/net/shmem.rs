@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::{io::unix::AsyncFd, sync::Notify};
 
+pub const DEFAULT_RING_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct ShmemOptions {
     pub ring_bytes: usize,
@@ -29,7 +31,7 @@ impl Default for ShmemOptions {
     fn default() -> Self {
         let max_frame_bytes = super::tcp::default_max_frame_bytes();
         Self {
-            ring_bytes: 64 * 1024,
+            ring_bytes: DEFAULT_RING_BYTES,
             max_frame_bytes,
             max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
             max_queued_messages: super::tcp::default_max_queued_messages(),
@@ -259,6 +261,7 @@ impl Outbound {
         q.stopped = true;
         q.frames.clear();
         q.bytes = 0;
+        q.sent = 0;
         drop(q);
         self.wake.notify_one();
     }
@@ -409,6 +412,9 @@ impl ShmemEndpoint {
         ShmemSender(Rc::downgrade(&self.outbound))
     }
     pub async fn ready(&mut self) -> io::Result<()> {
+        if self.outbound.queue.borrow().stopped {
+            return Err(stopped());
+        }
         while !self.outbound.queue.borrow().ready {
             if self.outbound.queue.borrow().stopped {
                 return Err(stopped());
@@ -456,7 +462,10 @@ impl ShmemEndpoint {
                             );
                         } else {
                             let len = self.payload.len();
-                            self.payload.reserve(count);
+                            if self.payload.capacity() - len < count {
+                                let grow = len.max(count).min(limit);
+                                self.payload.reserve_exact(grow);
+                            }
                             std::ptr::copy_nonoverlapping(
                                 ptr,
                                 self.payload.as_mut_ptr().add(len),

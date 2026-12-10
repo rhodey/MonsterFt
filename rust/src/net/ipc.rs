@@ -47,10 +47,10 @@ impl Default for IpcOptions {
 impl From<IpcOptions> for ShmemOptions {
     fn from(options: IpcOptions) -> Self {
         Self {
+            ring_bytes: super::shmem::DEFAULT_RING_BYTES,
             max_frame_bytes: options.max_frame_bytes,
             max_queued_bytes: options.max_queued_bytes,
             max_queued_messages: options.max_queued_messages,
-            ..Self::default()
         }
     }
 }
@@ -92,6 +92,12 @@ impl IpcEndpoint {
         options: IpcOptions,
         descriptors: Vec<OwnedFd>,
     ) -> io::Result<Self> {
+        if outgoing == incoming {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC directions must differ",
+            ));
+        }
         #[cfg(target_os = "linux")]
         {
             let _ = (outgoing, incoming);

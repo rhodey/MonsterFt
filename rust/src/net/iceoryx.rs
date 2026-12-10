@@ -53,8 +53,8 @@ impl IpcSender {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "IPC is stopped"));
         }
         if frame.len() > self.0.options.max_frame_bytes {
-            q.stopped = true;
-            self.0.wake.notify_one();
+            drop(q);
+            self.stop();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "IPC frame is too large",
@@ -63,8 +63,8 @@ impl IpcSender {
         if q.frames.len() >= self.0.options.max_queued_messages
             || frame.len() > self.0.options.max_queued_bytes.saturating_sub(q.bytes)
         {
-            q.stopped = true;
-            self.0.wake.notify_one();
+            drop(q);
+            self.stop();
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 "IPC outbound queue is full",
@@ -108,8 +108,8 @@ impl AsRawFd for Notification {
 /// Dropping it closes only this endpoint; resource names must be unique per attempt.
 pub struct IpcEndpoint {
     sender: IpcSender,
-    publisher: Publisher<ipc::Service, [u8], ()>,
-    subscriber: Subscriber<ipc::Service, [u8], ()>,
+    publisher: Option<Publisher<ipc::Service, [u8], ()>>,
+    subscriber: Option<Subscriber<ipc::Service, [u8], ()>>,
     notifier: Notifier<ipc::Service>,
     notification: AsyncFd<Notification>,
     outgoing: DataService,
@@ -257,8 +257,8 @@ impl IpcEndpoint {
         }));
         Ok(Self {
             sender,
-            publisher,
-            subscriber,
+            publisher: Some(publisher),
+            subscriber: Some(subscriber),
             notifier,
             notification,
             outgoing,
@@ -280,6 +280,9 @@ impl IpcEndpoint {
 
     /// Gate startup must wait for both directions and their notifications.
     pub async fn ready(&mut self) -> io::Result<()> {
+        if self.sender.is_stopped() {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "IPC is stopped"));
+        }
         while !self.ready {
             if self.sender.is_stopped() {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "IPC is stopped"));
@@ -295,7 +298,16 @@ impl IpcEndpoint {
         Ok(())
     }
 
+    fn peer_disconnected(&self) -> bool {
+        self.outgoing.dynamic_config().number_of_subscribers() == 0
+            || self.incoming.dynamic_config().number_of_publishers() == 0
+    }
+
     fn publish(&self) -> io::Result<bool> {
+        let publisher = self
+            .publisher
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "IPC is stopped"))?;
         let mut published = false;
         loop {
             let (frame, sent) = {
@@ -310,7 +322,7 @@ impl IpcEndpoint {
             };
             let total = 4 + frame.len();
             let chunk_len = (total - sent).min(self.chunk_bytes);
-            let mut uninit = self.publisher.loan_slice_uninit(chunk_len).map_err(other)?;
+            let mut uninit = publisher.loan_slice_uninit(chunk_len).map_err(other)?;
             let sample = if sent == 0 {
                 let header = (frame.len() as u32).to_be_bytes();
                 let body_len = chunk_len - 4;
@@ -357,8 +369,12 @@ impl IpcEndpoint {
     }
 
     fn read_frame(&mut self) -> io::Result<Option<Bytes>> {
+        let subscriber = self
+            .subscriber
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "IPC is stopped"))?;
         let mut drained = 0usize;
-        while let Some(sample) = self.subscriber.receive().map_err(other)? {
+        while let Some(sample) = subscriber.receive().map_err(other)? {
             drained += 1;
             let mut rest = sample.payload();
             if rest.is_empty() {
@@ -392,11 +408,15 @@ impl IpcEndpoint {
                         "IPC received malformed chunk",
                     ));
                 }
+                if self.payload.capacity() - self.payload.len() < rest.len() {
+                    let grow = self.payload.len().max(rest.len()).min(needed);
+                    self.payload.reserve_exact(grow);
+                }
                 self.payload.extend_from_slice(rest);
                 if self.payload.len() == expected {
                     self.header_len = 0;
                     let frame = Bytes::from(std::mem::take(&mut self.payload));
-                    if drained > 1 || self.subscriber.has_samples().unwrap_or(false) {
+                    if drained > 1 || subscriber.has_samples().unwrap_or(false) {
                         let _ = self.notifier.notify();
                     }
                     return Ok(Some(frame));
@@ -420,6 +440,12 @@ impl IpcEndpoint {
             let backpressured = self.publish()?;
             if let Some(frame) = self.read_frame()? {
                 return Ok(frame);
+            }
+            if self.peer_disconnected() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "IPC peer disconnected",
+                ));
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(1)), if backpressured => {},
@@ -448,5 +474,8 @@ impl IpcEndpoint {
 impl Drop for IpcEndpoint {
     fn drop(&mut self) {
         self.sender.stop();
+        self.publisher.take();
+        self.subscriber.take();
+        let _ = self.notifier.notify();
     }
 }

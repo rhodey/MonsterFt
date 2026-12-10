@@ -80,6 +80,7 @@ fn overflow_and_stop_are_terminal() {
         sender.send(Bytes::from(vec![2; 16])).unwrap();
         assert!(sender.send(Bytes::new()).is_err());
         assert!(sender.is_stopped());
+        assert_eq!(sender.queued_bytes(), 0);
         assert!(sender.send(Bytes::new()).is_err());
     });
 }
@@ -151,12 +152,51 @@ fn shared_memory_queue_does_not_overwrite() {
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
         tokio::try_join!(a.ready(), b.ready()).unwrap();
-        for n in 1..=3 {
+        for n in 1u8..=40 {
             a.sender().send(Bytes::from(vec![n; 16])).unwrap();
         }
-        assert!(a.recv().await.is_err());
-        assert_eq!(b.recv().await.unwrap(), Bytes::from(vec![1; 16]));
-        assert_eq!(b.recv().await.unwrap(), Bytes::from(vec![2; 16]));
+        let pump_a = async {
+            let _ = a.recv().await;
+        };
+        let drain_b = async {
+            for n in 1u8..=40 {
+                assert_eq!(b.recv().await.unwrap(), Bytes::from(vec![n; 16]));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = drain_b => {},
+                _ = pump_a => panic!("sender should not fail while backpressured"),
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn idle_recv_observes_peer_drop_after_draining_buffered_frames() {
+    rt().block_on(async {
+        let (an, bn) = names();
+        let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
+        let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
+        tokio::try_join!(a.ready(), b.ready()).unwrap();
+
+        // Dropping peer while receiver is idle wakes recv() with BrokenPipe.
+        let drop_peer = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(b);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), a.recv()),
+            drop_peer
+        );
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(a.sender().is_stopped());
+        assert!(a.ready().await.is_err());
     });
 }
 

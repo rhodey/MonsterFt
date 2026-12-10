@@ -59,13 +59,13 @@ class UdxRouter extends Transport {
     if (this._connections.has(name)) { connection.destroy(); return }
     this._connections.set(name, connection)
     this._owners.set(connection, name)
-    connection.on('data', (frame) => {
-      if (!this._stopped) { this._emitSafe('message', name, frame) }
-    })
     connection.once('close', () => {
       if (!this._stopped) {
         this._fatal(new Err.ErrorWithCode(`UDX endpoint ${name} disconnected`, Err.SEND_ERROR))
       }
+    })
+    connection.on('data', (frame) => {
+      if (!this._stopped) { this._emitSafe('message', name, frame) }
     })
     if (this._connections.size === this.names.length) { this._readyWait.resolve() }
   }
