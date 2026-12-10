@@ -868,3 +868,58 @@ test('leaderChanged keeps scrubDue cleared while draining', (t) => {
   } finally { f.close() }
   t.end()
 })
+
+test('repair_status only returns readyRepair.error for the matching target, attempt, and term', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ finishDb1: false })
+    const session = f.getSession()
+    const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
+    f.finishDb1(f.db1Request, f.procs.map(() => ({ error })))
+    const same = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'e')
+    t.equal(envelope(same, 'err', 'e').code, Err.SQLITE_ERROR, 'matching attempt receives its saved failure')
+    const otherAttempt = f.rpcRepair('repair_status', { term: session.term, attempt: rpcId('other-attempt') }, 'e')
+    t.equal(envelope(otherAttempt, 'err', 'e').code, Err.REPAIR_FAILED, 'different attempt does not inherit previous failure')
+    const otherTarget = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'd')
+    t.equal(envelope(otherTarget, 'err', 'd').code, Err.REPAIR_FAILED, 'different target does not inherit previous failure')
+    const staleTerm = f.rpcRepair('repair_status', { term: session.term + 1n, attempt: session.attempt }, 'e')
+    t.equal(envelope(staleTerm, 'err', 'e').code, Err.TERM_DIFF, 'mismatched term returns TERM_DIFF')
+  } finally { f.close() }
+  t.end()
+})
+
+test('fetchGroup rejects malformed repair_fetch ACKs and fails over to the next provider', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ localReport: f.report({ hashes: [hash(9), hash(2)] }), inventory: null })
+    for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
+    const donor = f.proc.engine.donor
+    const initial = f.rpcRepair('repair_read_db2', { session: donor.session, group: 0 })
+    const first = envelope(initial, 'repair_fetch', 'b')
+    const fallback = f.rpc({ type: 'ack', term: donor.session.term, cid: first.cid }, 'b')
+    t.ok(donor.unavailable.has('b'), 'provider sending an ACK without pages is marked unavailable')
+    const replacement = envelope(fallback, 'repair_fetch', 'c')
+    t.ok(replacement, 'fetchGroup fails over to the next agreeing provider')
+    const pages = [1, 2].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
+    const relayed = f.rpc({ type: 'ack', term: donor.session.term, cid: replacement.cid, pages }, 'c')
+    t.deepEqual(envelope(relayed, 'ack', 'e').pages, pages, 'the replacement provider completes the group read')
+  } finally { f.close() }
+  t.end()
+})
+
+test('pumpLeader does not append repair_begin when leader is fenced or fatal during draining', (t) => {
+  const f = fixture()
+  try {
+    f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('draining-fenced'),
+      repairPages: 2, inventory: null })
+    const seqBefore = f.proc.engine.seq
+    for (const proc of f.procs) {
+      proc.engine.donor.phase = 'draining'
+      proc.engine.repairState = Err.REPAIR_NO_QUORUM
+    }
+    f.tick(f.proc.executor.timems + 1)
+    t.equal(f.proc.engine.seq, seqBefore, 'fenced draining leader appends no repair_begin')
+    t.equal(f.proc.engine.donor.phase, 'draining')
+  } finally { f.close() }
+  t.end()
+})

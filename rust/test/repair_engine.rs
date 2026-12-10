@@ -935,3 +935,109 @@ fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repe
     a.rpc("b", fresh_b);
     assert_eq!(a.status.as_ref().unwrap().state, State::Leader);
 }
+
+#[test]
+fn repair_status_scopes_saved_failure_and_checks_term() {
+    let mut f = leader();
+    let (session, _) = boundary(&mut f);
+    f.tick(f.clock + 201);
+    let same = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("same"),
+            attempt: session.attempt.clone(),
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&same, "c").code, Some(Code::RepairTimeout));
+    let other_attempt = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("other-attempt"),
+            attempt: cid("unrelated"),
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&other_attempt, "c").code, Some(Code::RepairFailed));
+    let other_target = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairStatus {
+            cid: cid("other-target"),
+            attempt: session.attempt.clone(),
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&other_target, "b").code, Some(Code::RepairFailed));
+    let stale_term = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("stale-term"),
+            attempt: session.attempt,
+            term: session.term + 1,
+        },
+    );
+    assert_eq!(error(&stale_term, "c").code, Some(Code::TermDiff));
+}
+
+#[test]
+fn malformed_correlated_repair_err_warns_without_crashing_or_advancing_term() {
+    let mut f = leader();
+    let (_session, _) = boundary(&mut f);
+    let out = f.tick(f.clock + 201);
+    let release = named(&out, "b", "repair_release")[0].clone();
+    let release_cid = rpc::field(&release, "cid")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let term_before = f.status.as_ref().unwrap().term;
+    // Malformed err (non-string `message`) with higher term must not advance term or crash Proc.
+    let message = Value::Map(vec![
+        ("from".into(), "b".into()),
+        ("type".into(), "err".into()),
+        ("cid".into(), release_cid.into()),
+        ("term".into(), (term_before + 5).into()),
+        ("message".into(), 123.into()),
+    ]);
+    f.input(Input::ClusterMessage {
+        frame: wire::encode_frame(&Envelope {
+            to: f.id.clone(),
+            message,
+        })
+        .unwrap(),
+    });
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+    assert_eq!(f.status.as_ref().unwrap().term, term_before);
+    assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+}
+
+#[test]
+fn repair_report_rejects_negative_receipt_seq() {
+    use monsterft::repair::{pages::ImageInfo, types::RepairReport};
+    let mut f = leader();
+    let (session, _) = boundary(&mut f);
+    let out = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairReport {
+            cid: cid("neg-receipt"),
+            session,
+            report: Some(RepairReport {
+                info: ImageInfo {
+                    page_size: 4096,
+                    page_count: 2,
+                    auto_vacuum: 0,
+                },
+                receipt: monsterft::storage::Receipt::empty(),
+                hashes: vec![[1; 16]],
+            }),
+            error: None,
+        },
+    );
+    assert_eq!(error(&out, "b").code, Some(Code::RpcIllegal));
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+}

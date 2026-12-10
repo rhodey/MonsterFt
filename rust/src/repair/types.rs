@@ -229,16 +229,7 @@ impl RepairInput {
                 }
                 Self::RepairDb2ReadResult { .. } => {
                     let result: ReadResult = crate::local::decode_value(value.clone())?;
-                    if result
-                        .pages
-                        .iter()
-                        .any(|p| !(1..=0xffff_fffe).contains(&p.pgno) || p.kind > 3)
-                    {
-                        return Err(Error::new(
-                            Code::RpcIllegal,
-                            "repair read pages are illegal",
-                        ));
-                    }
+                    validate_pages(&result.pages)?;
                 }
                 Self::RepairDb2ReleaseResult { .. } => {}
                 Self::RepairDb1PrepareFinish { .. } => unreachable!(),
@@ -444,6 +435,9 @@ impl RepairMessage {
                 }
                 if let Some(r) = report {
                     validate_info(&r.info)?;
+                    if r.receipt.seq < 0 {
+                        return Err(bad());
+                    }
                     r.receipt.validate()?;
                 }
             }
@@ -453,6 +447,22 @@ impl RepairMessage {
         }
         Ok(())
     }
+}
+fn validate_pages(pages: &[RepairPage]) -> Result<()> {
+    if pages
+        .iter()
+        .any(|p| !(1..=0xffff_fffe).contains(&p.pgno) || p.kind > 3)
+    {
+        return Err(Error::new(
+            Code::RpcIllegal,
+            "repair read pages are illegal",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
+    let pages: Vec<RepairPage> = crate::local::decode_value(value.clone())?;
+    validate_pages(&pages)
 }
 fn validate_info(info: &ImageInfo) -> Result<()> {
     if info.page_count == 0

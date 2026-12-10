@@ -397,7 +397,8 @@ class RepairEngine extends MonsterEngine {
     if (this.donor?.phase === PHASE_DRAINING) {
       super.pumpLeader()
       const donor = this.donor
-      if (!donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
+      if (this.stopped || this.fatalError || this.repairState !== Err.REPAIR_NONE ||
+          !donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
           this.pendingCommand || this.leaderCommand || this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
       donor.phase = PHASE_COMMITTING
       this.appendEntry(pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages }), (error) => {
@@ -548,7 +549,16 @@ class RepairEngine extends MonsterEngine {
         this.requestRepairDb2Read(session, group, received)
       } else {
         this.request(source, { type: 'repair_fetch', session, group }, this.rpcTimeout,
-          (error, reply) => received(error, { pages: reply?.pages }))
+          (error, reply) => {
+            if (error) { received(error); return }
+            try {
+              const pages = util.validate(utilr.repairPagesSchema, reply?.pages, 'repair_fetch pages')
+              received(null, { pages })
+            } catch (err) {
+              this.warn(err)
+              received(err)
+            }
+          })
       }
     }
     next(0)
@@ -579,9 +589,13 @@ class RepairEngine extends MonsterEngine {
       }
       if (message.type === 'repair_status') {
         if (this.state !== LEADER) { throw failed('node not leader', Err.NOT_LEADER) }
+        if (message.term !== this.term) { throw failed('repair leader term changed', Err.TERM_DIFF) }
         const donor = this.donor
-        if (!donor || donor.session.target !== from || donor.session.attempt !== message.attempt || message.term !== this.term) {
-          this.rpcError(from, cid, this.readyRepair?.error ?? failed('repair attempt is not active'))
+        if (!donor || donor.session.target !== from || donor.session.attempt !== message.attempt) {
+          const ready = this.readyRepair
+          const matched = ready && ready.session.target === from &&
+            ready.session.attempt === message.attempt && ready.session.term === message.term
+          this.rpcError(from, cid, (matched ? ready.error : null) ?? failed('repair attempt is not active'))
           return
         }
         if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }

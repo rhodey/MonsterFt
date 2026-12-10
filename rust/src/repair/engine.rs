@@ -8,7 +8,7 @@ use crate::{
     local,
     protocol::{Entry, Hash, State},
     rpc::{Output, OutputMessage},
-    storage::Receipt,
+    storage::{REPAIR_NONE, Receipt},
     wire,
 };
 use serde::Serialize;
@@ -797,11 +797,14 @@ impl Engine {
         };
         if phase == Phase::Draining {
             self.pump_commands(ctx)?;
-            if self
-                .repair
-                .donor
-                .as_ref()
-                .is_none_or(|d| d.phase != Phase::Draining)
+            if self.stopped
+                || self.fatal_error.is_some()
+                || self.repair_state != REPAIR_NONE
+                || self
+                    .repair
+                    .donor
+                    .as_ref()
+                    .is_none_or(|d| d.phase != Phase::Draining)
                 || self.state != State::Leader
                 || self.pending_apply.is_some()
                 || self.pending_command.is_some()
@@ -1254,13 +1257,29 @@ impl Engine {
                 Ok(())
             }
             RequestAction::Fetch(fetch) => {
-                let result = reply.map(|reply| {
-                    fields([(
-                        "pages",
-                        local::field(&reply, "pages").cloned().unwrap_or(Value::Nil),
-                    )])
-                });
-                self.fetch_received(ctx, fetch, error, result)
+                if error.is_some() {
+                    return self.fetch_received(ctx, fetch, error, None);
+                }
+                let pages = reply
+                    .as_ref()
+                    .and_then(|reply| local::field(reply, "pages"))
+                    .cloned();
+                match pages {
+                    Some(pages) => match validate_repair_pages(&pages) {
+                        Ok(()) => {
+                            self.fetch_received(ctx, fetch, None, Some(fields([("pages", pages)])))
+                        }
+                        Err(err) => {
+                            self.warn(ctx, err.clone());
+                            self.fetch_received(ctx, fetch, Some(err), None)
+                        }
+                    },
+                    None => {
+                        let err = Error::new(Code::RpcIllegal, "repair_fetch pages are missing");
+                        self.warn(ctx, err.clone());
+                        self.fetch_received(ctx, fetch, Some(err), None)
+                    }
+                }
             }
         }
     }
@@ -1288,14 +1307,20 @@ impl Engine {
                 );
                 return Ok(true);
             };
-            self.advance_term(ctx, term, None, true)?;
+            let error = if kind == "err" {
+                match decode::<Error>(message.clone()) {
+                    Ok(error) => Some(error),
+                    Err(error) => {
+                        self.warn(ctx, error.context(format!("err from {from}: ")));
+                        return Ok(true);
+                    }
+                }
+            } else {
+                None
+            };
+            self.advance_term(ctx, term, None, self.state == State::Leader)?;
             if let Some(request) = self.repair.requests.remove(cid) {
                 ctx.executor.cancel(request.timer);
-                let error = if kind == "err" {
-                    Some(decode(message.clone())?)
-                } else {
-                    None
-                };
                 self.complete_repair_request(ctx, request, error, Some(message.clone()))?;
             }
             return Ok(true);
@@ -1374,13 +1399,24 @@ impl Engine {
                 if self.state != State::Leader {
                     return Err(Error::new(Code::NotLeader, "node not leader"));
                 }
-                let Some(donor) = self.repair.donor.as_ref().filter(|d| {
-                    d.session.target == from && d.session.attempt == attempt && term == self.term
-                }) else {
+                if term != self.term {
+                    return Err(Error::new(Code::TermDiff, "repair leader term changed"));
+                }
+                let Some(donor) = self
+                    .repair
+                    .donor
+                    .as_ref()
+                    .filter(|d| d.session.target == from && d.session.attempt == attempt)
+                else {
                     let error = self
                         .repair
                         .ready
                         .as_ref()
+                        .filter(|r| {
+                            r.session.target == from
+                                && r.session.attempt == attempt
+                                && r.session.term == term
+                        })
                         .and_then(|r| r.error.clone())
                         .unwrap_or_else(|| failed("repair attempt is not active"));
                     self.rpc_error(ctx, from.into(), cid, error, None);

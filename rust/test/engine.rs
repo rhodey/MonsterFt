@@ -2177,3 +2177,300 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
     Ok(())
 }
+
+#[test]
+fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
+    use monsterft::repair::{
+        RepairTask,
+        pages::ImageInfo,
+        types::{PinInfo, RepairIdentity, RepairInput, RepairMessage, RepairOptions, RepairReport, RepairResult, RepairSession},
+    };
+    let nodes: Vec<String> = ["a", "b", "c", "d", "e"].into_iter().map(String::from).collect();
+    let dir = tempfile::tempdir()?;
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &nodes,
+        Options {
+            repair: RepairOptions {
+                pages: 2,
+                timeout: 1_000,
+            },
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 2 })?;
+    node.clock = 10_000;
+    let election = node.input(Task::Tick)?;
+    let (term, term_p, seq_p) = election
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::VoteRequest { term, term_p, seq_p },
+                ..
+            }) => Some((*term, *term_p, *seq_p)),
+            _ => None,
+        })
+        .unwrap();
+    let mut elected = Vec::new();
+    for peer in ["b", "c"] {
+        elected = node.input(Task::Receive {
+            from: peer.into(),
+            message: Value::Map(vec![
+                ("type".into(), "vote".into()),
+                ("term".into(), term.into()),
+                ("voteGranted".into(), true.into()),
+                ("termP".into(), term_p.into()),
+                ("seqP".into(), seq_p.into()),
+            ]),
+        })?;
+    }
+    let mut commit0 = Vec::new();
+    for peer in ["b", "c"] {
+        let cid = elected
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { cid, data: Some(_), .. },
+                    ..
+                }) if out.to == peer => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        commit0 = node.input(Task::Receive {
+            from: peer.into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), 0.into()),
+            ]),
+        })?;
+    }
+    let exec0 = commit0
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let receipt = Receipt {
+        seq: 0,
+        entry_hash: Some(exec0.entry_hash),
+        local_digest: Some([0; 16]),
+    };
+    node.input(Task::Apply(ApplyCompletion {
+        cid: exec0.cid,
+        tick_count: exec0.tick_count,
+        receipt: receipt.clone(),
+        outcomes: vec![],
+    }))?;
+    let encode_msg = |msg: &RepairMessage| {
+        monsterft::wire::decode_payload::<Value>(&monsterft::wire::encode_payload(msg).unwrap())
+            .unwrap()
+    };
+    let req_out = node.input(Task::Receive {
+        from: "e".into(),
+        message: encode_msg(&RepairMessage::RepairRequest {
+            cid: rpc_id("req"),
+            term,
+            attempt: rpc_id("fetch-failover"),
+            repair_pages: 2,
+            inventory: None,
+        }),
+    })?;
+    let mut committed = Vec::new();
+    for peer in ["b", "c"] {
+        let cid = req_out
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { cid, data: Some(_), .. },
+                    ..
+                }) if out.to == peer => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        committed = node.input(Task::Receive {
+            from: peer.into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), 1.into()),
+            ]),
+        })?;
+    }
+    let (pin_cid, session) = committed
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "apply"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_db2_pin") =>
+            {
+                let cid = monsterft::rpc::field(val, "cid")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned();
+                let session: RepairSession =
+                    rmpv::ext::from_value(monsterft::rpc::field(val, "session").unwrap().clone())
+                        .unwrap();
+                Some((cid, session))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let db1_cid = committed
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "gate"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_db1_prepare") =>
+            {
+                Some(
+                    monsterft::rpc::field(val, "cid")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Pin and complete DB1 preparation on the test node's repair1 reader.
+    node.repair1.pin(session.clone())?;
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    assert!(rt.block_on(node.repair1.prepare(&session)));
+    let info = ImageInfo {
+        page_size: 4096,
+        page_count: 2,
+        auto_vacuum: 0,
+    };
+    let pinned = node.input(Task::Repair(RepairTask::Input(
+        RepairInput::RepairDb2PinResult {
+            reply: RepairResult {
+                cid: pin_cid,
+                session: session.clone(),
+                result: Some(
+                    monsterft::wire::decode_payload(
+                        &monsterft::wire::encode_payload(&PinInfo {
+                            info,
+                            receipt: receipt.clone(),
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                error: None,
+            },
+        },
+    )))?;
+    let inv_cid = pinned
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "apply"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_db2_inventory") =>
+            {
+                Some(
+                    monsterft::rpc::field(val, "cid")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    node.input(Task::Repair(RepairTask::Input(
+        RepairInput::RepairDb2InventoryResult {
+            reply: RepairResult {
+                cid: inv_cid,
+                session: session.clone(),
+                result: Some(Value::Map(vec![
+                    ("pageCount".into(), 2.into()),
+                    ("hashes".into(), Value::Array(vec![Value::Binary(vec![9; 16])])),
+                ])),
+                error: None,
+            },
+        },
+    )))?;
+    node.input(Task::Repair(RepairTask::Input(
+        RepairInput::RepairDb1PrepareFinish {
+            reply: RepairIdentity {
+                cid: db1_cid,
+                session: session.clone(),
+            },
+        },
+    )))?;
+    for peer in ["b", "c", "d"] {
+        node.input(Task::Receive {
+            from: peer.into(),
+            message: encode_msg(&RepairMessage::RepairPinned {
+                cid: rpc_id(&format!("pin-{peer}")),
+                session: session.clone(),
+                receipt: receipt.clone(),
+                page_count: 2,
+            }),
+        })?;
+        node.input(Task::Receive {
+            from: peer.into(),
+            message: encode_msg(&RepairMessage::RepairReport {
+                cid: rpc_id(&format!("rep-{peer}")),
+                session: session.clone(),
+                report: Some(RepairReport {
+                    info,
+                    receipt: receipt.clone(),
+                    hashes: vec![[1; 16]],
+                }),
+                error: None,
+            }),
+        })?;
+    }
+    let read_out = node.input(Task::Receive {
+        from: "e".into(),
+        message: encode_msg(&RepairMessage::RepairReadDb2 {
+            cid: rpc_id("read0"),
+            session: session.clone(),
+            group: 0,
+        }),
+    })?;
+    let fetch_b_cid = read_out
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "b"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_fetch") =>
+            {
+                Some(
+                    monsterft::rpc::field(val, "cid")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Provider b replies with an ACK missing `pages`; leader should warn and fail over to c.
+    let failover = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), fetch_b_cid.into()),
+            ("term".into(), term.into()),
+        ]),
+    })?;
+    assert!(failover.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Repair(val)
+            if out.to == "c"
+                && monsterft::rpc::field(val, "type").and_then(Value::as_str) == Some("repair_fetch")
+    )));
+    assert!(!failover.iter().any(|out| out.to == "e"));
+    Ok(())
+}

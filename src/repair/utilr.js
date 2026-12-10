@@ -76,6 +76,9 @@ const resultReply = (identity, result) => z.union([
 const inventoryResult = resultReply(sessionRequest, z.object({
   pageCount: page, hashes: z.array(schemas.digest),
 }))
+const repairPagesSchema = z.array(z.object({
+  pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
+}))
 const repairInputSchemas = {
   repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
   repair_db2_pin_result: z.object({
@@ -83,9 +86,7 @@ const repairInputSchemas = {
   }),
   repair_db2_inventory_result: z.object({ reply: inventoryResult }),
   repair_db2_read_result: z.object({
-    reply: resultReply(sessionRequest, z.object({ pages: z.array(z.object({
-      pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
-    })) })),
+    reply: resultReply(sessionRequest, z.object({ pages: repairPagesSchema })),
   }),
   repair_db2_release_result: z.object({ reply: resultReply(releaseRequest, z.object({})) }),
 }
@@ -163,5 +164,5 @@ export {
   attemptKey, sameAttempt, sameSession,
   validateRepairMessage, validateRepairBegin, sessionSchema, inventorySchema, reportSchema,
   validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
-  validateRepairInventoryResult, repairInputSchemas,
+  validateRepairInventoryResult, repairInputSchemas, repairPagesSchema,
 }
