@@ -71,18 +71,27 @@ class MonsterApply extends EventEmitter {
     this._ready = false
     const active = this._work
     this._closeWork = Promise.resolve().then(() => {
-      this._repair.close()
-      return Promise.resolve(active).catch(noop)
-    }).then(() => {
+      let repairErr = null
+      try {
+        this._repair.close()
+      } catch (err) {
+        repairErr = Err.wrapError(err)
+      }
+      return Promise.resolve(active).catch(noop).then(() => repairErr)
+    }).then((repairErr) => {
+      let dbErr = null
       if (this.db !== null) {
         try {
           this.db.close()
           this.db = null
         } catch (err) {
-          err = Err.wrapError(err, Err.SQLITE_ERROR, 'DB2 close ')
-          this._emitSafe('error', err)
-          throw err
+          dbErr = Err.wrapError(err, Err.SQLITE_ERROR, 'DB2 close ')
         }
+      }
+      const closeErr = repairErr ?? dbErr
+      if (closeErr !== null) {
+        this._emitSafe('error', closeErr)
+        throw closeErr
       }
       this._emitSafe('close')
     })
@@ -108,6 +117,13 @@ class MonsterApply extends EventEmitter {
     } catch (err) {
       this._fatal(Err.wrapError(err, Err.SEND_ERROR, 'Apply send '))
     }
+  }
+
+  _sendBestEffort(msg) {
+    try {
+      const work = this._localSend('gate', encodeFrame(msg))
+      Promise.resolve(work).catch(noop)
+    } catch {}
   }
 
   _ack(msg, extra={}) {
@@ -257,8 +273,14 @@ class MonsterApply extends EventEmitter {
           throw new Err.ErrorWithCode('Apply startup is illegal', Err.MONSTER_ILLEGAL)
         }
         checkGeneration(this.db, 'monsterft_generation', this._seed)
+        let pageCount
+        try {
+          pageCount = Number(this.db.prepare('PRAGMA page_count').get().page_count)
+        } catch (err) {
+          throw Err.wrapError(err, Err.SQLITE_ERROR, 'DB2 page count ')
+        }
         this._ready = true
-        this._ack(msg, { pageCount: Number(this.db.prepare('PRAGMA page_count').get().page_count) })
+        this._ack(msg, { pageCount })
         return
       }
       if (!this._ready) {
@@ -312,7 +334,7 @@ class MonsterApply extends EventEmitter {
         // require an ordinary restart, not database replacement.
         const locked = err.code === Err.SQLITE_ERROR && [5, 6].includes(err.sqlCode & 0xff)
         if (!locked) { err = Err.wrapError(err, Err.REPAIR_STARTUP) }
-        this._send({ type: 'err', cid: msg.cid, ...errorToWire(err, false) })
+        this._sendBestEffort({ type: 'err', cid: msg.cid, ...errorToWire(err, false) })
       }
       this._fatal(err)
     }

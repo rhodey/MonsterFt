@@ -182,6 +182,9 @@ impl<C: ApplyCallback> Apply<C> {
         Ok(())
     }
     pub fn ready(&mut self) -> Result<()> {
+        self.ready_page_count().map(|_| ())
+    }
+    fn ready_page_count(&mut self) -> Result<u32> {
         let result = (|| {
             self.check_running()?;
             if self.ready {
@@ -198,13 +201,16 @@ impl<C: ApplyCallback> Apply<C> {
                     Error::new(Code::MonsterIllegal, "Apply has not received hello")
                 })?,
             )?;
+            let count = db
+                .query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))
+                .map_err(Error::from)?;
             self.ready = true;
-            Ok(())
+            Ok(count)
         })();
-        if let Err(e) = result {
-            return self.fail(startup_error(e));
+        match result {
+            Ok(count) => Ok(count),
+            Err(e) => self.fail(startup_error(e)),
         }
-        Ok(())
     }
     fn check_running(&self) -> Result<()> {
         if self.stop.is_stopped() {
@@ -381,8 +387,8 @@ impl<C: ApplyCallback> Apply<C> {
         }
         self.stop.stop();
         self.ready = false;
-        self.repair.close()?;
-        let result = match self.db.take() {
+        let repair_result = self.repair.close();
+        let db_result = match self.db.take() {
             None => Ok(()),
             Some(db) => match db.close() {
                 Ok(()) => Ok(()),
@@ -392,6 +398,7 @@ impl<C: ApplyCallback> Apply<C> {
                 }
             },
         };
+        let result = repair_result.and(db_result);
         self.close_result = Some(result.clone());
         match &result {
             Ok(()) => self.diagnostics.borrow_mut().close(),
@@ -411,13 +418,17 @@ impl<C: ApplyCallback> Apply<C> {
         let mut repair_work: FuturesUnordered<LocalBoxFuture<'static, Option<Value>>> =
             FuturesUnordered::new();
         loop {
+            if self.is_stopped() {
+                break;
+            }
             let message = tokio::select! {
-                message=received.recv()=>message,
+                biased;
+                _=owner_stop.stopped()=>None,
                 reply=repair_work.next(),if !repair_work.is_empty()=>{
                     if let Some(Some(reply))=reply && let Err(error)=send_reply(&mut send,reply) {let _=self.fail::<()>(error);}
                     continue;
                 },
-                _=owner_stop.stopped()=>None,
+                message=received.recv()=>message,
             };
             let Some(message) = message else {
                 break;
@@ -465,35 +476,26 @@ impl<C: ApplyCallback> Apply<C> {
                 Request::Startup(request) => {
                     let cid = request.cid().to_owned();
                     let close = matches!(request, StartupRequest::Close { .. });
-                    let ready = matches!(request, StartupRequest::Ready { .. });
+                    let startup_db = matches!(
+                        request,
+                        StartupRequest::Open { .. } | StartupRequest::Ready { .. }
+                    );
                     let result = match request {
-                        StartupRequest::Hello { seed, .. } => self.hello(seed),
-                        StartupRequest::Open { .. } => self.open(),
-                        StartupRequest::Ready { .. } => self.ready(),
-                        StartupRequest::Close { .. } => self.close(),
+                        StartupRequest::Hello { seed, .. } => self.hello(seed).map(|()| None),
+                        StartupRequest::Open { .. } => self.open().map(|()| None),
+                        StartupRequest::Ready { .. } => self.ready_page_count().map(Some),
+                        StartupRequest::Close { .. } => self.close().map(|()| None),
                         _ => {
                             self.fail(Error::new(Code::RpcIllegal, "Apply request is not execute"))
                         }
                     };
                     match result {
-                        Ok(()) => {
+                        Ok(pages) => {
                             let mut reply = LocalReply::ack(cid);
-                            if ready {
-                                match self.db.as_ref().unwrap().query_row(
-                                    "PRAGMA page_count",
-                                    [],
-                                    |row| row.get::<_, u32>(0),
-                                ) {
-                                    Ok(count) => {
-                                        if let LocalReply::Ack { page_count, .. } = &mut reply {
-                                            *page_count = Some(count);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        let _ = self.fail::<()>(error.into());
-                                        break;
-                                    }
-                                }
+                            if let Some(count) = pages
+                                && let LocalReply::Ack { page_count, .. } = &mut reply
+                            {
+                                *page_count = Some(count);
                             }
                             if let Err(error) = send_reply(&mut send, reply) {
                                 let _ = self.fail::<()>(error);
@@ -509,7 +511,19 @@ impl<C: ApplyCallback> Apply<C> {
                                 },
                             );
                         }
-                        Err(error) if error.code == Some(Code::RepairStartup) => {
+                        Err(error)
+                            if startup_db
+                                && matches!(
+                                    error.code,
+                                    Some(
+                                        Code::RepairStartup
+                                            | Code::SqliteError
+                                            | Code::FsError
+                                            | Code::LogCorrupt
+                                            | Code::MonsterCorrupt
+                                    )
+                                ) =>
+                        {
                             let _ = send_reply(
                                 &mut send,
                                 LocalReply::Err {
@@ -584,7 +598,7 @@ impl<C: ApplyCallback> Apply<C> {
                         }
                     };
                     if let Some(error) = control_failure {
-                        self.fatal_error = Some(error);
+                        self.fatal_error.get_or_insert(error);
                     }
                     if self.is_stopped() {
                         let closed = self.close();

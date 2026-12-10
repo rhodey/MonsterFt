@@ -873,3 +873,35 @@ test('session, receipt, disk-full and RELEASE failures abort the entire CMD', as
   }
   t.end()
 })
+
+test('Apply closes DB2 even if repair.close throws and wraps PRAGMA page_count failures', async (t) => {
+  const f = fixture(() => {})
+  try {
+    await f.start()
+    f.component._repair.close = () => { throw new Error('repair close boom') }
+    let closeErr = null
+    try { await f.component.close() } catch (err) { closeErr = err }
+    t.match(closeErr?.message, /repair close boom/)
+    t.equal(f.component.db, null, 'DB2 is still closed when repair.close throws')
+  } finally { await f.close().catch(() => {}) }
+
+  // PRAGMA page_count failure during ready wraps into REPAIR_STARTUP and sync send error does not mask _fatalError.
+  const f2 = fixture(() => {})
+  try {
+    await f2.request({ type: 'hello', seed })
+    await f2.request({ type: 'open' })
+    const origPrepare = f2.component.db.prepare.bind(f2.component.db)
+    f2.component.db.prepare = (sql) => {
+      if (sql === 'PRAGMA page_count') {
+        const err = new Error('database disk image is malformed')
+        err.errcode = 11
+        throw err
+      }
+      return origPrepare(sql)
+    }
+    f2.component._localSend = () => { throw new Error('sync transport boom') }
+    await f2.component.onReceive(encodeFrame({ type: 'ready', cid: rpcId('ready-corrupt') }), 'gate')
+    t.equal(f2.component._fatalError?.code, Err.REPAIR_STARTUP, 'PRAGMA page_count corruption maps to REPAIR_STARTUP and is not masked by send failure')
+  } finally { await f2.close() }
+  t.end()
+})
