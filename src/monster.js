@@ -23,7 +23,13 @@ class MonsterEngine extends RaftEngine {
   constructor(proc, opts = {}) {
     super(proc, opts)
     const meta = this.store.load()
-    const pendingEntry = meta.pending_cmd_seq === null ? null : utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry)
+    let pendingEntry = null
+    if (meta.pending_cmd_seq !== null) {
+      const record = this.entry(meta.pending_cmd_seq)
+      if (!record) { throw failure('pending CMD entry is missing', Err.MONSTER_CORRUPT) }
+      pendingEntry = utilm.decodeEntry(record.entry)
+      utilm.validateCmdEntry(this, pendingEntry, meta.pending_cmd_seq)
+    }
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),

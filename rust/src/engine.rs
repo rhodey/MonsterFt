@@ -359,13 +359,19 @@ impl Engine {
                     })?;
                 let entry: Entry = crate::wire::decode_payload(&record.entry)
                     .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
+                entry.validate(&nodes, quorum, seq)?;
                 let (scrub, repair_complete) = match entry {
                     Entry::Cmd {
                         scrub,
                         repair_complete,
                         ..
                     } => (scrub, repair_complete),
-                    _ => (None, None),
+                    _ => {
+                        return Err(Error::new(
+                            Code::MonsterCorrupt,
+                            "pending CMD entry is not CMD",
+                        ));
+                    }
                 };
                 Ok(PendingCommand {
                     seq,

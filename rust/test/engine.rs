@@ -55,6 +55,51 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         assert_eq!(error.code, Some(code));
         assert_eq!(error.message, message);
     }
+    for (entry, expected) in [
+        (
+            Entry::Sync {
+                cmd_seq: 1,
+                quorum: true,
+                agree: vec!["a".into(), "b".into()],
+                disagree: vec![],
+                digest: Some([0; 16]),
+            },
+            "pending CMD entry is not CMD",
+        ),
+        (
+            Entry::Cmd {
+                match_index: vec![9, 0, 0],
+                items: vec![Bytes::from_static(b"x")],
+                scrub: None,
+                repair_complete: None,
+            },
+            "CMD entry items or matchIndex is corrupt",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
+        store.open(&[1; 16])?;
+        store.db()?.execute_batch(
+            "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                applied_local_digest=zeroblob(16), pending_cmd_seq=1;
+             INSERT INTO raft_log VALUES(2,1,x'')",
+        )?;
+        let bytes = wire::encode_payload(&entry)?;
+        store
+            .db()?
+            .execute("INSERT INTO raft_log VALUES(1,1,?1)", [bytes.as_slice()])?;
+        let error = Engine::new(
+            "a".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            [1; 16],
+            options(),
+            &store,
+        )
+        .err()
+        .expect("invalid pending CMD entry must reject startup");
+        assert_eq!(error.code, Some(Code::MonsterCorrupt));
+        assert_eq!(error.message, expected);
+    }
     Ok(())
 }
 

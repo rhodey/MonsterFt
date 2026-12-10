@@ -1,6 +1,9 @@
 import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
+import { MonsterEngine } from '../src/monster.js'
+import { Executor } from '../src/executor.js'
+import { Random } from '../src/random.js'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase, readState } from '../src/storage.js'
 import { isFwdCmdAck } from '../src/utilm.js'
@@ -391,6 +394,49 @@ test('SYNC insertion failure discards buffered success; later timeout cannot rep
         t.ok(f.diagnostics.some(({ error }) => /failed/.test(error.message)))
       }
     } finally { f.close() }
+  }
+  t.end()
+})
+
+test('MonsterEngine constructor rejects missing, non-CMD, or invalid pending CMD entries with MONSTER_CORRUPT', (t) => {
+  const makeEngine = (entries) => {
+    const seqs = [...entries.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    const log = {
+      seq: seqs.length ? seqs.at(-1) : -1n,
+      begin: seqs.length ? seqs[0] : -1n,
+      elec: { term: 1n, votedFor: null },
+      iter: (seq) => (entries.has(seq) ? [entries.get(seq)] : [])[Symbol.iterator](),
+    }
+    const store = {
+      log,
+      load: () => ({
+        applied_seq: 2n,
+        pending_cmd_seq: 1n,
+        repair_state: 0n,
+        applied_local_digest: Buffer.alloc(16, 7),
+      }),
+    }
+    return new MonsterEngine({
+      id: 'a', nodes: ['a', 'b', 'c'], store,
+      executor: new Executor(), random: new Random(Buffer.alloc(16, 1)),
+      output: () => {}, queueLocalEvent: () => {},
+    })
+  }
+  const applied = { term: 1n, entry: Buffer.alloc(0) }
+  for (const [label, entries] of [
+    ['missing pending CMD entry', new Map([[2n, applied]])],
+    ['SYNC entry at pending_cmd_seq', new Map([
+      [1n, { term: 1n, entry: pack({ type: 'sync', cmdSeq: 1n, quorum: true, digest: Buffer.alloc(16), agree: ['a', 'b'], disagree: [] }) }],
+      [2n, applied],
+    ])],
+    ['malformed scrub on pending CMD entry', new Map([
+      [1n, { term: 1n, entry: pack({ type: 'cmd', items: [], matchIndex: [0n, 0n, 0n], scrub: { start: 0, count: 1, cycleEnd: 1 } }) }],
+      [2n, applied],
+    ])],
+  ]) {
+    t.throws(() => makeEngine(entries),
+      (err) => err instanceof Err.ErrorWithCode && err.code === Err.MONSTER_CORRUPT,
+      label)
   }
   t.end()
 })
