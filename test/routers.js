@@ -564,3 +564,51 @@ test('router close cancels startup and leaves normal failure promises unsettled'
   }
   t.end()
 })
+
+test('TcpCluster enforces maxConnections and rejects single-byte incoming data on outgoing sockets', async (t) => {
+  const peers = await freePeers('a', 'b')
+  const server = await listen(peers.a.port)
+  const accepted = []
+  server.on('connection', (socket) => { accepted.push(socket); socket.on('error', noop); socket.resume() })
+  const saved = process.env.FT_NET_MAX_CONNECTIONS
+  process.env.FT_NET_MAX_CONNECTIONS = '2'
+  const router = new TcpCluster('b', peers, { bindHost: '127.0.0.1', reconnectDelay: 10 })
+  const seen = watch(router)
+  const clients = []
+  try {
+    t.equal(router.maxConnections, 2, 'FT_NET_MAX_CONNECTIONS overrides default cap')
+    await router.open()
+    await until(() => accepted.length === 1 && router._outgoing.has('a'), 'outgoing socket connected')
+    const closedOut = event(accepted[0], 'close')
+    accepted[0].write(Buffer.from([0x01]))
+    await timeout(closedOut)
+    await until(() => seen.warnings.length >= 1, 'single byte on outgoing socket warns and closes')
+    t.deepEqual(seen.messages, [])
+
+    const s1 = await rawConnect(peers.b.port)
+    const s2 = await rawConnect(peers.b.port)
+    clients.push(s1, s2)
+    await until(() => router._inboundCount === 2, 'two inbound sockets tracked')
+    const s3 = await rawConnect(peers.b.port)
+    clients.push(s3)
+    const closedThird = event(s3, 'close')
+    s3.resume()
+    await timeout(closedThird)
+    t.equal(router._inboundCount, 2, 'inbound count never exceeds maxConnections')
+    s1.destroy()
+    await until(() => router._inboundCount === 1, 'closing one socket frees a slot')
+    const s4 = await rawConnect(peers.b.port)
+    clients.push(s4)
+    s4.write(frame(Buffer.from('after-free')))
+    await until(() => seen.messages.length === 1, 'freed slot accepts new peer connection')
+    t.deepEqual(seen.messages, [[Buffer.from('after-free')]])
+    t.deepEqual(seen.errors, [])
+  } finally {
+    if (saved === undefined) { delete process.env.FT_NET_MAX_CONNECTIONS } else { process.env.FT_NET_MAX_CONNECTIONS = saved }
+    for (const s of clients) { s.destroy() }
+    for (const s of accepted) { s.destroy() }
+    await router.close()
+    await closeServer(server)
+  }
+  t.end()
+})

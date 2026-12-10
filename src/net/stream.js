@@ -7,28 +7,38 @@ import { maxFrameBytes as defaultMaxFrameBytes } from '../wire.js'
 const noop = () => {}
 const MAX_FRAME_BYTES = 64 * 1024 * 1024
 const MAX_QUEUED_BYTES = 128 * 1024 * 1024
+const MAX_QUEUED_MESSAGES = 64
+const READABLE_HIGH_WATER_MARK = 4
 
 function frameOptions(opts = {}) {
   const maxFrameBytes = opts.maxFrameBytes ?? defaultMaxFrameBytes()
   const maxQueuedBytes = opts.maxQueuedBytes ??
     envPositiveInt('FT_MAX_QUEUED_BYTES', Math.max(MAX_QUEUED_BYTES, maxFrameBytes * 2))
+  const maxQueuedMessages = opts.maxQueuedMessages ??
+    envPositiveInt('FT_NET_MAX_QUEUED_MESSAGES', MAX_QUEUED_MESSAGES)
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 0 || maxFrameBytes > 0xffff_ffff) {
     throw new Err.ErrorWithCode('illegal maxFrameBytes', Err.ARGUMENT_ILLEGAL)
   }
   if (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 4) {
     throw new Err.ErrorWithCode('illegal maxQueuedBytes', Err.ARGUMENT_ILLEGAL)
   }
-  return { maxFrameBytes, maxQueuedBytes }
+  if (!Number.isSafeInteger(maxQueuedMessages) || maxQueuedMessages < 1) {
+    throw new Err.ErrorWithCode('illegal maxQueuedMessages', Err.ARGUMENT_ILLEGAL)
+  }
+  return { maxFrameBytes, maxQueuedBytes, maxQueuedMessages }
 }
 
 class FrameSocket extends Duplex {
   constructor(socket, opts = {}) {
-    super({ objectMode: true, allowHalfOpen: false })
+    super({ objectMode: true, allowHalfOpen: false, readableHighWaterMark: READABLE_HIGH_WATER_MARK })
     const limits = frameOptions(opts)
     this.socket = socket
     this.maxFrameBytes = limits.maxFrameBytes
     this.maxQueuedBytes = limits.maxQueuedBytes
+    this.maxQueuedMessages = limits.maxQueuedMessages
     this.queuedBytes = 0
+    this.queuedMessages = 0
+    this.writeOnly = Boolean(opts.writeOnly)
     this.header = Buffer.allocUnsafe(4)
     this.headerSize = 0
     this.remaining = null
@@ -70,6 +80,7 @@ class FrameSocket extends Duplex {
       throw new Err.ErrorWithCode('message exceeds maxFrameBytes', Err.ARGUMENT_ILLEGAL)
     }
     return this.writable && !this.destroyed &&
+      this.queuedMessages < this.maxQueuedMessages &&
       frame.length + 4 <= this.maxQueuedBytes - this.queuedBytes
   }
 
@@ -86,8 +97,12 @@ class FrameSocket extends Duplex {
     if (typeof encoding === 'function') { callback = encoding; encoding = undefined }
     try {
       if (!this.canSend(frame)) {
-        throw new Err.ErrorWithCode(this.destroyed || !this.writable ?
-          'connection is closed' : 'connection exceeds maxQueuedBytes', Err.SEND_ERROR)
+        const message = this.destroyed || !this.writable
+          ? 'connection is closed'
+          : this.queuedMessages >= this.maxQueuedMessages
+            ? 'connection exceeds maxQueuedMessages'
+            : 'connection exceeds maxQueuedBytes'
+        throw new Err.ErrorWithCode(message, Err.SEND_ERROR)
       }
     } catch (err) {
       this.destroy(err)
@@ -96,8 +111,10 @@ class FrameSocket extends Duplex {
     }
     const size = frame.length + 4
     this.queuedBytes += size
+    this.queuedMessages += 1
     return super.write(frame, encoding, (err) => {
       this.queuedBytes -= size
+      this.queuedMessages -= 1
       if (callback) { callback(err) }
     })
   }
@@ -136,6 +153,9 @@ class FrameSocket extends Duplex {
           if (this.chunk === null) { break }
         }
         const available = this.chunk.length - this.offset
+        if (this.writeOnly && available > 0) {
+          throw new Err.ErrorWithCode('sent on an outgoing connection', Err.FRAME_CORRUPT)
+        }
         if (this.remaining === null) {
           const count = Math.min(4 - this.headerSize, available)
           this.chunk.copy(this.header, this.headerSize, this.offset, this.offset + count)
@@ -186,6 +206,12 @@ function listenFrames(address, onConnection, errCb, opts = {}) {
     })
     try { onConnection(connection) } catch (err) { connection.destroy(Err.wrapError(err)) }
   })
+  if (opts.maxConnections !== undefined) {
+    if (!Number.isSafeInteger(opts.maxConnections) || opts.maxConnections < 1) {
+      throw new Err.ErrorWithCode('illegal maxConnections', Err.ARGUMENT_ILLEGAL)
+    }
+    server.maxConnections = opts.maxConnections
+  }
   return new Promise((resolve, reject) => {
     let settled = false
     const cleanup = () => {

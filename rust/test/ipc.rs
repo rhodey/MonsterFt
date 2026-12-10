@@ -212,3 +212,68 @@ fn platform_endpoint_inherited_by_real_child() {
         cleanup_namespace(opts.namespace.as_ref().unwrap()).unwrap();
     });
 }
+
+#[test]
+fn platform_endpoint_streams_large_bidirectional_and_burst_under_backpressure() {
+    rt().block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut opts = options(directory.path());
+        opts.max_frame_bytes = 8 * 1024 * 1024;
+        opts.max_queued_bytes = 16 * 1024 * 1024;
+        opts.max_queued_messages = 64;
+        let (mut a, handles) = IpcEndpoint::parent("gate", "child", opts.clone()).unwrap();
+        let mut b = IpcEndpoint::child("gate", "child", opts.clone(), handles).unwrap();
+        tokio::try_join!(a.ready(), b.ready()).unwrap();
+
+        // Simultaneous bidirectional 4 MiB frames exceed the 32-slot x 64 KiB ring in both directions.
+        let big_a = Bytes::from((0..(4 * 1024 * 1024)).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let big_b = Bytes::from((0..(4 * 1024 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect::<Vec<_>>());
+        a.sender().send(big_a.clone()).unwrap();
+        b.sender().send(big_b.clone()).unwrap();
+        let (got_a, got_b) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(a.recv(), b.recv())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(got_a, big_b);
+        assert_eq!(got_b, big_a);
+        assert_eq!(a.sender().queued_bytes(), 0);
+        assert_eq!(b.sender().queued_bytes(), 0);
+
+        // Queue 48 small frames (> 32 ring slots) before receiver drains.
+        let burst = 48usize;
+        for i in 0..burst {
+            a.sender().send(Bytes::from(format!("msg-{i}"))).unwrap();
+        }
+        let pump_a = async {
+            let _ = a.recv().await;
+        };
+        let drain_b = async {
+            for i in 0..burst {
+                let frame = b.recv().await.unwrap();
+                assert_eq!(frame, Bytes::from(format!("msg-{i}")));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = drain_b => {},
+                _ = pump_a => panic!("sender failed during burst backpressure"),
+            }
+        })
+        .await
+        .unwrap();
+
+        // Peer drop while sender is backpressured returns BrokenPipe cleanly.
+        a.sender().send(big_a).unwrap();
+        drop(b);
+        let err = tokio::time::timeout(Duration::from_secs(5), a.recv())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        drop(a);
+        cleanup_namespace(opts.namespace.as_ref().unwrap()).unwrap();
+    });
+}

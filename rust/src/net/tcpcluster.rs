@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream},
     sync::{Notify, mpsc, watch},
     task::JoinHandle,
@@ -41,7 +42,7 @@ impl Default for TcpOptions {
             connect_timeout: Duration::from_secs(5),
             inbound_bytes: frames.max_queued_bytes,
             frames,
-            inbound_messages: 64,
+            inbound_messages: tcp::default_max_queued_messages(),
         }
     }
 }
@@ -113,6 +114,8 @@ struct Shared {
     errors: RefCell<Vec<Listener>>,
     mailbox: mpsc::Sender<QueuedFrame>,
     inbound: Rc<Budget>,
+    inbound_connections: Cell<usize>,
+    max_connections: usize,
 }
 impl Shared {
     fn stopped_error(&self) -> io::Error {
@@ -297,6 +300,7 @@ impl TcpCluster {
     ) -> io::Result<Self> {
         let id = id.into();
         validate(&id, &peers, &options)?;
+        let max_connections = tcp::default_max_connections()?;
         let ids: Vec<_> = peers.keys().cloned().collect();
         let listener = TcpListener::bind((options.bind_host, peers[&id].port)).await?;
         let (mailbox, receiver) = mpsc::channel(options.inbound_messages);
@@ -320,6 +324,8 @@ impl TcpCluster {
             warnings: RefCell::new(Vec::new()),
             errors: RefCell::new(Vec::new()),
             mailbox,
+            inbound_connections: Cell::new(0),
+            max_connections,
         });
         state.spawn(accept_loop(state.clone(), listener));
         for peer in ids {
@@ -492,9 +498,7 @@ async fn connect_loop(state: Rc<Shared>, peer: String) {
                     .outgoing
                     .borrow_mut()
                     .insert(peer.clone(), Outgoing { sender: tx, budget });
-                let (reader, mut writer) = stream.into_split();
-                let mut reader =
-                    FrameReader::new(reader, state.options.frames.max_frame_bytes).unwrap();
+                let (mut reader, mut writer) = stream.into_split();
                 let writing = async {
                     while let Some(frame) = rx.recv().await {
                         tcp::write_frame(
@@ -507,12 +511,13 @@ async fn connect_loop(state: Rc<Shared>, peer: String) {
                     Ok::<(), io::Error>(())
                 };
                 let unexpected = async {
-                    match reader.recv().await? {
-                        Some(_) => Err(io::Error::new(
+                    let mut byte = [0u8; 1];
+                    match reader.read(&mut byte).await? {
+                        0 => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected")),
+                        _ => Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "peer sent on an outgoing connection",
                         )),
-                        None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected")),
                     }
                 };
                 let result = tokio::select! {result=writing=>result,result=unexpected=>result};
@@ -551,20 +556,41 @@ async fn accept_loop(state: Rc<Shared>, listener: TcpListener) {
                     state.warn(error);
                     continue;
                 }
+                if state.inbound_connections.get() >= state.max_connections {
+                    drop(stream);
+                    state.warn(io::Error::other("TCP incoming connection limit reached"));
+                    continue;
+                }
+                state
+                    .inbound_connections
+                    .set(state.inbound_connections.get() + 1);
                 state.spawn(receive_loop(state.clone(), stream));
             }
         }
     }
 }
 
+struct InboundGuard(Rc<Shared>);
+impl Drop for InboundGuard {
+    fn drop(&mut self) {
+        self.0
+            .inbound_connections
+            .set(self.0.inbound_connections.get().saturating_sub(1));
+        if let Ok(mut tasks) = self.0.tasks.try_borrow_mut() {
+            tasks.retain(|task| !task.is_finished());
+        }
+    }
+}
+
 async fn receive_loop(state: Rc<Shared>, stream: TcpStream) {
+    let _guard = InboundGuard(state.clone());
     let mut reader = FrameReader::new(stream, state.options.frames.max_frame_bytes).unwrap();
     let result: io::Result<()> = async {
         loop {
-            let Some(frame) = reader.recv().await? else {
+            let Some(len) = reader.recv_header().await? else {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected"));
             };
-            let size = frame.len() + 4;
+            let size = len + 4;
             let charge = loop {
                 let available = state.inbound.available.notified();
                 if let Some(charge) = state.inbound.reserve(size) {
@@ -572,6 +598,7 @@ async fn receive_loop(state: Rc<Shared>, stream: TcpStream) {
                 }
                 available.await;
             };
+            let frame = reader.recv_body(len).await?;
             state
                 .mailbox
                 .send(QueuedFrame {

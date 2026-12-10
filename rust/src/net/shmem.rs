@@ -32,7 +32,7 @@ impl Default for ShmemOptions {
             ring_bytes: 64 * 1024,
             max_frame_bytes,
             max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
-            max_queued_messages: 64,
+            max_queued_messages: super::tcp::default_max_queued_messages(),
         }
     }
 }

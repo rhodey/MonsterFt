@@ -1,7 +1,9 @@
 //! Bounded, one-publisher/one-subscriber shared-memory byte channels.
 //!
-//! A channel carries whole frames. Notifications only wake the owner's event loop;
-//! no frame bytes travel through the notification socket.
+//! A channel streams length-prefixed frames across fixed-size chunks so shared
+//! memory usage stays constant regardless of `max_frame_bytes`. Notifications
+//! only wake the owner's event loop; no frame bytes travel through the
+//! notification socket.
 
 use bytes::Bytes;
 use iceoryx2::{
@@ -19,6 +21,9 @@ use std::{
 };
 use tokio::{io::unix::AsyncFd, sync::Notify};
 
+const CHUNK_BYTES: usize = 64 * 1024;
+const RING_SLOTS: usize = 32;
+
 type DataService = publish_subscribe::PortFactory<ipc::Service, [u8], ()>;
 type EventService = event::PortFactory<ipc::Service>;
 
@@ -27,6 +32,7 @@ pub use super::ipc::{IpcNamespace, IpcOptions};
 struct Queue {
     frames: VecDeque<Bytes>,
     bytes: usize,
+    sent: usize,
     stopped: bool,
 }
 
@@ -76,6 +82,7 @@ impl IpcSender {
         q.stopped = true;
         q.frames.clear();
         q.bytes = 0;
+        q.sent = 0;
         drop(q);
         self.0.wake.notify_one();
     }
@@ -110,6 +117,10 @@ pub struct IpcEndpoint {
     outgoing_event: EventService,
     incoming_event: EventService,
     _node: Node<ipc::Service>,
+    chunk_bytes: usize,
+    header: [u8; 4],
+    header_len: usize,
+    payload: Vec<u8>,
     ready: bool,
 }
 
@@ -178,7 +189,7 @@ fn data_service(node: &Node<ipc::Service>, name: &str) -> io::Result<DataService
         .max_nodes(2)
         .history_size(0)
         .enable_safe_overflow(false)
-        .subscriber_max_buffer_size(32)
+        .subscriber_max_buffer_size(RING_SLOTS)
         .subscriber_max_borrowed_samples(1)
         .open_or_create()
         .map_err(other)
@@ -198,6 +209,7 @@ impl IpcEndpoint {
     pub fn open(outgoing_name: &str, incoming_name: &str, options: IpcOptions) -> io::Result<Self> {
         if outgoing_name == incoming_name
             || options.max_frame_bytes == 0
+            || options.max_frame_bytes > u32::MAX as usize
             || options.max_queued_bytes < options.max_frame_bytes
             || options.max_queued_messages == 0
         {
@@ -206,6 +218,7 @@ impl IpcEndpoint {
                 "IPC options are illegal",
             ));
         }
+        let chunk_bytes = CHUNK_BYTES.min(options.max_frame_bytes.saturating_add(4));
         let config = configuration(options.namespace.as_ref())?;
         let node = NodeBuilder::new()
             .config(&config)
@@ -218,8 +231,8 @@ impl IpcEndpoint {
         let incoming_event = event_service(&node, incoming_name)?;
         let publisher = outgoing
             .publisher_builder()
-            .initial_max_slice_len(4096.min(options.max_frame_bytes))
-            .allocation_strategy(AllocationStrategy::PowerOfTwo)
+            .initial_max_slice_len(chunk_bytes)
+            .allocation_strategy(AllocationStrategy::Static)
             .max_loaned_samples(1)
             .backpressure_strategy(BackpressureStrategy::DiscardData)
             .create()
@@ -237,6 +250,7 @@ impl IpcEndpoint {
             queue: RefCell::new(Queue {
                 frames: VecDeque::new(),
                 bytes: 0,
+                sent: 0,
                 stopped: false,
             }),
             wake: Notify::new(),
@@ -252,6 +266,10 @@ impl IpcEndpoint {
             outgoing_event,
             incoming_event,
             _node: node,
+            chunk_bytes,
+            header: [0; 4],
+            header_len: 0,
+            payload: Vec::new(),
             ready: false,
         })
     }
@@ -277,39 +295,118 @@ impl IpcEndpoint {
         Ok(())
     }
 
-    fn publish(&self) -> io::Result<()> {
+    fn publish(&self) -> io::Result<bool> {
+        let mut published = false;
         loop {
-            let frame = {
+            let (frame, sent) = {
                 let q = self.sender.0.queue.borrow();
                 if q.stopped {
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, "IPC is stopped"));
                 }
-                q.frames.front().cloned()
+                match q.frames.front() {
+                    Some(frame) => (frame.clone(), q.sent),
+                    None => break,
+                }
             };
-            let Some(frame) = frame else {
-                return Ok(());
+            let total = 4 + frame.len();
+            let chunk_len = (total - sent).min(self.chunk_bytes);
+            let mut uninit = self.publisher.loan_slice_uninit(chunk_len).map_err(other)?;
+            let sample = if sent == 0 {
+                let header = (frame.len() as u32).to_be_bytes();
+                let body_len = chunk_len - 4;
+                let dst = uninit.payload_mut();
+                dst[..4].write_copy_of_slice(&header);
+                dst[4..].write_copy_of_slice(&frame[..body_len]);
+                // SAFETY: Both [..4] and [4..] were initialized above, covering all `chunk_len` bytes.
+                unsafe { uninit.assume_init() }
+            } else {
+                let offset = sent - 4;
+                uninit.write_from_slice(&frame[offset..offset + chunk_len])
             };
-            let sample = self
-                .publisher
-                .loan_slice_uninit(frame.len())
-                .map_err(other)?
-                .write_from_slice(&frame);
             if sample.send().map_err(other)? != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "IPC frame was not delivered",
-                ));
+                if self.outgoing.dynamic_config().number_of_subscribers() == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "IPC frame was not delivered",
+                    ));
+                }
+                if self.notifier.notify().map_err(other)? != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "IPC notification was not delivered",
+                    ));
+                }
+                return Ok(true);
             }
-            if self.notifier.notify().map_err(other)? != 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "IPC notification was not delivered",
-                ));
-            }
+            published = true;
             let mut q = self.sender.0.queue.borrow_mut();
-            q.frames.pop_front();
-            q.bytes -= frame.len();
+            q.sent += chunk_len;
+            if q.sent == total {
+                q.frames.pop_front();
+                q.bytes -= frame.len();
+                q.sent = 0;
+            }
         }
+        if published && self.notifier.notify().map_err(other)? != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "IPC notification was not delivered",
+            ));
+        }
+        Ok(false)
+    }
+
+    fn read_frame(&mut self) -> io::Result<Option<Bytes>> {
+        let mut drained = 0usize;
+        while let Some(sample) = self.subscriber.receive().map_err(other)? {
+            drained += 1;
+            let mut rest = sample.payload();
+            if rest.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPC received empty chunk",
+                ));
+            }
+            if self.header_len < 4 {
+                let take = (4 - self.header_len).min(rest.len());
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&rest[..take]);
+                self.header_len += take;
+                rest = &rest[take..];
+                if self.header_len == 4
+                    && u32::from_be_bytes(self.header) as usize
+                        > self.sender.0.options.max_frame_bytes
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "IPC received oversized frame",
+                    ));
+                }
+            }
+            if self.header_len == 4 {
+                let expected = u32::from_be_bytes(self.header) as usize;
+                let needed = expected - self.payload.len();
+                if rest.len() > needed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "IPC received malformed chunk",
+                    ));
+                }
+                self.payload.extend_from_slice(rest);
+                if self.payload.len() == expected {
+                    self.header_len = 0;
+                    let frame = Bytes::from(std::mem::take(&mut self.payload));
+                    if drained > 1 || self.subscriber.has_samples().unwrap_or(false) {
+                        let _ = self.notifier.notify();
+                    }
+                    return Ok(Some(frame));
+                }
+            }
+        }
+        if drained > 0 {
+            let _ = self.notifier.notify();
+        }
+        Ok(None)
     }
 
     async fn receive(&mut self) -> io::Result<Bytes> {
@@ -320,17 +417,12 @@ impl IpcEndpoint {
             ));
         }
         loop {
-            self.publish()?;
-            if let Some(sample) = self.subscriber.receive().map_err(other)? {
-                if sample.payload().len() > self.sender.0.options.max_frame_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "IPC received oversized frame",
-                    ));
-                }
-                return Ok(Bytes::copy_from_slice(sample.payload()));
+            let backpressured = self.publish()?;
+            if let Some(frame) = self.read_frame()? {
+                return Ok(frame);
             }
             tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(1)), if backpressured => {},
                 _ = self.sender.0.wake.notified() => {},
                 ready = self.notification.readable() => {
                     let mut ready = ready?;

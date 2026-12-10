@@ -39,7 +39,7 @@ impl Default for IpcOptions {
             namespace: None,
             max_frame_bytes,
             max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
-            max_queued_messages: 64,
+            max_queued_messages: super::tcp::default_max_queued_messages(),
         }
     }
 }

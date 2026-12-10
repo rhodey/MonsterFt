@@ -399,3 +399,103 @@ fn reconnect_never_replays_old_connection_queue() {
         a.close().await.unwrap();
     });
 }
+
+#[test]
+fn inbound_connection_limit_and_single_byte_outgoing_rejection() {
+    run(async {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `run()` holds PORT_ALLOCATION mutex serializing test execution.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("FT_NET_MAX_CONNECTIONS", v),
+                        None => std::env::remove_var("FT_NET_MAX_CONNECTIONS"),
+                    }
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("FT_NET_MAX_CONNECTIONS"));
+        // SAFETY: `run()` holds PORT_ALLOCATION mutex serializing test execution.
+        unsafe { std::env::set_var("FT_NET_MAX_CONNECTIONS", "2") };
+
+        let members = peers(&["a", "b"]);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, members["b"].port))
+            .await
+            .unwrap();
+        let mut a = TcpCluster::open("a", members.clone(), options()).await.unwrap();
+        let warnings = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = warnings.clone();
+        a.sender()
+            .on_warn(move |err| seen.borrow_mut().push(err.to_string()));
+
+        // A single unexpected byte on an outgoing socket immediately closes and triggers reconnect.
+        let (mut first_out, _) = listener.accept().await.unwrap();
+        connected(&a.sender(), &["b"]).await;
+        first_out.write_all(&[0x42]).await.unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(first_out.read(&mut buf).await.unwrap(), 0);
+        let (_second_out, _) = listener.accept().await.unwrap();
+
+        // Cap concurrent inbound TCP connections to max_connections = 2.
+        let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
+        let s1 = TcpStream::connect(addr).await.unwrap();
+        let s2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(s3.read(&mut buf).await.unwrap(), 0);
+        assert!(
+            warnings
+                .borrow()
+                .iter()
+                .any(|msg| msg.contains("incoming connection limit")),
+            "expected inbound connection limit warning, got: {:?}",
+            warnings.borrow()
+        );
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut s4 = TcpStream::connect(addr).await.unwrap();
+        tcp::write_frame(&mut s4, b"after-free", 100).await.unwrap();
+        assert_eq!(
+            a.recv().await.unwrap().unwrap(),
+            Bytes::from_static(b"after-free")
+        );
+        drop(s2);
+        drop(s4);
+        a.close().await.unwrap();
+    });
+}
+
+#[test]
+fn frame_reader_incremental_and_message_count_limit() {
+    run(async {
+        // Spoofed 16 MiB length followed by short EOF fails cleanly without pre-allocating 16 MiB.
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = FrameReader::new(server, 16 * 1024 * 1024).unwrap();
+        client
+            .write_all(&(16 * 1024 * 1024u32).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(b"tiny").await.unwrap();
+        drop(client);
+        let err = reader.recv().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Outgoing queue enforces max_queued_messages even when byte budget has room.
+        let members = peers(&["a", "b"]);
+        let mut opts = options();
+        opts.frames.max_queued_bytes = 1024 * 1024;
+        opts.frames.max_queued_messages = 2;
+        let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
+        let mut b = TcpCluster::open("b", members, options()).await.unwrap();
+        connected(&a.sender(), &["b"]).await;
+        let sender = a.sender();
+        assert!(sender.send("b", Bytes::from_static(b"1")).unwrap());
+        assert!(sender.send("b", Bytes::from_static(b"2")).unwrap());
+        assert!(!sender.send("b", Bytes::from_static(b"3")).unwrap());
+        assert_eq!(b.recv().await.unwrap().unwrap(), Bytes::from_static(b"1"));
+        assert_eq!(b.recv().await.unwrap().unwrap(), Bytes::from_static(b"2"));
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    });
+}

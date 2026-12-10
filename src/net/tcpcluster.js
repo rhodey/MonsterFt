@@ -1,6 +1,9 @@
 import { connectFrames } from './stream.js'
 import { Transport, illegal } from './transport.js'
+import { envPositiveInt } from '../util.js'
 import * as Err from '../error.js'
+
+const MAX_CONNECTIONS = 64
 
 class TcpCluster extends Transport {
   constructor(id, peers, opts = {}) {
@@ -29,6 +32,8 @@ class TcpCluster extends Transport {
         !Number.isSafeInteger(this.connectTimeout) || this.connectTimeout < 1) {
       throw illegal('TCP transport options are illegal')
     }
+    this.maxConnections = envPositiveInt('FT_NET_MAX_CONNECTIONS', MAX_CONNECTIONS)
+    this._inboundCount = 0
     this._outgoing = new Map()
     this._attempts = new Map()
     this._pending = new Set()
@@ -95,7 +100,7 @@ class TcpCluster extends Transport {
     const controller = new AbortController()
     this._attempts.set(peer, controller)
     const work = connectFrames(this.peers[peer], {
-      ...this._limits, connectTimeout: this.connectTimeout, signal: controller.signal,
+      ...this._limits, writeOnly: true, connectTimeout: this.connectTimeout, signal: controller.signal,
     }).then((connection) => this._installOutgoing(peer, connection), (err) => {
       if (!this._stopped) { this._emitSafe('warn', Err.wrapError(err, null, `TCP peer ${peer} `)) }
     }).finally(() => {
@@ -108,15 +113,22 @@ class TcpCluster extends Transport {
 
   async _start() {
     await this._listen({ host: this.bindHost, port: this.peers[this.id].port }, (connection) => {
+      if (this._inboundCount >= this.maxConnections) {
+        connection.destroy()
+        this._emitSafe('warn', new Err.ErrorWithCode('TCP incoming connection limit reached', Err.SEND_ERROR))
+        return
+      }
+      this._inboundCount += 1
       connection.on('data', (frame) => {
         if (!this._stopped) { this._emitSafe('message', frame) }
       })
       connection.once('close', () => {
+        this._inboundCount = Math.max(0, this._inboundCount - 1)
         if (!this._stopped && !connection.errored) {
           this._emitSafe('warn', new Err.ErrorWithCode('TCP incoming connection closed', Err.SEND_ERROR))
         }
       })
-    })
+    }, { maxConnections: this.maxConnections })
     this._throwIfStopped()
     for (const peer of this.nodes) {
       if (peer !== this.id) { this._connect(peer) }
