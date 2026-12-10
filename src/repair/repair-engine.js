@@ -99,6 +99,9 @@ class RepairEngine extends MonsterEngine {
         (this.scrub.intervalCmd !== null && count >= this.scrub.intervalCmd))) {
       const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
       const start = this.scrubNextPage
+      if (cycleEnd < start) {
+        throw new Err.ErrorWithCode('scrub progress is corrupt', Err.MONSTER_CORRUPT)
+      }
       return { items: [], scrub: {
         start, count: Math.min(this.scrub.pages, cycleEnd - start + 1), cycleEnd,
       } }
@@ -141,7 +144,7 @@ class RepairEngine extends MonsterEngine {
     }
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
-    this.scrubDue = this.state === LEADER && this.scrub !== null && this.scrub.intervalMs !== null
+    this.scrubDue = this.state === LEADER && !this.draining && this.scrub !== null && this.scrub.intervalMs !== null
     super.leaderChanged()
   }
 
@@ -175,6 +178,12 @@ class RepairEngine extends MonsterEngine {
   applyControl(record, seq, hash, entry) {
     if (entry.type !== 'repair_begin') { return false }
     utilr.validateRepairBegin(entry, this.nodes, record.term)
+    if (seq === 0n || this.lastReceipt.seq < 0n) {
+      throw new Err.ErrorWithCode('repair boundary precedes setup', Err.MONSTER_CORRUPT)
+    }
+    if (this.pendingCommand !== null) {
+      throw new Err.ErrorWithCode('repair boundary while a CMD is pending', Err.MONSTER_CORRUPT)
+    }
     this.advanceApplied(seq, hash)
     const session = { ...entry.session, seq, hash }
     if (session.target === this.id || session.term !== this.term ||
@@ -246,7 +255,11 @@ class RepairEngine extends MonsterEngine {
     const local = this.localRepair
     if (!local || local.db1PrepareCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
     local.db1PrepareCid = null
-    const { result, error } = this.proc._repair1.finishPrepare()
+    const outcome = this.proc._repair1.finishPrepare()
+    if (!outcome) {
+      throw new Err.ErrorWithCode('DB1 preparation result is missing', Err.MONSTER_ILLEGAL)
+    }
+    const { result, error } = outcome
     if (error) { this.localRepairFailed(local, error, 'db1'); return }
     local.db1 = result
     this.chooseDb2Groups()

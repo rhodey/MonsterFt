@@ -62,6 +62,7 @@ class RepairDb1 {
   }
 
   finishPrepare() {
+    if (!this.active) { return null }
     const outcome = this.active.preparation
     this.active.preparation = null
     return outcome

@@ -1,6 +1,7 @@
 import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
-import { protocol, messages } from './fixtures/protocol.js'
+import { protocol, messages, append, record, cmd } from './fixtures/protocol.js'
+import { pack } from 'msgpackr'
 import { Gate } from '../src/gate.js'
 import * as Err from '../src/error.js'
 import * as wire from '../src/wire.js'
@@ -813,5 +814,57 @@ test('leader DB2 read failures may use follower quorum but DB1 donation must rem
       }
     } finally { f.close() }
   }
+  t.end()
+})
+
+test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t) => {
+  const beginEntry = pack({
+    type: 'repair_begin',
+    session: { target: 'c', attempt: rpcId('bad-boundary'), leader: 'b', term: 1n },
+    repairPages: 2,
+  })
+  {
+    const f = protocol({}, ['a', 'b', 'c'])
+    try {
+      f.rpc(append({ seqP: -1n, termP: -1n, data: [record(1n, beginEntry)], commitSeq: 0n }), 'b')
+      const err = f.diagnostics.find(({ type }) => type === 'error')?.error
+      t.equal(err?.code, Err.MONSTER_CORRUPT, 'repair_begin at seq 0 fails with MONSTER_CORRUPT')
+      t.match(err?.message, /precedes setup/)
+    } finally { f.close() }
+  }
+  {
+    const f = protocol({}, ['a', 'b', 'c']).setup()
+    try {
+      const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }), 'b')
+      f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], hash(7))
+      f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry)], commitSeq: 2n }), 'b')
+      const err = f.diagnostics.find(({ type }) => type === 'error')?.error
+      t.equal(err?.code, Err.MONSTER_CORRUPT, 'repair_begin while CMD pending fails with MONSTER_CORRUPT')
+      t.match(err?.message, /CMD is pending/)
+    } finally { f.close() }
+  }
+  t.end()
+})
+
+test('receiveRepairDb1PrepareFinish fails with MONSTER_ILLEGAL when preparation result is missing', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ finishDb1: false })
+    for (const proc of f.procs) { proc._repair1.close() }
+    f.input('repair_db1_prepare_finish', { reply: { cid: f.db1Request.cid, session: f.db1Request.session } })
+    const err = f.diagnostics.find(({ type }) => type === 'error')?.error
+    t.equal(err?.code, Err.MONSTER_ILLEGAL, 'missing DB1 preparation reports MONSTER_ILLEGAL, not TypeError')
+    t.match(err?.message, /DB1 preparation result is missing/)
+  } finally { f.close() }
+  t.end()
+})
+
+test('leaderChanged keeps scrubDue cleared while draining', (t) => {
+  const f = protocol({ scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 1_000 }, ['a', 'b', 'c'])
+  try {
+    f.input('drain', { clientId: rpcId('drain-before-election') })
+    f.leader()
+    t.ok(f.procs.every((proc) => proc.engine.scrubDue === false), 'draining leader does not mark scrubDue')
+  } finally { f.close() }
   t.end()
 })

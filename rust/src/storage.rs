@@ -144,6 +144,11 @@ impl Meta {
         {
             return Err(corrupt("pending command sequence is corrupt"));
         }
+        if (self.scrub_cycle_end == 0 && self.scrub_next_page != 1)
+            || (self.scrub_cycle_end > 0 && self.scrub_next_page > self.scrub_cycle_end)
+        {
+            return Err(corrupt("scrub progress is corrupt"));
+        }
         Ok(())
     }
 }
@@ -556,7 +561,8 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
         scrub_page_count INTEGER NOT NULL CHECK(scrub_page_count BETWEEN 0 AND 4294967294),
         CHECK((applied_seq=-1 AND applied_entry_hash IS NULL AND applied_local_digest IS NULL) OR
             (applied_seq>=0 AND applied_entry_hash IS NOT NULL AND length(applied_entry_hash)=16 AND applied_local_digest IS NOT NULL AND length(applied_local_digest)=16)),
-        CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq))
+        CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq)),
+        CHECK((scrub_cycle_end=0 AND scrub_next_page=1) OR (scrub_cycle_end>0 AND scrub_next_page<=scrub_cycle_end))
     ) STRICT;")?;
     db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count) VALUES(1,?,-1,NULL,0,NULL,NULL,1,0,0,0)", [generation.as_slice()])?;
     Ok(())

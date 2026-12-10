@@ -64,6 +64,8 @@ test('startup rejects malformed protocol meta without executing Apply', (t) => {
     ['applied_local_digest = NULL'], ["applied_local_digest = 'bad'"],
     ['applied_seq = -2'], ["applied_seq = 'bad'"], ['applied_seq = -1'],
     ['id = 2'],
+    ['scrub_next_page = 2, scrub_cycle_end = 0'],
+    ['scrub_next_page = 5, scrub_cycle_end = 4'],
     ...[Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE].map((state) => [`repair_state = ${state}`, true]),
     ...[0, 8, 15, 17, 32].flatMap((size) => [
       [`applied_entry_hash = zeroblob(${size})`], [`applied_local_digest = zeroblob(${size})`],

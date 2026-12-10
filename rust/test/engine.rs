@@ -1944,3 +1944,236 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
     );
     Ok(())
 }
+
+#[test]
+fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
+    let base = monsterft::storage::Meta {
+        applied_seq: 0,
+        applied_entry_hash: Some([1; 16]),
+        repair_state: 0,
+        pending_cmd_seq: None,
+        applied_local_digest: Some([0; 16]),
+        scrub_next_page: 1,
+        scrub_cycle_end: 0,
+        scrub_cmd_count: 0,
+        scrub_page_count: 4,
+    };
+    base.validate()?;
+    let mut bad_zero = base.clone();
+    bad_zero.scrub_next_page = 2;
+    assert_eq!(bad_zero.validate().unwrap_err().code, Some(Code::MonsterCorrupt));
+    let mut bad_past = base;
+    bad_past.scrub_cycle_end = 4;
+    bad_past.scrub_next_page = 5;
+    assert_eq!(bad_past.validate().unwrap_err().code, Some(Code::MonsterCorrupt));
+    Ok(())
+}
+
+#[test]
+fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
+    let nodes: Vec<String> = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let begin_entry = monsterft::wire::encode_payload(&Entry::RepairBegin {
+        session: monsterft::repair::types::RepairSession {
+            target: "c".into(),
+            attempt: rpc_id("bad-boundary"),
+            leader: "a".into(),
+            term: 1,
+            seq: None,
+            hash: None,
+        },
+        repair_pages: 2,
+    })?;
+    // seq 0 repair_begin
+    {
+        let dir = tempfile::tempdir()?;
+        let mut node = Node::new(&dir.path().join("node"), "b", &nodes, options())?;
+        node.input(Task::Start { page_count: 4 })?;
+        let err = node
+            .input(Task::Receive {
+                from: "a".into(),
+                message: Value::Map(vec![
+                    ("type".into(), "append".into()),
+                    ("cid".into(), rpc_id("append-seq0-begin").into()),
+                    ("term".into(), 1.into()),
+                    ("seqP".into(), (-1).into()),
+                    ("termP".into(), (-1).into()),
+                    ("commitSeq".into(), 0.into()),
+                    (
+                        "data".into(),
+                        Value::Array(vec![Value::Map(vec![
+                            ("term".into(), 1.into()),
+                            ("entry".into(), Value::Binary(begin_entry.clone())),
+                        ])]),
+                    ),
+                ]),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    }
+    // repair_begin while CMD is pending
+    {
+        let dir = tempfile::tempdir()?;
+        let mut node = Node::new(&dir.path().join("node"), "b", &nodes, options())?;
+        node.input(Task::Start { page_count: 4 })?;
+        let setup = node.input(Task::Receive {
+            from: "a".into(),
+            message: Value::Map(vec![
+                ("type".into(), "append".into()),
+                ("cid".into(), rpc_id("append-setup").into()),
+                ("term".into(), 1.into()),
+                ("seqP".into(), (-1).into()),
+                ("termP".into(), (-1).into()),
+                ("commitSeq".into(), 0.into()),
+                (
+                    "data".into(),
+                    Value::Array(vec![Value::Map(vec![
+                        ("term".into(), 1.into()),
+                        ("entry".into(), Value::Binary(vec![])),
+                    ])]),
+                ),
+            ]),
+        })?;
+        let exec0 = setup
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Apply(ApplyCompletion {
+            cid: exec0.cid,
+            tick_count: exec0.tick_count,
+            receipt: Receipt {
+                seq: 0,
+                entry_hash: Some(exec0.entry_hash),
+                local_digest: Some([0; 16]),
+            },
+            outcomes: vec![],
+        }))?;
+        let cmd_entry = monsterft::wire::encode_payload(&Entry::Cmd {
+            items: vec![Bytes::from_static(b"item")],
+            match_index: vec![0, 0, 0],
+            scrub: None,
+            repair_complete: None,
+        })?;
+        let cmd_out = node.input(Task::Receive {
+            from: "a".into(),
+            message: Value::Map(vec![
+                ("type".into(), "append".into()),
+                ("cid".into(), rpc_id("append-cmd").into()),
+                ("term".into(), 1.into()),
+                ("seqP".into(), 0.into()),
+                ("termP".into(), 1.into()),
+                ("commitSeq".into(), 1.into()),
+                (
+                    "data".into(),
+                    Value::Array(vec![Value::Map(vec![
+                        ("term".into(), 1.into()),
+                        ("entry".into(), Value::Binary(cmd_entry)),
+                    ])]),
+                ),
+            ]),
+        })?;
+        let exec1 = cmd_out
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Apply(ApplyCompletion {
+            cid: exec1.cid,
+            tick_count: exec1.tick_count,
+            receipt: Receipt {
+                seq: 1,
+                entry_hash: Some(exec1.entry_hash),
+                local_digest: Some([7; 16]),
+            },
+            outcomes: vec![Outcome::Fulfilled(Value::String("ok".into()))],
+        }))?;
+        let err = node
+            .input(Task::Receive {
+                from: "a".into(),
+                message: Value::Map(vec![
+                    ("type".into(), "append".into()),
+                    ("cid".into(), rpc_id("append-pending-begin").into()),
+                    ("term".into(), 1.into()),
+                    ("seqP".into(), 1.into()),
+                    ("termP".into(), 1.into()),
+                    ("commitSeq".into(), 2.into()),
+                    (
+                        "data".into(),
+                        Value::Array(vec![Value::Map(vec![
+                            ("term".into(), 1.into()),
+                            ("entry".into(), Value::Binary(begin_entry)),
+                        ])]),
+                    ),
+                ]),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    }
+    Ok(())
+}
+
+#[test]
+fn repair_input_validates_result_payloads() -> Result<()> {
+    use monsterft::repair::types::{RepairInput, RepairResult, RepairSession};
+    let session = RepairSession {
+        target: "c".into(),
+        attempt: rpc_id("attempt"),
+        leader: "a".into(),
+        term: 1,
+        seq: Some(2),
+        hash: Some([9; 16]),
+    };
+    let make = |result| RepairResult {
+        cid: rpc_id("reply"),
+        session: session.clone(),
+        result: Some(result),
+        error: None,
+    };
+    // Non-map read result must fail with RpcIllegal instead of panicking later.
+    let bad_read = RepairInput::RepairDb2ReadResult {
+        reply: make(Value::Integer(1.into())),
+    };
+    assert_eq!(bad_read.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    // Read result with illegal page number / kind.
+    let bad_page = RepairInput::RepairDb2ReadResult {
+        reply: make(Value::Map(vec![(
+            "pages".into(),
+            Value::Array(vec![Value::Map(vec![
+                ("pgno".into(), 0.into()),
+                ("type".into(), 0.into()),
+                ("canonical".into(), Value::Binary(vec![0; 4])),
+            ])]),
+        )])),
+    };
+    assert_eq!(bad_page.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    // Pin result with zero pageCount or negative receipt seq.
+    let bad_pin = RepairInput::RepairDb2PinResult {
+        reply: make(Value::Map(vec![
+            ("pageSize".into(), 4096.into()),
+            ("pageCount".into(), 0.into()),
+            ("autoVacuum".into(), 0.into()),
+            (
+                "receipt".into(),
+                Value::Map(vec![
+                    ("seq".into(), 0.into()),
+                    ("entry_hash".into(), Value::Binary(vec![1; 16])),
+                    ("local_digest".into(), Value::Binary(vec![2; 16])),
+                ]),
+            ),
+        ])),
+    };
+    assert_eq!(bad_pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    // Inventory result with zero pageCount.
+    let bad_inv = RepairInput::RepairDb2InventoryResult {
+        reply: make(Value::Map(vec![
+            ("pageCount".into(), 0.into()),
+            ("hashes".into(), Value::Array(vec![])),
+        ])),
+    };
+    assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    Ok(())
+}

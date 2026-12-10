@@ -11,7 +11,7 @@ use crate::{
     storage::Receipt,
     wire,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn failed(message: impl Into<String>) -> Error {
@@ -194,13 +194,6 @@ impl RepairState {
         }
     }
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InventoryResult {
-    page_count: u32,
-    #[serde(with = "super::pages::hashes")]
-    hashes: Vec<Hash>,
-}
 
 impl Engine {
     fn repair_output<T: Serialize>(
@@ -286,6 +279,18 @@ impl Engine {
             return Err(Error::new(
                 Code::MonsterCorrupt,
                 "repair boundary is corrupt",
+            ));
+        }
+        if seq == 0 || self.repair.last_receipt.seq < 0 {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary precedes setup",
+            ));
+        }
+        if self.pending_command.is_some() {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary while a CMD is pending",
             ));
         }
         self.advance_applied(ctx, seq, hash)?;
@@ -506,6 +511,12 @@ impl Engine {
                             Ok(())
                         } else {
                             let mut result = reply.result.expect("validated result");
+                            if !result.is_map() {
+                                return Err(Error::new(
+                                    Code::RpcIllegal,
+                                    "repair read result is illegal",
+                                ));
+                            }
                             add(&mut result, "session", value(&reply.session)?);
                             self.repair_ack(ctx, &to, &cid, result)
                         }

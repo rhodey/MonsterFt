@@ -451,7 +451,7 @@ impl Engine {
         if has_quorum && !agrees {
             return self.fence_leader(ctx);
         }
-        if agrees && let Some(command) = self.next_command(self.pending_command.clone()) {
+        if agrees && let Some(command) = self.next_command(self.pending_command.clone())? {
             return self.append_command(ctx, command, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();
@@ -604,7 +604,7 @@ impl Engine {
         if self.finish_drain(ctx) {
             return Ok(());
         }
-        if let Some(command) = self.next_command(None) {
+        if let Some(command) = self.next_command(None)? {
             self.append_command(ctx, command, None)?;
         }
         Ok(())

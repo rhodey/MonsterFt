@@ -1,5 +1,5 @@
 //! Repair messages and configuration shared by the existing owners.
-use super::pages::ImageInfo;
+use super::pages::{ImageInfo, RepairPage};
 use crate::{
     Value,
     error::{Code, Error, Result},
@@ -165,6 +165,17 @@ pub struct RepairIdentity {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InventoryResult {
+    pub page_count: u32,
+    #[serde(with = "super::pages::hashes")]
+    pub hashes: Vec<Hash>,
+}
+#[derive(Deserialize)]
+struct ReadResult {
+    pages: Vec<RepairPage>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairInput {
     RepairDb1PrepareFinish { reply: RepairIdentity },
@@ -191,7 +202,49 @@ impl RepairInput {
         if !is_cid(&reply.cid) || reply.result.is_some() == reply.error.is_some() {
             return Err(Error::new(Code::RpcIllegal, "repair completion is illegal"));
         }
-        reply.session.validate(full)
+        reply.session.validate(full)?;
+        if let Some(value) = &reply.result {
+            if !value.is_map() {
+                return Err(Error::new(Code::RpcIllegal, "repair result is illegal"));
+            }
+            match self {
+                Self::RepairDb2PinResult { .. } => {
+                    let info: PinInfo = crate::local::decode_value(value.clone())?;
+                    validate_info(&info.info)?;
+                    if info.receipt.seq < 0 {
+                        return Err(Error::new(Code::RpcIllegal, "repair pin receipt is illegal"));
+                    }
+                    info.receipt
+                        .validate()
+                        .map_err(|e| e.with_code(Code::RpcIllegal))?;
+                }
+                Self::RepairDb2InventoryResult { .. } => {
+                    let result: InventoryResult = crate::local::decode_value(value.clone())?;
+                    if !(1..=0xffff_fffe).contains(&result.page_count) {
+                        return Err(Error::new(
+                            Code::RpcIllegal,
+                            "repair inventory pageCount is illegal",
+                        ));
+                    }
+                }
+                Self::RepairDb2ReadResult { .. } => {
+                    let result: ReadResult = crate::local::decode_value(value.clone())?;
+                    if result
+                        .pages
+                        .iter()
+                        .any(|p| !(1..=0xffff_fffe).contains(&p.pgno) || p.kind > 3)
+                    {
+                        return Err(Error::new(
+                            Code::RpcIllegal,
+                            "repair read pages are illegal",
+                        ));
+                    }
+                }
+                Self::RepairDb2ReleaseResult { .. } => {}
+                Self::RepairDb1PrepareFinish { .. } => unreachable!(),
+            }
+        }
+        Ok(())
     }
 }
 
