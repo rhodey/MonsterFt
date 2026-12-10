@@ -595,6 +595,8 @@ test('TcpCluster enforces maxConnections and rejects single-byte incoming data o
     s3.resume()
     await timeout(closedThird)
     t.equal(router._inboundCount, 2, 'inbound count never exceeds maxConnections')
+    await until(() => seen.warnings.some((err) => /incoming connection limit/.test(err.message)),
+      'dropping excess inbound connection emits warning')
     s1.destroy()
     await until(() => router._inboundCount === 1, 'closing one socket frees a slot')
     const s4 = await rawConnect(peers.b.port)
@@ -607,6 +609,52 @@ test('TcpCluster enforces maxConnections and rejects single-byte incoming data o
     if (saved === undefined) { delete process.env.FT_NET_MAX_CONNECTIONS } else { process.env.FT_NET_MAX_CONNECTIONS = saved }
     for (const s of clients) { s.destroy() }
     for (const s of accepted) { s.destroy() }
+    await router.close()
+    await closeServer(server)
+  }
+  t.end()
+})
+
+test('TcpCluster recovers when peer immediately closes on accept and times out stalled frame bodies', async (t) => {
+  const peers = await freePeers('a', 'b')
+  const server = await listen(peers.a.port)
+  let accepts = 0
+  const kept = []
+  server.on('connection', (socket) => {
+    socket.on('error', noop)
+    accepts += 1
+    if (accepts <= 3) {
+      socket.write(Buffer.from([0x99]))
+      socket.destroy()
+      return
+    }
+    kept.push(socket)
+    socket.resume()
+  })
+  const saved = process.env.FT_NET_BODY_TIMEOUT_MS
+  process.env.FT_NET_BODY_TIMEOUT_MS = '50'
+  const router = new TcpCluster('b', peers, { bindHost: '127.0.0.1', reconnectDelay: 10 })
+  const seen = watch(router)
+  let stalled
+  try {
+    await router.open()
+    await until(() => accepts >= 4 && router._outgoing.has('a') && !router._outgoing.get('a').destroyed,
+      'retried past immediate on-connect failures without getting stuck')
+    stalled = await rawConnect(peers.b.port)
+    stalled.resume()
+    const stalledClosed = event(stalled, 'close')
+    const header = Buffer.alloc(4)
+    header.writeUInt32BE(100)
+    stalled.write(header)
+    await timeout(stalledClosed)
+    await until(() => seen.warnings.some((err) => /body read timed out/.test(err.message)),
+      'stalled mid-frame body triggers timeout warning')
+    t.ok(router.isOpen)
+    t.deepEqual(seen.errors, [])
+  } finally {
+    if (saved === undefined) { delete process.env.FT_NET_BODY_TIMEOUT_MS } else { process.env.FT_NET_BODY_TIMEOUT_MS = saved }
+    stalled?.destroy()
+    for (const s of kept) { s.destroy() }
     await router.close()
     await closeServer(server)
   }

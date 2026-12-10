@@ -89,7 +89,7 @@ struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.budget.bytes.set(self.budget.bytes.get() - self.bytes);
-        self.budget.available.notify_one();
+        self.budget.available.notify_waiters();
     }
 }
 struct QueuedFrame {
@@ -116,6 +116,7 @@ struct Shared {
     inbound: Rc<Budget>,
     inbound_connections: Cell<usize>,
     max_connections: usize,
+    body_timeout: Duration,
 }
 impl Shared {
     fn stopped_error(&self) -> io::Error {
@@ -161,7 +162,9 @@ impl Shared {
         let listeners = self.warnings.borrow().clone();
         for listener in listeners {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                listener.borrow_mut()(&error);
+                if let Ok(mut listener) = listener.try_borrow_mut() {
+                    listener(&error);
+                }
             }));
             if result.is_err() {
                 self.fatal(io::Error::other("TCP warning listener panicked"));
@@ -301,6 +304,7 @@ impl TcpCluster {
         let id = id.into();
         validate(&id, &peers, &options)?;
         let max_connections = tcp::default_max_connections()?;
+        let body_timeout = tcp::default_body_timeout()?;
         let ids: Vec<_> = peers.keys().cloned().collect();
         let listener = TcpListener::bind((options.bind_host, peers[&id].port)).await?;
         let (mailbox, receiver) = mpsc::channel(options.inbound_messages);
@@ -326,6 +330,7 @@ impl TcpCluster {
             mailbox,
             inbound_connections: Cell::new(0),
             max_connections,
+            body_timeout,
         });
         state.spawn(accept_loop(state.clone(), listener));
         for peer in ids {
@@ -377,7 +382,14 @@ impl TcpCluster {
                     None => Ok(None),
                 };
             }
-            let message = tokio::select! {message=self.receiver.recv()=>message,_=stopped.changed()=>continue};
+            let message = tokio::select! {
+                biased;
+                _ = stopped.changed() => continue,
+                message = self.receiver.recv() => message,
+            };
+            if state.stopped.get() {
+                continue;
+            }
             return Ok(message.map(|value| value.frame));
         }
     }
@@ -541,10 +553,33 @@ async fn connect_loop(state: Rc<Shared>, peer: String) {
     }
 }
 
+fn accept_error_backoff(error: &io::Error) -> Option<Duration> {
+    match error.kind() {
+        io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::HostUnreachable => Some(Duration::ZERO),
+        _ if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+            Some(Duration::from_millis(50))
+        }
+        _ => None,
+    }
+}
+
 async fn accept_loop(state: Rc<Shared>, listener: TcpListener) {
     loop {
         match listener.accept().await {
             Err(error) => {
+                if let Some(backoff) = accept_error_backoff(&error) {
+                    state.warn(error);
+                    if !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                    continue;
+                }
                 state.fatal(error);
                 return;
             }
@@ -552,7 +587,7 @@ async fn accept_loop(state: Rc<Shared>, listener: TcpListener) {
                 if state.stopped.get() {
                     return;
                 }
-                if let Err(error) = stream.set_nodelay(true) {
+                if let Err(error) = tcp::configure_socket(&stream) {
                     state.warn(error);
                     continue;
                 }
@@ -564,7 +599,8 @@ async fn accept_loop(state: Rc<Shared>, listener: TcpListener) {
                 state
                     .inbound_connections
                     .set(state.inbound_connections.get() + 1);
-                state.spawn(receive_loop(state.clone(), stream));
+                let guard = InboundGuard(state.clone());
+                state.spawn(receive_loop(state.clone(), stream, guard));
             }
         }
     }
@@ -582,8 +618,7 @@ impl Drop for InboundGuard {
     }
 }
 
-async fn receive_loop(state: Rc<Shared>, stream: TcpStream) {
-    let _guard = InboundGuard(state.clone());
+async fn receive_loop(state: Rc<Shared>, stream: TcpStream, _guard: InboundGuard) {
     let mut reader = FrameReader::new(stream, state.options.frames.max_frame_bytes).unwrap();
     let result: io::Result<()> = async {
         loop {
@@ -593,12 +628,14 @@ async fn receive_loop(state: Rc<Shared>, stream: TcpStream) {
             let size = len + 4;
             let charge = loop {
                 let available = state.inbound.available.notified();
+                tokio::pin!(available);
+                available.as_mut().enable();
                 if let Some(charge) = state.inbound.reserve(size) {
                     break charge;
                 }
                 available.await;
             };
-            let frame = reader.recv_body(len).await?;
+            let frame = reader.recv_body_timeout(len, state.body_timeout).await?;
             state
                 .mailbox
                 .send(QueuedFrame {

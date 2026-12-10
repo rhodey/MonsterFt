@@ -2,6 +2,7 @@
 use bytes::Bytes;
 use std::{
     io::{self, IoSlice},
+    os::fd::AsRawFd,
     time::Duration,
 };
 use tokio::{
@@ -13,7 +14,11 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_QUEUED_MESSAGES: usize = 64;
 pub const MAX_CONNECTIONS: usize = 64;
+pub const BODY_TIMEOUT_MS: u64 = 10_000;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+const KEEPALIVE_IDLE_SECS: libc::c_int = 5;
+const KEEPALIVE_INTERVAL_SECS: libc::c_int = 2;
+const KEEPALIVE_PROBES: libc::c_int = 3;
 
 pub(crate) fn default_max_frame_bytes() -> usize {
     crate::wire::max_frame_bytes().unwrap_or(usize::MAX)
@@ -28,6 +33,11 @@ pub(crate) fn default_max_queued_messages() -> usize {
 }
 pub(crate) fn default_max_connections() -> io::Result<usize> {
     crate::protocol::env_positive_usize("FT_NET_MAX_CONNECTIONS", MAX_CONNECTIONS)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))
+}
+pub(crate) fn default_body_timeout() -> io::Result<Duration> {
+    crate::protocol::env_positive_usize("FT_NET_BODY_TIMEOUT_MS", BODY_TIMEOUT_MS as usize)
+        .map(|ms| Duration::from_millis(ms as u64))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))
 }
 
@@ -122,6 +132,16 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Ok(Some(len))
     }
     pub async fn recv_body(&mut self, len: usize) -> io::Result<Bytes> {
+        self.recv_body_inner(len, None).await
+    }
+    pub async fn recv_body_timeout(&mut self, len: usize, idle_timeout: Duration) -> io::Result<Bytes> {
+        self.recv_body_inner(len, Some(idle_timeout)).await
+    }
+    async fn recv_body_inner(
+        &mut self,
+        len: usize,
+        idle_timeout: Option<Duration>,
+    ) -> io::Result<Bytes> {
         if self.expected != Some(len) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -131,12 +151,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         while self.payload.len() < len {
             let remaining = len - self.payload.len();
             if self.payload.capacity() == self.payload.len() {
-                self.payload.reserve(remaining.min(READ_CHUNK_BYTES));
+                let grow = self.payload.len().max(READ_CHUNK_BYTES).min(remaining);
+                self.payload.reserve_exact(grow);
             }
-            let count = (&mut self.reader)
-                .take(remaining as u64)
-                .read_buf(&mut self.payload)
-                .await?;
+            let mut limited = (&mut self.reader).take(remaining as u64);
+            let read = limited.read_buf(&mut self.payload);
+            let count = match idle_timeout {
+                Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "frame body read timed out")
+                })??,
+                None => read.await?,
+            };
             if count == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -192,10 +217,39 @@ pub async fn write_frame(
     Ok(())
 }
 
+fn set_sockopt(fd: libc::c_int, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
+    // SAFETY: `fd` is an open TCP socket owned by `TcpStream` and `value` is a valid `c_int`.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+pub(crate) fn configure_socket(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let fd = stream.as_raw_fd();
+    set_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    #[cfg(target_os = "macos")]
+    set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, KEEPALIVE_IDLE_SECS);
+    #[cfg(target_os = "linux")]
+    set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_INTERVAL_SECS);
+        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_PROBES);
+    }
+    Ok(())
+}
+
 pub async fn connect(address: impl ToSocketAddrs, timeout: Duration) -> io::Result<TcpStream> {
     let stream = tokio::time::timeout(timeout, TcpStream::connect(address))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"))??;
-    stream.set_nodelay(true)?;
+    configure_socket(&stream)?;
     Ok(stream)
 }
