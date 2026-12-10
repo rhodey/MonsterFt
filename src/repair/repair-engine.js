@@ -619,7 +619,8 @@ class RepairEngine extends MonsterEngine {
       }
       if (message.type === 'repair_fetch') {
         if (from !== session.leader || this.leader !== from || session.term !== this.term ||
-            !this.localRepair || !utilr.sameSession(this.localRepair.session, session)) { throw failed('repair snapshot is unavailable') }
+            !this.localRepair || !this.localRepair.report ||
+            !utilr.sameSession(this.localRepair.session, session)) { throw failed('repair snapshot is unavailable') }
         this.requestRepairDb2Read(session, message.group, (error, result) => {
           if (error) { this.rpcError(from, cid, error) }
           else { this.repairAck(from, cid, { session, pages: result.pages }) }

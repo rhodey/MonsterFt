@@ -79,6 +79,20 @@ const inventoryResult = resultReply(sessionRequest, z.object({
 const repairPagesSchema = z.array(z.object({
   pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
 }))
+const repairStatusSchema = z.looseObject({
+  session: sessionSchema,
+  boundary: z.looseObject({
+    seq: schemas.nonnegativeSeq,
+    hash: schemas.digest,
+    receipt: receiptSchema,
+  }),
+  db1: format,
+  db2: format.extend({
+    repairPages: page,
+    hashes: z.array(schemas.digest),
+  }),
+  groups: z.array(z.number().int().min(0)),
+})
 const repairInputSchemas = {
   repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
   repair_db2_pin_result: z.object({
@@ -164,5 +178,5 @@ export {
   attemptKey, sameAttempt, sameSession,
   validateRepairMessage, validateRepairBegin, sessionSchema, inventorySchema, reportSchema,
   validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
-  validateRepairInventoryResult, repairInputSchemas, repairPagesSchema,
+  validateRepairInventoryResult, repairInputSchemas, repairPagesSchema, repairStatusSchema,
 }

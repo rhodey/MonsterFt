@@ -309,7 +309,7 @@ impl RepairImage {
                 return Err(corrupt("generation root is outside the allocated image"));
             }
             let root = generation.root as u32;
-            if leaves[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
+            if seen[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
                 return Err(corrupt("generation root is outside the allocated image"));
             }
             Some((

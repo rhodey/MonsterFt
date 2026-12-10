@@ -1488,7 +1488,7 @@ impl Engine {
                         .repair
                         .local
                         .as_ref()
-                        .is_none_or(|l| !l.session.same_session(&session))
+                        .is_none_or(|l| l.report.is_none() || !l.session.same_session(&session))
                 {
                     return Err(failed("repair snapshot is unavailable"));
                 }

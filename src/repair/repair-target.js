@@ -148,9 +148,16 @@ class RepairTarget {
       this.checkActive()
       const responses = await Promise.allSettled(this.gate.nodes.filter((id) => id !== this.gate.id)
         .map((id) => this.request(id, 'repair_discover', {}, false)))
-      const leaders = responses.filter((item) => item.status === 'fulfilled')
-        .map((item) => item.value).filter((reply) => this.gate.nodes.includes(reply.leader) &&
-          reply.leader !== this.gate.id && typeof reply.term === 'bigint')
+      const byLeader = new Map()
+      for (const item of responses) {
+        if (item.status !== 'fulfilled') { continue }
+        const { leader, term } = item.value
+        if (!this.gate.nodes.includes(leader) || leader === this.gate.id ||
+            typeof term !== 'bigint' || term < 0n) { continue }
+        const existing = byLeader.get(leader)
+        if (existing === undefined || term > existing) { byLeader.set(leader, term) }
+      }
+      const leaders = [...byLeader.entries()].map(([leader, term]) => ({ leader, term }))
         .sort((a, b) => a.term > b.term ? -1 : a.term < b.term ? 1 : a.leader.localeCompare(b.leader))
       for (const { leader, term } of leaders) {
         if (term < this.observedTerm) { continue }
@@ -180,13 +187,16 @@ class RepairTarget {
         attempt: this.attempt, term: admission.term,
       })
       if (reply.pending === true) { await this.wait(); continue }
+      const parsed = utilr.repairStatusSchema.safeParse(reply)
+      if (!parsed.success) { throw error('repair status is illegal', Err.RPC_ILLEGAL) }
       const { session, boundary, db1, db2, groups } = reply
-      if (session?.target !== this.gate.id || session.attempt !== this.attempt ||
+      if (session.target !== this.gate.id || session.attempt !== this.attempt ||
           session.leader !== admission.leader || session.term !== admission.term ||
-          boundary?.seq !== session.seq || !same(boundary.hash, session.hash) ||
-          db2?.repairPages !== this.settings.repairPages || !Array.isArray(db2.hashes) ||
+          boundary.seq !== session.seq || !same(boundary.hash, session.hash) ||
+          (db1.pageSize & (db1.pageSize - 1)) !== 0 || (db2.pageSize & (db2.pageSize - 1)) !== 0 ||
+          db2.repairPages !== this.settings.repairPages ||
           db2.hashes.length !== Math.ceil(db2.pageCount / db2.repairPages) ||
-          !Array.isArray(groups)) {
+          groups.some((group) => group >= db2.hashes.length)) {
         throw error('repair status is illegal', Err.RPC_ILLEGAL)
       }
       this.session = session
@@ -196,7 +206,8 @@ class RepairTarget {
 
   async read(type, fields, start, count) {
     const reply = await this.request(this.session.leader, type, { session: this.session, ...fields })
-    if (!utilr.sameSession(reply.session, this.session) || !Array.isArray(reply.pages) ||
+    if (!utilr.sameSession(reply.session, this.session) ||
+        !utilr.repairPagesSchema.safeParse(reply.pages).success ||
         reply.pages.length !== count ||
         reply.pages.some((page, index) => page.pgno !== start + index)) {
       throw error('repair page response is illegal', Err.RPC_ILLEGAL)

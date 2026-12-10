@@ -464,7 +464,7 @@ pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
     let pages: Vec<RepairPage> = crate::local::decode_value(value.clone())?;
     validate_pages(&pages)
 }
-fn validate_info(info: &ImageInfo) -> Result<()> {
+pub(crate) fn validate_info(info: &ImageInfo) -> Result<()> {
     if info.page_count == 0
         || info.page_count > 0xffff_fffe
         || info.page_size < 512

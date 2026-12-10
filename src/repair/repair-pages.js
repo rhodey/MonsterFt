@@ -119,7 +119,7 @@ function readRepairImage(db, kind='db2', schema='main') {
           const generation = readGeneration(db, schema)
           generationRoot = generation.root
           if (!Number.isInteger(generationRoot) || generationRoot <= 1 || generationRoot > pageCount ||
-              (leaves[(generationRoot - 1) >>> 3] & (1 << ((generationRoot - 1) & 7)))) {
+              (seen[(generationRoot - 1) >>> 3] & (1 << ((generationRoot - 1) & 7)))) {
             corrupt('generation root is outside the allocated image')
           }
           generationTemplate = canonicalGenerationPage(read(generationRoot), generation.generation)
@@ -153,7 +153,8 @@ function readRepairImage(db, kind='db2', schema='main') {
       return { pgno, type, canonical }
     },
     pages(start, count) {
-      if (!Number.isInteger(count) || count < 0 || start + count > pageCount + 1) {
+      if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 0 ||
+          start + count > pageCount + 1) {
         throw new Err.ErrorWithCode('repair range is outside the image', Err.MONSTER_ILLEGAL)
       }
       return Array.from({ length: count }, (_, offset) => image.page(start + offset))

@@ -108,7 +108,17 @@ impl RepairDb2 {
             return Err(stopped());
         }
         if self.state.borrow().snapshot.is_some() {
-            return Ok(self.find(session)?.info.clone());
+            let snapshot = self.find(session)?;
+            if snapshot.pages != pages
+                || snapshot.info.receipt.seq != receipt.seq
+                || snapshot.info.receipt.entry_hash != receipt.entry_hash
+            {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "repair snapshot parameters differ",
+                ));
+            }
+            return Ok(snapshot.info.clone());
         }
         if busy {
             return Err(Error::new(
