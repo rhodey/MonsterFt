@@ -11,8 +11,16 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
-pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) fn default_max_frame_bytes() -> usize {
+    crate::wire::max_frame_bytes().unwrap_or(usize::MAX)
+}
+pub(crate) fn default_max_queued_bytes(max_frame_bytes: usize) -> usize {
+    let fallback = MAX_QUEUED_BYTES.max(max_frame_bytes.saturating_mul(2));
+    crate::protocol::env_positive_usize("FT_MAX_QUEUED_BYTES", fallback).unwrap_or(0)
+}
 
 #[derive(Clone, Debug)]
 pub struct FrameOptions {
@@ -22,9 +30,10 @@ pub struct FrameOptions {
 }
 impl Default for FrameOptions {
     fn default() -> Self {
+        let max_frame_bytes = default_max_frame_bytes();
         Self {
-            max_frame_bytes: MAX_FRAME_BYTES,
-            max_queued_bytes: MAX_QUEUED_BYTES,
+            max_frame_bytes,
+            max_queued_bytes: default_max_queued_bytes(max_frame_bytes),
             max_queued_messages: 64,
         }
     }

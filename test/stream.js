@@ -31,7 +31,7 @@ function framed(frames) {
 }
 
 test('framing options validate limits and preserve their defaults', (t) => {
-  t.deepEqual(frameOptions(), { maxFrameBytes: 128 * 1024 * 1024, maxQueuedBytes: 256 * 1024 * 1024 })
+  t.deepEqual(frameOptions(), { maxFrameBytes: 64 * 1024 * 1024, maxQueuedBytes: 128 * 1024 * 1024 })
   for (const value of [-1, 0x1_0000_0000, 1.5, NaN, Infinity, '1']) {
     t.throws(() => frameOptions({ maxFrameBytes: value }), /illegal maxFrameBytes/)
   }

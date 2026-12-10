@@ -1,6 +1,6 @@
 //! Linux SPSC byte rings. Only readiness/lifetime bytes use a socket;
 //! complete MonsterFt frames travel through the rings, without re-encoding.
-//! Set `XT_IPC_POLL_US` to poll cooperatively for a reply for that many microseconds
+//! Set `FT_IPC_POLL_US` to poll cooperatively for a reply for that many microseconds
 //! after sending. The default of zero waits for readiness notifications.
 use bytes::Bytes;
 use shmem_ipc::sharedring;
@@ -27,10 +27,11 @@ pub struct ShmemOptions {
 }
 impl Default for ShmemOptions {
     fn default() -> Self {
+        let max_frame_bytes = super::tcp::default_max_frame_bytes();
         Self {
             ring_bytes: 64 * 1024,
-            max_frame_bytes: 128 * 1024 * 1024,
-            max_queued_bytes: 256 * 1024 * 1024,
+            max_frame_bytes,
+            max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
             max_queued_messages: 64,
         }
     }
@@ -52,7 +53,7 @@ impl ShmemOptions {
     }
 }
 fn poll_window() -> io::Result<Duration> {
-    match std::env::var("XT_IPC_POLL_US") {
+    match std::env::var("FT_IPC_POLL_US") {
         Err(std::env::VarError::NotPresent) => return Ok(Duration::ZERO),
         Ok(value) => {
             if let Ok(us) = value.parse::<u64>() {
@@ -63,7 +64,7 @@ fn poll_window() -> io::Result<Duration> {
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        "XT_IPC_POLL_US must be a nonnegative integer in microseconds",
+        "FT_IPC_POLL_US must be a nonnegative integer in microseconds",
     ))
 }
 

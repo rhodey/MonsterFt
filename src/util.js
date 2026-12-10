@@ -9,9 +9,9 @@ const HASH_BYTES = 16
 const MAX_INT = 9_223_372_036_854_775_807n
 
 // Maximum log entries per replication page.
-const DEFAULT_RPC_MAX = 1024
-// Payload bytes per page (64 MiB); one oversized entry is allowed.
-const DEFAULT_RPC_MAX_BYTES = 67_108_864
+const DEFAULT_RPL_MAX = 1024
+// Payload bytes per page (32 MiB); one oversized entry is allowed.
+const DEFAULT_RPL_MAX_BYTES = 32 * 1024 * 1024
 
 const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
@@ -72,7 +72,9 @@ const raftSchemas = {
 function normalizeRaftOptions(opts = {}) {
   const options = {
     electionTimeout: 1500, appendTimeout: 1500,
-    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
+    rpcMax: envPositiveInt('FT_RPL_MAX', DEFAULT_RPL_MAX),
+    rpcMaxBytes: envPositiveInt('FT_RPL_MAX_BYTES', DEFAULT_RPL_MAX_BYTES),
+    ...opts,
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {

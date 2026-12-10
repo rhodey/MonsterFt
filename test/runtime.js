@@ -243,3 +243,37 @@ test('wire rejects oversized containers, deep nesting, trailing bytes, and detac
     'small buffers decoded from oversized frames are copied rather than pinning the large frame slab')
   t.end()
 })
+
+test('FT_MAX_FRAME_BYTES, FT_MAX_QUEUED_BYTES, FT_RPL_MAX, and FT_RPL_MAX_BYTES override defaults', async (t) => {
+  const { maxFrameBytes } = await import('../src/wire.js')
+  const { frameOptions } = await import('../src/net/stream.js')
+  const { normalizeRaftOptions } = await import('../src/util.js')
+  t.equal(maxFrameBytes(), 64 * 1024 * 1024, 'default maxFrameBytes is 64 MiB')
+  t.deepEqual(frameOptions(), { maxFrameBytes: 64 * 1024 * 1024, maxQueuedBytes: 128 * 1024 * 1024 })
+  t.equal(normalizeRaftOptions().rpcMax, 1024)
+  t.equal(normalizeRaftOptions().rpcMaxBytes, 32 * 1024 * 1024, 'default rpcMaxBytes is 32 MiB')
+  const saved = {
+    frame: process.env.FT_MAX_FRAME_BYTES,
+    queued: process.env.FT_MAX_QUEUED_BYTES,
+    rpl: process.env.FT_RPL_MAX,
+    rplBytes: process.env.FT_RPL_MAX_BYTES,
+  }
+  try {
+    process.env.FT_MAX_FRAME_BYTES = '256'
+    process.env.FT_MAX_QUEUED_BYTES = '1024'
+    process.env.FT_RPL_MAX = '17'
+    process.env.FT_RPL_MAX_BYTES = '4096'
+    t.equal(maxFrameBytes(), 256)
+    t.deepEqual(frameOptions(), { maxFrameBytes: 256, maxQueuedBytes: 1024 })
+    t.throws(() => encodeFrame({ data: Buffer.alloc(300) }), (err) => err.code === Err.FRAME_CORRUPT,
+      'FT_MAX_FRAME_BYTES caps wire encoding')
+    t.equal(normalizeRaftOptions().rpcMax, 17)
+    t.equal(normalizeRaftOptions().rpcMaxBytes, 4096)
+  } finally {
+    if (saved.frame === undefined) { delete process.env.FT_MAX_FRAME_BYTES } else { process.env.FT_MAX_FRAME_BYTES = saved.frame }
+    if (saved.queued === undefined) { delete process.env.FT_MAX_QUEUED_BYTES } else { process.env.FT_MAX_QUEUED_BYTES = saved.queued }
+    if (saved.rpl === undefined) { delete process.env.FT_RPL_MAX } else { process.env.FT_RPL_MAX = saved.rpl }
+    if (saved.rplBytes === undefined) { delete process.env.FT_RPL_MAX_BYTES } else { process.env.FT_RPL_MAX_BYTES = saved.rplBytes }
+  }
+  t.end()
+})

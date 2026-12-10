@@ -34,12 +34,13 @@ pub struct TcpOptions {
 }
 impl Default for TcpOptions {
     fn default() -> Self {
+        let frames = FrameOptions::default();
         Self {
             bind_host: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             reconnect_delay: Duration::from_millis(250),
             connect_timeout: Duration::from_secs(5),
-            frames: FrameOptions::default(),
-            inbound_bytes: tcp::MAX_QUEUED_BYTES,
+            inbound_bytes: frames.max_queued_bytes,
+            frames,
             inbound_messages: 64,
         }
     }

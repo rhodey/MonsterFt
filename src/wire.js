@@ -1,12 +1,20 @@
 import { Packr, Unpackr } from 'msgpackr'
 import { RESERVE_START_SPACE } from 'msgpackr/pack'
 import * as Err from './error.js'
-import { HASH_BYTES, hash as checksum } from './util.js'
+import { HASH_BYTES, hash as checksum, envPositiveInt } from './util.js'
 
-const MAX_FRAME_BYTES = 128 * 1024 * 1024
+const MAX_FRAME_BYTES = 64 * 1024 * 1024
 const MAX_DEPTH = 128
 const MAX_SLAB_BYTES = 64 * 1024
 const RESET_SLAB = Buffer.allocUnsafeSlow(8 * 1024)
+
+function maxFrameBytes() {
+  const limit = envPositiveInt('FT_MAX_FRAME_BYTES', MAX_FRAME_BYTES)
+  if (limit <= HASH_BYTES || limit > 0xffff_ffff) {
+    throw new Err.ErrorWithCode('FT_MAX_FRAME_BYTES is illegal', Err.ARGUMENT_ILLEGAL)
+  }
+  return limit
+}
 
 const encoder = new Packr({ useRecords: false, sequential: false })
 const decoder = new Unpackr({ useRecords: false, int64AsType: 'bigint' })
@@ -113,24 +121,27 @@ function validateMsgPack(payload, maxDepth = MAX_DEPTH) {
 }
 
 function encodePayload(value) {
-  return detachEncoded(encoder.pack(value), MAX_FRAME_BYTES - HASH_BYTES)
+  return detachEncoded(encoder.pack(value), maxFrameBytes() - HASH_BYTES)
 }
 
 function decodePayload(payload) {
   try {
+    const limit = maxFrameBytes() - HASH_BYTES
     if (!Buffer.isBuffer(payload)) { throw new Error('payload must be Buffer') }
-    if (payload.length === 0 || payload.length > MAX_FRAME_BYTES - HASH_BYTES) {
+    if (payload.length === 0 || payload.length > limit) {
       throw new Error('payload length is illegal')
     }
     validateMsgPack(payload, MAX_DEPTH)
     return (payload.buffer.byteLength > MAX_SLAB_BYTES ? copyDecoder : decoder).unpack(payload)
   } catch (err) {
+    if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
     throw Err.wrapError(err, Err.FRAME_CORRUPT, 'message decode ')
   }
 }
 
 function framePayload(payload, hash) {
-  if (!Buffer.isBuffer(payload) || payload.length === 0 || payload.length > MAX_FRAME_BYTES - HASH_BYTES) {
+  const limit = maxFrameBytes() - HASH_BYTES
+  if (!Buffer.isBuffer(payload) || payload.length === 0 || payload.length > limit) {
     throw new Err.ErrorWithCode('frame length is illegal', Err.FRAME_CORRUPT)
   }
   if (!Buffer.isBuffer(hash) || hash.length !== HASH_BYTES) {
@@ -141,16 +152,17 @@ function framePayload(payload, hash) {
 
 function encodeFrame(value) {
   // Encode directly after the space reserved for the checksum.
-  const frame = detachEncoded(encoder.pack(value, RESERVE_START_SPACE | HASH_BYTES), MAX_FRAME_BYTES)
+  const frame = detachEncoded(encoder.pack(value, RESERVE_START_SPACE | HASH_BYTES), maxFrameBytes())
   checksum(frame.subarray(HASH_BYTES)).copy(frame, 0)
   return frame
 }
 
 function verifyFrame(frame) {
+  const limit = maxFrameBytes()
   if (!Buffer.isBuffer(frame) || frame.length <= HASH_BYTES) {
     throw new Err.ErrorWithCode('frame is incomplete', Err.FRAME_CORRUPT)
   }
-  if (frame.length > MAX_FRAME_BYTES) {
+  if (frame.length > limit) {
     throw new Err.ErrorWithCode('frame exceeds maximum length', Err.FRAME_CORRUPT)
   }
   const payload = frame.subarray(HASH_BYTES)
@@ -163,7 +175,7 @@ function verifyFrame(frame) {
 const decodeFrame = (frame) => decodePayload(verifyFrame(frame))
 
 export {
-  MAX_FRAME_BYTES, MAX_DEPTH,
+  MAX_FRAME_BYTES, MAX_DEPTH, maxFrameBytes,
   encodePayload, decodePayload, checksum, framePayload,
   encodeFrame, verifyFrame, decodeFrame, errorToWire, errorFromWire,
 }

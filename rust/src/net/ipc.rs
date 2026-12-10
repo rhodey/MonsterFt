@@ -34,10 +34,11 @@ pub struct IpcOptions {
 }
 impl Default for IpcOptions {
     fn default() -> Self {
+        let max_frame_bytes = super::tcp::default_max_frame_bytes();
         Self {
             namespace: None,
-            max_frame_bytes: 128 * 1024 * 1024,
-            max_queued_bytes: 256 * 1024 * 1024,
+            max_frame_bytes,
+            max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
             max_queued_messages: 64,
         }
     }

@@ -4,8 +4,19 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Cursor, Write};
 
 pub const HASH_BYTES: usize = 16;
-pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 128;
+
+pub fn max_frame_bytes() -> Result<usize> {
+    let limit = crate::protocol::env_positive_usize("FT_MAX_FRAME_BYTES", MAX_FRAME_BYTES)?;
+    if limit <= HASH_BYTES || limit > u32::MAX as usize {
+        return Err(Error::new(
+            Code::ArgumentIllegal,
+            "FT_MAX_FRAME_BYTES is illegal",
+        ));
+    }
+    Ok(limit)
+}
 
 pub fn checksum(payload: &[u8]) -> [u8; HASH_BYTES] {
     xxhash_rust::xxh3::xxh3_128(payload).to_be_bytes()
@@ -38,7 +49,7 @@ impl Write for Encoder {
 pub fn encode_payload<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
     let mut writer = Encoder {
         bytes: Vec::new(),
-        limit: MAX_FRAME_BYTES - HASH_BYTES,
+        limit: max_frame_bytes()? - HASH_BYTES,
     };
     value
         .serialize(&mut rmp_serde::Serializer::new(&mut writer).with_struct_map())
@@ -49,7 +60,7 @@ pub fn encode_payload<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 pub fn encode_frame<T: Serialize + ?Sized>(value: &T) -> Result<Bytes> {
     let mut writer = Encoder {
         bytes: vec![0; HASH_BYTES],
-        limit: MAX_FRAME_BYTES,
+        limit: max_frame_bytes()?,
     };
     value
         .serialize(&mut rmp_serde::Serializer::new(&mut writer).with_struct_map())
@@ -62,7 +73,7 @@ pub fn encode_frame<T: Serialize + ?Sized>(value: &T) -> Result<Bytes> {
 /// Preserve the independently computed B/C checksum when Gate forwards A's
 /// encoded output; this function deliberately does not replace it with a hash.
 pub fn frame_payload(payload: &[u8], hash: &[u8; HASH_BYTES]) -> Result<Bytes> {
-    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES - HASH_BYTES {
+    if payload.is_empty() || payload.len() > max_frame_bytes()? - HASH_BYTES {
         return Err(Error::new(Code::FrameCorrupt, "frame length is illegal"));
     }
     let mut frame = Vec::with_capacity(HASH_BYTES + payload.len());
@@ -72,7 +83,7 @@ pub fn frame_payload(payload: &[u8], hash: &[u8; HASH_BYTES]) -> Result<Bytes> {
 }
 
 pub fn verify_frame(frame: &[u8]) -> Result<&[u8]> {
-    if frame.len() <= HASH_BYTES || frame.len() > MAX_FRAME_BYTES {
+    if frame.len() <= HASH_BYTES || frame.len() > max_frame_bytes()? {
         return Err(Error::new(Code::FrameCorrupt, "frame length is illegal"));
     }
     let payload = &frame[HASH_BYTES..];
@@ -83,7 +94,7 @@ pub fn verify_frame(frame: &[u8]) -> Result<&[u8]> {
 }
 
 pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
-    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES - HASH_BYTES {
+    if payload.is_empty() || payload.len() > max_frame_bytes()? - HASH_BYTES {
         return Err(Error::new(Code::FrameCorrupt, "payload length is illegal"));
     }
     let mut decoder = rmp_serde::Deserializer::new(Cursor::new(payload));

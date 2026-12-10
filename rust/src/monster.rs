@@ -11,7 +11,6 @@ use bytes::Bytes;
 use rusqlite::{Params, params};
 use std::collections::BTreeMap;
 
-const MAX_SQLITE_BYTES: usize = 999_999_000;
 fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
     items.iter().fold(
         64usize.saturating_add(9usize.saturating_mul(nodes)),
@@ -800,8 +799,9 @@ impl Engine {
             scrub: None,
             repair_complete: None,
         };
+        let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
+            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
                 Err(Error::new(
                     Code::ArgumentIllegal,
                     "command items are illegal",
@@ -882,8 +882,8 @@ impl Engine {
                     scrub: None,
                     repair_complete: None,
                 };
-                let validation =
-                    if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
+                let max_bytes = wire::max_frame_bytes()?;
+                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
                         Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
                     } else if self.state != State::Leader {
                         Err(Error::new(Code::NotLeader, "node not leader"))

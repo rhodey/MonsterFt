@@ -4,7 +4,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as utilm from './utilm.js'
 import * as sql from './utils.js'
-import { errorFromWire, errorToWire } from './wire.js'
+import { errorFromWire, errorToWire, maxFrameBytes } from './wire.js'
 
 const MONSTER_OUTCOME = 'monster_outcome'
 const MONSTER_OUTCOME_REQUEST = 'monster_outcome_request'
@@ -14,7 +14,6 @@ const PHASE_DECISION = 'decision'
 const PHASE_SYNC = 'sync'
 
 const failure = (message, code) => new Err.ErrorWithCode(message, code)
-const MAX_SQLITE_BYTES = 999_999_000
 const commandBytes = (items, nodes) =>
   items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
 
@@ -428,7 +427,7 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (commandBytes(items, this.nodes.length) > MAX_SQLITE_BYTES) {
+      if (commandBytes(items, this.nodes.length) > maxFrameBytes()) {
         throw failure('command items are illegal', Err.ARGUMENT_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
@@ -480,7 +479,7 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (commandBytes(msg.items, this.nodes.length) > MAX_SQLITE_BYTES) {
+        if (commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) { throw failure('node not leader', Err.NOT_LEADER) }
