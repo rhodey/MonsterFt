@@ -13,7 +13,6 @@ autoexamples = false
 [dependencies]
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled", "session", "cache"] }
 tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "sync", "time", "macros", "process", "signal"] }
-tokio-util = { version = "=0.7.20", features = ["codec", "rt"] }
 bytes = { version = "=1.12.1", features = ["serde"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_bytes = "=0.11.19"

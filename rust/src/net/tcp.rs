@@ -19,6 +19,8 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 const KEEPALIVE_IDLE_SECS: libc::c_int = 5;
 const KEEPALIVE_INTERVAL_SECS: libc::c_int = 2;
 const KEEPALIVE_PROBES: libc::c_int = 3;
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: libc::c_int = 10_000;
 
 pub(crate) fn default_max_frame_bytes() -> usize {
     crate::wire::max_frame_bytes().unwrap_or(usize::MAX)
@@ -237,7 +239,10 @@ pub(crate) fn configure_socket(stream: &TcpStream) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, KEEPALIVE_IDLE_SECS);
     #[cfg(target_os = "linux")]
-    set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS);
+    {
+        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS);
+        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS);
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_INTERVAL_SECS);

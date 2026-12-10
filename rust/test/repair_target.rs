@@ -1,7 +1,7 @@
 use super::*;
 
-fn target(timeout: u64) -> (RepairTarget, mpsc::UnboundedReceiver<Outgoing>) {
-    let (send, receive) = mpsc::unbounded_channel();
+fn target(timeout: u64) -> (RepairTarget, mpsc::Receiver<Outgoing>) {
+    let (send, receive) = mpsc::channel(64);
     let target = RepairTarget::new(
         "a".into(),
         vec!["a".into(), "b".into(), "c".into()],
