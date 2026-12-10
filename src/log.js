@@ -100,8 +100,16 @@ class SQLiteLog {
         throw new Err.ErrorWithCode(
           'limit must be int > 0', Err.ARGUMENT_ILLEGAL)
       }
-      return this._statements.sizes.all(seq, this.seq, limit)
-        .map((row) => Number(row.bytes))
+      return this._statements.sizes.all(seq, this.seq, limit).map((row, idx) => {
+        const expected = seq + BigInt(idx)
+        if (row.seq !== expected) {
+          throw new Err.ErrorWithCode(`seq ${row.seq} !== ${expected}`, Err.LOG_CORRUPT)
+        }
+        if (typeof row.bytes !== 'bigint' || row.bytes < 0n || row.bytes > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Err.ErrorWithCode('stored log size is illegal', Err.LOG_CORRUPT)
+        }
+        return Number(row.bytes)
+      })
     } catch (err) {
       throw this._wrapError(err, 'sizes')
     }
@@ -126,19 +134,19 @@ class SQLiteLog {
     }
     util.validate(util.logSchemas.election, election, 'stored election', Err.LOG_CORRUPT)
 
+    const begin = this._statements.begin.get()
+    let beginSeq = -1n
+    if (begin !== undefined) {
+      util.validate(util.schemas.nonnegativeSeq, begin.seq, 'stored log begin', Err.LOG_CORRUPT)
+      beginSeq = begin.seq
+    }
+
     this.seq = seq
     this.term = term
     this.head = head
+    this.begin = beginSeq
     this.elec.term = election.term
     this.elec.votedFor = election.votedFor
-
-    const begin = this._statements.begin.get()
-    if (begin === undefined) {
-      this.begin = -1n
-      return
-    }
-    util.validate(util.schemas.nonnegativeSeq, begin.seq, 'stored log begin', Err.LOG_CORRUPT)
-    this.begin = begin.seq
   }
 
   iter(seq=0n, opts={}) {
@@ -158,6 +166,7 @@ class SQLiteLog {
         let next = seq
         try {
           while (next <= last) {
+            log._assertOpen()
             const rows = log._statements.range.all(next, last, iterStepSize)
             if (rows.length <= 0) { return }
 
@@ -352,7 +361,7 @@ class SQLiteLog {
           LIMIT ?
         `),
         sizes: db.prepare(`
-          SELECT length(entry) AS bytes FROM raft_log
+          SELECT seq, length(entry) AS bytes FROM raft_log
           WHERE seq >= ? AND seq <= ?
           ORDER BY seq
           LIMIT ?

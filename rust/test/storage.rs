@@ -784,3 +784,28 @@ fn store_open_adopt_digest_and_reconcile_clean_up_on_error() {
     );
     assert!(!locals.stores[0].log.is_open());
 }
+
+#[test]
+fn log_sizes_detects_sequence_gaps() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut log = SqliteLog::new(temp.path().join("log.sqlite"), 4).unwrap();
+    log.open(|_| Ok(())).unwrap();
+    for i in 0..3 {
+        log.append(
+            &LogEntry {
+                term: 1,
+                entry: vec![i; (i as usize) + 1],
+            },
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(log.sizes(0, 10).unwrap(), vec![1, 2, 3]);
+    log.db()
+        .unwrap()
+        .execute("DELETE FROM raft_log WHERE seq = 1", [])
+        .unwrap();
+    assert_eq!(log.sizes(0, 10).unwrap_err().code, Some(Code::LogCorrupt));
+    assert_eq!(log.sizes(1, 10).unwrap_err().code, Some(Code::LogCorrupt));
+    log.close().unwrap();
+}

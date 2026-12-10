@@ -745,3 +745,35 @@ test('delete removes persisted log', (t) => {
   t.equal(log.head, null, 'deleted head is empty')
   t.end()
 })
+
+test('sizes detects gaps, readHead stays atomic on bad begin, and iter reports LOG_NOT_OPEN after close', (t) => {
+  const { create } = logFixture(t, '03-hardening')
+  const log = create()
+  t.teardown(() => { if (log.isOpen) { log.close() } })
+  log.open()
+  log.append(toEntry('zero', 1n))
+  log.append(toEntry('one', 1n))
+  log.append(toEntry('two', 1n))
+  t.deepEqual(log.sizes(0n, 10), [4, 3, 3])
+
+  // Closing mid-iteration reports LOG_NOT_OPEN instead of TypeError.
+  const it = log.iter(0n, { iterStepSize: 1 })
+  t.equal(it.next().value.entry.toString(), 'zero')
+  log.close()
+  t.throws(() => it.next(), (err) => err.code === LOG_NOT_OPEN, 'closed iterator throws LOG_NOT_OPEN')
+
+  // Gap in sizes() reports LOG_CORRUPT.
+  log.open()
+  log.db.exec('DELETE FROM raft_log WHERE seq = 1')
+  t.throws(() => log.sizes(0n, 10), (err) => err.code === LOG_CORRUPT, 'sizes detects mid-range gap')
+  t.throws(() => log.sizes(1n, 10), (err) => err.code === LOG_CORRUPT, 'sizes detects missing start seq')
+
+  // Corrupt begin row leaves prior cached head untouched if readHead throws.
+  log.db.exec('DELETE FROM raft_log; INSERT INTO raft_log(seq, term, entry) VALUES (-5, 1, zeroblob(1)), (9, 2, zeroblob(2))')
+  const prevSeq = log.seq
+  const prevTerm = log.term
+  t.throws(() => log.readHead(), (err) => err.code === LOG_CORRUPT, 'corrupt begin throws LOG_CORRUPT')
+  t.equal(log.seq, prevSeq, 'failed readHead preserves cached seq')
+  t.equal(log.term, prevTerm, 'failed readHead preserves cached term')
+  t.end()
+})
