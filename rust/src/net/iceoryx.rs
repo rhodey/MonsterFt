@@ -178,7 +178,7 @@ fn data_service(node: &Node<ipc::Service>, name: &str) -> io::Result<DataService
         .max_nodes(2)
         .history_size(0)
         .enable_safe_overflow(false)
-        .subscriber_max_buffer_size(2)
+        .subscriber_max_buffer_size(32)
         .subscriber_max_borrowed_samples(1)
         .open_or_create()
         .map_err(other)
