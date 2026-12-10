@@ -1041,3 +1041,22 @@ fn repair_report_rejects_negative_receipt_seq() {
     assert_eq!(error(&out, "b").code, Some(Code::RpcIllegal));
     assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
 }
+
+#[test]
+fn repair_request_rejects_group_size_exceeding_local_limit() {
+    let mut f = leader();
+    let term = f.status.as_ref().unwrap().term;
+    let out = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairRequest {
+            cid: cid("too-large"),
+            term,
+            attempt: cid("attempt-large"),
+            repair_pages: 257,
+            inventory: None,
+        },
+    );
+    assert_eq!(error(&out, "c").code, Some(Code::RpcIllegal));
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+}

@@ -375,6 +375,7 @@ class RepairEngine extends MonsterEngine {
       const old = donor.inventory?.hashes[index]
       return old && equal(old, hash) ? [] : [index]
     })
+    donor.inventory = null
     donor.phase = PHASE_READY
     this.updateDb2SourcesAndNominee()
     this.pumpLeader()
@@ -447,6 +448,9 @@ class RepairEngine extends MonsterEngine {
     const session = { target: from, attempt: message.attempt, leader: this.id, term: this.term }
     if (this.repairRetired.has(utilr.attemptKey(session))) {
       throw failed('repair attempt is already retired')
+    }
+    if (message.repairPages > this.repair.repairPages) {
+      throw failed('repair group size exceeds local limit', Err.RPC_ILLEGAL)
     }
     if (message.inventory && message.inventory.hashes.length !== Math.ceil(message.inventory.pageCount / message.repairPages)) {
       throw failed('repair inventory has an incomplete group vector', Err.RPC_ILLEGAL)
@@ -643,6 +647,9 @@ class RepairEngine extends MonsterEngine {
       }
       if (donor.phase !== PHASE_READY) { throw failed('repair image is not ready') }
       if (message.type === 'repair_read_db1') {
+        if (message.count > donor.pages || message.count > this.repair.repairPages) {
+          throw failed('DB1 repair group is too large', Err.RPC_ILLEGAL)
+        }
         const result = this.proc._repair1.read(session, message.start, message.count)
         this.repairAck(from, cid, { session, ...result })
       } else { this.readRepairDb2(from, message, donor) }

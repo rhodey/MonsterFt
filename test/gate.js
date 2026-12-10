@@ -1980,3 +1980,43 @@ test('Gate rejects repair_db1_prepare_result whose session disagrees with the re
   } finally { await h.gate.close() }
   t.end()
 })
+
+test('Gate enforces FT_MAILBOX_CAPACITY and FT_MAX_WAITERS overrides', async (t) => {
+  const prevCap = process.env.FT_MAILBOX_CAPACITY
+  const prevWait = process.env.FT_MAX_WAITERS
+  process.env.FT_MAILBOX_CAPACITY = '2'
+  process.env.FT_MAX_WAITERS = '2'
+  const held = []
+  let h
+  try {
+    h = harness({
+      local({ to, message, complete }) {
+        if (message.type !== 'append') { return false }
+        held.push(() => complete(to, message, [client(message)]))
+        return true
+      },
+    })
+    t.equal(h.gate.mailboxCapacity, 2, 'FT_MAILBOX_CAPACITY overrides default')
+    t.equal(h.gate.maxWaiters, 2, 'FT_MAX_WAITERS overrides default')
+    await h.gate.open()
+    const first = h.gate.append(Buffer.from('a'))
+    first.catch(() => {})
+    await immediate()
+    const second = h.gate.append(Buffer.from('b'))
+    second.catch(() => {})
+    await assert.rejects(h.gate.append(Buffer.from('c')), { code: Err.SEND_ERROR })
+    await assert.rejects(h.gate.drainCmd(), { code: Err.SEND_ERROR })
+    t.equal(h.gate._drainWork, null, 'capacity-rejected drainCmd is not cached')
+    t.ok(h.gate.isOpen, 'command capacity rejection does not stop Gate')
+    const w1 = h.gate.awaitEvent('change', () => false)
+    const w2 = h.gate.awaitEvent('change', () => false)
+    w1.catch(() => {}); w2.catch(() => {})
+    await assert.rejects(h.gate.awaitEvent('change', () => false), { code: Err.SEND_ERROR })
+    t.ok(h.gate.isOpen, 'waiter capacity rejection does not stop Gate')
+  } finally {
+    if (prevCap === undefined) { delete process.env.FT_MAILBOX_CAPACITY } else { process.env.FT_MAILBOX_CAPACITY = prevCap }
+    if (prevWait === undefined) { delete process.env.FT_MAX_WAITERS } else { process.env.FT_MAX_WAITERS = prevWait }
+    if (h) { await h.gate.close() }
+  }
+  t.end()
+})

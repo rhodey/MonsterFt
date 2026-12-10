@@ -13,6 +13,28 @@ pub type Seed = [u8; 16];
 pub type Seq = i64;
 pub type Term = i64;
 
+pub(crate) fn env_positive_usize(name: &str, fallback: usize) -> Result<usize> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Ok(value) => {
+            if let Ok(parsed) = value.parse::<usize>()
+                && parsed >= 1
+                && value == parsed.to_string()
+            {
+                return Ok(parsed);
+            }
+            Err(Error::new(
+                Code::ArgumentIllegal,
+                format!("{name} must be a positive integer"),
+            ))
+        }
+        Err(_) => Err(Error::new(
+            Code::ArgumentIllegal,
+            format!("{name} must be a positive integer"),
+        )),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {

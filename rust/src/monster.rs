@@ -817,9 +817,37 @@ impl Engine {
             return Ok(());
         }
         if self.state == State::Leader {
+            if self.commands.len() >= self.max_commands {
+                self.reply(
+                    ctx,
+                    &mut request,
+                    Some(Error::new(Code::SendError, "leader command queue is full")),
+                    -1,
+                    None,
+                );
+                return Ok(());
+            }
             self.commands.push_back(request);
             self.pump_leader(ctx)?;
         } else {
+            let forwarded = self
+                .requests
+                .values()
+                .filter(|r| matches!(r.kind, RequestKind::Forward { .. }))
+                .count();
+            if forwarded >= self.max_requests {
+                self.reply(
+                    ctx,
+                    &mut request,
+                    Some(Error::new(
+                        Code::SendError,
+                        "forwarded command request queue is full",
+                    )),
+                    -1,
+                    None,
+                );
+                return Ok(());
+            }
             let to = self.leader.clone().expect("leader checked");
             let cid = self.random.cid();
             let message = Rpc::FwdCmd {
@@ -862,7 +890,13 @@ impl Engine {
                     } else if term != self.term {
                         Err(Error::new(Code::TermDiff, "node term different"))
                     } else {
-                        self.available()
+                        self.available().and_then(|()| {
+                            if self.commands.len() >= self.max_commands {
+                                Err(Error::new(Code::SendError, "leader command queue is full"))
+                            } else {
+                                Ok(())
+                            }
+                        })
                     };
                 if let Err(error) = validation {
                     self.reply(ctx, &mut request, Some(error.clone()), -1, None);

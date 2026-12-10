@@ -923,3 +923,25 @@ test('pumpLeader does not append repair_begin when leader is fenced or fatal dur
   } finally { f.close() }
   t.end()
 })
+
+test('repair_request and repair_read_db1 reject group sizes exceeding local repairPages', (t) => {
+  const f = fixture()
+  try {
+    const tooLarge = f.rpcRepair('repair_request', {
+      term: f.proc.engine.term, attempt: rpcId('too-large'), repairPages: 3, inventory: null,
+    })
+    t.equal(envelope(tooLarge, 'err', 'e').code, Err.RPC_ILLEGAL,
+      'repair_request exceeding local repairPages is rejected')
+    t.equal(f.proc.engine.donor, null, 'rejected repair_request does not admit a donor')
+    f.begin({ localReport: f.report(), inventory: null })
+    for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
+    const donor = f.proc.engine.donor
+    t.equal(donor.inventory, null, 'donor releases target inventory after choosing DB2 groups')
+    const oversizedRead = f.rpcRepair('repair_read_db1', {
+      session: donor.session, start: 1, count: 3,
+    })
+    t.equal(envelope(oversizedRead, 'err', 'e').code, Err.RPC_ILLEGAL,
+      'repair_read_db1 count exceeding donor repairPages is rejected')
+  } finally { f.close() }
+  t.end()
+})

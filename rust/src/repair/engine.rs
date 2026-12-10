@@ -736,6 +736,7 @@ impl Engine {
                     .then_some(i as u32)
             })
             .collect();
+        donor.inventory = None;
         donor.db2 = Some(Db2Info {
             info,
             repair_pages: donor.pages,
@@ -906,6 +907,12 @@ impl Engine {
         };
         if self.repair.retired.contains(&session.key()) {
             return Err(failed("repair attempt is already retired"));
+        }
+        if pages > self.opts.repair.pages {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "repair group size exceeds local limit",
+            ));
         }
         if inventory
             .as_ref()
@@ -1537,8 +1544,15 @@ impl Engine {
                 start,
                 count,
             } => {
-                if self.require_donor(from, &session)?.phase != Phase::Ready {
+                let donor = self.require_donor(from, &session)?;
+                if donor.phase != Phase::Ready {
                     return Err(failed("repair image is not ready"));
+                }
+                if count > donor.pages || count > self.opts.repair.pages {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "DB1 repair group is too large",
+                    ));
                 }
                 let result = ctx.repair1.read(&session, start, count)?;
                 let mut result = value(&result)?;

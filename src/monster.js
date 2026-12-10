@@ -45,6 +45,14 @@ class MonsterEngine extends RaftEngine {
     this.drainRequests = []
     this.fatalError = null
     this.tickCount = 0n
+    this.maxCommands = util.envPositiveInt('FT_MAX_COMMANDS', 1_024)
+    this.maxRequests = util.envPositiveInt('FT_MAX_REQUESTS', 1_024)
+    this._forwarded = 0
+  }
+
+  stop() {
+    this._forwarded = 0
+    super.stop()
   }
 
   repairError(state = this.repairState) {
@@ -428,10 +436,21 @@ class MonsterEngine extends RaftEngine {
       }
     } catch (err) { this.reply(request, err); return }
     if (this.state === LEADER) {
+      if (this.commands.length >= this.maxCommands) {
+        this.reply(request, failure('leader command queue is full', Err.SEND_ERROR))
+        return
+      }
       this.commands.push(request)
       this.pumpLeader()
     } else {
+      if (this._forwarded >= this.maxRequests) {
+        this.reply(request, failure('forwarded command request queue is full', Err.SEND_ERROR))
+        return
+      }
+      this._forwarded++
+      let settled = false
       const onReply = (err, reply) => {
+        if (!settled) { settled = true; this._forwarded = Math.max(0, this._forwarded - 1) }
         if (err) {
           // This stack came from another node.
           if (!request.replied) {
@@ -467,6 +486,9 @@ class MonsterEngine extends RaftEngine {
         if (this.state !== LEADER) { throw failure('node not leader', Err.NOT_LEADER) }
         if (msg.term !== this.term) { throw failure('node term different', Err.TERM_DIFF) }
         this.available()
+        if (this.commands.length >= this.maxCommands) {
+          throw failure('leader command queue is full', Err.SEND_ERROR)
+        }
       } catch (err) { this.reply(request, err); this.warn(err); return }
       this.commands.push(request)
       this.pumpLeader()

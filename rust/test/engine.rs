@@ -2472,5 +2472,21 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                 && monsterft::rpc::field(val, "type").and_then(Value::as_str) == Some("repair_fetch")
     )));
     assert!(!failover.iter().any(|out| out.to == "e"));
+    // DB1 reads requesting more pages than donor.pages / repair_pages are rejected with RpcIllegal.
+    let db1_oversized = node.input(Task::Receive {
+        from: "e".into(),
+        message: encode_msg(&RepairMessage::RepairReadDb1 {
+            cid: format!("{:0<32}", "db1-too-large"),
+            session,
+            start: 1,
+            count: 3,
+        }),
+    })?;
+    assert!(db1_oversized.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(env)
+            if out.to == "e"
+                && matches!(&env.rpc, Rpc::Err { error, .. } if error.code == Some(Code::RpcIllegal))
+    )));
     Ok(())
 }

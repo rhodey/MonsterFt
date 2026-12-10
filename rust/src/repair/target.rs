@@ -52,7 +52,7 @@ struct TargetState {
     active: bool,
     failure: Option<Error>,
     requests: BTreeMap<String, Pending>,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
+    outgoing: mpsc::Sender<Outgoing>,
     changed: Rc<Notify>,
 }
 #[derive(Clone)]
@@ -113,7 +113,7 @@ impl RepairTarget {
         id: String,
         nodes: Vec<String>,
         prepared: PreparedRepair,
-        outgoing: mpsc::UnboundedSender<Outgoing>,
+        outgoing: mpsc::Sender<Outgoing>,
     ) -> Result<Self> {
         Ok(Self(Rc::new(RefCell::new(TargetState {
             id,
@@ -249,7 +249,7 @@ impl RepairTarget {
                 );
                 if state
                     .outgoing
-                    .send(Outgoing {
+                    .try_send(Outgoing {
                         to: to.to_owned(),
                         cid: cid.clone(),
                         frame,
@@ -618,7 +618,7 @@ impl RepairTarget {
         if let Err(error) = &result
             && let Some(outgoing) = self.cancel(error.clone())
         {
-            let _ = self.0.borrow().outgoing.send(outgoing);
+            let _ = self.0.borrow().outgoing.try_send(outgoing);
         }
         result
     }

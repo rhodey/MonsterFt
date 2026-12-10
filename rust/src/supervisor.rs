@@ -332,7 +332,7 @@ enum Shutdown {
 struct Attempt {
     gate: Gate,
     children: Children,
-    exits: mpsc::UnboundedReceiver<(ChildRole, Result<ExitStatus>)>,
+    exits: mpsc::Receiver<(ChildRole, Result<ExitStatus>)>,
     failed: LocalBoxFuture<'static, (Error, bool)>,
     ready: Option<LocalBoxFuture<'static, Result<()>>>,
     stop: Option<Box<dyn FnOnce() -> Result<()>>>,
@@ -481,7 +481,7 @@ impl SupervisorRunner {
             cleanup,
         } = setup;
         let deadline = Instant::now() + self.options.startup_timeout;
-        let (exits_tx, exits) = mpsc::unbounded_channel();
+        let (exits_tx, exits) = mpsc::channel(ChildRole::ALL.len());
         let mut records = Children::new();
         let mut error = if gate.is_open() || gate.is_stopped() {
             Some(failure("setup requires a fresh Gate"))
@@ -830,7 +830,7 @@ impl SupervisorRunner {
 fn spawn_child(
     role: ChildRole,
     spec: ChildSpec,
-    exits: mpsc::UnboundedSender<(ChildRole, Result<ExitStatus>)>,
+    exits: mpsc::Sender<(ChildRole, Result<ExitStatus>)>,
 ) -> Result<ChildProcess> {
     if spec.program.as_os_str().is_empty() {
         return Err(failure(format!("{} program is empty", role.as_str())));
@@ -873,7 +873,7 @@ async fn monitor_child(
     mut child: Child,
     state: Rc<ProcessState>,
     mut kills: mpsc::Receiver<oneshot::Sender<Result<()>>>,
-    exits: mpsc::UnboundedSender<(ChildRole, Result<ExitStatus>)>,
+    exits: mpsc::Sender<(ChildRole, Result<ExitStatus>)>,
 ) {
     let mut kills_open = true;
     let result = loop {
@@ -887,7 +887,7 @@ async fn monitor_child(
     while let Ok(reply) = kills.try_recv() {
         let _ = reply.send(Ok(()));
     }
-    let _ = exits.send((role, result));
+    let _ = exits.try_send((role, result));
 }
 fn settle(waiters: &mut Vec<Reply>, result: Result<()>) {
     for reply in waiters.drain(..) {

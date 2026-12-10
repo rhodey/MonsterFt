@@ -218,3 +218,28 @@ test('frames reject corrupt bytes and malformed payloads', (t) => {
     (err) => err.code === Err.FRAME_CORRUPT, 'a valid checksum does not authorize malformed MessagePack')
   t.end()
 })
+
+test('wire rejects oversized containers, deep nesting, trailing bytes, and detaches large slabs', (t) => {
+  const arrayBomb = Buffer.from([0xdd, 0x7f, 0xff, 0xff, 0xff])
+  t.throws(() => decodePayload(arrayBomb), (err) => err.code === Err.FRAME_CORRUPT,
+    'array32 allocation bomb is rejected before allocating')
+  const mapBomb = Buffer.from([0xdf, 0x7f, 0xff, 0xff, 0xff])
+  t.throws(() => decodePayload(mapBomb), (err) => err.code === Err.FRAME_CORRUPT,
+    'map32 allocation bomb is rejected before allocating')
+  const deep = Buffer.alloc(130, 0x91)
+  deep[129] = 0xc0
+  t.throws(() => decodePayload(deep), (err) => err.code === Err.FRAME_CORRUPT,
+    'nesting beyond MAX_DEPTH is rejected')
+  const trailing = Buffer.concat([encodePayload({ a: 1 }), Buffer.from([0x01])])
+  t.throws(() => decodePayload(trailing), (err) => err.code === Err.FRAME_CORRUPT,
+    'trailing bytes after root value are rejected')
+  encodeFrame({ data: Buffer.alloc(256 * 1024, 0xab) })
+  const small = encodeFrame({ type: 'tick', tickCount: 7n })
+  t.ok(small.buffer.byteLength <= 64 * 1024, 'small encode after large frame does not pin oversized slab')
+  t.deepEqual(decodeFrame(small), { type: 'tick', tickCount: 7n })
+  const largePayload = encodePayload({ small: Buffer.from('hello'), pad: Buffer.alloc(128 * 1024, 1) })
+  const decoded = decodePayload(largePayload)
+  t.notEqual(decoded.small.buffer, largePayload.buffer,
+    'small buffers decoded from oversized frames are copied rather than pinning the large frame slab')
+  t.end()
+})
