@@ -867,3 +867,32 @@ test('Proc watchdog is inactive during startup and only closes on Gate silence',
   } finally { f.cleanup() }
   t.end()
 })
+
+test('Proc rejects reserved local destination names and closes repair1 on fence', (t) => {
+  for (const reserved of ['procA', 'procB', 'procC', 'apply', 'gate']) {
+    t.throws(
+      () => new MonsterProc('procA', 'a', ['a', 'b', reserved], () => {}, '/tmp/monsterft-reserved-test'),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL,
+      `nodes cannot include reserved local destination ${reserved}`,
+    )
+  }
+  const f = fixture().startup()
+  try {
+    const proc = f.procs[0]
+    f.input(0, 'start')
+    let closed = 0
+    const realClose = proc._repair1.close.bind(proc._repair1)
+    proc._repair1.close = () => {
+      closed++
+      realClose()
+      if (closed === 1) { throw new Error('repair1 close failed') }
+    }
+    proc.engine.fatal(new Err.ErrorWithCode('repair required', Err.REPAIR_OUTSIDE))
+    const reply = f.input(0, 'tick')
+    t.equal(reply?.type, 'ack', 'fenced Proc still acknowledges its fence input even if repair1.close fails')
+    t.equal(closed, 1, 'fenced Proc closes repair1 once before waiting for shutdown')
+    t.ok(f.events[0].some((event) => event.type === 'error' && event.value.message.includes('repair1 close failed')),
+      'repair1 close failure is still reported as a local error diagnostic')
+  } finally { f.cleanup() }
+  t.end()
+})

@@ -704,6 +704,7 @@ impl GateRunner {
                 if self.stage != Stage::Idle
                     || self.stopped()
                     || self.repair_work.is_some()
+                    || self.repair_session.is_some()
                     || prepared.context.id != self.id
                 {
                     let _ = reply.send(Err(Error::new(
@@ -776,6 +777,15 @@ impl GateRunner {
                 }
                 if !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
+                    return Ok(());
+                }
+                if self.queue.len() >= self.options.mailbox_capacity
+                    || self.clients.len() >= self.options.mailbox_capacity
+                {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate command capacity is exhausted",
+                    )));
                     return Ok(());
                 }
                 self.draining = true;
@@ -996,6 +1006,12 @@ impl GateRunner {
                     .ok_or_else(|| {
                         Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
                     })?;
+                if self.queue.len() >= self.options.mailbox_capacity {
+                    return Err(Error::new(
+                        Code::SendError,
+                        "Gate ordered input capacity is exhausted",
+                    ));
+                }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
                 self.queue.push_front(Input::Start { page_count });
@@ -1212,11 +1228,16 @@ impl GateRunner {
                 "local reply has invalid sender",
             ));
         }
-        if self.stopped() && self.requests.is_empty() {
+        if (self.stage == Stage::Idle && !self.stopped())
+            || (self.stopped() && self.requests.is_empty())
+        {
             return Ok(());
         }
         let message: Value = wire::decode_frame(&frame)?;
         if local::kind(&message)? == "repair_db1_prepare_result" {
+            if self.stopped() {
+                return Ok(());
+            }
             let reply: RepairIdentity = local::decode_value(message)?;
             reply.session.validate(true)?;
             if !is_cid(&reply.cid) || !PROCS.contains(&from.as_str()) {
@@ -1226,6 +1247,12 @@ impl GateRunner {
                 ));
             }
             if let Some((original, ready)) = self.db1_prepare.get_mut(&reply.cid) {
+                if !reply.session.same_session(&original.session) {
+                    return Err(Error::new(
+                        Code::LocalDisagree,
+                        "DB1 preparation session disagrees",
+                    ));
+                }
                 ready.insert(from);
                 if ready.len() == 3 {
                     let reply = original.clone();
@@ -1236,6 +1263,9 @@ impl GateRunner {
             return Ok(());
         }
         if local::kind(&message)? == "repair_db2_inventory_result" {
+            if self.stopped() {
+                return Ok(());
+            }
             if from != "apply" {
                 return Err(Error::new(
                     Code::RpcIllegal,

@@ -1797,3 +1797,162 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_session() {
+    use monsterft::repair::types::RepairSession;
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            // Stray malformed local frame before open() must be ignored, not fatal.
+            h.gate
+                .on_receive(Bytes::from_static(b"corrupt-pre-open"), Some("procA"))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(!h.gate.is_stopped());
+
+            h.open().await;
+            let cid = "1".repeat(32);
+            let session = repair_session();
+            let wrong_session = RepairSession {
+                term: session.term + 1,
+                ..session.clone()
+            };
+            let prepare_out: Bytes = wire::encode_payload(&Output {
+                to: "gate".into(),
+                message: OutputMessage::Repair(Value::Map(vec![
+                    ("type".into(), "repair_db1_prepare".into()),
+                    ("cid".into(), cid.clone().into()),
+                    (
+                        "session".into(),
+                        wire::decode_payload(&wire::encode_payload(&session).unwrap()).unwrap(),
+                    ),
+                ])),
+            })
+            .unwrap()
+            .into();
+            h.trigger();
+            for (to, input) in h.next_input().await {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&prepare_out), &to));
+            }
+            for _ in 0..3 {
+                let (to, _frame) = h.local.recv().await.unwrap();
+                assert!(to.starts_with("proc"));
+            }
+            let bad_result = Value::Map(vec![
+                ("type".into(), "repair_db1_prepare_result".into()),
+                ("cid".into(), cid.into()),
+                (
+                    "session".into(),
+                    wire::decode_payload(&wire::encode_payload(&wrong_session).unwrap()).unwrap(),
+                ),
+            ]);
+            h.gate
+                .on_receive(wire::encode_frame(&bad_result).unwrap(), Some("procA"))
+                .unwrap();
+            let stopped = h.gate.wait_stopped().await;
+            assert_eq!(stopped.code, Some(Code::LocalDisagree));
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_without_stopping() {
+    use monsterft::local::StartupRequest;
+    LocalSet::new()
+        .run_until(async {
+            // 1. Drain rejects with SendError when ordered queue is full, without stopping Gate.
+            let mut opts = GateOptions::default();
+            opts.mailbox_capacity = 4;
+            let mut h = Harness::with_options(opts.clone());
+            let driver = h.start();
+            h.open().await;
+            // Occupy in-flight slot + fill ordered queue to capacity (4).
+            let _a0 = h.gate.append(Bytes::from_static(b"0"));
+            let inflight = h.next_input().await;
+            let mut extra = Vec::new();
+            for i in 0..4u8 {
+                extra.push(h.gate.append(Bytes::from(vec![i])));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                h.gate.drain_cmd().await.unwrap_err().code,
+                Some(Code::SendError)
+            );
+            assert!(h.gate.is_open(), "rejected drain leaves Gate open");
+            for (to, input) in inflight {
+                h.complete(&to, &input, vec![]);
+            }
+            h.close().await;
+            driver.abort();
+
+            // 2. Saturated pre-open queue fatals startup at Stage::Ready instead of exceeding mailbox_capacity.
+            let mut h2 = Harness::with_options(opts);
+            let driver2 = h2.start();
+            let open = h2.gate.open();
+            let mut hello_cids = Vec::new();
+            for _ in 0..4 {
+                let (to, frame) = h2.local.recv().await.unwrap();
+                let req: StartupRequest = wire::decode_frame(&frame).unwrap();
+                hello_cids.push((to, req.cid().to_owned()));
+            }
+            // Queue 4 valid cluster frames while Stage::Hello is active (filling self.queue to 4).
+            let payload = wire::encode_payload(&Value::Map(vec![("type".into(), "ping".into())])).unwrap();
+            let cluster_frame = wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
+            for _ in 0..4 {
+                h2.gate.on_receive(cluster_frame.clone(), None).unwrap();
+                tokio::task::yield_now().await;
+            }
+            // Complete Hello -> Open -> Capture -> Adopt -> Reconcile -> Ready.
+            for (to, cid) in hello_cids {
+                let mut reply = LocalReply::ack(cid);
+                if to != "apply" {
+                    if let LocalReply::Ack { append_timeout, .. } = &mut reply {
+                        *append_timeout = Some(100);
+                    }
+                }
+                h2.gate
+                    .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                    .unwrap();
+            }
+            loop {
+                let Some((to, frame)) = h2.local.recv().await else {
+                    break;
+                };
+                let req: StartupRequest = wire::decode_frame(&frame).unwrap();
+                let mut reply = LocalReply::ack(req.cid());
+                let is_ready = matches!(req, StartupRequest::Ready { .. });
+                if matches!(req, StartupRequest::Capture { .. }) {
+                    if let LocalReply::Ack { selection, .. } = &mut reply {
+                        *selection = Some(Capture {
+                            state: [1; 16],
+                            receipt: [2; 16],
+                            donor: monsterft::storage::ProcRole::A,
+                        });
+                    }
+                } else if matches!(req, StartupRequest::Reconcile { .. }) {
+                    if let LocalReply::Ack { state, .. } = &mut reply {
+                        *state = Some([3; 16]);
+                    }
+                } else if is_ready {
+                    if let LocalReply::Ack { page_count, .. } = &mut reply {
+                        *page_count = Some(2);
+                    }
+                }
+                h2.gate
+                    .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
+                    .unwrap();
+                if is_ready {
+                    break;
+                }
+            }
+            assert_eq!(open.await.unwrap_err().code, Some(Code::SendError));
+            assert!(h2.gate.is_stopped());
+            h2.close().await;
+            driver2.abort();
+        })
+        .await;
+}

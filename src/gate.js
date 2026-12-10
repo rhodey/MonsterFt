@@ -434,6 +434,7 @@ class Gate extends EventEmitter {
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_db1_prepare') {
+        utilr.validateRepairProcRequest(message)
         this._db1PrepareWork.set(message.cid, { message, ready: new Set() })
         Promise.all(PROCS.map((role) => this._request(role, message))).catch((err) => this._fatal(err))
       } else if (message.type === 'fence') {
@@ -457,6 +458,9 @@ class Gate extends EventEmitter {
     utilr.validateRepairProcResult(message)
     const work = this._db1PrepareWork.get(message.cid)
     if (!work) { return }
+    if (!utilr.sameSession(message.session, work.message.session)) {
+      throw new Err.ErrorWithCode('DB1 preparation session disagrees', Err.LOCAL_DISAGREE)
+    }
     work.ready.add(from)
     if (work.ready.size !== PROCS.length) { return }
     this._db1PrepareWork.delete(message.cid)

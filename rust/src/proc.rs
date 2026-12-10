@@ -445,7 +445,9 @@ impl Proc {
             // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
             self.fenced = true;
             self.engine.as_mut().unwrap().stop();
-            self.repair1.close()?;
+            if let Err(close_error) = self.repair1.close() {
+                diagnostics.push(Diagnostic::Error(close_error));
+            }
             self.preparation = None;
             self.executor.clear();
             diagnostics.push(Diagnostic::Error(error));
@@ -560,8 +562,9 @@ impl Proc {
                 }
                 identity.session.validate(true)?;
                 let work = self.repair1.prepare(&identity.session);
-                self.send_reply(LocalReply::ack(&identity.cid));
+                let cid = identity.cid.clone();
                 self.preparation = Some((identity, work));
+                self.send_reply(LocalReply::ack(cid));
                 return Ok(());
             }
             self.input(local::decode_value(value)?)

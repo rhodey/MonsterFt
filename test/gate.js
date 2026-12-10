@@ -1951,3 +1951,32 @@ test('Gate valid command errors and rejected outcomes remain nonfatal', async (t
   } finally { await h.gate.close() }
   t.end()
 })
+
+test('Gate rejects repair_db1_prepare_result whose session disagrees with the requested session', async (t) => {
+  const cid = '1'.repeat(32)
+  const session = {
+    target: 'c', attempt: '2'.repeat(32), leader: 'a', term: 1n, seq: 1n, hash: Buffer.alloc(16, 3),
+  }
+  const wrongSession = { ...session, term: 2n }
+  let dispatched = false
+  const h = harness({
+    outputs(input) {
+      if (input.type === 'append' && !dispatched) {
+        dispatched = true
+        return [wire.encodePayload({ to: 'gate', message: { type: 'repair_db1_prepare', cid, session } })]
+      }
+      return []
+    },
+  })
+  try {
+    await h.gate.open()
+    const pending = h.gate.append(Buffer.from('trigger')).catch((err) => err)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    h.gate.onReceive(wire.encodeFrame({
+      type: 'repair_db1_prepare_result', cid, session: wrongSession,
+    }), 'procA')
+    const failure = await pending
+    t.equal(failure.code, Err.LOCAL_DISAGREE, 'session mismatch on repair_db1_prepare_result fatals with LOCAL_DISAGREE')
+  } finally { await h.gate.close() }
+  t.end()
+})
