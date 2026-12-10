@@ -700,3 +700,87 @@ fn receipt_binary_serialization_is_exact_and_checked() {
     assert_eq!(decoded, receipt);
     assert_eq!(encoded.iter().filter(|byte| **byte == 0xc4).count(), 2);
 }
+
+#[test]
+fn store_open_adopt_digest_and_reconcile_clean_up_on_error() {
+    let mut locals = Locals::new();
+    // 1. Re-calling open() with a different generation fails with GenerationDiff.
+    assert_eq!(
+        locals.stores[0].open(&[9; 16]).unwrap_err().code,
+        Some(Code::GenerationDiff)
+    );
+
+    // 2. Diverge procC from procA+procB, capture, then trigger GenerationDiff in adopt().
+    for index in [0, 1] {
+        locals.stores[index]
+            .db()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        locals.stores[index]
+            .log
+            .append_batch(
+                &[monsterft::log::LogEntry {
+                    term: 1,
+                    entry: b"majority".to_vec(),
+                }],
+                None,
+            )
+            .unwrap();
+        locals.stores[index]
+            .db()
+            .unwrap()
+            .execute_batch("COMMIT")
+            .unwrap();
+    }
+    for store in &mut locals.stores {
+        store.capture().unwrap();
+    }
+    locals.stores[2]
+        .db()
+        .unwrap()
+        .execute("UPDATE monsterft_meta SET generation=? WHERE id=1", [&[5u8; 16][..]])
+        .unwrap();
+    assert_eq!(
+        locals.stores[2].adopt().unwrap_err().code,
+        Some(Code::GenerationDiff)
+    );
+    // Retry must not silently skip adoption.
+    assert_eq!(
+        locals.stores[2].adopt().unwrap_err().code,
+        Some(Code::MonsterIllegal)
+    );
+
+    // 3. page_digest() and reconcile() roll back open transactions on error.
+    assert_eq!(
+        locals.stores[2].page_digest().unwrap_err().code,
+        Some(Code::GenerationDiff)
+    );
+    assert!(locals.stores[2].db().unwrap().is_autocommit());
+    locals.stores[0].adopt().unwrap();
+    locals.stores[0]
+        .db()
+        .unwrap()
+        .execute("UPDATE monsterft_meta SET generation=? WHERE id=1", [&[6u8; 16][..]])
+        .unwrap();
+    assert_eq!(
+        locals.stores[0].reconcile().unwrap_err().code,
+        Some(Code::GenerationDiff)
+    );
+    assert!(locals.stores[0].db().unwrap().is_autocommit());
+
+    // 4. Failed open() after log.open() closes cleanly.
+    locals.stores[0]
+        .db()
+        .unwrap()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints=ON; UPDATE monsterft_meta SET applied_seq=-99 WHERE id=1",
+        )
+        .unwrap();
+    locals.stores[0].close().unwrap();
+    assert_eq!(
+        locals.stores[0].open(&[7; 16]).unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+    assert!(!locals.stores[0].log.is_open());
+}

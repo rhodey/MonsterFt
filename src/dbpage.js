@@ -55,7 +55,7 @@ function freeLeaves(header, pageCount, readPage) {
     trunk = bytes.readUInt32BE(0)
   }
   if (total !== expected) { corrupt('freelist count does not match its graph') }
-  return leaves
+  return { seen, leaves }
 }
 
 function imageDigest(domain, pageSize, pageCount, pages) {
@@ -105,7 +105,7 @@ function readImage(db, schema, kind) {
   if (header.readUInt32BE(96) !== major * 1_000_000 + minor * 1_000 + patch) {
     corrupt('writing SQLite version differs from the current build')
   }
-  const leaves = freeLeaves(header, pageCount, readPage)
+  const { seen, leaves } = freeLeaves(header, pageCount, readPage)
   // Graph bounds alone cannot detect a free list that also names an active page.
   const checks = db.prepare(`PRAGMA ${name}.integrity_check`).all()
   if (checks.length !== 1 || Object.values(checks[0])[0] !== 'ok') {
@@ -114,7 +114,8 @@ function readImage(db, schema, kind) {
   const generationPage = kind === 'db2' ? readGeneration(db, schema) : null
   let template = null
   if (generationPage !== null) {
-    if (!Number.isInteger(generationPage.root) || generationPage.root <= 1 || generationPage.root > pageCount) {
+    if (!Number.isInteger(generationPage.root) || generationPage.root <= 1 || generationPage.root > pageCount ||
+        (seen[(generationPage.root - 1) >>> 3] & (1 << ((generationPage.root - 1) & 7)))) {
       corrupt('generation root is outside the image')
     }
     template = canonicalGenerationPage(readPage(generationPage.root), generationPage.generation)
@@ -152,6 +153,10 @@ function readDb2Image(db, schema='main') { return readImage(db, schema, 'db2') }
 // transaction open until hashing finishes.
 function readDb2Range(db, { start, count, cycleEnd }, schema='main') {
   requireTransaction(db)
+  if (!Number.isInteger(start) || !Number.isInteger(count) || !Number.isInteger(cycleEnd) ||
+      start < 1 || count < 1 || cycleEnd > 0xfffffffe || start + count - 1 > cycleEnd) {
+    throw new Err.ErrorWithCode('scrub range is illegal', Err.MONSTER_ILLEGAL)
+  }
   const name = quoted(schema)
   const pageSize = Number(scalar(db, `PRAGMA ${name}.page_size`))
   const pageCount = Number(scalar(db, `PRAGMA ${name}.page_count`))
@@ -171,9 +176,10 @@ function readDb2Range(db, { start, count, cycleEnd }, schema='main') {
       (encodedSize === 1 ? 65536 : encodedSize) !== pageSize || header[20] !== 0) {
     corrupt('unsupported database header or reserved page bytes')
   }
-  const leaves = freeLeaves(header, pageCount, readPage)
+  const { seen, leaves } = freeLeaves(header, pageCount, readPage)
   const generationPage = readGeneration(db, schema)
-  if (!Number.isInteger(generationPage.root) || generationPage.root <= 1 || generationPage.root > pageCount) {
+  if (!Number.isInteger(generationPage.root) || generationPage.root <= 1 || generationPage.root > pageCount ||
+      (seen[(generationPage.root - 1) >>> 3] & (1 << ((generationPage.root - 1) & 7)))) {
     corrupt('generation root is outside the image')
   }
   const template = canonicalGenerationPage(readPage(generationPage.root), generationPage.generation)

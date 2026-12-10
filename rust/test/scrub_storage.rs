@@ -146,6 +146,7 @@ fn scrub_progress_participates_in_state_digest_and_logical_copy() {
     let locals = Locals::new();
     let donor = locals.stores[0].db().unwrap();
     let target = locals.stores[1].db().unwrap();
+    update(donor, [1, 10, 0, 0]);
     let before = storage::state_digest(&storage::read_state(donor).unwrap()).unwrap();
     for field in FIELDS {
         donor.execute_batch("BEGIN IMMEDIATE").unwrap();

@@ -6,6 +6,7 @@ import {
   ProtocolStore, openApplyDatabase, readState, stateDigest, copyDb1Into,
 } from '../src/storage.js'
 import * as sql from '../src/utils.js'
+import * as Err from '../src/error.js'
 import { digestEntry } from '../src/utilm.js'
 
 const seed = Buffer.alloc(16, 1)
@@ -82,6 +83,7 @@ test('scrub progress participates in protocol state digests and logical copying'
   try {
     const donor = f.stores[0].db
     const target = f.stores[1].db
+    update(donor, [1n, 10n, 0n, 0n])
     const before = stateDigest(readState(donor))
     for (const field of fields) {
       donor.exec('BEGIN IMMEDIATE')
@@ -147,6 +149,56 @@ test('recovering a completed Apply receipt does not advance an unfinished scrub'
     const reopened = f.reconcile()
     t.ok(reopened.every((meta) => meta.pending_cmd_seq === 1n), 'a second restart still awaits SYNC')
     t.deepEqual(progress(f.stores[0].db), expected, 'repeated reconciliation does not advance progress')
+  } finally { f.cleanup() }
+  t.end()
+})
+
+test('ProtocolStore open, adopt, pageDigest, and reconcile fail cleanly without leaking state or locks', (t) => {
+  const f = fixture().open()
+  try {
+    const [a, b, c] = f.stores
+    // 1. Re-calling open() with a different generation fails with GENERATION_DIFF.
+    t.throws(() => a.open(Buffer.alloc(16, 9)), (err) => err.code === Err.GENERATION_DIFF,
+      'open() on an already-open store rejects a different generation')
+
+    // 2. Diverge c from a+b, capture on c, then force adopt() to fail via takeover on c.
+    for (const store of [a, b]) {
+      store.db.exec('BEGIN IMMEDIATE')
+      store.log.appendBatch([{ term: 1n, entry: Buffer.from('majority') }])
+      store.db.exec('COMMIT')
+    }
+    a.capture()
+    b.capture()
+    c.capture()
+    t.ok(c._donorSnapshot !== null, 'outlier captured donor snapshot')
+    // Claim a newer generation on c so adopt() fails before writing.
+    c.db.exec('BEGIN IMMEDIATE')
+    c.db.prepare('UPDATE monsterft_meta SET generation = ? WHERE id = 1').run(Buffer.alloc(16, 5))
+    c.db.exec('COMMIT')
+    t.throws(() => c.adopt(), (err) => err.code === Err.GENERATION_DIFF,
+      'adopt() fails when recipient generation changed')
+    // A second adopt() must NOT silently succeed by taking the else branch.
+    t.throws(() => c.adopt(), (err) => err.code === Err.MONSTER_ILLEGAL,
+      'failed adopt() clears captured state so retry cannot skip adoption')
+
+    // 3. pageDigest() and reconcile() roll back open transactions on error.
+    t.throws(() => c.pageDigest(), (err) => err.code === Err.GENERATION_DIFF,
+      'pageDigest() fails on generation mismatch')
+    t.equal(c.db.isTransaction, false, 'pageDigest() rolls back its read transaction on error')
+    a.adopt()
+    a.db.exec('BEGIN IMMEDIATE')
+    a.db.prepare('UPDATE monsterft_meta SET generation = ? WHERE id = 1').run(Buffer.alloc(16, 6))
+    a.db.exec('COMMIT')
+    t.throws(() => a.reconcile(), (err) => err.code === Err.GENERATION_DIFF,
+      'reconcile() fails on generation mismatch')
+    t.equal(a.db.isTransaction, false, 'reconcile() rolls back its write transaction on error')
+
+    // 4. Failed open() after log.open() closes the store cleanly.
+    a.db.exec('PRAGMA ignore_check_constraints = ON; UPDATE monsterft_meta SET applied_seq = -99 WHERE id = 1')
+    a.close()
+    t.throws(() => a.open(Buffer.alloc(16, 7)), (err) => err.code === Err.MONSTER_CORRUPT,
+      'open() rejects corrupt DB1 meta')
+    t.equal(a.log.isOpen, false, 'failed open() closes log cleanly without leaking transaction')
   } finally { f.cleanup() }
   t.end()
 })

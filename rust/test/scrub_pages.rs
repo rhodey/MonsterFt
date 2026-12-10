@@ -314,3 +314,51 @@ fn scrub_uses_its_snapshot_and_the_requested_attached_schema() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn scrub_validates_range_bounds_and_rejects_freelist_generation_root() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = seed(&dir.path().join("db"))?;
+    for bad in [
+        ScrubRange {
+            start: 0,
+            count: 1,
+            cycle_end: 1,
+        },
+        ScrubRange {
+            start: 1,
+            count: 0,
+            cycle_end: 1,
+        },
+        ScrubRange {
+            start: 2,
+            count: 2,
+            cycle_end: 2,
+        },
+        ScrubRange {
+            start: u32::MAX - 1,
+            count: 2,
+            cycle_end: u32::MAX,
+        },
+    ] {
+        assert_eq!(
+            range(&db, &bad, "main").unwrap_err().code,
+            Some(Code::MonsterIllegal)
+        );
+    }
+    let gen_root = read_generation(&db, "main")?.root as u32;
+    let header = page(&db, 1);
+    let trunk = u32::from_be_bytes(header[32..36].try_into().unwrap());
+    assert!(trunk > 1);
+    let mut trunk_data = page(&db, trunk);
+    trunk_data[8..12].copy_from_slice(&gen_root.to_be_bytes());
+    let selected = step(&db, gen_root, 1);
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    write_page(&db, trunk, &trunk_data)?;
+    assert_eq!(
+        read_db2_range(&db, &selected, "main").unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+    db.execute_batch("ROLLBACK")?;
+    Ok(())
+}

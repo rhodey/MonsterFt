@@ -27,7 +27,7 @@ function readGeneration(db, schema='main') {
     corrupt('generation table schema changed or has indexes/triggers')
   }
   const rows = db.prepare(`SELECT id, generation FROM ${name}.monsterft_generation`).all()
-  if (rows.length !== 1 || BigInt(rows[0].id) !== 1n) {
+  if (rows.length !== 1 || (rows[0].id !== 1n && rows[0].id !== 1)) {
     corrupt('generation row is missing or not singleton')
   }
   const generation = rows[0].generation
@@ -57,8 +57,13 @@ function generationTemplate(pageSize) {
 function canonicalGenerationPage(raw, generation) {
   // This reserved singleton has a 19-byte payload, rowid 1, and the fixed
   // record header (NULL INTEGER PRIMARY KEY alias, 16-byte BLOB). No overflow.
+  if (raw.length < 10) {
+    corrupt('generation root is not the expected singleton leaf')
+  }
   const cell = raw.readUInt16BE(8)
+  const contentStart = raw.readUInt16BE(5)
   if (raw[0] !== 13 || raw.readUInt16BE(3) !== 1 || cell < 10 || cell + 21 > raw.length ||
+      contentStart < 10 || contentStart > cell ||
       !raw.subarray(cell, cell + 5).equals(Buffer.from([19, 1, 3, 0, 44])) ||
       !raw.subarray(cell + 5, cell + 21).equals(generation)) {
     corrupt('generation root is not the expected singleton leaf')

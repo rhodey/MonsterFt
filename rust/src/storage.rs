@@ -848,19 +848,32 @@ impl ProtocolStore {
     pub fn open(&mut self, generation: &Digest) -> Result<()> {
         validate_generation(generation)?;
         if self.log.is_open() {
+            if self.generation.as_ref() != Some(generation) {
+                return Err(Error::new(
+                    Code::GenerationDiff,
+                    "DB1 generation different",
+                ));
+            }
             return self.check_generation();
         }
         check_locals(&self.paths)?;
-        self.log.open(|db| create_meta(db, generation))?;
-        self.db()?.execute_batch("BEGIN IMMEDIATE")?;
-        read_meta(self.db()?)?;
-        claim_generation(self.db()?, "monsterft_meta", generation)?;
-        self.log.read_head()?;
-        // Prepare once here; subsequent checks reuse the connection's statement cache.
-        self.db()?
-            .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
-        self.db()?.execute_batch("COMMIT")?;
-        self.generation = Some(*generation);
+        let result = (|| {
+            self.log.open(|db| create_meta(db, generation))?;
+            self.db()?.execute_batch("BEGIN IMMEDIATE")?;
+            read_meta(self.db()?)?;
+            claim_generation(self.db()?, "monsterft_meta", generation)?;
+            self.log.read_head()?;
+            // Prepare once here; subsequent checks reuse the connection's statement cache.
+            self.db()?
+                .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
+            self.db()?.execute_batch("COMMIT")?;
+            self.generation = Some(*generation);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = self.close();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -976,6 +989,8 @@ impl ProtocolStore {
             self.log.read_head()
         })();
         if let Err(error) = result {
+            self.captured = None;
+            self.adopted = false;
             let _ = self.release_donor();
             return Err(error);
         }
@@ -985,11 +1000,18 @@ impl ProtocolStore {
     }
 
     pub fn page_digest(&self) -> Result<Digest> {
-        self.db()?.execute_batch("BEGIN")?;
-        self.check_generation()?;
-        let digest = read_db1_image(self.db()?, "main")?.digest;
-        self.db()?.execute_batch("COMMIT")?;
-        Ok(digest)
+        let db = self.db()?;
+        db.execute_batch("BEGIN")?;
+        let result = (|| {
+            self.check_generation()?;
+            let digest = read_db1_image(db, "main")?.digest;
+            db.execute_batch("COMMIT")?;
+            Ok(digest)
+        })();
+        if result.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        result
     }
 
     pub fn reconcile(&mut self) -> Result<Meta> {
@@ -999,12 +1021,24 @@ impl ProtocolStore {
                 "DB1 state has not been adopted",
             ));
         }
-        let receipt = &self.captured.as_ref().expect("adopted capture").receipt;
-        self.db()?.execute_batch("BEGIN IMMEDIATE")?;
-        self.check_generation()?;
-        let meta = reconcile_receipt(self.db()?, receipt)?;
-        self.db()?.execute_batch("COMMIT")?;
-        Ok(meta)
+        let receipt = self
+            .captured
+            .as_ref()
+            .expect("adopted capture")
+            .receipt
+            .clone();
+        let db = self.db()?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            self.check_generation()?;
+            let meta = reconcile_receipt(db, &receipt)?;
+            db.execute_batch("COMMIT")?;
+            Ok(meta)
+        })();
+        if result.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        result
     }
 
     pub fn close(&mut self) -> Result<()> {

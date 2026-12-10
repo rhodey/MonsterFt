@@ -253,3 +253,37 @@ test('DB2 scrub stays on its transaction snapshot and reads the requested attach
   } finally { f.close() }
   t.end()
 })
+
+test('DB2 scrub validates range bounds and rejects generation root listed on freelist', (t) => {
+  const f = fixture()
+  try {
+    const db = f.seed()
+    for (const bad of [
+      { start: 0, count: 1, cycleEnd: 1 },
+      { start: 1, count: 0, cycleEnd: 1 },
+      { start: 2, count: 2, cycleEnd: 2 },
+      { start: 1, count: 1, cycleEnd: 0xffffffff },
+    ]) {
+      t.throws(() => range(db, bad), (err) => err.code === Err.MONSTER_ILLEGAL,
+        `invalid scrub range ${JSON.stringify(bad)} is rejected`)
+    }
+    const genRoot = readGeneration(db).root
+    const header = Buffer.from(db.prepare('SELECT data FROM sqlite_dbpage WHERE pgno=1').get().data)
+    const trunk = header.readUInt32BE(32)
+    t.ok(trunk > 1, 'seeded DB2 has a freelist trunk')
+    const selected = step(db, genRoot, 1)
+    db.exec('BEGIN')
+    try {
+      t.throws(() => readDb2Range(observed(db, [], (pgno, bytes) => {
+        if (pgno === trunk) {
+          const copy = Buffer.from(bytes)
+          copy.writeUInt32BE(genRoot, 8)
+          return copy
+        }
+        return bytes
+      }), selected), (err) => err.code === Err.MONSTER_CORRUPT,
+      'generation root listed as freelist leaf is rejected during scrub')
+    } finally { db.exec('ROLLBACK') }
+  } finally { f.close() }
+  t.end()
+})
