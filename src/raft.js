@@ -48,7 +48,13 @@ class RaftEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.commitSeq = this.store.load().applied_seq
-    this.commitTerm = this.commitSeq < 0n ? -1n : this.entry(this.commitSeq).term
+    if (this.commitSeq < 0n) {
+      this.commitTerm = -1n
+    } else {
+      const applied = this.entry(this.commitSeq)
+      if (!applied) { throw failure('applied entry is missing', Err.MONSTER_CORRUPT) }
+      this.commitTerm = applied.term
+    }
     this.appliedSeq = this.commitSeq
     this.requests = new Map()
     this.replication = new Map()
@@ -113,7 +119,7 @@ class RaftEngine {
   }
 
   request(to, message, timeout, callback, validate = () => true, timeoutError = null) {
-    const cid = message.cid ?? this.random.cid()
+    const cid = this.random.cid()
     const timer = this.executor.after(timeout, () => {
       if (!this.requests.delete(cid)) { return }
       callback(timeoutError ?? failure(`${message.type} timeout`, Err.RPC_TIMEOUT))

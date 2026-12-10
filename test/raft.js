@@ -4,6 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { MonsterProc } from '../src/proc.js'
+import { RaftEngine } from '../src/raft.js'
+import { Executor } from '../src/executor.js'
+import { Random } from '../src/random.js'
 import { openApplyDatabase, readDatabase, readState, stateDigest, databasePaths } from '../src/storage.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -288,5 +291,42 @@ test('Raft denied higher-term vote preserves the existing election deadline', (t
     t.ok(f.outputs(expired).some(({ message }) => message.type === 'vote_request'),
       'original deadline starts the next election')
   } finally { f.close() }
+  t.end()
+})
+
+test('RaftEngine constructor rejects missing applied entry with MONSTER_CORRUPT', (t) => {
+  const log = { seq: -1n, begin: -1n, elec: { term: 0n, votedFor: null } }
+  const store = { log, load: () => ({ applied_seq: 0n }) }
+  t.throws(() => new RaftEngine({
+    id: 'a', nodes: ['a', 'b', 'c'], store, executor: new Executor(),
+    random: new Random(Buffer.alloc(16, 1)), output: () => {}, queueLocalEvent: () => {},
+  }), (err) => err instanceof Err.ErrorWithCode && err.code === Err.MONSTER_CORRUPT,
+    'missing applied log entry throws MONSTER_CORRUPT instead of TypeError')
+  t.end()
+})
+
+test('RaftEngine request always generates a fresh CID rather than reusing message.cid', (t) => {
+  const log = { seq: -1n, begin: -1n, elec: { term: 0n, votedFor: null } }
+  const store = { log, load: () => ({ applied_seq: -1n }) }
+  const sent = []
+  const executor = new Executor()
+  const engine = new RaftEngine({
+    id: 'a', nodes: ['a', 'b', 'c'], store, executor,
+    random: new Random(Buffer.alloc(16, 1)),
+    output: (to, message) => sent.push({ to, message }),
+    queueLocalEvent: () => {},
+  })
+  const callerCid = rpcId('caller-supplied')
+  let firstCid, secondCid
+  executor.run(0, () => {
+    firstCid = engine.request('b', { type: 'append', cid: callerCid }, 100, () => {})
+    secondCid = engine.request('b', { type: 'append', cid: callerCid }, 100, () => {})
+  })
+  t.notEqual(firstCid, callerCid, 'first request ignores caller-supplied message.cid')
+  t.notEqual(secondCid, callerCid, 'second request ignores caller-supplied message.cid')
+  t.notEqual(firstCid, secondCid, 'requests receive distinct generated CIDs')
+  t.equal(engine.requests.size, 2, 'both requests remain tracked independently')
+  t.equal(sent[0].message.cid, firstCid)
+  t.equal(sent[1].message.cid, secondCid)
   t.end()
 })
