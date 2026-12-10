@@ -869,7 +869,7 @@ impl Engine {
             .to_owned();
         let cid = rpc::field(&value, "cid")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::repair::types::is_cid(s))
             .map(str::to_owned);
         let message = match Rpc::parse(value) {
             Ok(message) => message,

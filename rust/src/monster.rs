@@ -708,6 +708,9 @@ impl Engine {
             "write repair",
         )?;
         self.repair_state = REPAIR_OUTSIDE;
+        if self.state == State::Leader {
+            self.follower(ctx, None, true)?;
+        }
         self.fatal(ctx, error);
         Ok(())
     }

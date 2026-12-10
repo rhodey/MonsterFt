@@ -179,7 +179,7 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
 
 test('SYNC membership takes precedence over the unlisted digest comparison', (t) => {
   for (const [fields, expected] of [
-    [{ agree: ['a', 'b'], disagree: ['a'], digest: Buffer.alloc(16, 9) }, 0],
+    [{ agree: ['a', 'b'], disagree: ['c'], digest: Buffer.alloc(16, 9) }, 0],
     [{ agree: ['b', 'c'], disagree: ['a'] }, Err.REPAIR_OUTSIDE],
     [{ agree: ['b', 'c'], disagree: [] }, 0],
     [{ agree: ['b', 'c'], disagree: [], digest: Buffer.alloc(16, 9) }, Err.REPAIR_OUTSIDE],
@@ -438,5 +438,57 @@ test('MonsterEngine constructor rejects missing, non-CMD, or invalid pending CMD
       (err) => err instanceof Err.ErrorWithCode && err.code === Err.MONSTER_CORRUPT,
       label)
   }
+  t.end()
+})
+
+test('leader scrub REPAIR_OUTSIDE steps down and rejects queued forwarded commands', (t) => {
+  const f = protocol({
+    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
+  }).leader()
+  try {
+    const engine = f.proc.engine
+    const replication = engine.replication.get('b')
+    const committed = f.rpc({
+      type: 'ack', cid: replication.cid, term: engine.term, seq: engine.leaderCommand.cmdSeq,
+    }, 'b')
+    const execute = messages(committed, 'execute', 'apply')[0]
+    const fwdCid = rpcId('queued-fwd')
+    f.rpc({ type: 'fwd_cmd', cid: fwdCid, term: engine.term, items: [Buffer.from('queued')] }, 'b')
+    t.equal(engine.commands.length, 1, 'forwarded command queued behind active scrub')
+    const fenced = f.input('apply_result', {
+      reply: {
+        type: 'err', cid: execute.cid, tickCount: execute.tickCount,
+        code: Err.REPAIR_OUTSIDE, message: 'freelist count does not match its graph', sqlCode: null,
+      },
+    })
+    const fwdErr = outputs(fenced).find(({ to, message }) => to === 'b' && message.cid === fwdCid)?.message
+    t.equal(fwdErr?.code, Err.NOT_LEADER, 'queued forwarded command immediately receives NOT_LEADER')
+    const change = messages(fenced, 'change', 'gate').at(-1)
+    t.equal(change?.status.state, 'follower', 'final change reflects stepped-down follower state')
+    t.equal(outputs(fenced).at(-1).message.code, Err.REPAIR_OUTSIDE, 'fence still emits REPAIR_OUTSIDE')
+    t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
+  } finally { f.close() }
+  t.end()
+})
+
+test('applySync rejects SYNC entries with overlapping agree and disagree members', (t) => {
+  const f = protocol().setup()
+  try {
+    const cmdReply = f.rpc(append({
+      seqP: 0n, termP: 1n, commitSeq: 1n,
+      data: [record(1n, pack({ type: 'cmd', items: [Buffer.from('one')], matchIndex: [0n, 0n, 0n] }))],
+    }))
+    f.complete(messages(cmdReply, 'execute', 'apply')[0], [[0, 'ok']], digest)
+    const overlap = pack({
+      type: 'sync', cmdSeq: 1n, quorum: true, digest,
+      agree: ['a', 'b'], disagree: ['a'],
+    })
+    const reply = f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, overlap)] }))
+    t.equal(reply, undefined, 'corrupt overlapping SYNC is fatal')
+    for (const proc of f.procs) {
+      t.equal(proc._fatalError?.code, Err.MONSTER_CORRUPT, `${proc.role} rejects overlapping SYNC with MONSTER_CORRUPT`)
+    }
+  } finally { f.close() }
   t.end()
 })

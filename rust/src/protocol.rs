@@ -344,6 +344,9 @@ impl Entry {
                 }
                 validate_members(agree, nodes, None, Code::MonsterCorrupt)?;
                 validate_members(disagree, nodes, None, Code::MonsterCorrupt)?;
+                if agree.iter().any(|id| disagree.contains(id)) {
+                    return Err(illegal("SYNC entry agree and disagree overlap"));
+                }
             }
         }
         Ok(())

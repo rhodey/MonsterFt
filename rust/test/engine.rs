@@ -1770,3 +1770,177 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
     assert_eq!(count_hb(&periodic, "c"), 1, "periodic heartbeat still probes c");
     Ok(())
 }
+
+#[test]
+fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_scrub_fence_steps_down()
+-> Result<()> {
+    // #3: Entry::validate rejects overlapping agree and disagree lists.
+    let nodes = vec!["a".into(), "b".into(), "c".into()];
+    let overlap = Entry::Sync {
+        cmd_seq: 1,
+        quorum: true,
+        agree: vec!["a".into(), "b".into()],
+        disagree: vec!["a".into()],
+        digest: Some([0; 16]),
+    };
+    let err = overlap.validate(&nodes, 2, 2).unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterCorrupt));
+
+    // #1: Short CID (< 32 chars) on malformed append / fwd_cmd warns locally without replying Rpc::Err.
+    let dir = tempfile::tempdir()?;
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &nodes,
+        Options {
+            election_timeout: 150,
+            scrub: Some(monsterft::engine::Scrub {
+                pages: 1,
+                interval_cmd: 0,
+                interval_ms: 60_000,
+            }),
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 1 })?;
+    for kind in ["append", "fwd_cmd"] {
+        let diag_before = node.diagnostics.len();
+        let outputs = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), kind.into()),
+                ("cid".into(), "short".into()),
+                ("term".into(), 1.into()),
+            ]),
+        })?;
+        assert!(
+            !outputs.iter().any(|out| matches!(
+                &out.message,
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Err { .. },
+                    ..
+                })
+            )),
+            "{kind} with short cid must not emit an invalid Rpc::Err"
+        );
+        assert!(node.diagnostics.len() > diag_before);
+    }
+
+    // #2: Leader hitting scrub REPAIR_OUTSIDE steps down and replies NOT_LEADER to queued fwd_cmd.
+    node.clock = 10_000;
+    let election = node.input(Task::Tick)?;
+    let (term, term_p, seq_p) = election
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::VoteRequest { term, term_p, seq_p },
+                ..
+            }) => Some((*term, *term_p, *seq_p)),
+            _ => None,
+        })
+        .unwrap();
+    let elected = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "vote".into()),
+            ("term".into(), term.into()),
+            ("voteGranted".into(), true.into()),
+            ("termP".into(), term_p.into()),
+            ("seqP".into(), seq_p.into()),
+        ]),
+    })?;
+    let noop_cid = elected
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append { cid, data: Some(_), .. },
+                ..
+            }) if out.to == "b" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let commit0 = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), noop_cid.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    let exec0 = commit0
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let setup_done = node.input(Task::Apply(ApplyCompletion {
+        cid: exec0.cid,
+        tick_count: exec0.tick_count,
+        receipt: Receipt {
+            seq: 0,
+            entry_hash: Some(exec0.entry_hash),
+            local_digest: Some([0; 16]),
+        },
+        outcomes: vec![],
+    }))?;
+    // Leader immediately scheduled the initial scrub CMD at seq 1.
+    let scrub_append_cid = setup_done
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append { cid, data: Some(_), .. },
+                ..
+            }) if out.to == "b" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let scrub_committed = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), scrub_append_cid.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 1.into()),
+        ]),
+    })?;
+    let scrub_exec = scrub_committed
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let fwd_cid = rpc_id("queued-fwd");
+    node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "fwd_cmd".into()),
+            ("cid".into(), fwd_cid.clone().into()),
+            ("term".into(), term.into()),
+            ("items".into(), Value::Array(vec![Value::Binary(b"queued".to_vec())])),
+        ]),
+    })?;
+    let fenced = node.input(Task::ApplyError {
+        cid: scrub_exec.cid,
+        tick_count: scrub_exec.tick_count,
+        error: monsterft::error::Error::new(
+            Code::RepairOutside,
+            "freelist count does not match its graph",
+        ),
+    })?;
+    assert_eq!(node.engine.state, State::Follower);
+    assert!(fenced.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::Err { cid, error, .. },
+            ..
+        }) if out.to == "b" && cid == &fwd_cid && error.code == Some(Code::NotLeader)
+    )));
+    assert_eq!(
+        node.engine.fatal_error().and_then(|e| e.code),
+        Some(Code::RepairOutside)
+    );
+    Ok(())
+}

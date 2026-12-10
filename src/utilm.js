@@ -342,6 +342,9 @@ const validateSyncEntry = (node, entry) => {
     entry.quorum ? node.quorum : 0,
   )
   const disagree = validateNodes(node, entry.disagree, 'disagree')
+  if (agree.some((id) => disagree.includes(id))) {
+    fail('SYNC entry agree and disagree overlap', Err.MONSTER_CORRUPT)
+  }
   return { agree, disagree }
 }
 

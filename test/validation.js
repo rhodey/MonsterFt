@@ -386,8 +386,8 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   t.doesNotThrow(() => utilm.validateSyncEntry(node, {
     type: 'sync', cmdSeq: 2n, quorum: false, agree: [], disagree: nodes,
   }), 'quorum-impossible SYNC does not require an agreed digest')
-  t.doesNotThrow(() => utilm.validateSyncEntry(node, { ...sync, disagree: ['a', 'c'] }),
-    'existing SYNC overlap semantics remain unchanged')
+  t.throws(() => utilm.validateSyncEntry(node, { ...sync, disagree: ['a', 'c'] }),
+    isError(Err.MONSTER_CORRUPT), 'overlapping SYNC agree and disagree are rejected')
   t.throws(() => utilm.decodeEntry(Buffer.from([0xdb, 0, 0, 0, 10, 65])), isError(Err.MONSTER_CORRUPT))
   t.end()
 })

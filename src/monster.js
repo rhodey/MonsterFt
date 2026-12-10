@@ -382,6 +382,7 @@ class MonsterEngine extends RaftEngine {
       if (!pending.scrub || error.code !== Err.REPAIR_OUTSIDE) { throw error }
       this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
       this.repairState = Err.REPAIR_OUTSIDE
+      if (this.state === LEADER) { this.follower() }
       this.fatal(error)
       return
     }
