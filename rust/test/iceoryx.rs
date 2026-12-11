@@ -21,16 +21,19 @@ fn names() -> (String, String) {
     );
     (format!("{id}/a"), format!("{id}/b"))
 }
-fn rt() -> tokio::runtime::Runtime {
+fn run(future: impl std::future::Future<Output = ()>) {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
+        .block_on(future);
 }
 
 #[test]
 fn bytes_roundtrip_and_notifications() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
@@ -66,7 +69,7 @@ fn bytes_roundtrip_and_notifications() {
 
 #[test]
 fn overflow_and_stop_are_terminal() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let options = IpcOptions {
             namespace: None,
@@ -87,7 +90,7 @@ fn overflow_and_stop_are_terminal() {
 
 #[test]
 fn missing_subscriber_does_not_accept_delivery() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
@@ -105,7 +108,7 @@ fn child_process_echo() {
         return;
     };
     let bn = std::env::var("MFT_IPC_CHILD_B").unwrap();
-    rt().block_on(async {
+    run(async {
         let mut endpoint = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
         endpoint.ready().await.unwrap();
         let bytes = endpoint.recv().await.unwrap();
@@ -116,7 +119,7 @@ fn child_process_echo() {
 
 #[test]
 fn real_child_process_roundtrip() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut endpoint = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -147,7 +150,7 @@ fn real_child_process_roundtrip() {
 
 #[test]
 fn shared_memory_queue_does_not_overwrite() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
@@ -176,7 +179,7 @@ fn shared_memory_queue_does_not_overwrite() {
 
 #[test]
 fn idle_recv_observes_peer_drop_after_draining_buffered_frames() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
@@ -209,7 +212,7 @@ fn namespace_child() {
     let prefix = std::env::var("MFT_NAMESPACE_PREFIX").unwrap();
     let an = std::env::var("MFT_NAMESPACE_A").unwrap();
     let bn = std::env::var("MFT_NAMESPACE_B").unwrap();
-    rt().block_on(async {
+    run(async {
         let options = IpcOptions {
             namespace: Some(IpcNamespace {
                 directory: directory.into(),
@@ -226,8 +229,8 @@ fn namespace_child() {
 #[test]
 fn only_owned_namespace_is_cleaned_after_child_exit() {
     use monsterft::net::iceoryx::{IpcNamespace, cleanup_namespace};
-    rt().block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+    run(async {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         let namespace = IpcNamespace {
             directory: directory.path().to_owned(),
             prefix: format!("mft{}x", std::process::id()),
