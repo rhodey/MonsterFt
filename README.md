@@ -223,7 +223,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.1`. The primary purpose of this
+The software is on NPM with version `0.9.2`. The primary purpose of this
 README is introductory, not exhaustive. `1.0.0` will aim for exhaustive doc.
 
 ```sh
