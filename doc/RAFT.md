@@ -203,13 +203,13 @@ Replicates log entries to one follower.
 
 ### findings
 
-- **Accepted limitation: retention can cancel replication to a caught-up
-  follower after a lost data-append ACK.** The leader may need a predecessor
-  that retention has already removed even though the follower has the data.
-  Cancellation then causes `REPAIR_NO_REPL`. Generous retention reduces this
-  risk but cannot eliminate it under prolonged loss. Broader retention changes
-  and using heartbeat acknowledgements to confirm replication progress remain
-  deferred. Online repair restores replication after successful installation.
+- **Accepted: retention can cancel replication to a caught-up follower after a
+  lost data-append ACK.** The leader may need a predecessor that retention has
+  already removed even though the follower has the data, causing
+  `REPAIR_NO_REPL`. Accepted because it is safe, only occurs under prolonged
+  ACK loss across an entire retention window, and online repair recovers it
+  cleanly without pinning retention to slow followers or adding log-match
+  proofs to heartbeats.
 
 ## `appendRequest`
 

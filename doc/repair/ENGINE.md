@@ -291,11 +291,13 @@ Retires a local repair attempt and releases its snapshots and pending work.
 
 ## `releaseFollower`
 
-Requests follower snapshot release until acknowledged or leadership invalidates the attempt.
+Requests follower snapshot release until acknowledged, leadership invalidates
+the attempt, or the bounded retry window (`2 × electionTimeout` / 8 attempts /
+4 pending entries per follower) expires.
 
 ### findings
 
-- **Accepted:** `repairReleases` / `repair.followers` continues retrying `repair_release` for an offline follower until that follower acknowledges or the leader steps down; repeated repairs while a follower remains offline accumulate entries and retry timers until leadership changes.
+no findings
 
 ## `endRepair`
 

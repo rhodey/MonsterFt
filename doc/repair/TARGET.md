@@ -158,9 +158,11 @@ notification is complete or should continue.
 ### findings
 
 - **Accepted: losing installed notifications can delay replication restoration
-  and reader cleanup until donor expiry or a leadership change.** The validated
-  target remains activated; notification failure cannot undo installation or
-  reopen retired writers.
+  and reader cleanup until donor expiry or a leadership change.** Accepted
+  because activation is final (notification loss cannot undo installation or
+  reopen retired writers), `RepairInstalled` already retries transient drops,
+  and continuous loss still cleans up automatically on donor `repairTimeout`
+  expiry or leadership change.
 
 ## `RepairInstalled.close`
 

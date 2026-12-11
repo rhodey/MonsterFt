@@ -88,7 +88,7 @@ database size.
 - **Accepted: recipient format must match the donation.** Full replacements
   recreate the recipient with the donated page size and auto-vacuum mode;
   partial replacement requires matching settings. Page-1 replacement alone
-  cannot change a connection's cached auto-vacuum behavior. The deferred local
+  cannot change a connection's cached auto-vacuum behavior. The accepted local
   reconciliation case remains documented under
   [writeDb1Image](../DBPAGE.md#writedb1image).
 

@@ -1060,3 +1060,129 @@ fn repair_request_rejects_group_size_exceeding_local_limit() {
     assert_eq!(error(&out, "c").code, Some(Code::RpcIllegal));
     assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
 }
+
+#[test]
+fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower_limit() {
+    // 1. Timeout retries stop once the 2 * election_timeout (3000ms) deadline is reached.
+    // Default options(): election_timeout=1500, rpc_timeout=450, retry=150 (600ms/cycle -> 5 attempts).
+    let mut f = leader();
+    let term = f.status.as_ref().unwrap().term;
+    let (_session, _) = boundary(&mut f);
+    let mut out = f.tick(f.clock + 201);
+    let mut releases = named(&out, "b", "repair_release").len();
+    assert_eq!(releases, 1);
+    let end = f.clock + 3_600;
+    while f.clock < end {
+        for msg in named(&out, "c", "append") {
+            let cid = rpc::field(&msg, "cid").unwrap().as_str().unwrap().to_owned();
+            let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
+            f.rpc(
+                "c",
+                Rpc::Ack {
+                    cid,
+                    term,
+                    seq: Some(seq_p + 1),
+                    cmd_seq: None,
+                    results: None,
+                },
+            );
+        }
+        out = f.tick(f.clock + 50);
+        releases += named(&out, "b", "repair_release").len();
+    }
+    assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+    assert_eq!(releases, 5);
+    // No more retries after the deadline window has elapsed.
+    let later = f.tick(f.clock + 1_000);
+    assert!(named(&later, "b", "repair_release").is_empty());
+
+    // 2. Rapid synchronous SEND_ERROR retries stop at 8 attempts.
+    let mut f2 = leader();
+    let term2 = f2.status.as_ref().unwrap().term;
+    let (session2, _) = boundary(&mut f2);
+    let mut out2 = send(
+        &mut f2,
+        "c",
+        RepairMessage::RepairCancel {
+            cid: cid("cancel-cap"),
+            session: session2,
+        },
+    );
+    let mut attempts = 0;
+    for _ in 0..20 {
+        for msg in named(&out2, "c", "append") {
+            let cid = rpc::field(&msg, "cid").unwrap().as_str().unwrap().to_owned();
+            let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
+            f2.rpc(
+                "c",
+                Rpc::Ack {
+                    cid,
+                    term: term2,
+                    seq: Some(seq_p + 1),
+                    cmd_seq: None,
+                    results: None,
+                },
+            );
+        }
+        let rels = named(&out2, "b", "repair_release");
+        if rels.is_empty() {
+            break;
+        }
+        attempts += rels.len();
+        let rel_cid = rpc::field(&rels[0], "cid")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f2.rpc(
+            "b",
+            Rpc::Err {
+                cid: rel_cid,
+                term: term2,
+                error: Error::new(Code::SendError, "offline"),
+                log_seq: None,
+            },
+        );
+        out2 = f2.tick(f2.clock + 150);
+    }
+    assert_eq!(attempts, 8);
+
+    // 3. Rapid repeated repairs cap pending releases per offline follower at 4 (evicting oldest).
+    let mut f3 = leader();
+    let term3 = f3.status.as_ref().unwrap().term;
+    for i in 0..6 {
+        let attempt = cid(&format!("rapid-{i}"));
+        let req_out = send(
+            &mut f3,
+            "c",
+            RepairMessage::RepairRequest {
+                cid: cid(&format!("req-{i}")),
+                term: term3,
+                attempt: attempt.clone(),
+                repair_pages: 4,
+                inventory: None,
+            },
+        );
+        assert_eq!(named(&req_out, "c", "ack").len(), 1);
+        let cancel_out = send(
+            &mut f3,
+            "c",
+            RepairMessage::RepairCancel {
+                cid: cid(&format!("can-{i}")),
+                session: monsterft::repair::types::RepairSession {
+                    target: "c".into(),
+                    attempt,
+                    leader: "a".into(),
+                    term: term3,
+                    seq: None,
+                    hash: None,
+                },
+            },
+        );
+        assert_eq!(named(&cancel_out, "b", "repair_release").len(), 1);
+    }
+    // Advance past one rpc_timeout (450ms) + retry (150ms) to trigger one retry wave; at most 4 attempts remain active for b.
+    f3.tick(f3.clock + 450);
+    let retry_wave = f3.tick(f3.clock + 150);
+    assert_eq!(named(&retry_wave, "b", "repair_release").len(), 4);
+}

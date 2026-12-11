@@ -148,10 +148,16 @@ pub(crate) struct Release {
     session: RepairSession,
     remote: Option<(String, String)>,
 }
+const MAX_RELEASE_ATTEMPTS: u32 = 8;
+const MAX_FOLLOWER_RELEASES: usize = 4;
+
 #[derive(Clone, Debug)]
 struct FollowerRelease {
     session: RepairSession,
     timer: Option<TimerId>,
+    attempts: u32,
+    deadline: u64,
+    order: u64,
 }
 #[derive(Clone, Debug)]
 pub enum RepairTask {
@@ -172,6 +178,7 @@ pub(crate) struct RepairState {
     pub releases: BTreeMap<String, Release>,
     retired: BTreeSet<AttemptKey>,
     followers: BTreeMap<(AttemptKey, String), FollowerRelease>,
+    follower_release_order: u64,
     ready: Option<Ready>,
     pub next: Option<NextRepair>,
     pin_after_commit: Option<RepairSession>,
@@ -187,6 +194,7 @@ impl RepairState {
             releases: BTreeMap::new(),
             retired: BTreeSet::new(),
             followers: BTreeMap::new(),
+            follower_release_order: 0,
             ready: None,
             next: None,
             pin_after_commit: None,
@@ -1008,28 +1016,58 @@ impl Engine {
         if self.repair.followers.contains_key(&key) {
             return Ok(());
         }
+        let mut pending: Vec<((AttemptKey, String), u64)> = self
+            .repair
+            .followers
+            .iter()
+            .filter(|((_, peer), _)| peer == to)
+            .map(|(k, r)| (k.clone(), r.order))
+            .collect();
+        if pending.len() >= MAX_FOLLOWER_RELEASES {
+            pending.sort_by_key(|(_, order)| *order);
+            let remove_count = pending.len() + 1 - MAX_FOLLOWER_RELEASES;
+            for (old_key, _) in pending.into_iter().take(remove_count) {
+                if let Some(old) = self.repair.followers.remove(&old_key)
+                    && let Some(timer) = old.timer
+                {
+                    ctx.executor.cancel(timer);
+                }
+            }
+        }
+        self.repair.follower_release_order = self.repair.follower_release_order.wrapping_add(1);
+        let order = self.repair.follower_release_order;
+        let deadline = ctx
+            .executor
+            .timems()
+            .saturating_add(self.opts.election_timeout.saturating_mul(2));
         self.repair.followers.insert(
             key.clone(),
             FollowerRelease {
                 session: session.clone(),
                 timer: None,
+                attempts: 0,
+                deadline,
+                order,
             },
         );
         self.send_release(ctx, &key)
     }
     fn send_release(&mut self, ctx: &mut Context<'_>, key: &(AttemptKey, String)) -> Result<()> {
-        let Some(release) = self.repair.followers.get(key) else {
+        let Some(release) = self.repair.followers.get_mut(key) else {
             return Ok(());
         };
         if self.state != State::Leader || release.session.term != self.term {
             return Ok(());
         }
+        release.timer = None;
+        release.attempts = release.attempts.saturating_add(1);
+        let session = release.session.clone();
         self.repair_request(
             ctx,
             key.1.clone(),
             value(&RepairMessage::RepairRelease {
                 cid: String::new(),
-                session: release.session.clone(),
+                session,
             })?,
             RequestAction::Release { key: key.clone() },
         )
@@ -1248,13 +1286,17 @@ impl Engine {
                 Ok(())
             }
             RequestAction::Release { key } => {
+                let retry = self.opts.election_timeout.div_ceil(10).max(2);
+                let now = ctx.executor.timems();
                 let Some(release) = self.repair.followers.get_mut(&key) else {
                     return Ok(());
                 };
-                if error.is_none() {
+                if error.is_none()
+                    || release.attempts >= MAX_RELEASE_ATTEMPTS
+                    || now.saturating_add(retry) >= release.deadline
+                {
                     self.repair.followers.remove(&key);
                 } else {
-                    let retry = self.opts.election_timeout.div_ceil(10).max(2);
                     release.timer = Some(ctx.executor.after(
                         retry,
                         Task::Repair(RepairTask::Release(key)),

@@ -11,6 +11,8 @@ const PHASE_COMMITTING = 'committing'
 const PHASE_PINNING = 'pinning'
 const PHASE_VOTING = 'voting'
 const PHASE_READY = 'ready'
+const MAX_RELEASE_ATTEMPTS = 8
+const MAX_FOLLOWER_RELEASES = 4
 
 const failed = (message, code=Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
 const equal = (a, b) => Buffer.from(a).equals(Buffer.from(b))
@@ -484,14 +486,31 @@ class RepairEngine extends MonsterEngine {
   releaseFollower(to, session) {
     const key = `${utilr.attemptKey(session)}:${to}`
     if (this.repairReleases.has(key)) { return }
-    const release = { session, timer: null }
+    const pending = [...this.repairReleases.entries()].filter(([, r]) => r.to === to)
+    while (pending.length >= MAX_FOLLOWER_RELEASES) {
+      const [oldKey, old] = pending.shift()
+      this.executor.cancel(old.timer)
+      this.repairReleases.delete(oldKey)
+    }
+    const release = {
+      to,
+      session,
+      timer: null,
+      attempts: 0,
+      deadline: this.now + this.opts.electionTimeout * 2,
+    }
     this.repairReleases.set(key, release)
     const send = () => {
       if (this.repairReleases.get(key) !== release || this.state !== LEADER || this.term !== session.term) { return }
+      release.timer = null
+      release.attempts += 1
       this.request(to, { type: 'repair_release', session }, this.rpcTimeout, (error) => {
         if (this.repairReleases.get(key) !== release) { return }
-        if (!error) { this.repairReleases.delete(key) }
-        else { release.timer = this.executor.after(this.retryms, send) }
+        if (!error || release.attempts >= MAX_RELEASE_ATTEMPTS || this.now + this.retryms >= release.deadline) {
+          this.repairReleases.delete(key)
+        } else {
+          release.timer = this.executor.after(this.retryms, send)
+        }
       })
     }
     send()

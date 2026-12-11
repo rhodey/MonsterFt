@@ -945,3 +945,54 @@ test('repair_request and repair_read_db1 reject group sizes exceeding local repa
   } finally { f.close() }
   t.end()
 })
+
+test('follower release retries are bounded by deadline, attempt cap, and per-follower limit', (t) => {
+  // 1. Timeout retries stop once the 2 * electionTimeout deadline is reached.
+  const f = fixture(undefined, { electionTimeout: 1_000, appendTimeout: 20, repairTimeout: 80 })
+  try {
+    f.begin()
+    const deadline = f.proc.executor.timers.get(f.proc.engine.donor.timer).due
+    let out = f.tick(deadline)
+    let count = messages(out, 'repair_release').filter((item) => item.to === 'b').length
+    t.equal(count, 1)
+    const end = deadline + 3_000
+    while (f.proc.executor.timems < end) {
+      for (const peer of ['c', 'd']) {
+        for (const item of messages(out, 'append').filter((m) => m.to === peer)) {
+          f.rpc({ type: 'ack', cid: item.message.cid, term: f.proc.engine.term, seq: item.message.seqP + 1n }, peer)
+        }
+      }
+      out = f.tick(f.proc.executor.timems + 100)
+      count += messages(out, 'repair_release').filter((item) => item.to === 'b').length
+    }
+    t.ok(count >= 2 && count <= 8, `bounded timeout retries (${count})`)
+    t.equal([...f.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 0,
+      'expired follower release is removed')
+  } finally { f.close() }
+
+  // 2. Rapid SEND_ERROR retries stop at 8 attempts and rapid repairs cap per-follower entries at 4.
+  const f2 = fixture(undefined, { electionTimeout: 5_000, appendTimeout: 20, repairTimeout: 80 })
+  try {
+    f2.begin()
+    const session = f2.getSession()
+    let out = f2.rpcRepair('repair_cancel', { session })
+    let attempts = 0
+    for (let i = 0; i < 15; i++) {
+      const rel = envelope(out, 'repair_release', 'b')
+      if (!rel) { break }
+      attempts += 1
+      f2.rpc({ type: 'err', cid: rel.cid, term: session.term, code: Err.SEND_ERROR, message: 'offline' }, 'b')
+      out = f2.tick(f2.proc.executor.timems + f2.proc.engine.retryms)
+    }
+    t.equal(attempts, 8, 'rapid SEND_ERROR retries stop at 8 attempts')
+
+    for (let i = 0; i < 6; i++) {
+      const attempt = rpcId(`rapid-${i}`)
+      f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt, repairPages: 2, inventory: null })
+      f2.rpcRepair('repair_cancel', { session: { target: 'e', attempt, leader: 'a', term: f2.proc.engine.term } })
+    }
+    t.equal([...f2.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 4,
+      'pending releases per follower are capped at 4')
+  } finally { f2.close() }
+  t.end()
+})
