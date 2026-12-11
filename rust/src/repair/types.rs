@@ -89,7 +89,9 @@ impl RepairSession {
             || self.leader.is_empty()
             || !is_cid(&self.attempt)
             || self.term < 0
-            || (full && (self.seq.is_none_or(|seq| seq < 0) || self.hash.is_none()))
+            || self.seq.is_some() != self.hash.is_some()
+            || self.seq.is_some_and(|seq| seq < 0)
+            || (full && self.seq.is_none())
         {
             return Err(Error::new(Code::RpcIllegal, "repair session is illegal"));
         }
@@ -284,7 +286,9 @@ impl RepairApplyRequest {
             if *pages == 0 || *pages > 0xffff_fffe || receipt.seq < 0 {
                 return Err(Error::new(Code::RpcIllegal, "repair pin is illegal"));
             }
-            receipt.validate()?;
+            receipt
+                .validate()
+                .map_err(|e| e.with_code(Code::RpcIllegal))?;
         }
         id.session
             .validate(!matches!(self, Self::RepairDb2Release { .. }))
@@ -421,7 +425,9 @@ impl RepairMessage {
                 if !page(*page_count) || receipt.seq < 0 {
                     return Err(bad());
                 }
-                receipt.validate()?;
+                receipt
+                    .validate()
+                    .map_err(|e| e.with_code(Code::RpcIllegal))?;
             }
             Self::RepairReport {
                 session,
@@ -438,7 +444,9 @@ impl RepairMessage {
                     if r.receipt.seq < 0 {
                         return Err(bad());
                     }
-                    r.receipt.validate()?;
+                    r.receipt
+                        .validate()
+                        .map_err(|e| e.with_code(Code::RpcIllegal))?;
                 }
             }
             Self::RepairReadDb2 { session, .. }

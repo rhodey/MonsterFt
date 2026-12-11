@@ -126,6 +126,20 @@ impl OrderedInput {
             Input::Drain { client_id } if !crate::repair::types::is_cid(client_id) => Err(
                 Error::new(Code::RpcIllegal, "Proc drain clientId is illegal"),
             ),
+            Input::ApplyResult { reply } => {
+                let (cid, tick_count) = match reply {
+                    ApplyReply::Completion(completion) => (&completion.cid, completion.tick_count),
+                    ApplyReply::Failure(failure) => (&failure.cid, failure.tick_count),
+                };
+                if !crate::repair::types::is_cid(cid) || tick_count < 0 {
+                    Err(Error::new(
+                        Code::RpcIllegal,
+                        "Proc apply_result reply is illegal",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
             _ => Ok(()),
         }
     }

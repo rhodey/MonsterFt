@@ -110,12 +110,19 @@ impl Event {
             Self::Sync {
                 cmd_seq,
                 sync_seq,
+                quorum,
                 agree,
                 disagree,
                 ..
             } if *cmd_seq >= 0 && *sync_seq >= 0 => {
                 validate_members(agree, nodes, None, Code::RpcIllegal)?;
                 validate_members(disagree, nodes, None, Code::RpcIllegal)?;
+                if (!*quorum && !agree.is_empty()) || agree.iter().any(|id| disagree.contains(id)) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "sync event decision is illegal",
+                    ));
+                }
             }
             _ => return Err(Error::new(Code::RpcIllegal, "event fields are illegal")),
         }
@@ -342,7 +349,9 @@ impl Entry {
                 session
                     .validate(false)
                     .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
-                if !nodes.contains(&session.target)
+                if session.seq.is_some()
+                    || session.hash.is_some()
+                    || !nodes.contains(&session.target)
                     || !nodes.contains(&session.leader)
                     || session.target == session.leader
                     || *repair_pages == 0

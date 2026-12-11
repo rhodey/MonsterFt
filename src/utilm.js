@@ -1,4 +1,3 @@
-import { pack, unpack } from 'msgpackr'
 import { z } from 'zod'
 import * as Err from './error.js'
 import { schemas, validate, HASH_BYTES, hash, hashParts } from './util.js'
@@ -147,8 +146,40 @@ const isFwdCmdAck = (msg, resultCount) => {
   return commandResultSchema.validate(msg) && msg.results.length === resultCount
 }
 
+const MAX_RESULT_DEPTH = wire.MAX_DEPTH - 16
+
+function checkResultDepth(value, depth = 0) {
+  if (depth >= MAX_RESULT_DEPTH) {
+    throw new Err.ErrorWithCode('apply result nesting exceeds protocol limit', Err.APPLY_ERROR)
+  }
+  if (value === null || typeof value !== 'object' ||
+      value instanceof Uint8Array || value instanceof Date || value instanceof RegExp) {
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) { checkResultDepth(item, depth + 1) }
+    return
+  }
+  if (value instanceof Map) {
+    for (const [k, v] of value) {
+      checkResultDepth(k, depth + 1)
+      checkResultDepth(v, depth + 1)
+    }
+    return
+  }
+  if (value instanceof Set) {
+    for (const item of value) { checkResultDepth(item, depth + 1) }
+    return
+  }
+  for (const key of Object.keys(value)) {
+    checkResultDepth(value[key], depth + 1)
+  }
+}
+
 const assertEncodable = (value) => {
-  try { pack(value) } catch {
+  checkResultDepth(value)
+  try { wire.encodePayload(value) } catch (err) {
+    if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
     throw new Err.ErrorWithCode(
       'apply result is not MessagePack-encodable', Err.APPLY_ERROR,
     )
@@ -180,7 +211,7 @@ const digestEntry = (term, buffer) => {
 }
 
 const digestCmd = (term, seq, patchset, outcomes) =>
-  hash(pack([term, seq, patchset, outcomesWire(outcomes, false)]))
+  hash(wire.encodePayload([term, seq, patchset, outcomesWire(outcomes, false)]))
 
 const normalizeKeepOptions = (opts) => {
   const { keepTarget = 100_000, keepTrigger = 102_000 } = opts
@@ -288,7 +319,8 @@ const parseOutput = (payload) => validate(envelopeSchema, wire.decodePayload(pay
 
 function decodeEntry(buffer) {
   let entry
-  try { entry = unpack(buffer) } catch (err) {
+  try { entry = wire.decodePayload(asBuffer(buffer)) } catch (err) {
+    if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
     throw Err.wrapError(err, Err.MONSTER_CORRUPT, 'entry decode ')
   }
   if (entry?.type !== 'cmd' && entry?.type !== 'sync' && entry?.type !== 'repair_begin') {
@@ -365,6 +397,10 @@ function validateEvent(message, nodes, id) {
           (index === 0 || message[name][index - 1] < peer))) {
         fail(`sync event ${name} is illegal`)
       }
+    }
+    if ((!message.quorum && message.agree.length > 0) ||
+        message.agree.some((peer) => message.disagree.includes(peer))) {
+      fail('sync event decision is illegal')
     }
   }
   return message
