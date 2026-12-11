@@ -465,3 +465,19 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         assert_eq!(RepairOptions { pages, timeout }.validate().is_ok(), valid);
     }
 }
+
+#[test]
+fn append_rejects_max_int_seq_p() {
+    use monsterft::rpc::Rpc;
+    let hb = Rpc::Append {
+        cid: rpc_id("hb"),
+        term: 1,
+        term_p: 0,
+        seq_p: i64::MAX,
+        commit_seq: 0,
+        data: None,
+        repl_cancelled: Some(false),
+    };
+    let value: Value = wire::decode_payload(&wire::encode_payload(&hb).unwrap()).unwrap();
+    assert_eq!(Rpc::parse(value).unwrap_err().code, Some(Code::RpcIllegal));
+}

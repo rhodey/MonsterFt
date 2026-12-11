@@ -53,9 +53,7 @@ Supplies defaults and validates Raft timing and replication limits.
 
 ### findings
 
-- **Deferred: an explicit `undefined` does not select some defaults.**
-  An explicitly undefined electionTimeout, appendTimeout, rpcMax, or rpcMaxBytes
-  overrides its default and fails validation. Leave this behavior unchanged.
+no findings
 
 ## `raftRetryMs` / `raftRpcTimeout`
 

@@ -22,10 +22,13 @@ test('component membership and protocol configuration retain supported boundarie
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     const minimum = name === 'electionTimeout' ? 10 : 1
-    for (const value of [undefined, null, false, 0, -1, 1.5, NaN, Infinity, '100', 100n, minimum - 1]) {
+    for (const value of [null, false, 0, -1, 1.5, NaN, Infinity, '100', 100n, minimum - 1]) {
       invalid(() => new MonsterProc('procA', 'a', ['a', 'b', 'c'], noop,
         '/tmp/not-opened', { [name]: value }))
     }
+    const defaulted = new MonsterProc('procA', 'a', ['a', 'b', 'c'], noop,
+      '/tmp/not-opened', { [name]: undefined })
+    t.ok(defaulted._startup.opts[name] >= minimum, `${name}: undefined selects default`)
     const f = protocol({ [name]: minimum })
     t.equal(f.proc.engine.opts[name], minimum)
     f.close()

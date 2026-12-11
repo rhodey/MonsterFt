@@ -2020,3 +2020,19 @@ test('Gate enforces FT_MAILBOX_CAPACITY and FT_MAX_WAITERS overrides', async (t)
   }
   t.end()
 })
+
+test('Gate appendBatch rejects sparse arrays', async (t) => {
+  const h = harness()
+  try {
+    await h.gate.open()
+    const sparse1 = new Array(2)
+    sparse1[1] = Buffer.from('x')
+    const sparse2 = [Buffer.from('a'), , Buffer.from('b')] // eslint-disable-line no-sparse-arrays
+    await assert.rejects(h.gate.appendBatch(sparse1), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch(sparse2), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch(new Array(1)), { code: Err.ARGUMENT_ILLEGAL })
+  } finally {
+    await h.gate.close()
+  }
+  t.end()
+})

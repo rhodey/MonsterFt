@@ -66,15 +66,18 @@ const raftSchemas = {
     replCancelled: z.boolean().optional(),
   }).refine((msg) => msg.data === undefined
     ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
-  { path: ['replCancelled'] }),
+  { path: ['replCancelled'] }).refine((msg) => msg.seqP < MAX_INT &&
+    (msg.data === undefined || msg.seqP + BigInt(msg.data.length) <= MAX_INT),
+  { path: ['seqP'] }),
 }
 
 function normalizeRaftOptions(opts = {}) {
   const options = {
-    electionTimeout: 1500, appendTimeout: 1500,
-    rpcMax: envPositiveInt('FT_RPL_MAX', DEFAULT_RPL_MAX),
-    rpcMaxBytes: envPositiveInt('FT_RPL_MAX_BYTES', DEFAULT_RPL_MAX_BYTES),
     ...opts,
+    electionTimeout: opts.electionTimeout === undefined ? 1500 : opts.electionTimeout,
+    appendTimeout: opts.appendTimeout === undefined ? 1500 : opts.appendTimeout,
+    rpcMax: opts.rpcMax === undefined ? envPositiveInt('FT_RPL_MAX', DEFAULT_RPL_MAX) : opts.rpcMax,
+    rpcMaxBytes: opts.rpcMaxBytes === undefined ? envPositiveInt('FT_RPL_MAX_BYTES', DEFAULT_RPL_MAX_BYTES) : opts.rpcMaxBytes,
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {

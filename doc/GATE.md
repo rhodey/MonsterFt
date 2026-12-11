@@ -81,8 +81,6 @@ outcomes.
 
 - **Accepted input-ownership policy:** submission transfers ownership of the
   array and its Buffers, including after an append timeout.
-- **Accepted: sparse arrays are unsupported.** Encoding or Proc validation may
-  reject an array whose holes passed the public Buffer check.
 
 ## `awaitEvent`
 
@@ -183,7 +181,7 @@ Delivers agreed outputs to their local or remote destinations.
 
 ### findings
 
-- **Deferred optimization: routing parses the complete output.** Gate
+- **Accepted: routing parses the complete output.** Gate
   decodes all of an agreed output to read its destination and message type,
   even when forwarding its original bytes to a remote node or Apply.
   Separately readable routing metadata could avoid that parse, but requires

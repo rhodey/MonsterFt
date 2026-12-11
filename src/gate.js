@@ -235,9 +235,13 @@ class Gate extends EventEmitter {
   async appendBatch(items) {
     if (!this.isOpen) { throw this._shutdownError ?? nodeClosed() }
     if (this._drainWork !== null) { throw new Err.ErrorWithCode('node draining', Err.DRAINING) }
-    if (!Array.isArray(items) || items.length === 0 ||
-        !items.every((item) => Buffer.isBuffer(item))) {
+    if (!Array.isArray(items) || items.length === 0) {
       throw illegal('data must be non-empty array of buffers')
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (!Object.hasOwn(items, i) || !Buffer.isBuffer(items[i])) {
+        throw illegal('data must be non-empty array of buffers')
+      }
     }
     const result = await this._clientApiCall('append', { items })
     return [result.cmdSeq, utilm.outcomesPublic(result.results)]

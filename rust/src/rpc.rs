@@ -149,6 +149,7 @@ impl Rpc {
                     && *term >= 0
                     && *term_p >= -1
                     && *seq_p >= -1
+                    && *seq_p < i64::MAX
                     && *commit_seq >= -1
                     && data.as_ref().is_none_or(|rows| {
                         !rows.is_empty()

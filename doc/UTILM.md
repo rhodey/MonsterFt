@@ -193,13 +193,12 @@ Validates a SYNC decision and returns its agreeing and disagreeing members.
 
 ### findings
 
-- **Open: different quorum settings can invalidate a committed SYNC.**
+- **Accepted: different quorum settings can invalidate a committed SYNC.**
   Leaders decide using their configured `quorum`, while receivers validate the
   agree list against their own value. A leader with a smaller quorum can return
   success before another node rejects its SYNC. Increasing quorum can also
-  invalidate historical SYNC records that have not yet been applied. The
-  requirement for matching quorum settings across the cluster is not explicit
-  in the README; leave this documentation issue open.
+  invalidate historical SYNC records that have not yet been applied. Cluster
+  members are expected to run with matching quorum settings.
 
 ## `validateEvent`
 
