@@ -361,7 +361,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-target-startup-'))
   try {
     for (const stage of ['open', 'capture', 'adopt', 'reconcile', 'ready']) {
-      for (const code of [Err.SQLITE_ERROR, Err.REPAIR_STARTUP]) {
+      for (const code of [Err.SQLITE_ERROR, Err.REPAIR_CORRUPT]) {
         const repair = { ...settings(), databasePath: path.join(directory, 'node') }
         let gate
         gate = new Gate('a', ['a', 'b', 'c'], () => {}, (to, frame) => {
@@ -378,7 +378,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
         gate.on('error', () => {})
         const failure = await gate.open().catch((error) => error)
         t.equal(failure.code, code, `${stage}: the reported code is retained`)
-        t.equal(gate.repairNeeded, code === Err.REPAIR_STARTUP, `${stage}: only the explicit startup repair notice changes the lifecycle`)
+        t.equal(gate.repairNeeded, code === Err.REPAIR_CORRUPT, `${stage}: only the explicit startup repair notice changes the lifecycle`)
         gate.stop()
       }
     }
@@ -388,7 +388,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
 
 test('Gate fatal startup repair errors retain the reason for automatic repair', (t) => {
   const gate = new Gate('a', ['a', 'b', 'c'], () => {}, () => {})
-  const error = new Err.ErrorWithCode('startup database cannot be read', Err.REPAIR_STARTUP)
+  const error = new Err.ErrorWithCode('startup database cannot be read', Err.REPAIR_CORRUPT)
   gate.on('error', () => {})
   gate._fatal(error)
   t.ok(gate.repairNeeded)

@@ -40,7 +40,7 @@ for (const damaged of ['procB', 'apply']) {
       fs.writeFileSync(paths[damaged], 'unreadable SQLite database')
       const failed = c.makeNode(id)
       const failure = await failed.gate.open().catch((error) => error)
-      t.equal(failure.code, Err.REPAIR_STARTUP, 'startup reports the unreadable file')
+      t.equal(failure.code, Err.REPAIR_CORRUPT, 'startup reports the unreadable file')
       t.ok(failed.gate.repairNeeded, 'startup failure selects the online repair path')
       await stopOwners(failed)
       const context = await failed.gate.prepareAutoRepair()

@@ -86,6 +86,13 @@ class MonsterProc extends EventEmitter {
     }
   }
 
+  _sendBestEffort(message) {
+    try {
+      const work = this._localSend('gate', wire.encodeFrame(message))
+      Promise.resolve(work).catch(() => {})
+    } catch { }
+  }
+
   _ack(message, fields={}) {
     this._send({ type: 'ack', cid: message.cid, ...fields })
   }
@@ -198,7 +205,12 @@ class MonsterProc extends EventEmitter {
     this._outputs = null
     this._localEvents = null
     if (fatalError && repairError === null) {
-      this._fatal(fatalError)
+      let err = Err.wrapError(fatalError)
+      if (Err.isCorruptionError(err)) { err = Err.wrapError(err, Err.REPAIR_CORRUPT) }
+      if (isCid(message?.cid)) {
+        this._sendBestEffort({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
+      }
+      this._fatal(err)
       return
     }
     if (repairError !== null) {
@@ -258,13 +270,13 @@ class MonsterProc extends EventEmitter {
       err = Err.wrapError(err)
       this._outputs = null
       this._localEvents = null
-      if (this._startup !== null && ['open', 'capture', 'adopt', 'reconcile'].includes(message?.type) &&
-          [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(message.cid)) {
-        // SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes,
-        // require an ordinary restart, not database replacement.
-        const locked = err.code === Err.SQLITE_ERROR && [5, 6].includes(err.sqlCode & 0xff)
-        if (!locked) { err = Err.wrapError(err, Err.REPAIR_STARTUP) }
-        this._send({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
+      const startupDb = this._startup !== null &&
+        ['open', 'capture', 'adopt', 'reconcile'].includes(message?.type)
+      if (startupDb ? Err.isStartupCorruptionError(err) : Err.isCorruptionError(err)) {
+        err = Err.wrapError(err, Err.REPAIR_CORRUPT)
+      }
+      if (isCid(message?.cid)) {
+        this._sendBestEffort({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
       }
       this._fatal(err)
     }

@@ -193,6 +193,7 @@ class MonsterApply extends EventEmitter {
           } catch (err) {
             this._throwIfStopped()
             err = Err.wrapError(err)
+            if (Err.isCorruptionError(err)) { throw err }
             const warning = Err.wrapError({
               message: err.message, sqlCode: err.sqlCode, stack: err.stack,
             }, Err.APPLY_ERROR)
@@ -314,6 +315,10 @@ class MonsterApply extends EventEmitter {
         this._ack(msg, result)
       } catch (err) {
         this._throwIfStopped()
+        err = Err.wrapError(err)
+        if (Err.isCorruptionError(err)) {
+          throw Err.wrapError(err, Err.REPAIR_CORRUPT)
+        }
         if (!msg.scrub || err.code !== Err.REPAIR_OUTSIDE) {
           throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ')
         }
@@ -328,13 +333,14 @@ class MonsterApply extends EventEmitter {
     } catch (err) {
       if (this._stopped) { return }
       err = Err.wrapError(err)
-      if (!this._ready && ['open', 'ready'].includes(msg?.type) &&
-          [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(msg.cid)) {
-        // SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes,
-        // require an ordinary restart, not database replacement.
-        const locked = err.code === Err.SQLITE_ERROR && [5, 6].includes(err.sqlCode & 0xff)
-        if (!locked) { err = Err.wrapError(err, Err.REPAIR_STARTUP) }
-        this._sendBestEffort({ type: 'err', cid: msg.cid, ...errorToWire(err, false) })
+      const startupDb = !this._ready && ['open', 'ready'].includes(msg?.type)
+      if (startupDb ? Err.isStartupCorruptionError(err) : Err.isCorruptionError(err)) {
+        err = Err.wrapError(err, Err.REPAIR_CORRUPT)
+      }
+      if (isCid(msg?.cid)) {
+        const reply = { type: 'err', cid: msg.cid, ...errorToWire(err, false) }
+        if (msg.tickCount !== undefined) { reply.tickCount = msg.tickCount }
+        this._sendBestEffort(reply)
       }
       this._fatal(err)
     }

@@ -502,7 +502,7 @@ test('real startup database failures reach Gate over IPC before coordinated owne
         localTimeout: 3_000,
         beforeRepair(context) {
           callbacks += 1
-          t.equal(context.reason.code, Err.REPAIR_STARTUP, `${fault}: startup failure requests repair`)
+          t.equal(context.reason.code, Err.REPAIR_CORRUPT, `${fault}: startup failure requests repair`)
           t.ok(cleaned && [...children.values()].every(exited), `${fault}: callback follows confirmed owner cleanup`)
           return false
         },
@@ -526,13 +526,13 @@ test('real startup database failures reach Gate over IPC before coordinated owne
     supervisor.on('error', (error) => errors.push(error))
     try {
       const failure = await supervisor.open().catch((error) => error)
-      t.equal(failure.code, Err.REPAIR_STARTUP)
+      t.equal(failure.code, Err.REPAIR_CORRUPT)
       t.ok(supervisor.isStopped)
       t.equal(callbacks, 1, `${fault}: unreadable startup enters repair directly`)
       t.equal(attempts, 1, 'the child exit does not turn repair into an ordinary restart')
       t.ok(ownersAliveAtStop,
         'owners remain alive until Supervisor starts coordinated cleanup')
-      t.deepEqual(errors.map((error) => error.code), [Err.REPAIR_STARTUP], 'Gate owns the startup failure diagnostic')
+      t.deepEqual(errors.map((error) => error.code), [Err.REPAIR_CORRUPT], 'Gate owns the startup failure diagnostic')
     } finally {
       await supervisor.close()
       fs.rmSync(directory, { recursive: true, force: true })
@@ -646,7 +646,7 @@ for (const brokenRole of roles) {
           callbacks++
           const run = h.runs[0]
           t.equal(context.id, 'a')
-          t.equal(context.reason.code, Err.REPAIR_STARTUP)
+          t.equal(context.reason.code, Err.REPAIR_CORRUPT)
           t.equal(run.cleaned, 1, 'transport cleanup precedes operator approval')
           t.ok([...run.children.values()].every(exited), 'every old owner has been reaped')
           return false
@@ -662,14 +662,14 @@ for (const brokenRole of roles) {
         }
         if (message.type === 'open' && to === brokenRole) {
           reply(to, { type: 'err', cid: message.cid,
-            message: 'database cannot open', code: Err.REPAIR_STARTUP })
+            message: 'database cannot open', code: Err.REPAIR_CORRUPT })
           return true
         }
       },
     })
     try {
       const failure = await h.supervisor.open().catch((err) => err)
-      t.equal(failure.code, Err.REPAIR_STARTUP)
+      t.equal(failure.code, Err.REPAIR_CORRUPT)
       t.equal(callbacks, 1)
       t.equal(h.supervisor.isStopped, true, 'a veto leaves the node stopped')
       t.equal(h.runs.length, 1, 'unreadable startup does not loop through reconciliation')
@@ -712,7 +712,7 @@ test('Supervisor repairs on a fresh transport before launching replacement owner
       }
       if (run.number === 0 && message.type === 'open' && to === 'procC') {
         reply(to, { type: 'err', cid: message.cid,
-          message: 'DB1 cannot open', code: Err.REPAIR_STARTUP })
+          message: 'DB1 cannot open', code: Err.REPAIR_CORRUPT })
         return true
       }
     },
@@ -752,7 +752,7 @@ test('Supervisor awaits retired target work before transport cleanup', async (t)
       }
       if (run.number === 0 && message.type === 'open' && to === 'apply') {
         reply(to, { type: 'err', cid: message.cid,
-          message: 'DB2 cannot open', code: Err.REPAIR_STARTUP })
+          message: 'DB2 cannot open', code: Err.REPAIR_CORRUPT })
         return true
       }
     },

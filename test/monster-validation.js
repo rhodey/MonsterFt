@@ -90,11 +90,11 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
     name, setup = false, receipt: fields = {}, outcomes = [[0, 'ok']], code, message,
   } of [
     { name: 'malformed receipt hash', receipt: { entry_hash: Buffer.alloc(15) },
-      code: Err.MONSTER_CORRUPT },
+      code: Err.REPAIR_CORRUPT },
     { name: 'nonzero setup digest', setup: true, receipt: { local_digest: digest }, outcomes: [],
-      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+      code: Err.REPAIR_CORRUPT, message: 'Apply setup receipt digest is not zero' },
     { name: 'corrupt setup digest before sequence mismatch', receipt: { seq: 0n },
-      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+      code: Err.REPAIR_CORRUPT, message: 'Apply setup receipt digest is not zero' },
     { name: 'different receipt sequence', receipt: { seq: 2n },
       code: Err.MONSTER_ILLEGAL, message: 'Apply receipt sequence does not match execution' },
     { name: 'different receipt entry hash', receipt: { entry_hash: Buffer.alloc(16, 8) },
@@ -126,7 +126,9 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
         outcomes,
       }
       f.input('apply_result', { reply })
-      t.deepEqual(published, [], `${name}: no Proc publishes the failed input`)
+      t.equal(published.length, f.procs.length, `${name}: each Proc reports best-effort ERR`)
+      t.ok(published.every(({ reply: out }) => out.type === 'err' && out.code === code),
+        `${name}: best-effort ERR carries expected code`)
       for (const proc of f.procs) {
         t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} reports the expected code`)
         if (message) t.equal(proc._fatalError?.message, message, `${name}: ${proc.role} identifies the failure`)
@@ -159,7 +161,7 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
       const seq = before.applied_seq + 1n
       const r = f.rpc(append({ seqP: seq - 1n, termP: 1n, data: [record(1n, pack(entry))], commitSeq: seq }))
       t.equal(r, undefined, 'corrupt entry has no successful completion')
-      t.equal(f.proc._fatalError.code, Err.MONSTER_CORRUPT)
+      t.equal(f.proc._fatalError.code, Err.REPAIR_CORRUPT)
       t.deepEqual(f.state().meta, before, 'checkpoint and receipt import state unchanged')
     } finally { f.close() }
   }
@@ -170,7 +172,7 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
       const seq = f.proc.engine.appliedSeq + 1n
       const entry = secondCmd ? cmd() : pack(sync())
       t.equal(f.rpc(append({ seqP: seq - 1n, termP: 1n, data: [record(1n, entry)], commitSeq: seq })), undefined)
-      t.equal(f.proc._fatalError.code, secondCmd ? Err.MONSTER_ILLEGAL : Err.MONSTER_CORRUPT)
+      t.equal(f.proc._fatalError.code, Err.REPAIR_CORRUPT)
       t.equal(f.state().meta.pending_cmd_seq, secondCmd ? 1n : null)
     } finally { f.close() }
   }
@@ -487,7 +489,7 @@ test('applySync rejects SYNC entries with overlapping agree and disagree members
     const reply = f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, overlap)] }))
     t.equal(reply, undefined, 'corrupt overlapping SYNC is fatal')
     for (const proc of f.procs) {
-      t.equal(proc._fatalError?.code, Err.MONSTER_CORRUPT, `${proc.role} rejects overlapping SYNC with MONSTER_CORRUPT`)
+      t.equal(proc._fatalError?.code, Err.REPAIR_CORRUPT, `${proc.role} promotes overlapping SYNC to REPAIR_CORRUPT`)
     }
   } finally { f.close() }
   t.end()

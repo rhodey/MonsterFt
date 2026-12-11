@@ -221,7 +221,9 @@ class RepairEngine extends MonsterEngine {
     local.db2PinCid = null
     local.blocked = false
     if (reply.error) {
-      this.localRepairFailed(local, errorFromWire(reply.error))
+      const error = errorFromWire(reply.error)
+      if (Err.isCorruptionError(error)) { throw error }
+      this.localRepairFailed(local, error)
       this.applyNextReady()
       return
     }
@@ -242,7 +244,12 @@ class RepairEngine extends MonsterEngine {
     const local = this.localRepair
     if (!local || local.db2InventoryCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
     local.db2InventoryCid = null
-    if (reply.error) { this.localRepairFailed(local, errorFromWire(reply.error)); return }
+    if (reply.error) {
+      const error = errorFromWire(reply.error)
+      if (Err.isCorruptionError(error)) { throw error }
+      this.localRepairFailed(local, error)
+      return
+    }
     local.report = { ...local.info, ...reply.result }
     if (this.id === local.session.leader) { this.recordReport(this.id, local.session, local.report) }
     else { this.reportToLeader('repair_report', local, { report: local.report }) }
@@ -262,7 +269,11 @@ class RepairEngine extends MonsterEngine {
       throw new Err.ErrorWithCode('DB1 preparation result is missing', Err.MONSTER_ILLEGAL)
     }
     const { result, error } = outcome
-    if (error) { this.localRepairFailed(local, error, 'db1'); return }
+    if (error) {
+      if (Err.isCorruptionError(error)) { throw error }
+      this.localRepairFailed(local, error, 'db1')
+      return
+    }
     local.db1 = result
     this.chooseDb2Groups()
   }
@@ -277,7 +288,9 @@ class RepairEngine extends MonsterEngine {
     const read = this.db2Reads.get(reply.cid)
     if (!read || !utilr.sameSession(read.session, reply.session)) { return }
     this.db2Reads.delete(reply.cid)
-    read.callback(reply.error ? errorFromWire(reply.error) : null, reply.result)
+    const error = reply.error ? errorFromWire(reply.error) : null
+    if (error && Err.isCorruptionError(error)) { throw error }
+    read.callback(error, reply.result)
   }
 
   requestRepairDb2Release(session, callback) {

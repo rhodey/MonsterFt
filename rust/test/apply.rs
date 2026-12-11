@@ -836,3 +836,85 @@ async fn startup_sqlite_busy_replies_with_sqlite_error_and_stopped_run_skips_que
     apply.run(rx, send).await.unwrap();
     assert!(replies.borrow().is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_without_item_rejection() {
+    use monsterft::{
+        local::{LocalReply, Received, SendFrame},
+        rpc::ApplyRequest,
+        wire,
+    };
+    use tokio::sync::mpsc;
+
+    for sql_code in [10i32, 11, 26] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let calls = Rc::new(RefCell::new(0usize));
+        let called = calls.clone();
+        let mut apply = Apply::new(
+            "node",
+            &path,
+            apply_sync(move |db, command, _| {
+                if command.is_none() {
+                    return setup(db);
+                }
+                *called.borrow_mut() += 1;
+                db.execute("UPDATE counter SET value=value+1", [])?;
+                let mut err = Error::new(
+                    Code::SqliteError,
+                    format!("injected sqlite corruption {sql_code}"),
+                );
+                err.sql_code = Some(sql_code);
+                Err(err)
+            }),
+        )
+        .unwrap();
+        apply.hello([1; 16]).unwrap();
+        apply.open().unwrap();
+        apply.ready().unwrap();
+        apply.execute(request(0, &[])).await.unwrap();
+        let replies = Rc::new(RefCell::new(Vec::<LocalReply>::new()));
+        let seen = replies.clone();
+        let send: SendFrame = Box::new(move |_to, frame| {
+            seen.borrow_mut().push(wire::decode_frame(&frame)?);
+            Ok(())
+        });
+        let (tx, rx) = mpsc::channel(4);
+        let exec_req = request(1, &[b"first", b"second"]);
+        let exec_cid = exec_req.cid.clone();
+        tx.send(Received {
+            from: "gate".into(),
+            frame: wire::encode_frame(&ApplyRequest::Execute { execute: exec_req }).unwrap(),
+        })
+        .await
+        .unwrap();
+        let err = apply.run(rx, send).await.unwrap_err();
+        assert_eq!(err.code, Some(Code::RepairCorrupt), "sql_code={sql_code}");
+        assert_eq!(err.sql_code, Some(sql_code), "sql_code={sql_code}");
+        assert_eq!(*calls.borrow(), 1, "second item must not run after corruption");
+        assert!(
+            matches!(
+                replies.borrow().last().unwrap(),
+                LocalReply::Err {
+                    cid,
+                    error: Error {
+                        code: Some(Code::RepairCorrupt),
+                        sql_code: Some(seen_sql),
+                        ..
+                    },
+                    ..
+                } if cid == &exec_cid && *seen_sql == sql_code
+            ),
+            "best-effort ERR reply with RepairCorrupt expected, got: {:?}",
+            replies.borrow()
+        );
+        let db = Connection::open(format!("{}2", path.display())).unwrap();
+        assert_eq!(
+            db.query_row("SELECT value FROM counter", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "corrupted batch must roll back"
+        );
+        assert_eq!(monsterft::storage::read_apply(&db).unwrap().seq, 0);
+    }
+}

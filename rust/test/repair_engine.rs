@@ -1186,3 +1186,52 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
     let retry_wave = f3.tick(f3.clock + 150);
     assert_eq!(named(&retry_wave, "b", "repair_release").len(), 4);
 }
+
+#[test]
+fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
+    use monsterft::local::Input;
+    use monsterft::repair::types::{RepairInput, RepairResult};
+
+    // 1. Non-corruption SqliteError (no corruption sql_code) aborts only the target's repair; donor stays healthy.
+    let mut f = leader();
+    let (session, pin_msg) = boundary(&mut f);
+    let pin_cid = rpc::field(&pin_msg, "cid").unwrap().as_str().unwrap().to_owned();
+    let abort_out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
+        reply: RepairResult {
+            cid: pin_cid,
+            session: session.clone(),
+            result: None,
+            error: Some(Error::new(Code::SqliteError, "transient busy")),
+        },
+    }));
+    assert!(f.procs.iter().all(|proc| proc.is_open() && proc.fatal_error().is_none()));
+    assert!(
+        !named(&abort_out, "c", "repair_abort").is_empty()
+            || !named(&abort_out, "b", "repair_release").is_empty(),
+        "non-corruption donor read failure aborts repair without killing donor"
+    );
+
+    // 2. Corruption-class SqliteError (SQLITE_CORRUPT=11) promotes donor itself to RepairCorrupt.
+    let mut f2 = leader();
+    let (session2, pin_msg2) = boundary(&mut f2);
+    let pin_cid2 = rpc::field(&pin_msg2, "cid").unwrap().as_str().unwrap().to_owned();
+    let mut corrupt = Error::new(Code::SqliteError, "database disk image is malformed");
+    corrupt.sql_code = Some(11);
+    assert!(
+        f2.try_input(Input::Repair(RepairInput::RepairDb2PinResult {
+            reply: RepairResult {
+                cid: pin_cid2,
+                session: session2,
+                result: None,
+                error: Some(corrupt),
+            },
+        }))
+        .is_none()
+    );
+    for proc in &f2.procs {
+        assert!(proc.is_stopped());
+        let err = proc.fatal_error().unwrap();
+        assert_eq!(err.code, Some(Code::RepairCorrupt));
+        assert_eq!(err.sql_code, Some(11));
+    }
+}

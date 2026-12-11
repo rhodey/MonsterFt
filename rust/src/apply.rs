@@ -246,11 +246,24 @@ impl<C: ApplyCallback> Apply<C> {
                     && !db.is_autocommit()
                     && let Err(rollback_error) = db.execute_batch("ROLLBACK")
                 {
-                    return self.fail(rollback_error.into());
+                    let error = Error::from(rollback_error);
+                    let error = if error.is_corruption() {
+                        error.with_code(Code::RepairCorrupt)
+                    } else {
+                        error
+                    };
+                    return self.fail(error);
                 }
                 Err(error)
             }
-            Ok(Err(error)) => self.fail(error),
+            Ok(Err(error)) => {
+                let error = if error.is_corruption() {
+                    error.with_code(Code::RepairCorrupt)
+                } else {
+                    error
+                };
+                self.fail(error)
+            }
             Err(panic) => self.fail(panic_error(panic)),
         }
     }
@@ -332,6 +345,9 @@ impl<C: ApplyCallback> Apply<C> {
                     Err(error) => {
                         if self.stop.is_stopped() {
                             return Err(Error::new(Code::NodeNotOpen, "Apply is stopped"));
+                        }
+                        if error.is_corruption() {
+                            return Err(error);
                         }
                         let mut warning = error.clone();
                         warning.code = Some(Code::ApplyError);
@@ -463,8 +479,17 @@ impl<C: ApplyCallback> Apply<C> {
             match request {
                 Request::Repair(request) => {
                     if !self.ready {
-                        let _ =
-                            self.fail::<()>(Error::new(Code::MonsterIllegal, "Apply is not ready"));
+                        let cid = request.identity().cid;
+                        let error = Error::new(Code::MonsterIllegal, "Apply is not ready");
+                        let _ = send_reply(
+                            &mut send,
+                            LocalReply::Err {
+                                cid,
+                                tick_count: None,
+                                error: error.clone(),
+                            },
+                        );
+                        let _ = self.fail::<()>(error);
                         break;
                     }
                     let seed = self.seed.unwrap_or_default();
@@ -476,10 +501,6 @@ impl<C: ApplyCallback> Apply<C> {
                 Request::Startup(request) => {
                     let cid = request.cid().to_owned();
                     let close = matches!(request, StartupRequest::Close { .. });
-                    let startup_db = matches!(
-                        request,
-                        StartupRequest::Open { .. } | StartupRequest::Ready { .. }
-                    );
                     let result = match request {
                         StartupRequest::Hello { seed, .. } => self.hello(seed).map(|()| None),
                         StartupRequest::Open { .. } => self.open().map(|()| None),
@@ -501,39 +522,17 @@ impl<C: ApplyCallback> Apply<C> {
                                 let _ = self.fail::<()>(error);
                             }
                         }
-                        Err(error) if close => {
+                        Err(error) => {
+                            let wire_error = if close { error } else { error.without_stack() };
                             let _ = send_reply(
                                 &mut send,
                                 LocalReply::Err {
                                     cid,
                                     tick_count: None,
-                                    error,
+                                    error: wire_error,
                                 },
                             );
                         }
-                        Err(error)
-                            if startup_db
-                                && matches!(
-                                    error.code,
-                                    Some(
-                                        Code::RepairStartup
-                                            | Code::SqliteError
-                                            | Code::FsError
-                                            | Code::LogCorrupt
-                                            | Code::MonsterCorrupt
-                                    )
-                                ) =>
-                        {
-                            let _ = send_reply(
-                                &mut send,
-                                LocalReply::Err {
-                                    cid,
-                                    tick_count: None,
-                                    error,
-                                },
-                            );
-                        }
-                        Err(_) => (),
                     }
                 }
                 Request::Execute(request) => {
@@ -601,6 +600,18 @@ impl<C: ApplyCallback> Apply<C> {
                         self.fatal_error.get_or_insert(error);
                     }
                     if self.is_stopped() {
+                        if close_requests.is_empty()
+                            && let Err(error) = result
+                        {
+                            let _ = send_reply(
+                                &mut send,
+                                LocalReply::Err {
+                                    cid,
+                                    tick_count: Some(tick_count),
+                                    error: error.without_stack(),
+                                },
+                            );
+                        }
                         let closed = self.close();
                         for cid in close_requests {
                             let reply = match &closed {
@@ -695,16 +706,8 @@ fn dispatch_repair(
 
 fn startup_error(error: Error) -> Error {
     // BUSY/LOCKED, including extended SQLite codes, need a normal restart.
-    let locked = error.code == Some(Code::SqliteError)
-        && error
-            .sql_code
-            .is_some_and(|code| matches!(code & 0xff, 5 | 6));
-    if matches!(
-        error.code,
-        Some(Code::SqliteError | Code::FsError | Code::LogCorrupt | Code::MonsterCorrupt)
-    ) && !locked
-    {
-        error.with_code(Code::RepairStartup)
+    if error.is_startup_corruption() {
+        error.with_code(Code::RepairCorrupt)
     } else {
         error
     }

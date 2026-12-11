@@ -290,7 +290,7 @@ class RaftEngine {
     const seq = matches[this.quorum - 1] ?? -1n
     if (seq <= this.commitSeq) { return }
     const record = this.entry(seq)
-    if (!record) { throw failure(`check commit ${seq} not found`, Err.RAFT_ILLEGAL) }
+    if (!record) { throw failure(`check commit ${seq} not found`, Err.LOG_CORRUPT) }
     if (record.term !== this.term) { return }
     this.commitSeq = seq
     this.commitTerm = record.term
@@ -359,7 +359,7 @@ class RaftEngine {
       return
     }
     const previous = seqP < 0n ? null : this.entry(seqP)
-    if (seqP >= 0n && !previous) { throw failure(`replication predecessor ${seqP} not found`, Err.RAFT_ILLEGAL) }
+    if (seqP >= 0n && !previous) { throw failure(`replication predecessor ${seqP} not found`, Err.LOG_CORRUPT) }
     const data = []
     let bytes = 0
     let rows = 0
@@ -369,12 +369,12 @@ class RaftEngine {
       bytes += size
       rows++
     }
-    if (rows === 0) { throw failure('replication page is missing', Err.RAFT_ILLEGAL) }
+    if (rows === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     for (const record of this.log.iter(begin, { iterStepSize: rows })) {
       data.push(record)
       if (data.length >= rows) { break }
     }
-    if (data.length === 0) { throw failure('replication page is missing', Err.RAFT_ILLEGAL) }
+    if (data.length === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     const term = this.term
     const msg = { type: 'append', term, seqP, termP: previous?.term ?? -1n, commitSeq: this.commitSeq, data }
     const matched = seqP + BigInt(data.length)
@@ -482,7 +482,7 @@ class RaftEngine {
       const next = min(commitSeq, seqP + BigInt(data?.length ?? 0))
       if (next > this.commitSeq) {
         const record = this.entry(next)
-        if (!record) { throw failure(`rx append commit ${next} not found`, Err.RAFT_ILLEGAL) }
+        if (!record) { throw failure(`rx append commit ${next} not found`, Err.LOG_CORRUPT) }
         this.commitSeq = next
         this.commitTerm = record.term
         this.event('commit', { seq: next })

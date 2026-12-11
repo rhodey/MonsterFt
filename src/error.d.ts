@@ -21,7 +21,7 @@ export const REPL_FORGOT: 10018
 export const REPAIR_OUTSIDE: 10019
 export const REPAIR_NO_QUORUM: 10020
 export const REPAIR_NO_REPL: 10021
-export const REPAIR_STARTUP: 10022
+export const REPAIR_CORRUPT: 10022
 export const DRAINING: 10023
 export const MONSTER_ILLEGAL: 10024
 export const MONSTER_CORRUPT: 10025
@@ -60,7 +60,7 @@ export const ErrorCodes: Readonly<{
   REPAIR_OUTSIDE: typeof REPAIR_OUTSIDE
   REPAIR_NO_QUORUM: typeof REPAIR_NO_QUORUM
   REPAIR_NO_REPL: typeof REPAIR_NO_REPL
-  REPAIR_STARTUP: typeof REPAIR_STARTUP
+  REPAIR_CORRUPT: typeof REPAIR_CORRUPT
   DRAINING: typeof DRAINING
   MONSTER_ILLEGAL: typeof MONSTER_ILLEGAL
   MONSTER_CORRUPT: typeof MONSTER_CORRUPT
@@ -84,4 +84,6 @@ export class ErrorWithCode extends Error {
 }
 
 export function wrapError(error: unknown, code?: number | null, prefix?: string | null): ErrorWithCode
+export function isCorruptionError(error: unknown): boolean
+export function isStartupCorruptionError(error: unknown): boolean
 

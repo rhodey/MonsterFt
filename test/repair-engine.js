@@ -828,7 +828,7 @@ test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t)
     try {
       f.rpc(append({ seqP: -1n, termP: -1n, data: [record(1n, beginEntry)], commitSeq: 0n }), 'b')
       const err = f.diagnostics.find(({ type }) => type === 'error')?.error
-      t.equal(err?.code, Err.MONSTER_CORRUPT, 'repair_begin at seq 0 fails with MONSTER_CORRUPT')
+      t.equal(err?.code, Err.REPAIR_CORRUPT, 'repair_begin at seq 0 promotes to REPAIR_CORRUPT')
       t.match(err?.message, /precedes setup/)
     } finally { f.close() }
   }
@@ -839,7 +839,7 @@ test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t)
       f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], hash(7))
       f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry)], commitSeq: 2n }), 'b')
       const err = f.diagnostics.find(({ type }) => type === 'error')?.error
-      t.equal(err?.code, Err.MONSTER_CORRUPT, 'repair_begin while CMD pending fails with MONSTER_CORRUPT')
+      t.equal(err?.code, Err.REPAIR_CORRUPT, 'repair_begin while CMD pending promotes to REPAIR_CORRUPT')
       t.match(err?.message, /CMD is pending/)
     } finally { f.close() }
   }

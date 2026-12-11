@@ -663,7 +663,7 @@ impl Engine {
                     entry.validate(&self.nodes, self.quorum, seq)?;
                     if self.pending_command.is_some() {
                         return Err(Error::new(
-                            Code::MonsterIllegal,
+                            Code::MonsterCorrupt,
                             "CMD entry while another CMD is pending",
                         ));
                     }

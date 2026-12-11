@@ -48,7 +48,7 @@ async fn run() -> Result<()> {
 
     apply.diagnostics().on_error(move |error| {
         eprintln!("{id}/apply: {error}");
-        if error.code == Some(Code::RepairStartup) {
+        if error.code == Some(Code::RepairCorrupt) {
             // Allow Gate/Supervisor to coordinate replacement after the startup reply.
             tokio::task::spawn_local(async {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -66,7 +66,7 @@ async fn run() -> Result<()> {
 
     let owner = async {
         if let Err(error) = apply.run(receiver, local_send).await {
-            if error.code != Some(Code::RepairStartup) {
+            if error.code != Some(Code::RepairCorrupt) {
                 return Err(error);
             }
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;

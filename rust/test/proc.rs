@@ -349,7 +349,11 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
             proc.on_receive(frame.clone(), "gate");
             assert!(proc.is_stopped());
             assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RpcIllegal));
-            assert_eq!(locals.replies[index].borrow().len(), count);
+            assert_eq!(locals.replies[index].borrow().len(), count + 1);
+            assert!(matches!(
+                locals.replies[index].borrow().last(),
+                Some(LocalReply::Err { error, .. }) if error.code == Some(Code::RpcIllegal)
+            ));
             assert_eq!(proc.tick_count, 3, "malformed input never executes");
             assert_eq!(
                 storage::read_database(&proc.store.log.path, storage::read_state).unwrap(),
@@ -376,7 +380,11 @@ fn nested_checksum_failure_is_local_after_gates_acceptance() {
         locals.procs[0].fatal_error().unwrap().code,
         Some(Code::FrameCorrupt)
     );
-    assert_eq!(locals.replies[0].borrow().len(), before);
+    assert_eq!(locals.replies[0].borrow().len(), before + 1);
+    assert!(matches!(
+        locals.replies[0].borrow().last(),
+        Some(LocalReply::Err { error, .. }) if error.code == Some(Code::FrameCorrupt)
+    ));
 }
 
 #[test]
@@ -698,7 +706,11 @@ fn failed_cancellation_fence_rolls_back_without_publishing_completion() {
         assert!(proc.is_stopped());
         assert!(!proc.is_open());
         assert_eq!(proc.fatal_error().unwrap().code, Some(Code::SqliteError));
-        assert_eq!(locals.replies[index].borrow().len(), before[index]);
+        assert_eq!(locals.replies[index].borrow().len(), before[index] + 1);
+        assert!(matches!(
+            locals.replies[index].borrow().last(),
+            Some(LocalReply::Err { error, .. }) if error.code == Some(Code::SqliteError)
+        ));
         storage::read_database(&proc.store.log.path, |db| {
             let state = storage::read_state(db)?;
             assert_eq!(state.meta.repair_state, storage::REPAIR_NONE);
@@ -1072,6 +1084,45 @@ fn warning_listener_failure_stops_before_later_listeners() {
     locals.procs[0].on_receive(Bytes::new(), "not-gate");
     assert!(locals.procs[0].is_stopped());
     assert_eq!(*events.borrow(), vec!["error", "close", "later warning"]);
+}
+
+#[test]
+fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
+    let mut locals = LocalProcs::new();
+    let other = rusqlite::Connection::open(&locals.procs[0].store.log.path).unwrap();
+    other
+        .execute("UPDATE monsterft_meta SET generation = zeroblob(16) WHERE id = 1", [])
+        .unwrap();
+    let before = locals.replies[0].borrow().len();
+    let cid = rpc_id("corrupt-gen");
+    locals.procs[0].on_receive(
+        wire::encode_frame(&OrderedInput {
+            cid: cid.clone(),
+            tick_count: 2,
+            timems: 2,
+            input: Input::Tick,
+        })
+        .unwrap(),
+        "gate",
+    );
+    assert!(locals.procs[0].is_stopped());
+    assert_eq!(
+        locals.procs[0].fatal_error().unwrap().code,
+        Some(Code::RepairCorrupt)
+    );
+    let replies = locals.replies[0].borrow();
+    assert_eq!(replies.len(), before + 1);
+    assert!(matches!(
+        replies.last().unwrap(),
+        LocalReply::Err {
+            cid: got_cid,
+            error: monsterft::error::Error {
+                code: Some(Code::RepairCorrupt),
+                ..
+            },
+            ..
+        } if got_cid == &cid
+    ));
 }
 
 fn rpc_id(value: impl AsRef<str>) -> String {

@@ -2036,3 +2036,65 @@ test('Gate appendBatch rejects sparse arrays', async (t) => {
   }
   t.end()
 })
+
+test('Gate handles runtime REPAIR_CORRUPT from Proc and Apply and stops immediately on fatal Apply ERR', async (t) => {
+  // 1. Runtime REPAIR_CORRUPT from Proc sets repairNeeded and reports REPAIR_CORRUPT.
+  const h1 = harness({
+    local({ to, message, reply }) {
+      if (message.type !== 'append' || to !== 'procB') { return false }
+      reply(to, { type: 'err', cid: message.cid, code: Err.REPAIR_CORRUPT, message: 'log corrupt', sqlCode: 11 })
+      return true
+    },
+  })
+  try {
+    await h1.gate.open()
+    await assert.rejects(h1.gate.append(Buffer.from('x')), { code: Err.REPAIR_CORRUPT })
+    t.ok(h1.gate.repairNeeded, 'Proc runtime REPAIR_CORRUPT marks Gate for online repair')
+    t.equal(h1.errors[0]?.code, Err.REPAIR_CORRUPT)
+  } finally { await h1.gate.close() }
+
+  // 2. Runtime REPAIR_CORRUPT from Apply execute stops Gate immediately and sets repairNeeded.
+  const h2 = harness({
+    local({ to, message, complete, reply }) {
+      if (message.type === 'execute') {
+        reply(to, { type: 'err', cid: message.cid, tickCount: message.tickCount,
+          code: Err.REPAIR_CORRUPT, message: 'db2 corrupt', sqlCode: 11 })
+        return true
+      }
+      if (message.type !== 'append') { return false }
+      complete(to, message, [
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('exec-corrupt'), message.tickCount) }),
+      ])
+      return true
+    },
+  })
+  try {
+    await h2.gate.open()
+    await assert.rejects(h2.gate.append(Buffer.from('y')), { code: Err.REPAIR_CORRUPT })
+    t.ok(h2.gate.repairNeeded, 'Apply runtime REPAIR_CORRUPT marks Gate for online repair')
+    t.equal(h2.errors[0]?.code, Err.REPAIR_CORRUPT)
+  } finally { await h2.gate.close() }
+
+  // 3. Non-corruption runtime APPLY_ERROR from Apply execute fails Gate immediately without repairNeeded.
+  const h3 = harness({
+    local({ to, message, complete, reply }) {
+      if (message.type === 'execute') {
+        reply(to, { type: 'err', cid: message.cid, tickCount: message.tickCount,
+          code: Err.APPLY_ERROR, message: 'rollback failed' })
+        return true
+      }
+      if (message.type !== 'append') { return false }
+      complete(to, message, [
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('exec-err'), message.tickCount) }),
+      ])
+      return true
+    },
+  })
+  try {
+    await h3.gate.open()
+    await assert.rejects(h3.gate.append(Buffer.from('z')), { code: Err.APPLY_ERROR })
+    t.notOk(h3.gate.repairNeeded, 'ordinary APPLY_ERROR does not trigger online repair')
+    t.equal(h3.errors[0]?.code, Err.APPLY_ERROR)
+  } finally { await h3.gate.close() }
+  t.end()
+})

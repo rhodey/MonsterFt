@@ -414,6 +414,9 @@ impl Engine {
                 local.pin_cid = None;
                 local.blocked = false;
                 if let Some(error) = reply.error {
+                    if error.is_corruption() {
+                        return Err(error);
+                    }
                     self.local_repair_failed(ctx, error, false)?;
                     return self.apply_ready(ctx);
                 }
@@ -456,6 +459,9 @@ impl Engine {
                 };
                 local.inventory_cid = None;
                 if let Some(error) = reply.error {
+                    if error.is_corruption() {
+                        return Err(error);
+                    }
                     return self.local_repair_failed(ctx, error, false);
                 }
                 let result: InventoryResult = decode(reply.result.expect("validated result"))?;
@@ -498,7 +504,12 @@ impl Engine {
                         local.db1 = Some(info);
                         self.choose_db2_groups(ctx)
                     }
-                    Err(error) => self.local_repair_failed(ctx, error, true),
+                    Err(error) => {
+                        if error.is_corruption() {
+                            return Err(error);
+                        }
+                        self.local_repair_failed(ctx, error, true)
+                    }
                 }
             }
             RepairInput::RepairDb2ReadResult { reply } => {
@@ -512,6 +523,11 @@ impl Engine {
                 };
                 let read = read.clone();
                 self.repair.reads.remove(&reply.cid);
+                if let Some(error) = reply.error.as_ref()
+                    && error.is_corruption()
+                {
+                    return Err(error.clone());
+                }
                 match read.action {
                     ReadAction::Direct { to, cid } => {
                         if let Some(error) = reply.error {

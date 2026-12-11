@@ -680,7 +680,7 @@ impl GateRunner {
                 Code::RepairOutside
                     | Code::RepairNoQuorum
                     | Code::RepairNoRepl
-                    | Code::RepairStartup
+                    | Code::RepairCorrupt
             )
         ) {
             self.view.borrow_mut().repair_reason = Some(error.clone());
@@ -1442,6 +1442,9 @@ impl GateRunner {
                             Code::MonsterIllegal,
                             "Apply completion tickCount is illegal",
                         ));
+                    }
+                    if error.code != Some(Code::RepairOutside) {
+                        return Err(error);
                     }
                     return self.enqueue(Input::ApplyResult {
                         reply: ApplyReply::Failure(ApplyFailure {

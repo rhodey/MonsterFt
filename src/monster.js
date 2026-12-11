@@ -360,7 +360,7 @@ class MonsterEngine extends RaftEngine {
           if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
           utilm.validateCmdEntry(this, entry, seq)
           if (this.pendingCommand !== null) {
-            throw failure('CMD entry while another CMD is pending', Err.MONSTER_ILLEGAL)
+            throw failure('CMD entry while another CMD is pending', Err.MONSTER_CORRUPT)
           }
           this.execute(record, seq, hash, entry)
           return

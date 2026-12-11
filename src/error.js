@@ -24,7 +24,7 @@ const REPL_FORGOT = 10_018
 const REPAIR_OUTSIDE = 10_019
 const REPAIR_NO_QUORUM = 10_020
 const REPAIR_NO_REPL = 10_021
-const REPAIR_STARTUP = 10_022
+const REPAIR_CORRUPT = 10_022
 const DRAINING = 10_023
 const MONSTER_ILLEGAL = 10_024
 const MONSTER_CORRUPT = 10_025
@@ -64,7 +64,7 @@ const ErrorCodes = Object.freeze({
   REPAIR_OUTSIDE,
   REPAIR_NO_QUORUM,
   REPAIR_NO_REPL,
-  REPAIR_STARTUP,
+  REPAIR_CORRUPT,
   DRAINING,
   MONSTER_ILLEGAL,
   MONSTER_CORRUPT,
@@ -116,10 +116,32 @@ const wrapError = (err, code=null, prefix=null) => {
   return err
 }
 
+const SQLITE_CORRUPT_CODES = new Set([10, 11, 26]) // IOERR, CORRUPT, NOTADB
+
+const isCorruptionError = (err) => {
+  if (!err) { return false }
+  if (err.code === LOG_CORRUPT || err.code === MONSTER_CORRUPT || err.code === FS_ERROR) {
+    return true
+  }
+  return err.code === SQLITE_ERROR && Number.isSafeInteger(err.sqlCode) &&
+    SQLITE_CORRUPT_CODES.has(err.sqlCode & 0xff)
+}
+
+const isStartupCorruptionError = (err) => {
+  if (!err) { return false }
+  if (err.code === LOG_CORRUPT || err.code === MONSTER_CORRUPT || err.code === FS_ERROR) {
+    return true
+  }
+  if (err.code !== SQLITE_ERROR) { return false }
+  return !Number.isSafeInteger(err.sqlCode) || ![5, 6].includes(err.sqlCode & 0xff)
+}
+
 export {
   ErrorCodes,
   ErrorWithCode,
   wrapError,
+  isCorruptionError,
+  isStartupCorruptionError,
   REPAIR_NONE,
   ARGUMENT_ILLEGAL,
   LOG_NOT_OPEN,
@@ -144,7 +166,7 @@ export {
   REPAIR_OUTSIDE,
   REPAIR_NO_QUORUM,
   REPAIR_NO_REPL,
-  REPAIR_STARTUP,
+  REPAIR_CORRUPT,
   DRAINING,
   MONSTER_ILLEGAL,
   MONSTER_CORRUPT,

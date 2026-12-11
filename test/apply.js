@@ -212,7 +212,8 @@ test('Apply fatal transaction loss and rollback failures preserve the original e
       }
       const reply = await f.execute(1n, [buf('first'), buf('second')])
       await f.component.close()
-      t.equal(reply, undefined, `${mode} sends no execution reply`)
+      t.equal(reply?.type, 'err', `${mode} sends best-effort execution ERR`)
+      t.equal(reply?.code, Err.APPLY_ERROR)
       const fatal = f.diagnostics.filter(({ type }) => type === 'error').at(-1).err
       t.equal(fatal.code, Err.APPLY_ERROR)
       t.equal(f.diagnostics.filter(({ type }) => type === 'warn').length, 1)
@@ -463,7 +464,8 @@ test('Apply setup errors stay fatal without per-item warnings and cannot commit 
       const reply = await f.execute(0n, null)
       await f.component.close()
       t.deepEqual(events, ['error', 'close'], 'setup failure reports before successful cleanup')
-      t.equal(reply, undefined, 'fatal setup failure sends no reply')
+      t.equal(reply?.type, 'err', 'fatal setup failure sends best-effort ERR')
+      t.equal(reply?.code, Err.APPLY_ERROR)
       const diagnostic = f.diagnostics.find(({ type }) => type === 'error').err
       t.equal(diagnostic.code, Err.APPLY_ERROR)
       t.match(diagnostic.message, mode === 'throw' ? /setup error/ : /DB2 seq0 transaction ended/)
@@ -489,7 +491,7 @@ test('Apply reports setup failures locally without attempting error transmission
       f.component._localSend = () => { sends++; throw new Error('transport is broken') }
       t.equal(await f.execute(0n, null), undefined)
       await f.component.close()
-      t.equal(sends, 0, 'fatal reporting does not depend on local transport')
+      t.equal(sends, 1, 'best-effort ERR transmission failure does not mask fatal reporting')
       t.equal(f.diagnostics.length, 1, 'the original error is reported once')
       const { type, err } = f.diagnostics[0]
       t.equal(type, 'error')
@@ -518,7 +520,8 @@ test('Apply distinguishes malformed startup requests from lifecycle violations',
       if (step === 'open' || step === 'ready') { await f.request({ type: 'open' }) }
       if (step === 'ready') { await f.request({ type: 'ready' }) }
       const reply = request.type === 'execute' ? await f.execute(0n, null) : await f.request(request)
-      t.equal(reply, undefined, `${request.type} at ${step}: rejected without ACK`)
+      t.equal(reply?.type, 'err', `${request.type} at ${step}: rejected with ERR`)
+      t.equal(reply?.code, code)
       t.deepEqual(f.diagnostics.map(({ type, err }) => [type, err.code]), [['error', code]])
       t.notOk(f.component.isOpen, 'invalid startup request stops Apply')
       t.equal(f.component.tickCount, 0n, 'invalid startup request cannot advance execution')
@@ -534,7 +537,9 @@ test('Apply rejects unsupported operations before hello and after startup', asyn
     const f = fixture(() => { calls++ })
     try {
       if (started) { await f.start() }
-      t.equal(await f.request({ type }), undefined, `${type}: unsupported request has no ACK`)
+      const reply = await f.request({ type })
+      t.equal(reply?.type, 'err', `${type}: unsupported request returns ERR`)
+      t.equal(reply?.code, Err.RPC_ILLEGAL)
       t.deepEqual(f.diagnostics.map(({ type, err }) => [type, err.code]), [['error', Err.RPC_ILLEGAL]])
       t.notOk(f.component.isOpen, 'unsupported request stops Apply')
       t.equal(f.component.tickCount, 0n, 'unsupported request cannot advance execution')
@@ -556,14 +561,17 @@ test('Apply rejects duplicate execution and hello after startup', async (t) => {
     await f.request({ type: 'ready' })
     await f.execute(0n, null)
     const reply = await f.execute(0n, null)
-    t.equal(reply, undefined, 'invalid execution sends no ERR')
+    t.equal(reply?.type, 'err', 'invalid execution sends best-effort ERR')
+    t.equal(reply?.code, Err.MONSTER_ILLEGAL)
     t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.MONSTER_ILLEGAL)
     t.equal(calls, 1, 'completed setup is never reapplied')
   } finally { await f.close() }
   const second = fixture(() => {})
   try {
     await second.start()
-    t.equal(await second.request({ type: 'hello', seed }), undefined, 'post-startup hello has no ACK')
+    const helloReply = await second.request({ type: 'hello', seed })
+    t.equal(helloReply?.type, 'err', 'post-startup hello returns ERR')
+    t.equal(helloReply?.code, Err.MONSTER_ILLEGAL)
     t.notOk(second.component.isOpen)
     t.equal(second.diagnostics.filter((event) => event.type === 'error').length, 1)
     t.equal(second.diagnostics.find(({ type }) => type === 'error').err.code, Err.MONSTER_ILLEGAL)
@@ -595,7 +603,8 @@ test('Apply rejects nonadvancing execution ticks before SQL or callbacks', async
       const reply = await f.execute(initialized ? 1n : 0n,
         initialized ? [buf('new command')] : null, { tickCount })
       await f.component.close()
-      t.equal(reply, undefined, `${label} tick sends no execution reply`)
+      t.equal(reply?.type, 'err', `${label} tick sends best-effort ERR`)
+      t.equal(reply?.code, Err.MONSTER_ILLEGAL)
       t.deepEqual(f.diagnostics.map(({ type, err }) => [type, err.code, err.message]),
         [['error', Err.MONSTER_ILLEGAL, 'Apply execution tickCount is not advancing']],
         `${label} tick reports one ordering error`)
@@ -629,7 +638,9 @@ test('Apply rejects execution while another callback is active', async (t) => {
     await f.start()
     const first = f.execute(0n, null)
     await entered.promise
-    t.equal(await f.execute(1n, [buf('overlap')]), undefined, 'overlapping execution has no ACK')
+    const overlap = await f.execute(1n, [buf('overlap')])
+    t.equal(overlap?.type, 'err', 'overlapping execution returns ERR')
+    t.equal(overlap?.code, Err.MONSTER_ILLEGAL)
     t.deepEqual(f.diagnostics.map(({ type, err }) => [type, err.code, err.message]),
       [['error', Err.MONSTER_ILLEGAL, 'Apply is already executing']])
     t.notOk(f.component.isOpen, 'overlapping execution stops Apply')
@@ -666,7 +677,8 @@ test('Apply preserves the correct receipt on either side of COMMIT failure', asy
       }
       const reply = await f.execute(1n, [buf('work')])
       await f.component.close()
-      t.equal(reply, undefined, 'failed commit sends no execution reply')
+      t.equal(reply?.type, 'err', 'failed commit sends best-effort ERR')
+      t.equal(reply?.code, Err.APPLY_ERROR)
       t.match(f.diagnostics.find(({ type }) => type === 'error').err.message, /injected commit failure/)
       const closeReply = await f.request({ type: 'close' })
       t.equal(closeReply.type, 'ack', 'a fatally closed Apply still confirms completed teardown')
@@ -691,7 +703,8 @@ test('Apply preserves the correct receipt on either side of COMMIT failure', asy
           type: 'execute', cid: rpcId('duplicate'), tickCount: 1n, term: 3n, seq: 1n,
           entryHash: digestEntry(3n, buf('1')), items: [buf('work')], matchIndex: [0n],
         })
-        t.equal(duplicate, undefined, 'duplicate execution cannot produce a reply')
+        t.equal(duplicate?.type, 'err', 'duplicate execution returns ERR')
+        t.equal(duplicate?.code, Err.MONSTER_ILLEGAL)
         t.equal(errors[0].code, Err.MONSTER_ILLEGAL)
         t.equal(executions, 1, 'committed execution cannot be repeated after a lost ACK')
       }
@@ -713,7 +726,8 @@ test('Apply validates execution and frame checksums before invoking user code', 
         const reply = kind === 'invalid items'
           ? await f.execute(0n, [buf('not setup')])
           : await f.execute(0n, null, { entryHash: Buffer.alloc(kind) })
-        t.equal(reply, undefined)
+        t.equal(reply?.type, 'err')
+        t.equal(reply?.code, Err.RPC_ILLEGAL)
         t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.RPC_ILLEGAL)
       } else {
         const frame = encodeFrame({ type: 'execute', cid: rpcId('corrupt') })
@@ -743,7 +757,13 @@ test('Apply validates execution fields before changing its receipt', async (t) =
     const f = fixture(() => { calls++ })
     try {
       await f.start()
-      t.equal(await f.execute(0n, null, extra), undefined, 'invalid execute has no success reply')
+      const reply = await f.execute(0n, null, extra)
+      if (Object.hasOwn(extra, 'cid')) {
+        t.equal(reply, undefined, 'invalid execute without valid cid sends no reply')
+      } else {
+        t.equal(reply?.type, 'err', 'invalid execute returns ERR')
+        t.equal(reply?.code, Err.RPC_ILLEGAL)
+      }
       await f.component.close()
       t.equal(f.diagnostics.find(({ type }) => type === 'error').err.code, Err.RPC_ILLEGAL)
       t.equal(calls, 0, 'invalid execute cannot invoke apply')
@@ -847,7 +867,9 @@ test('session, receipt, disk-full and RELEASE failures abort the entire CMD', as
           return exec(sql)
         }
       }
-      t.equal(await f.execute(1n, [buf('first'), buf('second')]), undefined, `${mode}: no ACK`)
+      const reply = await f.execute(1n, [buf('first'), buf('second')])
+      t.equal(reply?.type, 'err', `${mode}: returns best-effort ERR`)
+      t.equal(reply?.code, Err.APPLY_ERROR)
       await f.component.close()
       t.equal(closed, 1, `${mode}: session closed exactly once`)
       const errors = f.diagnostics.filter(({ type }) => type === 'error').map(({ err }) => err)
@@ -885,7 +907,7 @@ test('Apply closes DB2 even if repair.close throws and wraps PRAGMA page_count f
     t.equal(f.component.db, null, 'DB2 is still closed when repair.close throws')
   } finally { await f.close().catch(() => {}) }
 
-  // PRAGMA page_count failure during ready wraps into REPAIR_STARTUP and sync send error does not mask _fatalError.
+  // PRAGMA page_count failure during ready wraps into REPAIR_CORRUPT and sync send error does not mask _fatalError.
   const f2 = fixture(() => {})
   try {
     await f2.request({ type: 'hello', seed })
@@ -901,7 +923,31 @@ test('Apply closes DB2 even if repair.close throws and wraps PRAGMA page_count f
     }
     f2.component._localSend = () => { throw new Error('sync transport boom') }
     await f2.component.onReceive(encodeFrame({ type: 'ready', cid: rpcId('ready-corrupt') }), 'gate')
-    t.equal(f2.component._fatalError?.code, Err.REPAIR_STARTUP, 'PRAGMA page_count corruption maps to REPAIR_STARTUP and is not masked by send failure')
+    t.equal(f2.component._fatalError?.code, Err.REPAIR_CORRUPT, 'PRAGMA page_count corruption maps to REPAIR_CORRUPT and is not masked by send failure')
   } finally { await f2.close() }
+  t.end()
+})
+
+test('Apply promotes runtime SQLITE_CORRUPT/NOTADB/IOERR during callback to REPAIR_CORRUPT without item rejection', async (t) => {
+  for (const sqlCode of [10, 11, 26, 267]) {
+    const f = fixture((db, data, term, seq) => {
+      if (seq === 0n) { db.exec(schema); return }
+      throw Object.assign(new Error(`disk fault ${sqlCode}`), { code: 'ERR_SQLITE_ERROR', errcode: sqlCode })
+    })
+    try {
+      await f.start()
+      await f.execute(0n, null)
+      const reply = await f.execute(1n, [buf('item')])
+      await f.component.close()
+      t.equal(reply?.type, 'err', `sqlCode ${sqlCode}: replies with ERR`)
+      t.equal(reply?.code, Err.REPAIR_CORRUPT, `sqlCode ${sqlCode}: promotes directly to REPAIR_CORRUPT`)
+      t.equal(reply?.sqlCode, sqlCode, `sqlCode ${sqlCode}: preserves sqlCode`)
+      t.equal(f.diagnostics.filter(({ type }) => type === 'warn').length, 0,
+        `sqlCode ${sqlCode}: does not swallow corruption as an item warning`)
+      t.equal(f.diagnostics.find(({ type }) => type === 'error')?.err.code, Err.REPAIR_CORRUPT)
+      const db = new DatabaseSync(`${f.base}2`, { readOnly: true, readBigInts: true })
+      try { t.equal(readApply(db).seq, 0n, `sqlCode ${sqlCode}: receipt stays at setup`) } finally { db.close() }
+    } finally { await f.close() }
+  }
   t.end()
 })

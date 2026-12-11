@@ -76,7 +76,8 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
         type, tickCount: f.proc.tickCount + 1n,
         timems: f.proc.executor.timems, ...fields,
       }
-      return procs.map((proc) => f.request(proc, request))[0]
+      const replies = procs.map((proc) => f.request(proc, request))
+      return replies.every((reply) => reply?.type === 'err') ? undefined : replies[0]
     },
     rpc(message, from=nodes.find((peer) => peer !== id), timems=f.proc.executor.timems) {
       return f.input('cluster_message', { timems,

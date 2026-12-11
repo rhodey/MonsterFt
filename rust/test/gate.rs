@@ -1956,3 +1956,137 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_handles_runtime_repair_corrupt_and_immediate_apply_execute_err() {
+    use monsterft::{protocol::Execute, rpc::ApplyRequest};
+
+    LocalSet::new()
+        .run_until(async {
+            // 1. Runtime RepairCorrupt from a Proc fails Gate immediately and sets repair_needed().
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            h.trigger();
+            let inputs = h.next_input().await;
+            let (to, input) = &inputs[0];
+            let mut proc_err = Error::new(Code::RepairCorrupt, "proc corrupt");
+            proc_err.sql_code = Some(11);
+            h.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: input.cid.clone(),
+                        tick_count: None,
+                        error: proc_err,
+                    })
+                    .unwrap(),
+                    Some(to),
+                )
+                .unwrap();
+            let err = h.errors.recv().await.unwrap();
+            assert_eq!(err.code, Some(Code::RepairCorrupt));
+            assert!(h.gate.repair_needed());
+            assert!(h.gate.is_stopped());
+            h.close().await;
+            driver.abort();
+
+            // 2. Runtime RepairCorrupt from Apply execute sets repair_needed() and stops Gate immediately.
+            let mut h2 = Harness::new();
+            let driver2 = h2.start();
+            h2.open().await;
+            h2.trigger();
+            let requests2 = h2.next_input().await;
+            let exec_tick = requests2[0].1.tick_count;
+            let exec_cid = "exec-corrupt-0000000000000000000".to_owned();
+            let execute = Execute {
+                cid: exec_cid.clone(),
+                tick_count: exec_tick,
+                term: 1,
+                seq: 0,
+                entry_hash: [0; 16],
+                match_index: None,
+                items: None,
+                scrub: None,
+                repair_complete: None,
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests2 {
+                h2.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (apply_to, _) = h2.local.recv().await.unwrap();
+            assert_eq!(apply_to, "apply");
+            let mut db2_err = Error::new(Code::RepairCorrupt, "db2 corrupt");
+            db2_err.sql_code = Some(11);
+            h2.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: exec_cid,
+                        tick_count: Some(exec_tick),
+                        error: db2_err,
+                    })
+                    .unwrap(),
+                    Some("apply"),
+                )
+                .unwrap();
+            let err2 = h2.errors.recv().await.unwrap();
+            assert_eq!(err2.code, Some(Code::RepairCorrupt));
+            assert!(h2.gate.repair_needed());
+            assert!(h2.gate.is_stopped());
+            h2.close().await;
+            driver2.abort();
+
+            // 3. Fatal ApplyError from Apply execute stops Gate immediately without repair_needed().
+            let mut h3 = Harness::new();
+            let driver3 = h3.start();
+            h3.open().await;
+            h3.trigger();
+            let requests3 = h3.next_input().await;
+            let exec_tick3 = requests3[0].1.tick_count;
+            let exec_cid3 = "exec-fatal-000000000000000000000".to_owned();
+            let execute3 = Execute {
+                cid: exec_cid3.clone(),
+                tick_count: exec_tick3,
+                term: 1,
+                seq: 0,
+                entry_hash: [0; 16],
+                match_index: None,
+                items: None,
+                scrub: None,
+                repair_complete: None,
+            };
+            let payload3: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute: execute3 }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests3 {
+                h3.complete(&to, &input, outputs(std::slice::from_ref(&payload3), &to));
+            }
+            let (apply_to3, _) = h3.local.recv().await.unwrap();
+            assert_eq!(apply_to3, "apply");
+            h3.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: exec_cid3,
+                        tick_count: Some(exec_tick3),
+                        error: Error::new(Code::ApplyError, "commit failed"),
+                    })
+                    .unwrap(),
+                    Some("apply"),
+                )
+                .unwrap();
+            let err3 = h3.errors.recv().await.unwrap();
+            assert_eq!(err3.code, Some(Code::ApplyError));
+            assert!(!h3.gate.repair_needed());
+            assert!(h3.gate.is_stopped());
+            h3.close().await;
+            driver3.abort();
+        })
+        .await;
+}

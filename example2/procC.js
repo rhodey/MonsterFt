@@ -16,7 +16,7 @@ const proc = new MonsterProc(
 let repairExit = null
 proc.on('error', (err) => {
   console.error(`${id}/procC`, err.message, err)
-  if ([ErrorCodes.REPAIR_STARTUP, ErrorCodes.REPAIR_NO_QUORUM, ErrorCodes.REPAIR_OUTSIDE, ErrorCodes.REPAIR_NO_REPL].includes(err.code)) {
+  if ([ErrorCodes.REPAIR_CORRUPT, ErrorCodes.REPAIR_NO_QUORUM, ErrorCodes.REPAIR_OUTSIDE, ErrorCodes.REPAIR_NO_REPL].includes(err.code)) {
     // Give Gate time to receive the repair and coordinate shutdown.
     repairExit ??= setTimeout(() => process.exit(1), 5_000)
   } else { process.exit(1) }

@@ -314,7 +314,7 @@ class Gate extends EventEmitter {
   _fatal(error) {
     if (this._stopped) { return }
     const err = Err.wrapError(error)
-    if ([Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM, Err.REPAIR_NO_REPL, Err.REPAIR_STARTUP].includes(err.code)) {
+    if ([Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM, Err.REPAIR_NO_REPL, Err.REPAIR_CORRUPT].includes(err.code)) {
       this._repairReason = err
     }
     this._stop(err)
@@ -592,13 +592,20 @@ class Gate extends EventEmitter {
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
       if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
-        // Execution and repair ACK/ERR are replies for the ordered Proc input.
+        if (request.message.type === 'execute' && message.type === 'err') {
+          const error = wire.errorFromWire(message.error ?? message)
+          if (error.code !== Err.REPAIR_OUTSIDE) {
+            if (error.code === Err.REPAIR_CORRUPT) { this._repairReason = error }
+            request.finish(error, message)
+            return
+          }
+        }
+        // Execution ACK, scrub REPAIR_OUTSIDE, and repair ACK/ERR are replies for the ordered Proc input.
         request.finish(null, message)
         return
       }
       const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
-      if (error?.code === Err.REPAIR_STARTUP &&
-          ['open', 'capture', 'adopt', 'reconcile', 'ready'].includes(request.message.type)) {
+      if (error?.code === Err.REPAIR_CORRUPT) {
         this._repairReason = error
       }
       request.finish(error, message)

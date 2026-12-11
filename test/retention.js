@@ -153,7 +153,7 @@ test('pruning preserves log corruption diagnostics and rolls back the input', (t
     t.equal(noops(f, 2), undefined, 'corrupt election detected during head refresh prevents completion')
     for (const proc of f.procs) {
       t.notOk(proc.isOpen, `${proc.role}: owner stopped`)
-      t.equal(proc._fatalError.code, Err.LOG_CORRUPT, `${proc.role}: corruption code preserved`)
+      t.equal(proc._fatalError.code, Err.REPAIR_CORRUPT, `${proc.role}: corruption promotes to REPAIR_CORRUPT`)
       t.equal(proc._fatalError.message, 'DB1 retention stored election term is corrupt', 'retention prefix retained')
     }
     t.deepEqual(f.rows(), before, 'appends and retention deletions rolled back')
@@ -231,7 +231,7 @@ test('startup pruning rejects invalid checkpoints and survives cleanup failures'
         editAll(f, 'UPDATE monsterft_meta SET applied_entry_hash = zeroblob(16)')
       }
       if (fault === 'checkpoint') {
-        t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_STARTUP)
+        t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_CORRUPT)
       } else {
         f.reopen()
         t.notOk(f.proc.isOpen, 'startup failure closes owner')

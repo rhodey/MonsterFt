@@ -107,7 +107,7 @@ test('damaged Apply meta is never reseeded beside established user state', (t) =
       }
       f.stop()
       t.throws(() => f.reopen(), (err) => err.code ===
-        (damage === 'empty log' ? Err.REPAIR_STARTUP : Err.MONSTER_CORRUPT), damage)
+        (damage === 'empty log' ? Err.REPAIR_CORRUPT : Err.MONSTER_CORRUPT), damage)
       t.equal(readDatabase(f.paths.apply, (db) => db.prepare('SELECT value FROM user_data').get().value), 'kept')
       if (damage === 'row') t.equal(readDatabase(f.paths.apply, (db) =>
         db.prepare('SELECT count(*) AS n FROM monsterft_meta_apply').get().n), 0n)
@@ -132,7 +132,7 @@ test('older retained receipts must match their own entry and pending sequence', 
       }
       const before = sql.readApply(f.db2)
       f.stop()
-      t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_STARTUP, damage)
+      t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_CORRUPT, damage)
       t.deepEqual(readDatabase(f.paths.apply, sql.readApply), before)
     } finally { f.close() }
   }

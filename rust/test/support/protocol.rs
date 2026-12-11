@@ -205,7 +205,11 @@ impl Protocol {
             proc.on_receive(frame.clone(), "gate");
         }
         let replies = self.replies.borrow();
-        if replies.is_empty() {
+        if replies.is_empty()
+            || replies
+                .iter()
+                .all(|(_, reply)| matches!(reply, LocalReply::Err { .. }))
+        {
             assert!(
                 self.procs.iter().all(|proc| {
                     proc.is_stopped()
