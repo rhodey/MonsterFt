@@ -483,6 +483,40 @@ fn frame_reader_incremental_and_message_count_limit() {
         let err = reader.recv().await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 
+        // Large (> 64 KiB) frame mixed with pipelined small frames round-trips cleanly.
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut reader = FrameReader::new(reader, 256 * 1024).unwrap();
+        let big = vec![0xab; 90 * 1024];
+        let big_expected = big.clone();
+        let send = async move {
+            tcp::write_frame(&mut writer, b"before", 256 * 1024)
+                .await
+                .unwrap();
+            tcp::write_frame(&mut writer, &big, 256 * 1024)
+                .await
+                .unwrap();
+            tcp::write_frame(&mut writer, b"after", 256 * 1024)
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let recv = async {
+            assert_eq!(
+                reader.recv().await.unwrap(),
+                Some(Bytes::from_static(b"before"))
+            );
+            assert_eq!(
+                reader.recv().await.unwrap(),
+                Some(Bytes::from(big_expected))
+            );
+            assert_eq!(
+                reader.recv().await.unwrap(),
+                Some(Bytes::from_static(b"after"))
+            );
+            assert_eq!(reader.recv().await.unwrap(), None);
+        };
+        tokio::join!(send, recv);
+
         // Outgoing queue enforces max_queued_messages even when byte budget has room.
         let members = peers(&["a", "b"]);
         let mut opts = options();

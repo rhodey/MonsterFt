@@ -30,6 +30,7 @@ class SQLiteLog {
     this.db = null
     this._statements = null
     this.term = null
+    this._prevTerm = null
     this.head = null
     this.seq = null
     this.begin = null
@@ -143,10 +144,37 @@ class SQLiteLog {
 
     this.seq = seq
     this.term = term
+    this._prevTerm = -1n
     this.head = head
     this.begin = beginSeq
     this.elec.term = election.term
     this.elec.votedFor = election.votedFor
+  }
+
+  termAt(seq) {
+    try {
+      this._assertOpen()
+      if (typeof seq !== 'bigint') {
+        throw new Err.ErrorWithCode('seq must be bigint', Err.RAFT_ILLEGAL)
+      }
+      if (seq < 0n || seq > this.seq || seq < this.begin) {
+        return null
+      }
+      if (seq === this.seq) {
+        return this.term
+      }
+      if (this._prevTerm >= 0n && seq === this.seq - 1n) {
+        return this._prevTerm
+      }
+      const row = this._statements.termAt.get(seq)
+      if (row === undefined) {
+        return null
+      }
+      util.validate(util.schemas.nonnegativeSeq, row.term, 'stored log term', Err.LOG_CORRUPT)
+      return row.term
+    } catch (err) {
+      throw this._wrapError(err, 'termAt')
+    }
   }
 
   iter(seq=0n, opts={}) {
@@ -226,6 +254,7 @@ class SQLiteLog {
 
       const { term, entry: head } = data
       this._statements.insert.run(seq, term, head.length ? head : EMPTY_ENTRY)
+      this._prevTerm = this.seq >= 0n ? this.term : -1n
       this.term = term
       this.head = head
       this.seq = seq
@@ -268,6 +297,9 @@ class SQLiteLog {
         this._statements.insert.run(seq + BigInt(idx), term, entry.length ? entry : EMPTY_ENTRY)
       })
 
+      this._prevTerm = data.length >= 2
+        ? data[data.length - 2].term
+        : (this.seq >= 0n ? this.term : -1n)
       this.term = term
       this.head = head
       this.seq = end
@@ -290,6 +322,7 @@ class SQLiteLog {
     this.db = null
     this._statements = null
     this.term = null
+    this._prevTerm = null
     this.head = null
     this.seq = null
     this.begin = null
@@ -354,6 +387,7 @@ class SQLiteLog {
         insert: db.prepare('INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)'),
         head: db.prepare('SELECT seq, term, entry FROM raft_log ORDER BY seq DESC LIMIT 1'),
         begin: db.prepare('SELECT seq FROM raft_log ORDER BY seq LIMIT 1'),
+        termAt: db.prepare('SELECT term FROM raft_log WHERE seq = ?'),
         range: db.prepare(`
           SELECT seq, term, entry FROM raft_log
           WHERE seq >= ? AND seq <= ?
@@ -384,6 +418,7 @@ class SQLiteLog {
       this.db = null
       this._statements = null
       this.term = null
+      this._prevTerm = null
       this.head = null
       this.seq = null
       this.begin = null

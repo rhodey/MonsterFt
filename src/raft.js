@@ -289,11 +289,11 @@ class RaftEngine {
       .sort((a, b) => a > b ? -1 : a < b ? 1 : 0)
     const seq = matches[this.quorum - 1] ?? -1n
     if (seq <= this.commitSeq) { return }
-    const record = this.entry(seq)
-    if (!record) { throw failure(`check commit ${seq} not found`, Err.LOG_CORRUPT) }
-    if (record.term !== this.term) { return }
+    const term = this.log.termAt(seq)
+    if (term === null) { throw failure(`check commit ${seq} not found`, Err.LOG_CORRUPT) }
+    if (term !== this.term) { return }
     this.commitSeq = seq
-    this.commitTerm = record.term
+    this.commitTerm = term
     this.event('commit', { seq })
     this.executor.enqueue(() => this.applyNextReady())
     for (const waiter of [...this.appendWaiters]) {
@@ -358,8 +358,8 @@ class RaftEngine {
       this.warn(failure(`replication wants forgotten ${requiredSeq} have ${this.log.begin}`, Err.REPL_FORGOT))
       return
     }
-    const previous = seqP < 0n ? null : this.entry(seqP)
-    if (seqP >= 0n && !previous) { throw failure(`replication predecessor ${seqP} not found`, Err.LOG_CORRUPT) }
+    const termP = seqP < 0n ? -1n : this.log.termAt(seqP)
+    if (seqP >= 0n && termP === null) { throw failure(`replication predecessor ${seqP} not found`, Err.LOG_CORRUPT) }
     const data = []
     let bytes = 0
     let rows = 0
@@ -376,7 +376,7 @@ class RaftEngine {
     }
     if (data.length === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     const term = this.term
-    const msg = { type: 'append', term, seqP, termP: previous?.term ?? -1n, commitSeq: this.commitSeq, data }
+    const msg = { type: 'append', term, seqP, termP, commitSeq: this.commitSeq, data }
     const matched = seqP + BigInt(data.length)
     const onReply = (err, reply) => {
       state.cid = null
@@ -455,8 +455,8 @@ class RaftEngine {
           this.rpcError(from, cid, err)
           return
         }
-        const prev = this.entry(seqP)
-        if (seqP >= 0n && !prev || (seqP < 0n ? -1n : prev.term) !== termP) {
+        const prev = this.log.termAt(seqP)
+        if ((seqP >= 0n && prev === null) || (seqP < 0n ? -1n : prev) !== termP) {
           this.rpcError(from, cid, failure(`predecessor mismatch at ${seqP}`, Err.REPL_BACKTRACK), { logSeq: this.seq })
           return
         }
@@ -481,10 +481,10 @@ class RaftEngine {
     if (matched) {
       const next = min(commitSeq, seqP + BigInt(data?.length ?? 0))
       if (next > this.commitSeq) {
-        const record = this.entry(next)
-        if (!record) { throw failure(`rx append commit ${next} not found`, Err.LOG_CORRUPT) }
+        const term = this.log.termAt(next)
+        if (term === null) { throw failure(`rx append commit ${next} not found`, Err.LOG_CORRUPT) }
         this.commitSeq = next
-        this.commitTerm = record.term
+        this.commitTerm = term
         this.event('commit', { seq: next })
         this.executor.enqueue(() => this.applyNextReady())
       }

@@ -1,5 +1,5 @@
 //! Four-byte big-endian framing over ordinary plaintext TCP.
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use std::{
     io::{self, IoSlice},
     os::fd::AsRawFd,
@@ -15,6 +15,8 @@ pub const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_QUEUED_MESSAGES: usize = 64;
 pub const MAX_CONNECTIONS: usize = 64;
 pub const BODY_TIMEOUT_MS: u64 = 10_000;
+const READ_BUF_BYTES: usize = 64 * 1024;
+const MIN_READ_SPACE: usize = 8 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const KEEPALIVE_IDLE_SECS: libc::c_int = 5;
 const KEEPALIVE_INTERVAL_SECS: libc::c_int = 2;
@@ -74,14 +76,14 @@ impl FrameOptions {
     }
 }
 
-/// Stateful incremental framing: never pre-allocates huge buffers from an untrusted
-/// 4-byte length prefix, releases all payload capacity on frame completion, and keeps
+/// Stateful incremental framing: buffers small frames in a bounded reusable
+/// slab without pre-allocating huge buffers from an untrusted 4-byte length
+/// prefix, releases all large payload capacity on frame completion, and keeps
 /// partial input intact when a receive future is cancelled.
 pub struct FrameReader<R> {
     reader: R,
     max_frame_bytes: usize,
-    header: [u8; 4],
-    header_len: usize,
+    buf: BytesMut,
     expected: Option<usize>,
     payload: Vec<u8>,
 }
@@ -96,8 +98,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Ok(Self {
             reader,
             max_frame_bytes,
-            header: [0; 4],
-            header_len: 0,
+            buf: BytesMut::new(),
             expected: None,
             payload: Vec::new(),
         })
@@ -106,13 +107,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if let Some(len) = self.expected {
             return Ok(Some(len));
         }
-        while self.header_len < self.header.len() {
-            let count = self
-                .reader
-                .read(&mut self.header[self.header_len..])
-                .await?;
+        while self.buf.len() < 4 {
+            if self.buf.capacity() - self.buf.len() < MIN_READ_SPACE {
+                self.buf.reserve(READ_BUF_BYTES);
+            }
+            let count = self.reader.read_buf(&mut self.buf).await?;
             if count == 0 {
-                if self.header_len == 0 {
+                if self.buf.is_empty() {
                     return Ok(None);
                 }
                 return Err(io::Error::new(
@@ -120,10 +121,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     "frame is incomplete",
                 ));
             }
-            self.header_len += count;
         }
-        let len = u32::from_be_bytes(self.header) as usize;
-        self.header_len = 0;
+        let header: [u8; 4] = self.buf[..4].try_into().unwrap();
+        self.buf.advance(4);
+        let len = u32::from_be_bytes(header) as usize;
         if len > self.max_frame_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -153,6 +154,46 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 io::ErrorKind::InvalidInput,
                 "TCP frame body length mismatch",
             ));
+        }
+        if len == 0 {
+            self.expected = None;
+            return Ok(Bytes::new());
+        }
+        if self.payload.is_empty() && len <= READ_BUF_BYTES {
+            if self.buf.len() >= len {
+                self.expected = None;
+                return Ok(self.buf.split_to(len).freeze());
+            }
+            while self.buf.len() < len {
+                let remaining = len - self.buf.len();
+                if self.buf.capacity() - self.buf.len() < remaining {
+                    self.buf.reserve(remaining.max(MIN_READ_SPACE));
+                }
+                let read = self.reader.read_buf(&mut self.buf);
+                let count = match idle_timeout {
+                    Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "frame body read timed out")
+                    })??,
+                    None => read.await?,
+                };
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "frame is incomplete",
+                    ));
+                }
+            }
+            self.expected = None;
+            return Ok(self.buf.split_to(len).freeze());
+        }
+        if !self.buf.is_empty() && self.payload.len() < len {
+            let take = self.buf.len().min(len - self.payload.len());
+            if self.payload.capacity() - self.payload.len() < take {
+                let grow = self.payload.len().max(take).min(len - self.payload.len());
+                self.payload.reserve_exact(grow);
+            }
+            self.payload.extend_from_slice(&self.buf[..take]);
+            self.buf.advance(take);
         }
         while self.payload.len() < len {
             let remaining = len - self.payload.len();

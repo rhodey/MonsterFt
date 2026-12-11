@@ -799,7 +799,7 @@ fn log_sizes_detects_sequence_gaps() {
     for i in 0..3 {
         log.append(
             &LogEntry {
-                term: 1,
+                term: (i as i64) + 1,
                 entry: vec![i; (i as usize) + 1],
             },
             None,
@@ -807,10 +807,38 @@ fn log_sizes_detects_sequence_gaps() {
         .unwrap();
     }
     assert_eq!(log.sizes(0, 10).unwrap(), vec![1, 2, 3]);
+    assert_eq!(log.term_at(-1).unwrap(), None);
+    assert_eq!(log.term_at(0).unwrap(), Some(1));
+    assert_eq!(log.term_at(1).unwrap(), Some(2));
+    assert_eq!(log.term_at(2).unwrap(), Some(3));
+    assert_eq!(log.term_at(3).unwrap(), None);
+    log.db().unwrap().execute_batch("BEGIN").unwrap();
+    log.append_batch(
+        &[
+            LogEntry {
+                term: 4,
+                entry: vec![4],
+            },
+            LogEntry {
+                term: 5,
+                entry: vec![5],
+            },
+        ],
+        None,
+    )
+    .unwrap();
+    log.db().unwrap().execute_batch("COMMIT").unwrap();
+    assert_eq!(log.term_at(3).unwrap(), Some(4));
+    assert_eq!(log.term_at(4).unwrap(), Some(5));
+    log.trim(2).unwrap();
+    assert_eq!(log.term_at(1).unwrap(), Some(2));
+    assert_eq!(log.term_at(2).unwrap(), Some(3));
+    assert_eq!(log.term_at(3).unwrap(), None);
     log.db()
         .unwrap()
         .execute("DELETE FROM raft_log WHERE seq = 1", [])
         .unwrap();
+    assert_eq!(log.term_at(1).unwrap(), None);
     assert_eq!(log.sizes(0, 10).unwrap_err().code, Some(Code::LogCorrupt));
     assert_eq!(log.sizes(1, 10).unwrap_err().code, Some(Code::LogCorrupt));
     log.close().unwrap();

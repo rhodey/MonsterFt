@@ -8,14 +8,17 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DEPTH: usize = 128;
 
 pub fn max_frame_bytes() -> Result<usize> {
-    let limit = crate::protocol::env_positive_usize("FT_MAX_FRAME_BYTES", MAX_FRAME_BYTES)?;
-    if limit <= HASH_BYTES || limit > u32::MAX as usize {
-        return Err(Error::new(
-            Code::ArgumentIllegal,
-            "FT_MAX_FRAME_BYTES is illegal",
-        ));
-    }
-    Ok(limit)
+    static LIMIT: std::sync::LazyLock<Result<usize>> = std::sync::LazyLock::new(|| {
+        let limit = crate::protocol::env_positive_usize("FT_MAX_FRAME_BYTES", MAX_FRAME_BYTES)?;
+        if limit <= HASH_BYTES || limit > u32::MAX as usize {
+            return Err(Error::new(
+                Code::ArgumentIllegal,
+                "FT_MAX_FRAME_BYTES is illegal",
+            ));
+        }
+        Ok(limit)
+    });
+    LIMIT.as_ref().copied().map_err(Clone::clone)
 }
 
 pub fn checksum(payload: &[u8]) -> [u8; HASH_BYTES] {

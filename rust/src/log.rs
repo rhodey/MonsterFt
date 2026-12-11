@@ -42,6 +42,7 @@ pub struct SqliteLog {
     pub head: Option<Vec<u8>>,
     pub begin: i64,
     pub election: Election,
+    prev_term: i64,
     iter_step: usize,
     connection: Option<Connection>,
 }
@@ -122,6 +123,7 @@ impl SqliteLog {
                 term: 0,
                 voted_for: None,
             },
+            prev_term: -1,
             iter_step,
             connection: None,
         })
@@ -209,10 +211,34 @@ impl SqliteLog {
         }
         self.seq = head.as_ref().map_or(-1, |row| row.seq);
         self.term = head.as_ref().map_or(-1, |row| row.term);
+        self.prev_term = -1;
         self.head = head.map(|row| row.entry);
         self.begin = begin.unwrap_or(-1);
         self.election = election;
         Ok(())
+    }
+
+    pub fn term_at(&self, seq: i64) -> Result<Option<i64>> {
+        self.db()?;
+        if seq < 0 || seq > self.seq || seq < self.begin {
+            return Ok(None);
+        }
+        if seq == self.seq {
+            return Ok(Some(self.term));
+        }
+        if self.prev_term >= 0 && seq == self.seq - 1 {
+            return Ok(Some(self.prev_term));
+        }
+        let term = self
+            .db()?
+            .prepare_cached("SELECT term FROM raft_log WHERE seq=?")?
+            .query_row([seq], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(|e| row_error(e, Code::LogCorrupt, "stored log term"))?;
+        if let Some(term) = term {
+            valid_nonnegative(term, "stored log term", Code::LogCorrupt)?;
+        }
+        Ok(term)
     }
 
     pub fn sizes(&self, from: i64, limit: usize) -> Result<Vec<usize>> {
@@ -318,6 +344,7 @@ impl SqliteLog {
         self.db()?
             .prepare_cached("INSERT INTO raft_log(seq,term,entry) VALUES(?,?,?)")?
             .execute(params![seq, data.term, data.entry])?;
+        self.prev_term = if self.seq >= 0 { self.term } else { -1 };
         self.seq = seq;
         self.term = data.term;
         self.head = Some(data.entry.clone());
@@ -368,6 +395,13 @@ impl SqliteLog {
             }
         }
         let last = data.last().expect("nonempty checked above");
+        self.prev_term = if data.len() >= 2 {
+            data[data.len() - 2].term
+        } else if self.seq >= 0 {
+            self.term
+        } else {
+            -1
+        };
         self.seq = end;
         self.term = last.term;
         self.head = Some(last.entry.clone());
@@ -380,6 +414,7 @@ impl SqliteLog {
     fn clear_head(&mut self) {
         self.seq = -1;
         self.term = -1;
+        self.prev_term = -1;
         self.head = None;
         self.begin = -1;
         self.election = Election {

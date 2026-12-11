@@ -307,14 +307,15 @@ impl Engine {
         if seq <= self.commit_seq {
             return Ok(());
         }
-        let record = self
-            .entry(ctx, seq)?
-            .ok_or_else(|| Error::new(Code::LogCorrupt, format!("check commit {seq} not found")))?;
-        if record.term != self.term {
+        let term =
+            ctx.store.log.term_at(seq)?.ok_or_else(|| {
+                Error::new(Code::LogCorrupt, format!("check commit {seq} not found"))
+            })?;
+        if term != self.term {
             return Ok(());
         }
         self.commit_seq = seq;
-        self.commit_term = record.term;
+        self.commit_term = term;
         self.event(
             ctx,
             Event::Commit {
@@ -478,13 +479,16 @@ impl Engine {
             );
             return Ok(());
         }
-        let previous = self.entry(ctx, seq_p)?;
-        if seq_p >= 0 && previous.is_none() {
-            return Err(Error::new(
-                Code::LogCorrupt,
-                format!("replication predecessor {seq_p} not found"),
-            ));
-        }
+        let term_p = if seq_p < 0 {
+            -1
+        } else {
+            ctx.store.log.term_at(seq_p)?.ok_or_else(|| {
+                Error::new(
+                    Code::LogCorrupt,
+                    format!("replication predecessor {seq_p} not found"),
+                )
+            })?
+        };
         let mut bytes = 0usize;
         let mut rows = 0usize;
         for size in ctx.store.log.sizes(begin, self.opts.rpc_max)? {
@@ -520,7 +524,7 @@ impl Engine {
             cid: cid.clone(),
             term: self.term,
             seq_p,
-            term_p: previous.map_or(-1, |r| r.term),
+            term_p,
             commit_seq: self.commit_seq,
             data: Some(data),
             repl_cancelled: None,
@@ -770,10 +774,8 @@ impl Engine {
                     self.rpc_error(ctx, from, cid, error, None);
                     return Ok(());
                 }
-                let previous = self.entry(ctx, seq_p)?;
-                if (seq_p >= 0 && previous.is_none())
-                    || previous.as_ref().map_or(-1, |p| p.term) != term_p
-                {
+                let previous = ctx.store.log.term_at(seq_p)?;
+                if (seq_p >= 0 && previous.is_none()) || previous.unwrap_or(-1) != term_p {
                     self.rpc_error(
                         ctx,
                         from,
@@ -817,14 +819,14 @@ impl Engine {
         if matched {
             let next = commit_seq.min(seq_p + count);
             if next > self.commit_seq {
-                let record = self.entry(ctx, next)?.ok_or_else(|| {
+                let term = ctx.store.log.term_at(next)?.ok_or_else(|| {
                     Error::new(
                         Code::LogCorrupt,
                         format!("rx append commit {next} not found"),
                     )
                 })?;
                 self.commit_seq = next;
-                self.commit_term = record.term;
+                self.commit_term = term;
                 self.event(
                     ctx,
                     Event::Commit {
