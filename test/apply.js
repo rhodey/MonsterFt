@@ -213,9 +213,9 @@ test('Apply fatal transaction loss and rollback failures preserve the original e
       const reply = await f.execute(1n, [buf('first'), buf('second')])
       await f.component.close()
       t.equal(reply?.type, 'err', `${mode} sends best-effort execution ERR`)
-      t.equal(reply?.code, Err.APPLY_ERROR)
+      t.equal(reply?.code, Err.SQLITE_ERROR)
       const fatal = f.diagnostics.filter(({ type }) => type === 'error').at(-1).err
-      t.equal(fatal.code, Err.APPLY_ERROR)
+      t.equal(fatal.code, Err.SQLITE_ERROR)
       t.equal(f.diagnostics.filter(({ type }) => type === 'warn').length, 1)
       t.equal(f.diagnostics[0].type, 'warn', 'item warning precedes fatal reporting')
       t.deepEqual(events, ['error', 'close'], 'one terminal error precedes cleanup notification')
@@ -464,10 +464,11 @@ test('Apply setup errors stay fatal without per-item warnings and cannot commit 
       const reply = await f.execute(0n, null)
       await f.component.close()
       t.deepEqual(events, ['error', 'close'], 'setup failure reports before successful cleanup')
+      const expectedCode = mode === 'throw' ? Err.APPLY_ERROR : Err.SQLITE_ERROR
       t.equal(reply?.type, 'err', 'fatal setup failure sends best-effort ERR')
-      t.equal(reply?.code, Err.APPLY_ERROR)
+      t.equal(reply?.code, expectedCode)
       const diagnostic = f.diagnostics.find(({ type }) => type === 'error').err
-      t.equal(diagnostic.code, Err.APPLY_ERROR)
+      t.equal(diagnostic.code, expectedCode)
       t.match(diagnostic.message, mode === 'throw' ? /setup error/ : /DB2 seq0 transaction ended/)
       t.equal(f.diagnostics.filter((event) => event.type === 'warn').length, 0)
       t.equal(f.diagnostics.filter((event) => event.type === 'fatal').length, 0)
@@ -868,13 +869,14 @@ test('session, receipt, disk-full and RELEASE failures abort the entire CMD', as
         }
       }
       const reply = await f.execute(1n, [buf('first'), buf('second')])
+      const expectedCode = mode === 'patchset' ? Err.APPLY_ERROR : Err.SQLITE_ERROR
       t.equal(reply?.type, 'err', `${mode}: returns best-effort ERR`)
-      t.equal(reply?.code, Err.APPLY_ERROR)
+      t.equal(reply?.code, expectedCode)
       await f.component.close()
       t.equal(closed, 1, `${mode}: session closed exactly once`)
       const errors = f.diagnostics.filter(({ type }) => type === 'error').map(({ err }) => err)
       const last = errors.at(-1)
-      t.equal(last.code, Err.APPLY_ERROR)
+      t.equal(last.code, expectedCode)
       if (mode === 'release') {
         t.equal(errors.length, 1, 'rollback failure produces one terminal error')
         t.ok(f.diagnostics.some(({ type, err }) => type === 'warn' && err.stack === original.stack),

@@ -320,7 +320,7 @@ class MonsterApply extends EventEmitter {
           throw Err.wrapError(err, Err.REPAIR_CORRUPT)
         }
         if (!msg.scrub || err.code !== Err.REPAIR_OUTSIDE) {
-          throw Err.wrapError(err, Err.APPLY_ERROR, '(apply) ')
+          throw Err.wrapError(err, err.code ?? Err.APPLY_ERROR, '(apply) ')
         }
         // No scrub receipt is committed. Proc persists the repair fence before
         // Gate coordinates shutdown, so Apply stays alive for that cleanup.

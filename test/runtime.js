@@ -117,8 +117,8 @@ test('random consumes the same full seed for identical jitter and CIDs', (t) => 
     t.notEqual(new Random(changed).cid(), new Random(seed).cid(),
       `the seed word at byte ${offset} contributes to the generator state`)
   }
-  t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.RPC_ILLEGAL)
-  t.throws(() => new Random(Buffer.alloc(15, 1)), (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.MONSTER_ILLEGAL)
+  t.throws(() => new Random(Buffer.alloc(15, 1)), (err) => err.code === Err.MONSTER_ILLEGAL)
   t.end()
 })
 
