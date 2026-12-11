@@ -59,7 +59,7 @@ test('protocol schemas retain bigint and hash boundaries without coercion', (t) 
     ['term', [0n, max], [-1n, max + 1n, 1, '1']],
     ['seq', [-1n, 0n, max], [-2n, max + 1n, 1, '1']],
     ['nonnegativeSeq', [0n, max], [-1n, max + 1n, 1]],
-    ['tickCount', [0n, max + 1n], [-1n, 1, '1']],
+    ['tickCount', [0n, max], [-1n, max + 1n, 1, '1']],
     ['timems', [0, Number.MAX_SAFE_INTEGER], [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, 1n]],
   ]) {
     for (const value of good) t.ok(schemas[name].validate(value), `${name} accepts ${value}`)

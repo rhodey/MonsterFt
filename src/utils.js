@@ -98,6 +98,9 @@ function createApply(db2, generation) {
 }
 
 function createMeta(db1, generation) {
+  if (!util.isSeed(generation)) {
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+  }
   db1.exec(`
     CREATE TABLE monsterft_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -178,6 +181,10 @@ function readMeta(db1) {
 }
 
 function copyApplyInto(db1, receipt) {
+  validateReceipt(receipt)
+  if (receipt.seq < 0n) {
+    corrupt('apply receipt sequence is corrupt')
+  }
   try {
     const result = db1.prepare(`
       UPDATE monsterft_meta

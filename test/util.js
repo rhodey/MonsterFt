@@ -1,6 +1,9 @@
 import test from 'tape'
 import { spawnSync } from 'node:child_process'
-import { oneShot } from '../src/util.js'
+import { DatabaseSync } from 'node:sqlite'
+import { oneShot, schemas, validate } from '../src/util.js'
+import { createMeta, copyApplyInto } from '../src/utils.js'
+import * as Err from '../src/error.js'
 
 test('oneShot preserves its first resolution', async (t) => {
   const shot = oneShot()
@@ -44,6 +47,26 @@ test('oneShot leaves unhandled rejection policy to its caller', (t) => {
     t.equal(child.status, handled ? 0 : 1,
       handled ? 'an explicit handler suppresses runtime failure' : 'an ignored rejection remains unhandled')
     if (!handled) { t.match(child.stderr, /Error: unhandled oneShot rejection/) }
+  }
+  t.end()
+})
+
+test('tickCount enforces i64 max and utils validate generation and receipts', (t) => {
+  t.equal(validate(schemas.tickCount, 9_223_372_036_854_775_807n, 'tickCount'), 9_223_372_036_854_775_807n)
+  t.throws(() => validate(schemas.tickCount, 9_223_372_036_854_775_808n, 'tickCount'),
+    (err) => err.code === Err.RPC_ILLEGAL)
+
+  const db = new DatabaseSync(':memory:', { readBigInts: true })
+  try {
+    t.throws(() => createMeta(db, Buffer.alloc(16, 0)),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL)
+    createMeta(db, Buffer.alloc(16, 1))
+    t.throws(() => copyApplyInto(db, { seq: -1n, entry_hash: null, local_digest: null }),
+      (err) => err.code === Err.MONSTER_CORRUPT)
+    t.throws(() => copyApplyInto(db, { seq: 0n, entry_hash: Buffer.alloc(4), local_digest: Buffer.alloc(16) }),
+      (err) => err.code === Err.MONSTER_CORRUPT)
+  } finally {
+    db.close()
   }
   t.end()
 })

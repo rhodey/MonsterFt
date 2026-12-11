@@ -29,7 +29,7 @@ const schemas = {
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
-  tickCount: z.bigint().min(0n),
+  tickCount: z.bigint().min(0n).max(MAX_INT),
   timems: z.number().int().min(0),
   buffer: z.custom(Buffer.isBuffer),
   bytes: z.custom((value) => value instanceof Uint8Array),

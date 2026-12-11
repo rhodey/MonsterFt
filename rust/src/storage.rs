@@ -683,10 +683,10 @@ pub fn verify_entry(db: &Connection, seq: i64, hash: &Digest, name: &str) -> Res
 
 pub fn copy_apply_into(db: &Connection, receipt: &Receipt) -> Result<()> {
     receipt.validate()?;
-    let previous = receipt
-        .seq
-        .checked_sub(1)
-        .ok_or_else(|| corrupt("apply receipt sequence is illegal"))?;
+    if receipt.seq < 0 {
+        return Err(corrupt("apply receipt sequence is illegal"));
+    }
+    let previous = receipt.seq - 1;
     let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,pending_cmd_seq=?,applied_local_digest=?
         WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10021)")?
         .execute(params![receipt.seq, receipt.entry_hash.as_ref().map(|h| h.as_slice()), if receipt.seq == 0 {None} else {Some(receipt.seq)},

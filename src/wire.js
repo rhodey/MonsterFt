@@ -121,7 +121,8 @@ function validateMsgPack(payload, maxDepth = MAX_DEPTH) {
 }
 
 function encodePayload(value) {
-  return detachEncoded(encoder.pack(value), maxFrameBytes() - HASH_BYTES)
+  const limit = maxFrameBytes() - HASH_BYTES
+  return detachEncoded(encoder.pack(value), limit)
 }
 
 function decodePayload(payload) {
@@ -151,8 +152,9 @@ function framePayload(payload, hash) {
 }
 
 function encodeFrame(value) {
+  const limit = maxFrameBytes()
   // Encode directly after the space reserved for the checksum.
-  const frame = detachEncoded(encoder.pack(value, RESERVE_START_SPACE | HASH_BYTES), maxFrameBytes())
+  const frame = detachEncoded(encoder.pack(value, RESERVE_START_SPACE | HASH_BYTES), limit)
   checksum(frame.subarray(HASH_BYTES)).copy(frame, 0)
   return frame
 }

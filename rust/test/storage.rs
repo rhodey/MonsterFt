@@ -809,3 +809,19 @@ fn log_sizes_detects_sequence_gaps() {
     assert_eq!(log.sizes(1, 10).unwrap_err().code, Some(Code::LogCorrupt));
     log.close().unwrap();
 }
+
+#[test]
+fn copy_apply_into_rejects_initial_negative_receipt_as_corrupt() {
+    let locals = Locals::new();
+    let initial = Receipt {
+        seq: -1,
+        entry_hash: None,
+        local_digest: None,
+    };
+    assert_eq!(
+        storage::copy_apply_into(locals.stores[0].db().unwrap(), &initial)
+            .unwrap_err()
+            .code,
+        Some(Code::MonsterCorrupt)
+    );
+}
