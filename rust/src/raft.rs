@@ -307,9 +307,9 @@ impl Engine {
         if seq <= self.commit_seq {
             return Ok(());
         }
-        let record = self.entry(ctx, seq)?.ok_or_else(|| {
-            Error::new(Code::LogCorrupt, format!("check commit {seq} not found"))
-        })?;
+        let record = self
+            .entry(ctx, seq)?
+            .ok_or_else(|| Error::new(Code::LogCorrupt, format!("check commit {seq} not found")))?;
         if record.term != self.term {
             return Ok(());
         }

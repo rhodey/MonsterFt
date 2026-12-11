@@ -849,10 +849,7 @@ impl ProtocolStore {
         validate_generation(generation)?;
         if self.log.is_open() {
             if self.generation.as_ref() != Some(generation) {
-                return Err(Error::new(
-                    Code::GenerationDiff,
-                    "DB1 generation different",
-                ));
+                return Err(Error::new(Code::GenerationDiff, "DB1 generation different"));
             }
             return self.check_generation();
         }

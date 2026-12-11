@@ -739,7 +739,10 @@ fn store_open_adopt_digest_and_reconcile_clean_up_on_error() {
     locals.stores[2]
         .db()
         .unwrap()
-        .execute("UPDATE monsterft_meta SET generation=? WHERE id=1", [&[5u8; 16][..]])
+        .execute(
+            "UPDATE monsterft_meta SET generation=? WHERE id=1",
+            [&[5u8; 16][..]],
+        )
         .unwrap();
     assert_eq!(
         locals.stores[2].adopt().unwrap_err().code,
@@ -761,7 +764,10 @@ fn store_open_adopt_digest_and_reconcile_clean_up_on_error() {
     locals.stores[0]
         .db()
         .unwrap()
-        .execute("UPDATE monsterft_meta SET generation=? WHERE id=1", [&[6u8; 16][..]])
+        .execute(
+            "UPDATE monsterft_meta SET generation=? WHERE id=1",
+            [&[6u8; 16][..]],
+        )
         .unwrap();
     assert_eq!(
         locals.stores[0].reconcile().unwrap_err().code,

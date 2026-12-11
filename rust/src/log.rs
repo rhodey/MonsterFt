@@ -228,7 +228,8 @@ impl SqliteLog {
         })?;
         rows.enumerate()
             .map(|(offset, row)| {
-                let (seq, size) = row.map_err(|e| row_error(e, Code::LogCorrupt, "stored log size"))?;
+                let (seq, size) =
+                    row.map_err(|e| row_error(e, Code::LogCorrupt, "stored log size"))?;
                 let expected = from
                     .checked_add(offset as i64)
                     .ok_or_else(|| Error::new(Code::LogCorrupt, "stored log sequence overflow"))?;

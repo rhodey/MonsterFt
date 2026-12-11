@@ -226,8 +226,16 @@ fn platform_endpoint_streams_large_bidirectional_and_burst_under_backpressure() 
         tokio::try_join!(a.ready(), b.ready()).unwrap();
 
         // Simultaneous bidirectional 4 MiB frames exceed the 32-slot x 64 KiB ring in both directions.
-        let big_a = Bytes::from((0..(4 * 1024 * 1024)).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-        let big_b = Bytes::from((0..(4 * 1024 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect::<Vec<_>>());
+        let big_a = Bytes::from(
+            (0..(4 * 1024 * 1024))
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let big_b = Bytes::from(
+            (0..(4 * 1024 * 1024))
+                .map(|i| ((i * 7 + 3) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
         a.sender().send(big_a.clone()).unwrap();
         b.sender().send(big_b.clone()).unwrap();
         let (got_a, got_b) = tokio::time::timeout(Duration::from_secs(10), async {

@@ -136,7 +136,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub async fn recv_body(&mut self, len: usize) -> io::Result<Bytes> {
         self.recv_body_inner(len, None).await
     }
-    pub async fn recv_body_timeout(&mut self, len: usize, idle_timeout: Duration) -> io::Result<Bytes> {
+    pub async fn recv_body_timeout(
+        &mut self,
+        len: usize,
+        idle_timeout: Duration,
+    ) -> io::Result<Bytes> {
         self.recv_body_inner(len, Some(idle_timeout)).await
     }
     async fn recv_body_inner(
@@ -237,15 +241,35 @@ pub(crate) fn configure_socket(stream: &TcpStream) -> io::Result<()> {
     let fd = stream.as_raw_fd();
     set_sockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
     #[cfg(target_os = "macos")]
-    set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, KEEPALIVE_IDLE_SECS);
+    set_sockopt(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPALIVE,
+        KEEPALIVE_IDLE_SECS,
+    );
     #[cfg(target_os = "linux")]
     {
-        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS);
-        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS);
+        set_sockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            KEEPALIVE_IDLE_SECS,
+        );
+        set_sockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            TCP_USER_TIMEOUT_MS,
+        );
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_INTERVAL_SECS);
+        set_sockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            KEEPALIVE_INTERVAL_SECS,
+        );
         set_sockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_PROBES);
     }
     Ok(())

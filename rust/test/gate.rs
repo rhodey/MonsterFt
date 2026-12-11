@@ -1834,7 +1834,11 @@ async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_s
             .into();
             h.trigger();
             for (to, input) in h.next_input().await {
-                h.complete(&to, &input, outputs(std::slice::from_ref(&prepare_out), &to));
+                h.complete(
+                    &to,
+                    &input,
+                    outputs(std::slice::from_ref(&prepare_out), &to),
+                );
             }
             for _ in 0..3 {
                 let (to, _frame) = h.local.recv().await.unwrap();
@@ -1865,8 +1869,10 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
     LocalSet::new()
         .run_until(async {
             // 1. Drain rejects with SendError when ordered queue is full, without stopping Gate.
-            let mut opts = GateOptions::default();
-            opts.mailbox_capacity = 4;
+            let opts = GateOptions {
+                mailbox_capacity: 4,
+                ..Default::default()
+            };
             let mut h = Harness::with_options(opts.clone());
             let driver = h.start();
             h.open().await;
@@ -1900,7 +1906,8 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
                 hello_cids.push((to, req.cid().to_owned()));
             }
             // Queue 4 valid cluster frames while Stage::Hello is active (filling self.queue to 4).
-            let payload = wire::encode_payload(&Value::Map(vec![("type".into(), "ping".into())])).unwrap();
+            let payload =
+                wire::encode_payload(&Value::Map(vec![("type".into(), "ping".into())])).unwrap();
             let cluster_frame = wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
             for _ in 0..4 {
                 h2.gate.on_receive(cluster_frame.clone(), None).unwrap();
@@ -1909,10 +1916,10 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
             // Complete Hello -> Open -> Capture -> Adopt -> Reconcile -> Ready.
             for (to, cid) in hello_cids {
                 let mut reply = LocalReply::ack(cid);
-                if to != "apply" {
-                    if let LocalReply::Ack { append_timeout, .. } = &mut reply {
-                        *append_timeout = Some(100);
-                    }
+                if to != "apply"
+                    && let LocalReply::Ack { append_timeout, .. } = &mut reply
+                {
+                    *append_timeout = Some(100);
                 }
                 h2.gate
                     .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
@@ -1925,22 +1932,20 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
                 let req: StartupRequest = wire::decode_frame(&frame).unwrap();
                 let mut reply = LocalReply::ack(req.cid());
                 let is_ready = matches!(req, StartupRequest::Ready { .. });
-                if matches!(req, StartupRequest::Capture { .. }) {
-                    if let LocalReply::Ack { selection, .. } = &mut reply {
-                        *selection = Some(Capture {
-                            state: [1; 16],
-                            receipt: [2; 16],
-                            donor: monsterft::storage::ProcRole::A,
-                        });
-                    }
-                } else if matches!(req, StartupRequest::Reconcile { .. }) {
-                    if let LocalReply::Ack { state, .. } = &mut reply {
-                        *state = Some([3; 16]);
-                    }
-                } else if is_ready {
-                    if let LocalReply::Ack { page_count, .. } = &mut reply {
-                        *page_count = Some(2);
-                    }
+                if matches!(req, StartupRequest::Capture { .. })
+                    && let LocalReply::Ack { selection, .. } = &mut reply
+                {
+                    *selection = Some(Capture {
+                        state: [1; 16],
+                        receipt: [2; 16],
+                        donor: monsterft::storage::ProcRole::A,
+                    });
+                } else if matches!(req, StartupRequest::Reconcile { .. })
+                    && let LocalReply::Ack { state, .. } = &mut reply
+                {
+                    *state = Some([3; 16]);
+                } else if is_ready && let LocalReply::Ack { page_count, .. } = &mut reply {
+                    *page_count = Some(2);
                 }
                 h2.gate
                     .on_receive(wire::encode_frame(&reply).unwrap(), Some(&to))
@@ -2104,11 +2109,7 @@ async fn gate_rejects_oversized_append_with_argument_illegal_and_internal_codes_
                 Some(Code::ArgumentIllegal)
             );
             assert_eq!(
-                h.gate
-                    .append_batch(vec![oversized])
-                    .await
-                    .unwrap_err()
-                    .code,
+                h.gate.append_batch(vec![oversized]).await.unwrap_err().code,
                 Some(Code::ArgumentIllegal)
             );
             assert!(h.gate.is_open());

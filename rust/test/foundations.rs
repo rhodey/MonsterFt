@@ -298,10 +298,16 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         seq: Some(1),
         hash: None,
     };
-    assert_eq!(partial.validate(false).unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        partial.validate(false).unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
     partial.seq = Some(-1);
     partial.hash = Some([1; 16]);
-    assert_eq!(partial.validate(false).unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        partial.validate(false).unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
 
     // Entry::RepairBegin rejects sessions that already carry seq/hash.
     let begin = Entry::RepairBegin {
@@ -362,7 +368,10 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
             }),
         },
     };
-    assert_eq!(bad_apply.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        bad_apply.validate().unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
 
     // Event::validate rejects overlapping sync agree/disagree and !quorum with agree.
     let status = Status {
@@ -382,7 +391,10 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         agree: vec!["a".into(), "b".into()],
         disagree: vec!["b".into()],
     };
-    assert_eq!(overlap.validate(&nodes, "a").unwrap_err().code, Some(Code::RpcIllegal));
+    assert_eq!(
+        overlap.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
     let bogus_no_quorum = Event::Sync {
         status,
         cmd_seq: 1,

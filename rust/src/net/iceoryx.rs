@@ -385,8 +385,7 @@ impl IpcEndpoint {
             }
             if self.header_len < 4 {
                 let take = (4 - self.header_len).min(rest.len());
-                self.header[self.header_len..self.header_len + take]
-                    .copy_from_slice(&rest[..take]);
+                self.header[self.header_len..self.header_len + take].copy_from_slice(&rest[..take]);
                 self.header_len += take;
                 rest = &rest[take..];
                 if self.header_len == 4

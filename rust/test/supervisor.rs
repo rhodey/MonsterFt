@@ -984,7 +984,8 @@ fn before_repair_veto_runs_after_reaping_and_cleanup_and_stops_restarts() {
 }
 
 #[test]
-fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_handle_drains_cleanly() {
+fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_handle_drains_cleanly()
+ {
     run(async {
         // 1. close(false) stops Gate admission synchronously before yielding.
         {
@@ -1001,7 +1002,10 @@ fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_ha
             supervisor.open().await?;
             let gate = supervisor.gate().unwrap();
             let closing = supervisor.close(false);
-            assert!(!gate.is_open(), "close must stop Gate admission synchronously");
+            assert!(
+                !gate.is_open(),
+                "close must stop Gate admission synchronously"
+            );
             closing.await?;
             task.await.unwrap();
         }
@@ -1060,7 +1064,8 @@ fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_ha
 }
 
 #[test]
-fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repair_error_observes_stopped() {
+fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repair_error_observes_stopped()
+ {
     run(async {
         let dir = tempfile::tempdir().unwrap();
         let records = Rc::new(RefCell::new(Vec::<Rc<Run>>::new()));
@@ -1132,7 +1137,10 @@ fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repai
         // Wait for attempt 1 to enter repair_setup and verify supervisor.gate() is exposed.
         until(|| records.borrow().len() == 2 && supervisor.gate().is_some()).await;
         let second = records.borrow()[1].clone();
-        assert!(second.children.borrow().is_empty(), "repair_setup spawns no owners");
+        assert!(
+            second.children.borrow().is_empty(),
+            "repair_setup spawns no owners"
+        );
         assert!(
             supervisor.gate().is_some(),
             "supervisor.gate() must be published during repair_setup"

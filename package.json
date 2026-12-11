@@ -17,6 +17,7 @@
   },
   "scripts": {
     "test": "tape test/*.js",
+    "testnix": "./nix/run.sh npm run test",
     "test:types": "node test/types/run.js"
   },
   "dependencies": {

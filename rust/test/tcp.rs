@@ -423,7 +423,9 @@ fn inbound_connection_limit_and_single_byte_outgoing_rejection() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, members["b"].port))
             .await
             .unwrap();
-        let mut a = TcpCluster::open("a", members.clone(), options()).await.unwrap();
+        let mut a = TcpCluster::open("a", members.clone(), options())
+            .await
+            .unwrap();
         let warnings = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let seen = warnings.clone();
         a.sender()
@@ -560,8 +562,12 @@ fn mixed_size_budget_waiters_reentrant_warn_and_recv_after_stop() {
         let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
 
         let mut filler = TcpStream::connect(addr).await.unwrap();
-        tcp::write_frame(&mut filler, &[1u8; 100], 200).await.unwrap();
-        tcp::write_frame(&mut filler, &[2u8; 80], 200).await.unwrap();
+        tcp::write_frame(&mut filler, &[1u8; 100], 200)
+            .await
+            .unwrap();
+        tcp::write_frame(&mut filler, &[2u8; 80], 200)
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let mut big = TcpStream::connect(addr).await.unwrap();

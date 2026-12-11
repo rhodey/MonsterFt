@@ -838,7 +838,8 @@ async fn startup_sqlite_busy_replies_with_sqlite_error_and_stopped_run_skips_que
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_without_item_rejection() {
+async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_without_item_rejection()
+ {
     use monsterft::{
         local::{LocalReply, Received, SendFrame},
         rpc::ApplyRequest,
@@ -891,7 +892,11 @@ async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_wi
         let err = apply.run(rx, send).await.unwrap_err();
         assert_eq!(err.code, Some(Code::RepairCorrupt), "sql_code={sql_code}");
         assert_eq!(err.sql_code, Some(sql_code), "sql_code={sql_code}");
-        assert_eq!(*calls.borrow(), 1, "second item must not run after corruption");
+        assert_eq!(
+            *calls.borrow(),
+            1,
+            "second item must not run after corruption"
+        );
         assert!(
             matches!(
                 replies.borrow().last().unwrap(),

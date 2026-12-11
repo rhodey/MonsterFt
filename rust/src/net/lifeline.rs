@@ -33,9 +33,8 @@ impl LifetimePipe {
         #[cfg(target_os = "linux")]
         {
             // SAFETY: pipe2 initializes both descriptors on success; neither is shared yet.
-            if unsafe {
-                libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK)
-            } != 0
+            if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }
+                != 0
             {
                 return Err(io::Error::last_os_error());
             }

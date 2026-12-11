@@ -427,7 +427,8 @@ impl RepairTarget {
                 .validate()
                 .map_err(|e| e.with_code(Code::RpcIllegal))?;
             let repair_pages = self.0.borrow().prepared.settings.repair_pages;
-            let group_count = u64::from(status.db2.info.page_count).div_ceil(u64::from(repair_pages));
+            let group_count =
+                u64::from(status.db2.info.page_count).div_ceil(u64::from(repair_pages));
             if !status.session.same_attempt(admission)
                 || status.session.seq != Some(status.boundary.seq)
                 || status.session.hash != Some(status.boundary.hash)

@@ -795,10 +795,7 @@ impl Engine {
         let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
             if command_bytes(&request.items, self.nodes.len()) > max_bytes {
-                Err(Error::new(
-                    Code::RpcIllegal,
-                    "command items are illegal",
-                ))
+                Err(Error::new(Code::RpcIllegal, "command items are illegal"))
             } else if self.state != State::Leader && self.leader.is_none() {
                 Err(Error::new(Code::NoLeader, "forward no leader"))
             } else {
@@ -877,20 +874,20 @@ impl Engine {
                 };
                 let max_bytes = wire::max_frame_bytes()?;
                 let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
-                        Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
-                    } else if self.state != State::Leader {
-                        Err(Error::new(Code::NotLeader, "node not leader"))
-                    } else if term != self.term {
-                        Err(Error::new(Code::TermDiff, "node term different"))
-                    } else {
-                        self.available().and_then(|()| {
-                            if self.commands.len() >= self.max_commands {
-                                Err(Error::new(Code::SendError, "leader command queue is full"))
-                            } else {
-                                Ok(())
-                            }
-                        })
-                    };
+                    Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
+                } else if self.state != State::Leader {
+                    Err(Error::new(Code::NotLeader, "node not leader"))
+                } else if term != self.term {
+                    Err(Error::new(Code::TermDiff, "node term different"))
+                } else {
+                    self.available().and_then(|()| {
+                        if self.commands.len() >= self.max_commands {
+                            Err(Error::new(Code::SendError, "leader command queue is full"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                };
                 if let Err(error) = validation {
                     self.reply(ctx, &mut request, Some(error.clone()), -1, None);
                     self.warn(ctx, error);

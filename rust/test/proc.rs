@@ -1091,7 +1091,10 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     let mut locals = LocalProcs::new();
     let other = rusqlite::Connection::open(&locals.procs[0].store.log.path).unwrap();
     other
-        .execute("UPDATE monsterft_meta SET generation = zeroblob(16) WHERE id = 1", [])
+        .execute(
+            "UPDATE monsterft_meta SET generation = zeroblob(16) WHERE id = 1",
+            [],
+        )
         .unwrap();
     let before = locals.replies[0].borrow().len();
     let cid = rpc_id("corrupt-gen");

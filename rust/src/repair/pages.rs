@@ -738,7 +738,9 @@ pub async fn validate_repair(
         storage::read_apply(db)
     })?;
     if receipt != boundary.receipt {
-        return Err(repair_failed("DB2 receipt differs from the repair boundary"));
+        return Err(repair_failed(
+            "DB2 receipt differs from the repair boundary",
+        ));
     }
     image.close()?;
     let mut agreed = None;

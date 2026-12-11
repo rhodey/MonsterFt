@@ -214,7 +214,10 @@ impl RepairInput {
                     let info: PinInfo = crate::local::decode_value(value.clone())?;
                     validate_info(&info.info)?;
                     if info.receipt.seq < 0 {
-                        return Err(Error::new(Code::RpcIllegal, "repair pin receipt is illegal"));
+                        return Err(Error::new(
+                            Code::RpcIllegal,
+                            "repair pin receipt is illegal",
+                        ));
                     }
                     info.receipt
                         .validate()

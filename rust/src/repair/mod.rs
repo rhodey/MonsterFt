@@ -98,7 +98,10 @@ impl Engine {
             };
             let start = self.scrub_next_page;
             if cycle_end < start {
-                return Err(Error::new(Code::MonsterCorrupt, "scrub progress is corrupt"));
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "scrub progress is corrupt",
+                ));
             }
             return Ok(Some(CommandRequest {
                 to: String::new(),
