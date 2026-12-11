@@ -160,7 +160,7 @@ pub fn cleanup_namespace(namespace: &IpcNamespace) -> io::Result<()> {
     Node::<ipc::Service>::list(&config, |state| {
         match state {
             NodeState::Dead(view) => {
-                if let Err(e) = view.try_remove_stale_resources() {
+                if let Err(e) = view.blocking_remove_stale_resources(Duration::from_secs(5)) {
                     error = Some(other(e));
                 }
             }
