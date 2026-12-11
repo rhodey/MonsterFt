@@ -2,7 +2,7 @@
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
+    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State, command_bytes},
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
@@ -10,13 +10,6 @@ use crate::{
 use bytes::Bytes;
 use rusqlite::{Params, params};
 use std::collections::BTreeMap;
-
-fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
-    items.iter().fold(
-        64usize.saturating_add(9usize.saturating_mul(nodes)),
-        |total, item| total.saturating_add(item.len()).saturating_add(5),
-    )
-}
 
 impl Engine {
     fn repair_error(&self, state: Option<i64>) -> Error {
@@ -803,7 +796,7 @@ impl Engine {
         let validation = self.available().and_then(|()| {
             if command_bytes(&request.items, self.nodes.len()) > max_bytes {
                 Err(Error::new(
-                    Code::ArgumentIllegal,
+                    Code::RpcIllegal,
                     "command items are illegal",
                 ))
             } else if self.state != State::Leader && self.leader.is_none() {

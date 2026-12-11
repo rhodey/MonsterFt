@@ -161,7 +161,7 @@ function readRepairImage(db, kind='db2', schema='main') {
     },
     async inventory(groupPages, options={}) {
       if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
-        throw new Err.ErrorWithCode('repair group size is illegal', Err.ARGUMENT_ILLEGAL)
+        throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
       }
       await image.prepare(options)
       const hashes = []

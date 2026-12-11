@@ -15,7 +15,7 @@ impl Random {
     pub fn new(seed: [u8; 16]) -> Result<Self> {
         if seed == [0; 16] {
             return Err(Error::new(
-                Code::RpcIllegal,
+                Code::MonsterIllegal,
                 "seed must be a nonzero 16-byte value",
             ));
         }
@@ -41,7 +41,7 @@ impl Random {
     pub fn int(&mut self, min: u64, max: u64) -> Result<u64> {
         if min > max {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::MonsterIllegal,
                 "random interval is illegal",
             ));
         }

@@ -216,9 +216,9 @@ impl SqliteLog {
     }
 
     pub fn sizes(&self, from: i64, limit: usize) -> Result<Vec<usize>> {
-        valid_nonnegative(from, "seq", Code::ArgumentIllegal)?;
+        valid_nonnegative(from, "seq", Code::RaftIllegal)?;
         if limit == 0 || limit > i64::MAX as usize {
-            return Err(Error::new(Code::ArgumentIllegal, "limit must be int > 0"));
+            return Err(Error::new(Code::RaftIllegal, "limit must be int > 0"));
         }
         let mut statement = self.db()?.prepare_cached(
             "SELECT seq,length(entry) FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
@@ -246,9 +246,9 @@ impl SqliteLog {
 
     /// A bounded range, retaining the JS iterator's gap checks and trailing-range behavior.
     pub fn range(&self, from: i64, through: i64, limit: usize) -> Result<Vec<LogRow>> {
-        valid_nonnegative(from, "seq", Code::ArgumentIllegal)?;
+        valid_nonnegative(from, "seq", Code::RaftIllegal)?;
         if limit == 0 || limit > i64::MAX as usize {
-            return Err(Error::new(Code::ArgumentIllegal, "limit must be int > 0"));
+            return Err(Error::new(Code::RaftIllegal, "limit must be int > 0"));
         }
         let mut statement = self.db()?.prepare_cached(
             "SELECT seq,term,entry FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
@@ -268,7 +268,7 @@ impl SqliteLog {
 
     pub fn iter(&self, from: i64) -> Result<LogIter<'_>> {
         self.db()?;
-        valid_nonnegative(from, "seq", Code::ArgumentIllegal)?;
+        valid_nonnegative(from, "seq", Code::RaftIllegal)?;
         Ok(LogIter {
             log: self,
             next: Some(from),
@@ -279,7 +279,7 @@ impl SqliteLog {
 
     pub fn election(&mut self, term: i64, voted_for: Option<String>) -> Result<()> {
         let election = Election { term, voted_for };
-        validate_election(&election, Code::ArgumentIllegal)?;
+        validate_election(&election, Code::RaftIllegal)?;
         self.db()?.prepare_cached("INSERT INTO raft_election(id,current_term,voted_for) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET current_term=excluded.current_term,voted_for=excluded.voted_for")?
             .execute(params![election.term, election.voted_for])?;
         self.election = election;
@@ -288,7 +288,7 @@ impl SqliteLog {
 
     pub fn trim(&mut self, seq: i64) -> Result<()> {
         if seq < -1 {
-            return Err(Error::new(Code::ArgumentIllegal, "seq must be >= -1"));
+            return Err(Error::new(Code::RaftIllegal, "seq must be >= -1"));
         }
         self.db()?;
         if self.seq <= seq {
@@ -302,15 +302,15 @@ impl SqliteLog {
 
     pub fn append(&mut self, data: &LogEntry, seq: Option<i64>) -> Result<i64> {
         self.db()?;
-        valid_nonnegative(data.term, "term", Code::ArgumentIllegal)?;
+        valid_nonnegative(data.term, "term", Code::RaftIllegal)?;
         let next = self
             .seq
             .checked_add(1)
-            .ok_or_else(|| Error::new(Code::ArgumentIllegal, "log sequence overflow"))?;
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "log sequence overflow"))?;
         let seq = seq.unwrap_or(next);
         if next != seq {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::RaftIllegal,
                 format!("next {next} !== {seq}"),
             ));
         }
@@ -330,29 +330,29 @@ impl SqliteLog {
         let db = self.db()?;
         if data.is_empty() {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::RaftIllegal,
                 "data must be array with length > 0",
             ));
         }
         for entry in data {
-            valid_nonnegative(entry.term, "term", Code::ArgumentIllegal)?;
+            valid_nonnegative(entry.term, "term", Code::RaftIllegal)?;
         }
         let next = self
             .seq
             .checked_add(1)
-            .ok_or_else(|| Error::new(Code::ArgumentIllegal, "log sequence overflow"))?;
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "log sequence overflow"))?;
         let seq = seq.unwrap_or(next);
         if seq != next {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::RaftIllegal,
                 format!("next {next} !== {seq}"),
             ));
         }
         let count = i64::try_from(data.len() - 1)
-            .map_err(|_| Error::new(Code::ArgumentIllegal, "log batch too large"))?;
+            .map_err(|_| Error::new(Code::RaftIllegal, "log batch too large"))?;
         let end = seq
             .checked_add(count)
-            .ok_or_else(|| Error::new(Code::ArgumentIllegal, "log sequence overflow"))?;
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "log sequence overflow"))?;
         if db.is_autocommit() {
             return Err(Error::new(
                 Code::RaftIllegal,

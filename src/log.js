@@ -51,7 +51,7 @@ class SQLiteLog {
     }
   }
 
-  _validateSeq(seq, empty=false, code=Err.ARGUMENT_ILLEGAL, name='seq') {
+  _validateSeq(seq, empty=false, code=Err.RAFT_ILLEGAL, name='seq') {
     const min = empty ? -1n : 0n
     if (typeof seq !== 'bigint') {
       throw new Err.ErrorWithCode(`${name} must be bigint`, code)
@@ -64,7 +64,7 @@ class SQLiteLog {
     }
   }
 
-  _validateEntry(data, code=Err.ARGUMENT_ILLEGAL) {
+  _validateEntry(data, code=Err.RAFT_ILLEGAL) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       throw new Err.ErrorWithCode('data must be object', code)
     }
@@ -74,7 +74,7 @@ class SQLiteLog {
     }
   }
 
-  _validateElection(term, votedFor, code=Err.ARGUMENT_ILLEGAL) {
+  _validateElection(term, votedFor, code=Err.RAFT_ILLEGAL) {
     this._validateSeq(term, false, code, 'term')
     if (votedFor !== null &&
         (typeof votedFor !== 'string' || votedFor.length <= 0)) {
@@ -98,7 +98,7 @@ class SQLiteLog {
       this._validateSeq(seq)
       if (!Number.isSafeInteger(limit) || limit <= 0) {
         throw new Err.ErrorWithCode(
-          'limit must be int > 0', Err.ARGUMENT_ILLEGAL)
+          'limit must be int > 0', Err.RAFT_ILLEGAL)
       }
       return this._statements.sizes.all(seq, this.seq, limit).map((row, idx) => {
         const expected = seq + BigInt(idx)
@@ -157,7 +157,7 @@ class SQLiteLog {
       const iterStepSize = opts.iterStepSize ?? this.iterStepSize
       if (!Number.isSafeInteger(iterStepSize) || iterStepSize <= 0) {
         throw new Err.ErrorWithCode(
-          'iterStepSize must be int > 0', Err.ARGUMENT_ILLEGAL)
+          'iterStepSize must be int > 0', Err.RAFT_ILLEGAL)
       }
 
       const log = this
@@ -221,7 +221,7 @@ class SQLiteLog {
       this._validateEntry(data)
       if (next !== seq) {
         throw new Err.ErrorWithCode(
-          `next ${next} !== ${seq}`, Err.ARGUMENT_ILLEGAL)
+          `next ${next} !== ${seq}`, Err.RAFT_ILLEGAL)
       }
 
       const { term, entry: head } = data
@@ -240,11 +240,11 @@ class SQLiteLog {
     try {
       this._assertOpen()
       if (!Array.isArray(data)) {
-        throw new Err.ErrorWithCode('data must be array', Err.ARGUMENT_ILLEGAL)
+        throw new Err.ErrorWithCode('data must be array', Err.RAFT_ILLEGAL)
       }
       if (data.length <= 0) {
         throw new Err.ErrorWithCode(
-          'data must be array with length > 0', Err.ARGUMENT_ILLEGAL)
+          'data must be array with length > 0', Err.RAFT_ILLEGAL)
       }
       data.forEach((entry) => this._validateEntry(entry))
 
@@ -253,7 +253,7 @@ class SQLiteLog {
       this._validateSeq(seq)
       if (next !== seq) {
         throw new Err.ErrorWithCode(
-          `next ${next} !== ${seq}`, Err.ARGUMENT_ILLEGAL)
+          `next ${next} !== ${seq}`, Err.RAFT_ILLEGAL)
       }
 
       const end = seq + BigInt(data.length - 1)

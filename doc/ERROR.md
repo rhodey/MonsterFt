@@ -2,11 +2,14 @@
 
 Function notes for [src/error.js](../src/error.js), in source order.
 
-`RPC_ILLEGAL` covers invalid message formats, unsupported types, inconsistent
-fields, and fixed routing contracts. `RAFT_ILLEGAL` covers violations of Raft
-state or transaction requirements. `MONSTER_ILLEGAL` covers violations of
-startup, execution order, pending work, or local coordination state, including
-the Proc executor. These categories do not determine warn or fatal handling.
+`ARGUMENT_ILLEGAL` is reserved for caller mistakes on public APIs, public
+constructors and options, and user-configured environment variables.
+`RPC_ILLEGAL` guards receive boundaries (invalid message formats, unsupported
+types, inconsistent fields, and fixed routing contracts). `RAFT_ILLEGAL` covers
+internal Raft state, log operation, or transaction invariants. `MONSTER_ILLEGAL`
+covers internal startup, execution order, pending work, or local coordination
+invariants, including the Proc executor. These categories do not determine warn
+or fatal handling.
 
 `RPC_TIMEOUT` covers individual peer request deadlines. Append waits and data
 replication retain `APPEND_TIMEOUT`; heartbeats retain `HEARTBEAT_TIMEOUT`.

@@ -250,10 +250,13 @@ const validateOutcomeRequestMsg = (msg) =>
 const validateOutcomeMsg = (msg) =>
   validate(monsterSchemas.outcomeReport, msg, 'outcome')
 
-function validateCommandResult(message, count) {
+const commandBytes = (items, nodes) =>
+  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+
+function validateCommandResult(message, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(commandResultSchema, message, 'command result')
   if (message.results.length !== count) {
-    fail('command result results has illegal length', Err.MONSTER_ILLEGAL)
+    fail('command result results has illegal length', lengthCode)
   }
   return message
 }
@@ -432,7 +435,7 @@ function parseProcRequest(message, id, nodes) {
 export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
-  parseOutput, validateEvent, validateCommandResult, decodeEntry,
+  parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
   asBuffer, outcomesWire, outcomesPublic, digestCmd, assertEncodable,
   digestEntry, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,

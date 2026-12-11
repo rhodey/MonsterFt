@@ -57,7 +57,7 @@ function checkGeneration(db, table, generation, statement = null) {
 
 function claimGeneration(db, table, generation) {
   if (!util.isSeed(generation)) {
-    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
   }
   if (!db.isTransaction) {
     throw new Err.ErrorWithCode('generation claim requires a transaction', Err.MONSTER_ILLEGAL)
@@ -99,7 +99,7 @@ function createApply(db2, generation) {
 
 function createMeta(db1, generation) {
   if (!util.isSeed(generation)) {
-    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
   }
   db1.exec(`
     CREATE TABLE monsterft_meta (

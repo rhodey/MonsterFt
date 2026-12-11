@@ -376,7 +376,7 @@ impl RepairImage {
     ) -> Result<Inventory> {
         if !(1..=MAX_PAGE).contains(&group_pages) {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::MonsterIllegal,
                 "repair group size is illegal",
             ));
         }

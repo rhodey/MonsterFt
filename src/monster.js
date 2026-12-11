@@ -14,8 +14,6 @@ const PHASE_DECISION = 'decision'
 const PHASE_SYNC = 'sync'
 
 const failure = (message, code) => new Err.ErrorWithCode(message, code)
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
 
 // Monster's pending operations are resumed only by later executor inputs.
 class MonsterEngine extends RaftEngine {
@@ -427,8 +425,8 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (commandBytes(items, this.nodes.length) > maxFrameBytes()) {
-        throw failure('command items are illegal', Err.ARGUMENT_ILLEGAL)
+      if (utilm.commandBytes(items, this.nodes.length) > maxFrameBytes()) {
+        throw failure('command items are illegal', Err.RPC_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
         throw failure('forward no leader', Err.NO_LEADER)
@@ -460,7 +458,7 @@ class MonsterEngine extends RaftEngine {
       }
       const validateReply = (reply) => {
         if (reply.type === 'err') { return true }
-        utilm.validateCommandResult(reply, items.length)
+        utilm.validateCommandResult(reply, items.length, Err.RPC_ILLEGAL)
         return true
       }
       this.request(this.leader, { type: 'fwd_cmd', term: this.term, items },
@@ -479,7 +477,7 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
+        if (utilm.commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) { throw failure('node not leader', Err.NOT_LEADER) }

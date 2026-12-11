@@ -402,6 +402,16 @@ impl Gate {
                 "data must be non-empty array of buffers",
             ));
         }
+        let max_bytes = match wire::max_frame_bytes() {
+            Ok(limit) => limit,
+            Err(error) => return Operation::failed(error),
+        };
+        if protocol::command_bytes(&items, self.nodes.len()) > max_bytes {
+            return Operation::failed(Error::new(
+                Code::ArgumentIllegal,
+                "command items are illegal",
+            ));
+        }
         let admitted = Instant::now();
         self.operation(|reply| Command::Append(items, admitted, reply))
     }

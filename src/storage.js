@@ -149,7 +149,7 @@ function checkLocals(paths) {
 
 function openApplyDatabase(base, generation) {
   if (!util.isSeed(generation)) {
-    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
   }
   const paths = databasePaths(base)
   checkLocals(paths)
@@ -248,7 +248,7 @@ class ProtocolStore {
 
   open(generation) {
     if (!util.isSeed(generation)) {
-      throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+      throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
     }
     if (this.log.isOpen) {
       if (this._generation === null || !generation.equals(this._generation)) {

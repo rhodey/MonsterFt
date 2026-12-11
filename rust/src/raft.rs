@@ -714,7 +714,7 @@ impl Engine {
                         .is_none_or(|r| r.len() != request.items.len())
                 {
                     return Err(Error::new(
-                        Code::MonsterIllegal,
+                        Code::RpcIllegal,
                         "command result fields are illegal",
                     ));
                 }

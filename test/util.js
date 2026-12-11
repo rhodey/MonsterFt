@@ -59,7 +59,7 @@ test('tickCount enforces i64 max and utils validate generation and receipts', (t
   const db = new DatabaseSync(':memory:', { readBigInts: true })
   try {
     t.throws(() => createMeta(db, Buffer.alloc(16, 0)),
-      (err) => err.code === Err.ARGUMENT_ILLEGAL)
+      (err) => err.code === Err.MONSTER_ILLEGAL)
     createMeta(db, Buffer.alloc(16, 1))
     t.throws(() => copyApplyInto(db, { seq: -1n, entry_hash: null, local_digest: null }),
       (err) => err.code === Err.MONSTER_CORRUPT)

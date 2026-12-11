@@ -1,5 +1,5 @@
 import test from 'tape'
-import { ARGUMENT_ILLEGAL, LOG_CORRUPT } from '../src/error.js'
+import { RAFT_ILLEGAL, LOG_CORRUPT } from '../src/error.js'
 import { logFixture, toEntry } from './fixtures/log.js'
 
 const collect = (iter) => {
@@ -121,7 +121,7 @@ test('iterator validates arguments', (t) => {
       t.fail(`${label} should throw`)
     } catch (err) {
       t.match(err.message, message, `${label} includes iterator context`)
-      t.equal(err.code, ARGUMENT_ILLEGAL, `${label} has ARGUMENT_ILLEGAL code`)
+      t.equal(err.code, RAFT_ILLEGAL, `${label} has RAFT_ILLEGAL code`)
       t.equal(err.sqlCode, null, `${label} has no SQLite code`)
     }
   }
@@ -202,7 +202,7 @@ test('sizes reports entry byte lengths without reading past the head', (t) => {
       t.fail(`${label} should throw`)
     } catch (err) {
       t.match(err.message, message, `${label} includes sizes context`)
-      t.equal(err.code, ARGUMENT_ILLEGAL, `${label} has ARGUMENT_ILLEGAL code`)
+      t.equal(err.code, RAFT_ILLEGAL, `${label} has RAFT_ILLEGAL code`)
     }
   }
   t.end()

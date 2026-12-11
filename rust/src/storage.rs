@@ -202,7 +202,7 @@ fn corrupt(message: impl Into<String>) -> Error {
 pub fn validate_generation(generation: &[u8; 16]) -> Result<()> {
     if generation.iter().all(|byte| *byte == 0) {
         return Err(Error::new(
-            Code::ArgumentIllegal,
+            Code::MonsterIllegal,
             "generation must be nonzero 16-byte data",
         ));
     }
@@ -581,7 +581,7 @@ fn generation_queries(table: &str) -> Result<(&'static str, &'static str, &'stat
             "DB2",
         )),
         _ => Err(Error::new(
-            Code::ArgumentIllegal,
+            Code::MonsterIllegal,
             "generation table is illegal",
         )),
     }

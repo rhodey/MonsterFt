@@ -369,7 +369,7 @@ test('Raft higher-term vote reply preserves election deadline for non-leaders', 
   t.end()
 })
 
-test('Raft replicate throws RAFT_ILLEGAL when log rows for a page are missing', (t) => {
+test('Raft replicate throws LOG_CORRUPT when log rows for a page are missing', (t) => {
   const f = fixture().leader()
   try {
     const engine = f.proc.engine
@@ -380,13 +380,13 @@ test('Raft replicate throws RAFT_ILLEGAL when log rows for a page are missing', 
     const origSizes = engine.log.sizes.bind(engine.log)
     engine.log.sizes = () => []
     t.throws(() => engine.replicate(state),
-      (err) => err instanceof Err.ErrorWithCode && err.code === Err.RAFT_ILLEGAL,
-      'empty sizes throws RAFT_ILLEGAL instead of ARGUMENT_ILLEGAL')
+      (err) => err instanceof Err.ErrorWithCode && err.code === Err.LOG_CORRUPT,
+      'empty sizes throws LOG_CORRUPT instead of ARGUMENT_ILLEGAL')
     engine.log.sizes = origSizes
     engine.log.iter = () => [][Symbol.iterator]()
     t.throws(() => engine.replicate(state),
-      (err) => err instanceof Err.ErrorWithCode && err.code === Err.RAFT_ILLEGAL,
-      'empty iter throws RAFT_ILLEGAL instead of sending empty data')
+      (err) => err instanceof Err.ErrorWithCode && err.code === Err.LOG_CORRUPT,
+      'empty iter throws LOG_CORRUPT instead of sending empty data')
   } finally { f.close() }
   t.end()
 })
