@@ -47,17 +47,17 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
     for (case, code, message) in [
         (
             "missing entry hash",
-            Code::MonsterCorrupt,
+            Code::RepairCorrupt,
             "apply receipt is illegal",
         ),
         (
             "missing local digest",
-            Code::MonsterCorrupt,
+            Code::RepairCorrupt,
             "apply receipt is illegal",
         ),
         (
             "setup digest",
-            Code::MonsterCorrupt,
+            Code::RepairCorrupt,
             "Apply setup receipt digest is not zero",
         ),
         (

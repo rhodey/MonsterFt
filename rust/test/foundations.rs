@@ -276,3 +276,135 @@ fn executor_failed_input_skips_completion_and_clears_runnable_work() -> Result<(
     assert!(executor.after(u64::MAX, Task::Input, 0).is_err());
     Ok(())
 }
+
+#[test]
+fn protocol_local_and_repair_validators_enforce_boundaries() {
+    use monsterft::{
+        local::{Input, OrderedInput},
+        protocol::{ApplyFailure, ApplyReply, Entry, Event, State, Status},
+        repair::types::{RepairApplyRequest, RepairMessage, RepairSession},
+        storage::Receipt,
+    };
+
+    let cid = "0123456789abcdef0123456789abcdef".to_owned();
+    let nodes = vec!["a".into(), "b".into(), "c".into()];
+
+    // RepairSession::validate(false) rejects negative seq and half-populated seq/hash.
+    let mut partial = RepairSession {
+        target: "b".into(),
+        attempt: cid.clone(),
+        leader: "a".into(),
+        term: 1,
+        seq: Some(1),
+        hash: None,
+    };
+    assert_eq!(
+        partial.validate(false).unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    partial.seq = Some(-1);
+    partial.hash = Some([1; 16]);
+    assert_eq!(
+        partial.validate(false).unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+
+    // Entry::RepairBegin rejects sessions that already carry seq/hash.
+    let begin = Entry::RepairBegin {
+        session: RepairSession {
+            target: "b".into(),
+            attempt: cid.clone(),
+            leader: "a".into(),
+            term: 1,
+            seq: Some(1),
+            hash: Some([1; 16]),
+        },
+        repair_pages: 4,
+    };
+    assert_eq!(
+        begin.validate(&nodes, 2, 1).unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+
+    // Invalid receipt in RepairApplyRequest / RepairMessage must yield RpcIllegal (not MonsterCorrupt).
+    let full_session = RepairSession {
+        target: "b".into(),
+        attempt: cid.clone(),
+        leader: "a".into(),
+        term: 1,
+        seq: Some(1),
+        hash: Some([1; 16]),
+    };
+    let bad_receipt = Receipt {
+        seq: 1,
+        entry_hash: None,
+        local_digest: None,
+    };
+    let pin = RepairApplyRequest::RepairDb2Pin {
+        cid: cid.clone(),
+        session: full_session.clone(),
+        receipt: bad_receipt.clone(),
+        pages: 4,
+    };
+    assert_eq!(pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    let pinned = RepairMessage::RepairPinned {
+        cid: cid.clone(),
+        session: full_session,
+        receipt: bad_receipt,
+        page_count: 4,
+    };
+    assert_eq!(pinned.validate().unwrap_err().code, Some(Code::RpcIllegal));
+
+    // OrderedInput::validate checks ApplyResult reply cid and tick_count.
+    let bad_apply = OrderedInput {
+        cid: cid.clone(),
+        tick_count: 1,
+        timems: 10,
+        input: Input::ApplyResult {
+            reply: ApplyReply::Failure(ApplyFailure {
+                cid: "short".into(),
+                tick_count: 1,
+                error: Error::new(Code::ApplyError, "fail"),
+            }),
+        },
+    };
+    assert_eq!(
+        bad_apply.validate().unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+
+    // Event::validate rejects overlapping sync agree/disagree and !quorum with agree.
+    let status = Status {
+        state: State::Leader,
+        leader: Some("a".into()),
+        term: 1,
+        seq: 2,
+        commit_seq: 2,
+        commit_term: 1,
+        followers: vec!["b".into(), "c".into()],
+    };
+    let overlap = Event::Sync {
+        status: status.clone(),
+        cmd_seq: 1,
+        sync_seq: 2,
+        quorum: true,
+        agree: vec!["a".into(), "b".into()],
+        disagree: vec!["b".into()],
+    };
+    assert_eq!(
+        overlap.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    let bogus_no_quorum = Event::Sync {
+        status,
+        cmd_seq: 1,
+        sync_seq: 2,
+        quorum: false,
+        agree: vec!["a".into()],
+        disagree: vec!["b".into(), "c".into()],
+    };
+    assert_eq!(
+        bogus_no_quorum.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+}

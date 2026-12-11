@@ -1,6 +1,9 @@
 import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { pack, unpack } from 'msgpackr'
+import { MonsterEngine } from '../src/monster.js'
+import { Executor } from '../src/executor.js'
+import { Random } from '../src/random.js'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase, readState } from '../src/storage.js'
 import { isFwdCmdAck } from '../src/utilm.js'
@@ -87,11 +90,11 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
     name, setup = false, receipt: fields = {}, outcomes = [[0, 'ok']], code, message,
   } of [
     { name: 'malformed receipt hash', receipt: { entry_hash: Buffer.alloc(15) },
-      code: Err.MONSTER_CORRUPT },
+      code: Err.REPAIR_CORRUPT },
     { name: 'nonzero setup digest', setup: true, receipt: { local_digest: digest }, outcomes: [],
-      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+      code: Err.REPAIR_CORRUPT, message: 'Apply setup receipt digest is not zero' },
     { name: 'corrupt setup digest before sequence mismatch', receipt: { seq: 0n },
-      code: Err.MONSTER_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+      code: Err.REPAIR_CORRUPT, message: 'Apply setup receipt digest is not zero' },
     { name: 'different receipt sequence', receipt: { seq: 2n },
       code: Err.MONSTER_ILLEGAL, message: 'Apply receipt sequence does not match execution' },
     { name: 'different receipt entry hash', receipt: { entry_hash: Buffer.alloc(16, 8) },
@@ -123,7 +126,9 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
         outcomes,
       }
       f.input('apply_result', { reply })
-      t.deepEqual(published, [], `${name}: no Proc publishes the failed input`)
+      t.equal(published.length, f.procs.length, `${name}: each Proc reports best-effort ERR`)
+      t.ok(published.every(({ reply: out }) => out.type === 'err' && out.code === code),
+        `${name}: best-effort ERR carries expected code`)
       for (const proc of f.procs) {
         t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} reports the expected code`)
         if (message) t.equal(proc._fatalError?.message, message, `${name}: ${proc.role} identifies the failure`)
@@ -156,7 +161,7 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
       const seq = before.applied_seq + 1n
       const r = f.rpc(append({ seqP: seq - 1n, termP: 1n, data: [record(1n, pack(entry))], commitSeq: seq }))
       t.equal(r, undefined, 'corrupt entry has no successful completion')
-      t.equal(f.proc._fatalError.code, Err.MONSTER_CORRUPT)
+      t.equal(f.proc._fatalError.code, Err.REPAIR_CORRUPT)
       t.deepEqual(f.state().meta, before, 'checkpoint and receipt import state unchanged')
     } finally { f.close() }
   }
@@ -167,7 +172,7 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
       const seq = f.proc.engine.appliedSeq + 1n
       const entry = secondCmd ? cmd() : pack(sync())
       t.equal(f.rpc(append({ seqP: seq - 1n, termP: 1n, data: [record(1n, entry)], commitSeq: seq })), undefined)
-      t.equal(f.proc._fatalError.code, secondCmd ? Err.MONSTER_ILLEGAL : Err.MONSTER_CORRUPT)
+      t.equal(f.proc._fatalError.code, Err.REPAIR_CORRUPT)
       t.equal(f.state().meta.pending_cmd_seq, secondCmd ? 1n : null)
     } finally { f.close() }
   }
@@ -176,7 +181,7 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
 
 test('SYNC membership takes precedence over the unlisted digest comparison', (t) => {
   for (const [fields, expected] of [
-    [{ agree: ['a', 'b'], disagree: ['a'], digest: Buffer.alloc(16, 9) }, 0],
+    [{ agree: ['a', 'b'], disagree: ['c'], digest: Buffer.alloc(16, 9) }, 0],
     [{ agree: ['b', 'c'], disagree: ['a'] }, Err.REPAIR_OUTSIDE],
     [{ agree: ['b', 'c'], disagree: [] }, 0],
     [{ agree: ['b', 'c'], disagree: [], digest: Buffer.alloc(16, 9) }, Err.REPAIR_OUTSIDE],
@@ -275,8 +280,8 @@ test('forwarded responses validate complete tuples and settle only their correla
       to === 'gate' && ['ack', 'err'].includes(message.type)).length, 0)
     t.ok(f.proc.engine.requests.has(request.cid), 'a result count mismatch keeps the request pending')
     t.deepEqual(f.diagnostics.slice(before).map(({ type, error }) => [type, error.code]),
-      Array.from({ length: 3 }, () => ['warn', Err.MONSTER_ILLEGAL]),
-      'a count mismatch warns about the pending request relationship')
+      Array.from({ length: 3 }, () => ['warn', Err.RPC_ILLEGAL]),
+      'a count mismatch warns about the peer wire response')
     const result = outputs(f.rpc(valid)).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type)).message
     t.deepEqual(result.results, valid.results)
@@ -392,5 +397,100 @@ test('SYNC insertion failure discards buffered success; later timeout cannot rep
       }
     } finally { f.close() }
   }
+  t.end()
+})
+
+test('MonsterEngine constructor rejects missing, non-CMD, or invalid pending CMD entries with MONSTER_CORRUPT', (t) => {
+  const makeEngine = (entries) => {
+    const seqs = [...entries.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+    const log = {
+      seq: seqs.length ? seqs.at(-1) : -1n,
+      begin: seqs.length ? seqs[0] : -1n,
+      elec: { term: 1n, votedFor: null },
+      iter: (seq) => (entries.has(seq) ? [entries.get(seq)] : [])[Symbol.iterator](),
+    }
+    const store = {
+      log,
+      load: () => ({
+        applied_seq: 2n,
+        pending_cmd_seq: 1n,
+        repair_state: 0n,
+        applied_local_digest: Buffer.alloc(16, 7),
+      }),
+    }
+    return new MonsterEngine({
+      id: 'a', nodes: ['a', 'b', 'c'], store,
+      executor: new Executor(), random: new Random(Buffer.alloc(16, 1)),
+      output: () => {}, queueLocalEvent: () => {},
+    })
+  }
+  const applied = { term: 1n, entry: Buffer.alloc(0) }
+  for (const [label, entries] of [
+    ['missing pending CMD entry', new Map([[2n, applied]])],
+    ['SYNC entry at pending_cmd_seq', new Map([
+      [1n, { term: 1n, entry: pack({ type: 'sync', cmdSeq: 1n, quorum: true, digest: Buffer.alloc(16), agree: ['a', 'b'], disagree: [] }) }],
+      [2n, applied],
+    ])],
+    ['malformed scrub on pending CMD entry', new Map([
+      [1n, { term: 1n, entry: pack({ type: 'cmd', items: [], matchIndex: [0n, 0n, 0n], scrub: { start: 0, count: 1, cycleEnd: 1 } }) }],
+      [2n, applied],
+    ])],
+  ]) {
+    t.throws(() => makeEngine(entries),
+      (err) => err instanceof Err.ErrorWithCode && err.code === Err.MONSTER_CORRUPT,
+      label)
+  }
+  t.end()
+})
+
+test('leader scrub REPAIR_OUTSIDE steps down and rejects queued forwarded commands', (t) => {
+  const f = protocol({
+    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
+  }).leader()
+  try {
+    const engine = f.proc.engine
+    const replication = engine.replication.get('b')
+    const committed = f.rpc({
+      type: 'ack', cid: replication.cid, term: engine.term, seq: engine.leaderCommand.cmdSeq,
+    }, 'b')
+    const execute = messages(committed, 'execute', 'apply')[0]
+    const fwdCid = rpcId('queued-fwd')
+    f.rpc({ type: 'fwd_cmd', cid: fwdCid, term: engine.term, items: [Buffer.from('queued')] }, 'b')
+    t.equal(engine.commands.length, 1, 'forwarded command queued behind active scrub')
+    const fenced = f.input('apply_result', {
+      reply: {
+        type: 'err', cid: execute.cid, tickCount: execute.tickCount,
+        code: Err.REPAIR_OUTSIDE, message: 'freelist count does not match its graph', sqlCode: null,
+      },
+    })
+    const fwdErr = outputs(fenced).find(({ to, message }) => to === 'b' && message.cid === fwdCid)?.message
+    t.equal(fwdErr?.code, Err.NOT_LEADER, 'queued forwarded command immediately receives NOT_LEADER')
+    const change = messages(fenced, 'change', 'gate').at(-1)
+    t.equal(change?.status.state, 'follower', 'final change reflects stepped-down follower state')
+    t.equal(outputs(fenced).at(-1).message.code, Err.REPAIR_OUTSIDE, 'fence still emits REPAIR_OUTSIDE')
+    t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
+  } finally { f.close() }
+  t.end()
+})
+
+test('applySync rejects SYNC entries with overlapping agree and disagree members', (t) => {
+  const f = protocol().setup()
+  try {
+    const cmdReply = f.rpc(append({
+      seqP: 0n, termP: 1n, commitSeq: 1n,
+      data: [record(1n, pack({ type: 'cmd', items: [Buffer.from('one')], matchIndex: [0n, 0n, 0n] }))],
+    }))
+    f.complete(messages(cmdReply, 'execute', 'apply')[0], [[0, 'ok']], digest)
+    const overlap = pack({
+      type: 'sync', cmdSeq: 1n, quorum: true, digest,
+      agree: ['a', 'b'], disagree: ['a'],
+    })
+    const reply = f.rpc(append({ seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, overlap)] }))
+    t.equal(reply, undefined, 'corrupt overlapping SYNC is fatal')
+    for (const proc of f.procs) {
+      t.equal(proc._fatalError?.code, Err.REPAIR_CORRUPT, `${proc.role} promotes overlapping SYNC to REPAIR_CORRUPT`)
+    }
+  } finally { f.close() }
   t.end()
 })

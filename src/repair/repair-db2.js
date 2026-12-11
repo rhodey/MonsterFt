@@ -41,6 +41,11 @@ class RepairDb2 {
     if (this.retired.has(key)) { throw stopped() }
     if (this.snapshot !== null) {
       const snapshot = this.find(message.session)
+      if (snapshot.pages !== message.pages ||
+          snapshot.info.receipt.seq !== message.receipt.seq ||
+          !equalBytes(snapshot.info.receipt.entry_hash, message.receipt.entry_hash)) {
+        throw new Err.ErrorWithCode('repair snapshot parameters differ', Err.MONSTER_ILLEGAL)
+      }
       return snapshot.info
     }
     if (this.owner._work !== null) {

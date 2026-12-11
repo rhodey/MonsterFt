@@ -145,17 +145,17 @@ test('failed startup reports locally and leaves remaining owners for explicit cl
     let closed = false
     node.gate.on('close', () => { closed = true })
     const rejection = await node.gate.open().then(() => null, (err) => err)
-    t.equal(rejection.code, Err.REPAIR_STARTUP, 'startup caller receives the database failure immediately')
+    t.equal(rejection.code, Err.REPAIR_CORRUPT, 'startup caller receives the database failure immediately')
     t.deepEqual(c.errors.map(({ role, error }) => [role, error.code]),
-      [['procB', Err.REPAIR_STARTUP], ['gate', Err.REPAIR_STARTUP]])
+      [['procB', Err.REPAIR_CORRUPT], ['gate', Err.REPAIR_CORRUPT]])
     t.equal(c.errors[0].error, original, 'the failing Proc preserves its original diagnostic')
     t.equal(original.stack, stack, 'the local error retains the original stack')
     t.equal(rejection.message, 'cannot open DB1', 'Gate retains the original message')
     t.equal(rejection.sqlCode, 14, 'Gate retains the SQLite code')
-    t.ok(messages.some(({ from, msg }) => from === 'procB' && msg.type === 'err' && msg.code === Err.REPAIR_STARTUP),
+    t.ok(messages.some(({ from, msg }) => from === 'procB' && msg.type === 'err' && msg.code === Err.REPAIR_CORRUPT),
       'the explicit startup ERR allows Gate to choose online repair')
     t.ok(node.gate.repairNeeded)
-    t.equal(original.code, Err.REPAIR_STARTUP, 'owner listeners can allow coordinated shutdown')
+    t.equal(original.code, Err.REPAIR_CORRUPT, 'owner listeners can allow coordinated shutdown')
     t.notOk(messages.some(({ from, msg }) => from === 'gate' && msg.type === 'close'),
       'failed open does not request owner cleanup')
     t.notOk(closed)
@@ -211,15 +211,15 @@ for (const committed of [false, true]) {
       const rejection = await node.gate.append(Buffer.from('survives recovery')).then(
         () => null, (err) => err,
       )
-      t.equal(rejection.code, Err.APPLY_TIMEOUT, 'Gate detects missing execution completion')
+      t.equal(rejection.code, Err.APPLY_ERROR, 'Gate detects fatal Apply execution error immediately')
       t.equal(node.apply.db, null, 'Apply closes its own failed execution')
       const diagnostics = c.errors.filter(({ id }) => id === target)
       t.deepEqual(diagnostics.map(({ role, error }) => [role, error.code]),
-        [['apply', Err.APPLY_ERROR], ['gate', Err.APPLY_TIMEOUT]],
-        'each owner reports its own diagnostic without mirroring')
+        [['apply', Err.APPLY_ERROR], ['gate', Err.APPLY_ERROR]],
+        'each owner reports its own diagnostic without waiting for timeout')
       t.equal(diagnostics[0].error.stack, failure.stack, 'Apply preserves the original trace')
-      t.notOk(messages.some(({ from, msg }) => from === 'apply' && msg.type === 'err'),
-        'fatal execution never attempts to transmit ERR')
+      t.ok(messages.some(({ from, msg }) => from === 'apply' && msg.type === 'err' && msg.code === Err.APPLY_ERROR),
+        'fatal execution transmits best-effort ERR')
       t.notOk(messages.some(({ from, msg }) => from === 'gate' && msg.type === 'close'),
         'Gate fatal shutdown does not coordinate component close')
       t.notOk(closed, 'fatal Gate shutdown does not claim all owners have closed')

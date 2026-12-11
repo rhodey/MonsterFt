@@ -55,6 +55,51 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         assert_eq!(error.code, Some(code));
         assert_eq!(error.message, message);
     }
+    for (entry, expected) in [
+        (
+            Entry::Sync {
+                cmd_seq: 1,
+                quorum: true,
+                agree: vec!["a".into(), "b".into()],
+                disagree: vec![],
+                digest: Some([0; 16]),
+            },
+            "pending CMD entry is not CMD",
+        ),
+        (
+            Entry::Cmd {
+                match_index: vec![9, 0, 0],
+                items: vec![Bytes::from_static(b"x")],
+                scrub: None,
+                repair_complete: None,
+            },
+            "CMD entry items or matchIndex is corrupt",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
+        store.open(&[1; 16])?;
+        store.db()?.execute_batch(
+            "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                applied_local_digest=zeroblob(16), pending_cmd_seq=1;
+             INSERT INTO raft_log VALUES(2,1,x'')",
+        )?;
+        let bytes = wire::encode_payload(&entry)?;
+        store
+            .db()?
+            .execute("INSERT INTO raft_log VALUES(1,1,?1)", [bytes.as_slice()])?;
+        let error = Engine::new(
+            "a".into(),
+            vec!["a".into(), "b".into(), "c".into()],
+            [1; 16],
+            options(),
+            &store,
+        )
+        .err()
+        .expect("invalid pending CMD entry must reject startup");
+        assert_eq!(error.code, Some(Code::MonsterCorrupt));
+        assert_eq!(error.message, expected);
+    }
     Ok(())
 }
 
@@ -1376,4 +1421,1151 @@ fn network_floor_uses_fast_quorum_path_and_excludes_final_sync_from_first_reply(
 
 fn rpc_id(value: impl AsRef<str>) -> String {
     format!("{:0<32}", value.as_ref())
+}
+
+#[test]
+fn raft_rejects_mismatched_vote_sentinels_future_entry_terms_and_preserves_vote_reply_deadline()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let members = vec!["a".into(), "b".into(), "c".into()];
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &members,
+        Options {
+            election_timeout: 150,
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 1 })?;
+
+    // #3: Mismatched empty-log sentinels in vote_request are rejected without advancing term.
+    for (term_p, seq_p) in [(10_i64, -1_i64), (-1, 0)] {
+        let msg = Value::Map(vec![
+            ("type".into(), "vote_request".into()),
+            ("term".into(), 10.into()),
+            ("termP".into(), term_p.into()),
+            ("seqP".into(), seq_p.into()),
+        ]);
+        let outputs = node.input(Task::Receive {
+            from: "b".into(),
+            message: msg,
+        })?;
+        assert_eq!(node.engine.term, 0);
+        assert!(outputs.iter().any(|out| matches!(
+            &out.message,
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Vote {
+                    term: 0,
+                    vote_granted: false,
+                    term_p: -1,
+                    seq_p: -1,
+                },
+                ..
+            })
+        )));
+    }
+
+    // #6: append data entries with term > message term are rejected with RPC_ILLEGAL.
+    let cid = rpc_id("future-entry-term");
+    let bad_append = Value::Map(vec![
+        ("type".into(), "append".into()),
+        ("cid".into(), cid.clone().into()),
+        ("term".into(), 2.into()),
+        ("termP".into(), (-1).into()),
+        ("seqP".into(), (-1).into()),
+        ("commitSeq".into(), (-1).into()),
+        (
+            "data".into(),
+            Value::Array(vec![Value::Map(vec![
+                ("term".into(), 3.into()),
+                ("entry".into(), Value::Binary(b"future".to_vec())),
+            ])]),
+        ),
+    ]);
+    let outputs = node.input(Task::Receive {
+        from: "b".into(),
+        message: bad_append,
+    })?;
+    assert_eq!(node.engine.term, 0);
+    assert_eq!(node.store.log.seq, -1);
+    assert!(outputs.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::Err {
+                cid: reply_cid,
+                error,
+                ..
+            },
+            ..
+        }) if reply_cid == &cid && error.code == Some(Code::RpcIllegal)
+    )));
+
+    // #4: Higher-term vote reply preserves the existing election deadline on a follower.
+    node.clock = 149;
+    let vote_reply = Value::Map(vec![
+        ("type".into(), "vote".into()),
+        ("term".into(), 6.into()),
+        ("voteGranted".into(), false.into()),
+        ("termP".into(), (-1).into()),
+        ("seqP".into(), (-1).into()),
+    ]);
+    node.input(Task::Receive {
+        from: "c".into(),
+        message: vote_reply,
+    })?;
+    assert_eq!(node.engine.term, 6);
+    assert_eq!(node.engine.state, State::Follower);
+    // Max election timeout is 150 + 29 = 179; if deadline was preserved it fires by 179.
+    // If reset at t=149, it would not fire until >= 299.
+    node.clock = 180;
+    let outputs = node.input(Task::Tick)?;
+    assert_eq!(node.engine.term, 7);
+    assert_eq!(node.engine.state, State::Candidate);
+    assert!(outputs.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::VoteRequest { term: 7, .. },
+            ..
+        })
+    )));
+    Ok(())
+}
+
+#[test]
+fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let members = vec!["a".into(), "b".into(), "c".into()];
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &members,
+        Options {
+            election_timeout: 150,
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 1 })?;
+    node.clock = 10_000;
+    let election = node.input(Task::Tick)?;
+    let (term, term_p, seq_p) = election
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc:
+                    Rpc::VoteRequest {
+                        term,
+                        term_p,
+                        seq_p,
+                    },
+                ..
+            }) => Some((*term, *term_p, *seq_p)),
+            _ => None,
+        })
+        .unwrap();
+    let elected = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "vote".into()),
+            ("term".into(), term.into()),
+            ("voteGranted".into(), true.into()),
+            ("termP".into(), term_p.into()),
+            ("seqP".into(), seq_p.into()),
+        ]),
+    })?;
+    let noop_cid_b = elected
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append {
+                    cid, data: Some(_), ..
+                },
+                ..
+            }) if out.to == "b" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let noop_cid_c = elected
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append {
+                    cid, data: Some(_), ..
+                },
+                ..
+            }) if out.to == "c" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let count_hb = |outputs: &[Output], to: &str| {
+        outputs
+            .iter()
+            .filter(|out| {
+                out.to == to
+                    && matches!(
+                        &out.message,
+                        OutputMessage::Cluster(RpcEnvelope {
+                            rpc: Rpc::Append { data: None, .. },
+                            ..
+                        })
+                    )
+            })
+            .count()
+    };
+    // Commit seq 0 via b: b gets commit heartbeat, offline c (not in followers) gets 0.
+    let commit0 = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), noop_cid_b.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    assert_eq!(count_hb(&commit0, "b"), 1);
+    assert_eq!(
+        count_hb(&commit0, "c"),
+        0,
+        "offline c receives no commit heartbeat"
+    );
+
+    // Complete setup Apply; leave b's initial commit heartbeat unacknowledged (1 lost ACK).
+    let exec0 = commit0
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    node.input(Task::Apply(ApplyCompletion {
+        cid: exec0.cid,
+        tick_count: exec0.tick_count,
+        receipt: Receipt {
+            seq: 0,
+            entry_hash: Some(exec0.entry_hash),
+            local_digest: Some([0; 16]),
+        },
+        outcomes: vec![],
+    }))?;
+
+    // Bring c into live followers via its seq-0 ACK, then commit 5 commands via b while
+    // c ignores all commit heartbeats and b keeps ACKing its new heartbeats.
+    node.input(Task::Receive {
+        from: "c".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), noop_cid_c.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    let mut c_heartbeats = 0;
+    for index in 0..5 {
+        let submitted = node.input(Task::Submit {
+            client_id: format!("c{index}"),
+            items: vec![Bytes::from_static(b"one")],
+        })?;
+        let cmd_cid = submitted
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc:
+                        Rpc::Append {
+                            cid, data: Some(_), ..
+                        },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let cmd_seq = (index * 2 + 1) as i64;
+        let commit_cmd = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), cmd_cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), cmd_seq.into()),
+            ]),
+        })?;
+        assert_eq!(
+            count_hb(&commit_cmd, "b"),
+            1,
+            "b keeps getting commit heartbeats"
+        );
+        c_heartbeats += count_hb(&commit_cmd, "c");
+        let hb_b = commit_cmd
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc:
+                        Rpc::Append {
+                            cid, data: None, ..
+                        },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), hb_b.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), (cmd_seq + 1).into()),
+            ]),
+        })?;
+        let exec = commit_cmd
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Apply(ApplyCompletion {
+            cid: exec.cid,
+            tick_count: exec.tick_count,
+            receipt: Receipt {
+                seq: cmd_seq,
+                entry_hash: Some(exec.entry_hash),
+                local_digest: Some([7; 16]),
+            },
+            outcomes: vec![Outcome::Fulfilled(Value::Nil)],
+        }))?;
+        let decided = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "monster_outcome".into()),
+                ("cmdSeq".into(), cmd_seq.into()),
+                ("digest".into(), Value::Binary(vec![7; 16])),
+            ]),
+        })?;
+        let sync_cid = decided
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc:
+                        Rpc::Append {
+                            cid, data: Some(_), ..
+                        },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let sync_seq = cmd_seq + 1;
+        let commit_sync = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), sync_cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), sync_seq.into()),
+            ]),
+        })?;
+        assert_eq!(count_hb(&commit_sync, "b"), 1);
+        c_heartbeats += count_hb(&commit_sync, "c");
+        let hb_b = commit_sync
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc:
+                        Rpc::Append {
+                            cid, data: None, ..
+                        },
+                    ..
+                }) if out.to == "b" => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), hb_b.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), (sync_seq + 1).into()),
+            ]),
+        })?;
+    }
+    assert_eq!(
+        c_heartbeats, 4,
+        "live but silent c is capped at 4 commit heartbeats across 10 commits"
+    );
+    // Periodic heartbeat still probes c even at the commit-heartbeat cap.
+    node.clock += 45;
+    let periodic = node.input(Task::Tick)?;
+    assert_eq!(
+        count_hb(&periodic, "c"),
+        1,
+        "periodic heartbeat still probes c"
+    );
+    Ok(())
+}
+
+#[test]
+fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_scrub_fence_steps_down()
+-> Result<()> {
+    // #3: Entry::validate rejects overlapping agree and disagree lists.
+    let nodes = vec!["a".into(), "b".into(), "c".into()];
+    let overlap = Entry::Sync {
+        cmd_seq: 1,
+        quorum: true,
+        agree: vec!["a".into(), "b".into()],
+        disagree: vec!["a".into()],
+        digest: Some([0; 16]),
+    };
+    let err = overlap.validate(&nodes, 2, 2).unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterCorrupt));
+
+    // #1: Short CID (< 32 chars) on malformed append / fwd_cmd warns locally without replying Rpc::Err.
+    let dir = tempfile::tempdir()?;
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &nodes,
+        Options {
+            election_timeout: 150,
+            scrub: Some(monsterft::engine::Scrub {
+                pages: 1,
+                interval_cmd: 0,
+                interval_ms: 60_000,
+            }),
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 1 })?;
+    for kind in ["append", "fwd_cmd"] {
+        let diag_before = node.diagnostics.len();
+        let outputs = node.input(Task::Receive {
+            from: "b".into(),
+            message: Value::Map(vec![
+                ("type".into(), kind.into()),
+                ("cid".into(), "short".into()),
+                ("term".into(), 1.into()),
+            ]),
+        })?;
+        assert!(
+            !outputs.iter().any(|out| matches!(
+                &out.message,
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Err { .. },
+                    ..
+                })
+            )),
+            "{kind} with short cid must not emit an invalid Rpc::Err"
+        );
+        assert!(node.diagnostics.len() > diag_before);
+    }
+
+    // #2: Leader hitting scrub REPAIR_OUTSIDE steps down and replies NOT_LEADER to queued fwd_cmd.
+    node.clock = 10_000;
+    let election = node.input(Task::Tick)?;
+    let (term, term_p, seq_p) = election
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc:
+                    Rpc::VoteRequest {
+                        term,
+                        term_p,
+                        seq_p,
+                    },
+                ..
+            }) => Some((*term, *term_p, *seq_p)),
+            _ => None,
+        })
+        .unwrap();
+    let elected = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "vote".into()),
+            ("term".into(), term.into()),
+            ("voteGranted".into(), true.into()),
+            ("termP".into(), term_p.into()),
+            ("seqP".into(), seq_p.into()),
+        ]),
+    })?;
+    let noop_cid = elected
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append {
+                    cid, data: Some(_), ..
+                },
+                ..
+            }) if out.to == "b" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let commit0 = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), noop_cid.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    let exec0 = commit0
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let setup_done = node.input(Task::Apply(ApplyCompletion {
+        cid: exec0.cid,
+        tick_count: exec0.tick_count,
+        receipt: Receipt {
+            seq: 0,
+            entry_hash: Some(exec0.entry_hash),
+            local_digest: Some([0; 16]),
+        },
+        outcomes: vec![],
+    }))?;
+    // Leader immediately scheduled the initial scrub CMD at seq 1.
+    let scrub_append_cid = setup_done
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc: Rpc::Append {
+                    cid, data: Some(_), ..
+                },
+                ..
+            }) if out.to == "b" => Some(cid.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let scrub_committed = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), scrub_append_cid.into()),
+            ("term".into(), term.into()),
+            ("seq".into(), 1.into()),
+        ]),
+    })?;
+    let scrub_exec = scrub_committed
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let fwd_cid = rpc_id("queued-fwd");
+    node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "fwd_cmd".into()),
+            ("cid".into(), fwd_cid.clone().into()),
+            ("term".into(), term.into()),
+            (
+                "items".into(),
+                Value::Array(vec![Value::Binary(b"queued".to_vec())]),
+            ),
+        ]),
+    })?;
+    let fenced = node.input(Task::ApplyError {
+        cid: scrub_exec.cid,
+        tick_count: scrub_exec.tick_count,
+        error: monsterft::error::Error::new(
+            Code::RepairOutside,
+            "freelist count does not match its graph",
+        ),
+    })?;
+    assert_eq!(node.engine.state, State::Follower);
+    assert!(fenced.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::Err { cid, error, .. },
+            ..
+        }) if out.to == "b" && cid == &fwd_cid && error.code == Some(Code::NotLeader)
+    )));
+    assert_eq!(
+        node.engine.fatal_error().and_then(|e| e.code),
+        Some(Code::RepairOutside)
+    );
+    Ok(())
+}
+
+#[test]
+fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
+    let base = monsterft::storage::Meta {
+        applied_seq: 0,
+        applied_entry_hash: Some([1; 16]),
+        repair_state: 0,
+        pending_cmd_seq: None,
+        applied_local_digest: Some([0; 16]),
+        scrub_next_page: 1,
+        scrub_cycle_end: 0,
+        scrub_cmd_count: 0,
+        scrub_page_count: 4,
+    };
+    base.validate()?;
+    let mut bad_zero = base.clone();
+    bad_zero.scrub_next_page = 2;
+    assert_eq!(
+        bad_zero.validate().unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+    let mut bad_past = base;
+    bad_past.scrub_cycle_end = 4;
+    bad_past.scrub_next_page = 5;
+    assert_eq!(
+        bad_past.validate().unwrap_err().code,
+        Some(Code::MonsterCorrupt)
+    );
+    Ok(())
+}
+
+#[test]
+fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
+    let nodes: Vec<String> = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let begin_entry = monsterft::wire::encode_payload(&Entry::RepairBegin {
+        session: monsterft::repair::types::RepairSession {
+            target: "c".into(),
+            attempt: rpc_id("bad-boundary"),
+            leader: "a".into(),
+            term: 1,
+            seq: None,
+            hash: None,
+        },
+        repair_pages: 2,
+    })?;
+    // seq 0 repair_begin
+    {
+        let dir = tempfile::tempdir()?;
+        let mut node = Node::new(&dir.path().join("node"), "b", &nodes, options())?;
+        node.input(Task::Start { page_count: 4 })?;
+        let err = node
+            .input(Task::Receive {
+                from: "a".into(),
+                message: Value::Map(vec![
+                    ("type".into(), "append".into()),
+                    ("cid".into(), rpc_id("append-seq0-begin").into()),
+                    ("term".into(), 1.into()),
+                    ("seqP".into(), (-1).into()),
+                    ("termP".into(), (-1).into()),
+                    ("commitSeq".into(), 0.into()),
+                    (
+                        "data".into(),
+                        Value::Array(vec![Value::Map(vec![
+                            ("term".into(), 1.into()),
+                            ("entry".into(), Value::Binary(begin_entry.clone())),
+                        ])]),
+                    ),
+                ]),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    }
+    // repair_begin while CMD is pending
+    {
+        let dir = tempfile::tempdir()?;
+        let mut node = Node::new(&dir.path().join("node"), "b", &nodes, options())?;
+        node.input(Task::Start { page_count: 4 })?;
+        let setup = node.input(Task::Receive {
+            from: "a".into(),
+            message: Value::Map(vec![
+                ("type".into(), "append".into()),
+                ("cid".into(), rpc_id("append-setup").into()),
+                ("term".into(), 1.into()),
+                ("seqP".into(), (-1).into()),
+                ("termP".into(), (-1).into()),
+                ("commitSeq".into(), 0.into()),
+                (
+                    "data".into(),
+                    Value::Array(vec![Value::Map(vec![
+                        ("term".into(), 1.into()),
+                        ("entry".into(), Value::Binary(vec![])),
+                    ])]),
+                ),
+            ]),
+        })?;
+        let exec0 = setup
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Apply(ApplyCompletion {
+            cid: exec0.cid,
+            tick_count: exec0.tick_count,
+            receipt: Receipt {
+                seq: 0,
+                entry_hash: Some(exec0.entry_hash),
+                local_digest: Some([0; 16]),
+            },
+            outcomes: vec![],
+        }))?;
+        let cmd_entry = monsterft::wire::encode_payload(&Entry::Cmd {
+            items: vec![Bytes::from_static(b"item")],
+            match_index: vec![0, 0, 0],
+            scrub: None,
+            repair_complete: None,
+        })?;
+        let cmd_out = node.input(Task::Receive {
+            from: "a".into(),
+            message: Value::Map(vec![
+                ("type".into(), "append".into()),
+                ("cid".into(), rpc_id("append-cmd").into()),
+                ("term".into(), 1.into()),
+                ("seqP".into(), 0.into()),
+                ("termP".into(), 1.into()),
+                ("commitSeq".into(), 1.into()),
+                (
+                    "data".into(),
+                    Value::Array(vec![Value::Map(vec![
+                        ("term".into(), 1.into()),
+                        ("entry".into(), Value::Binary(cmd_entry)),
+                    ])]),
+                ),
+            ]),
+        })?;
+        let exec1 = cmd_out
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::Apply(ApplyCompletion {
+            cid: exec1.cid,
+            tick_count: exec1.tick_count,
+            receipt: Receipt {
+                seq: 1,
+                entry_hash: Some(exec1.entry_hash),
+                local_digest: Some([7; 16]),
+            },
+            outcomes: vec![Outcome::Fulfilled(Value::String("ok".into()))],
+        }))?;
+        let err = node
+            .input(Task::Receive {
+                from: "a".into(),
+                message: Value::Map(vec![
+                    ("type".into(), "append".into()),
+                    ("cid".into(), rpc_id("append-pending-begin").into()),
+                    ("term".into(), 1.into()),
+                    ("seqP".into(), 1.into()),
+                    ("termP".into(), 1.into()),
+                    ("commitSeq".into(), 2.into()),
+                    (
+                        "data".into(),
+                        Value::Array(vec![Value::Map(vec![
+                            ("term".into(), 1.into()),
+                            ("entry".into(), Value::Binary(begin_entry)),
+                        ])]),
+                    ),
+                ]),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    }
+    Ok(())
+}
+
+#[test]
+fn repair_input_validates_result_payloads() -> Result<()> {
+    use monsterft::repair::types::{RepairInput, RepairResult, RepairSession};
+    let session = RepairSession {
+        target: "c".into(),
+        attempt: rpc_id("attempt"),
+        leader: "a".into(),
+        term: 1,
+        seq: Some(2),
+        hash: Some([9; 16]),
+    };
+    let make = |result| RepairResult {
+        cid: rpc_id("reply"),
+        session: session.clone(),
+        result: Some(result),
+        error: None,
+    };
+    // Non-map read result must fail with RpcIllegal instead of panicking later.
+    let bad_read = RepairInput::RepairDb2ReadResult {
+        reply: make(Value::Integer(1.into())),
+    };
+    assert_eq!(
+        bad_read.validate().unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    // Read result with illegal page number / kind.
+    let bad_page = RepairInput::RepairDb2ReadResult {
+        reply: make(Value::Map(vec![(
+            "pages".into(),
+            Value::Array(vec![Value::Map(vec![
+                ("pgno".into(), 0.into()),
+                ("type".into(), 0.into()),
+                ("canonical".into(), Value::Binary(vec![0; 4])),
+            ])]),
+        )])),
+    };
+    assert_eq!(
+        bad_page.validate().unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    // Pin result with zero pageCount or negative receipt seq.
+    let bad_pin = RepairInput::RepairDb2PinResult {
+        reply: make(Value::Map(vec![
+            ("pageSize".into(), 4096.into()),
+            ("pageCount".into(), 0.into()),
+            ("autoVacuum".into(), 0.into()),
+            (
+                "receipt".into(),
+                Value::Map(vec![
+                    ("seq".into(), 0.into()),
+                    ("entry_hash".into(), Value::Binary(vec![1; 16])),
+                    ("local_digest".into(), Value::Binary(vec![2; 16])),
+                ]),
+            ),
+        ])),
+    };
+    assert_eq!(bad_pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    // Inventory result with zero pageCount.
+    let bad_inv = RepairInput::RepairDb2InventoryResult {
+        reply: make(Value::Map(vec![
+            ("pageCount".into(), 0.into()),
+            ("hashes".into(), Value::Array(vec![])),
+        ])),
+    };
+    assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    Ok(())
+}
+
+#[test]
+fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
+    use monsterft::repair::{
+        RepairTask,
+        pages::ImageInfo,
+        types::{
+            PinInfo, RepairIdentity, RepairInput, RepairMessage, RepairOptions, RepairReport,
+            RepairResult, RepairSession,
+        },
+    };
+    let nodes: Vec<String> = ["a", "b", "c", "d", "e"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let dir = tempfile::tempdir()?;
+    let mut node = Node::new(
+        &dir.path().join("node"),
+        "a",
+        &nodes,
+        Options {
+            repair: RepairOptions {
+                pages: 2,
+                timeout: 1_000,
+            },
+            ..options()
+        },
+    )?;
+    node.input(Task::Start { page_count: 2 })?;
+    node.clock = 10_000;
+    let election = node.input(Task::Tick)?;
+    let (term, term_p, seq_p) = election
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Cluster(RpcEnvelope {
+                rpc:
+                    Rpc::VoteRequest {
+                        term,
+                        term_p,
+                        seq_p,
+                    },
+                ..
+            }) => Some((*term, *term_p, *seq_p)),
+            _ => None,
+        })
+        .unwrap();
+    let mut elected = Vec::new();
+    for peer in ["b", "c"] {
+        elected = node.input(Task::Receive {
+            from: peer.into(),
+            message: Value::Map(vec![
+                ("type".into(), "vote".into()),
+                ("term".into(), term.into()),
+                ("voteGranted".into(), true.into()),
+                ("termP".into(), term_p.into()),
+                ("seqP".into(), seq_p.into()),
+            ]),
+        })?;
+    }
+    let mut commit0 = Vec::new();
+    for peer in ["b", "c"] {
+        let cid = elected
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc:
+                        Rpc::Append {
+                            cid, data: Some(_), ..
+                        },
+                    ..
+                }) if out.to == peer => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        commit0 = node.input(Task::Receive {
+            from: peer.into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), 0.into()),
+            ]),
+        })?;
+    }
+    let exec0 = commit0
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Apply(ApplyRequest::Execute { execute }) => Some(execute.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let receipt = Receipt {
+        seq: 0,
+        entry_hash: Some(exec0.entry_hash),
+        local_digest: Some([0; 16]),
+    };
+    node.input(Task::Apply(ApplyCompletion {
+        cid: exec0.cid,
+        tick_count: exec0.tick_count,
+        receipt: receipt.clone(),
+        outcomes: vec![],
+    }))?;
+    let encode_msg = |msg: &RepairMessage| {
+        monsterft::wire::decode_payload::<Value>(&monsterft::wire::encode_payload(msg).unwrap())
+            .unwrap()
+    };
+    let req_out = node.input(Task::Receive {
+        from: "e".into(),
+        message: encode_msg(&RepairMessage::RepairRequest {
+            cid: rpc_id("req"),
+            term,
+            attempt: rpc_id("fetch-failover"),
+            repair_pages: 2,
+            inventory: None,
+        }),
+    })?;
+    let mut committed = Vec::new();
+    for peer in ["b", "c"] {
+        let cid = req_out
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc:
+                        Rpc::Append {
+                            cid, data: Some(_), ..
+                        },
+                    ..
+                }) if out.to == peer => Some(cid.clone()),
+                _ => None,
+            })
+            .unwrap();
+        committed = node.input(Task::Receive {
+            from: peer.into(),
+            message: Value::Map(vec![
+                ("type".into(), "ack".into()),
+                ("cid".into(), cid.into()),
+                ("term".into(), term.into()),
+                ("seq".into(), 1.into()),
+            ]),
+        })?;
+    }
+    let (pin_cid, session) = committed
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "apply"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_db2_pin") =>
+            {
+                let cid = monsterft::rpc::field(val, "cid")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned();
+                let session: RepairSession =
+                    rmpv::ext::from_value(monsterft::rpc::field(val, "session").unwrap().clone())
+                        .unwrap();
+                Some((cid, session))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let db1_cid = committed
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "gate"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_db1_prepare") =>
+            {
+                Some(
+                    monsterft::rpc::field(val, "cid")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Pin and complete DB1 preparation on the test node's repair1 reader.
+    node.repair1.pin(session.clone())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    assert!(rt.block_on(node.repair1.prepare(&session)));
+    let info = ImageInfo {
+        page_size: 4096,
+        page_count: 2,
+        auto_vacuum: 0,
+    };
+    let pinned = node.input(Task::Repair(RepairTask::Input(
+        RepairInput::RepairDb2PinResult {
+            reply: RepairResult {
+                cid: pin_cid,
+                session: session.clone(),
+                result: Some(
+                    monsterft::wire::decode_payload(
+                        &monsterft::wire::encode_payload(&PinInfo {
+                            info,
+                            receipt: receipt.clone(),
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                ),
+                error: None,
+            },
+        },
+    )))?;
+    let inv_cid = pinned
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "apply"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_db2_inventory") =>
+            {
+                Some(
+                    monsterft::rpc::field(val, "cid")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    node.input(Task::Repair(RepairTask::Input(
+        RepairInput::RepairDb2InventoryResult {
+            reply: RepairResult {
+                cid: inv_cid,
+                session: session.clone(),
+                result: Some(Value::Map(vec![
+                    ("pageCount".into(), 2.into()),
+                    (
+                        "hashes".into(),
+                        Value::Array(vec![Value::Binary(vec![9; 16])]),
+                    ),
+                ])),
+                error: None,
+            },
+        },
+    )))?;
+    node.input(Task::Repair(RepairTask::Input(
+        RepairInput::RepairDb1PrepareFinish {
+            reply: RepairIdentity {
+                cid: db1_cid,
+                session: session.clone(),
+            },
+        },
+    )))?;
+    for peer in ["b", "c", "d"] {
+        node.input(Task::Receive {
+            from: peer.into(),
+            message: encode_msg(&RepairMessage::RepairPinned {
+                cid: rpc_id(format!("pin-{peer}")),
+                session: session.clone(),
+                receipt: receipt.clone(),
+                page_count: 2,
+            }),
+        })?;
+        node.input(Task::Receive {
+            from: peer.into(),
+            message: encode_msg(&RepairMessage::RepairReport {
+                cid: rpc_id(format!("rep-{peer}")),
+                session: session.clone(),
+                report: Some(RepairReport {
+                    info,
+                    receipt: receipt.clone(),
+                    hashes: vec![[1; 16]],
+                }),
+                error: None,
+            }),
+        })?;
+    }
+    let read_out = node.input(Task::Receive {
+        from: "e".into(),
+        message: encode_msg(&RepairMessage::RepairReadDb2 {
+            cid: rpc_id("read0"),
+            session: session.clone(),
+            group: 0,
+        }),
+    })?;
+    let fetch_b_cid = read_out
+        .iter()
+        .find_map(|out| match &out.message {
+            OutputMessage::Repair(val)
+                if out.to == "b"
+                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
+                        == Some("repair_fetch") =>
+            {
+                Some(
+                    monsterft::rpc::field(val, "cid")
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_owned(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Provider b replies with an ACK missing `pages`; leader should warn and fail over to c.
+    let failover = node.input(Task::Receive {
+        from: "b".into(),
+        message: Value::Map(vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), fetch_b_cid.into()),
+            ("term".into(), term.into()),
+        ]),
+    })?;
+    assert!(failover.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Repair(val)
+            if out.to == "c"
+                && monsterft::rpc::field(val, "type").and_then(Value::as_str) == Some("repair_fetch")
+    )));
+    assert!(!failover.iter().any(|out| out.to == "e"));
+    // DB1 reads requesting more pages than donor.pages / repair_pages are rejected with RpcIllegal.
+    let db1_oversized = node.input(Task::Receive {
+        from: "e".into(),
+        message: encode_msg(&RepairMessage::RepairReadDb1 {
+            cid: format!("{:0<32}", "db1-too-large"),
+            session,
+            start: 1,
+            count: 3,
+        }),
+    })?;
+    assert!(db1_oversized.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(env)
+            if out.to == "e"
+                && matches!(&env.rpc, Rpc::Err { error, .. } if error.code == Some(Code::RpcIllegal))
+    )));
+    Ok(())
 }

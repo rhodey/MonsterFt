@@ -52,7 +52,7 @@ struct TargetState {
     active: bool,
     failure: Option<Error>,
     requests: BTreeMap<String, Pending>,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
+    outgoing: mpsc::Sender<Outgoing>,
     changed: Rc<Notify>,
 }
 #[derive(Clone)]
@@ -113,7 +113,7 @@ impl RepairTarget {
         id: String,
         nodes: Vec<String>,
         prepared: PreparedRepair,
-        outgoing: mpsc::UnboundedSender<Outgoing>,
+        outgoing: mpsc::Sender<Outgoing>,
     ) -> Result<Self> {
         Ok(Self(Rc::new(RefCell::new(TargetState {
             id,
@@ -203,7 +203,7 @@ impl RepairTarget {
         let pending = state.requests.remove(cid).unwrap();
         let result = match kind {
             "ack" => Ok(message),
-            "err" => Err(response_error(&message)?),
+            "err" => Err(response_error(&message).unwrap_or_else(|err| err)),
             _ => Err(failure(Code::RpcIllegal, "repair response type is illegal")),
         };
         let _ = pending.reply.send(result);
@@ -249,7 +249,7 @@ impl RepairTarget {
                 );
                 if state
                     .outgoing
-                    .send(Outgoing {
+                    .try_send(Outgoing {
                         to: to.to_owned(),
                         cid: cid.clone(),
                         frame,
@@ -313,17 +313,26 @@ impl RepairTarget {
                     .map(|id| self.request(id, "repair_discover", vec![], false)),
             )
             .await;
-            let mut leaders = responses
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter_map(|reply| {
-                    Some((
-                        field(&reply, "leader")?.as_str()?.to_owned(),
-                        field(&reply, "term")?.as_i64()?,
-                    ))
-                })
-                .filter(|(leader, _)| nodes.contains(leader))
-                .collect::<Vec<_>>();
+            let mut by_leader = BTreeMap::<String, i64>::new();
+            for reply in responses.into_iter().flatten() {
+                let Some(leader) = field(&reply, "leader").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(term) = field(&reply, "term")
+                    .and_then(Value::as_i64)
+                    .filter(|term| *term >= 0)
+                else {
+                    continue;
+                };
+                if !nodes.iter().any(|id| id == leader) {
+                    continue;
+                }
+                by_leader
+                    .entry(leader.to_owned())
+                    .and_modify(|existing| *existing = (*existing).max(term))
+                    .or_insert(term);
+            }
+            let mut leaders: Vec<_> = by_leader.into_iter().collect();
             leaders.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             for (leader, term) in leaders {
                 let (id, attempt, pages, observed) = {
@@ -409,13 +418,29 @@ impl RepairTarget {
                 continue;
             }
             let status: RepairStatus = decode(reply)?;
-            let group_count = u64::from(status.db2.info.page_count)
-                .div_ceil(u64::from(self.0.borrow().prepared.settings.repair_pages));
+            status.session.validate(true)?;
+            validate_info(&status.db1)?;
+            validate_info(&status.db2.info)?;
+            status
+                .boundary
+                .receipt
+                .validate()
+                .map_err(|e| e.with_code(Code::RpcIllegal))?;
+            let repair_pages = self.0.borrow().prepared.settings.repair_pages;
+            let group_count =
+                u64::from(status.db2.info.page_count).div_ceil(u64::from(repair_pages));
             if !status.session.same_attempt(admission)
                 || status.session.seq != Some(status.boundary.seq)
                 || status.session.hash != Some(status.boundary.hash)
-                || status.db2.repair_pages != self.0.borrow().prepared.settings.repair_pages
+                || status.boundary.receipt.seq < 0
+                || !status.db1.page_size.is_power_of_two()
+                || !status.db2.info.page_size.is_power_of_two()
+                || status.db2.repair_pages != repair_pages
                 || status.db2.hashes.len() as u64 != group_count
+                || status
+                    .groups
+                    .iter()
+                    .any(|&group| group as usize >= status.db2.hashes.len())
             {
                 return Err(failure(Code::RpcIllegal, "repair status is illegal"));
             }
@@ -594,7 +619,7 @@ impl RepairTarget {
         if let Err(error) = &result
             && let Some(outgoing) = self.cancel(error.clone())
         {
-            let _ = self.0.borrow().outgoing.send(outgoing);
+            let _ = self.0.borrow().outgoing.try_send(outgoing);
         }
         result
     }

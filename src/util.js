@@ -9,9 +9,9 @@ const HASH_BYTES = 16
 const MAX_INT = 9_223_372_036_854_775_807n
 
 // Maximum log entries per replication page.
-const DEFAULT_RPC_MAX = 1024
-// Payload bytes per page (64 MiB); one oversized entry is allowed.
-const DEFAULT_RPC_MAX_BYTES = 67_108_864
+const DEFAULT_RPL_MAX = 1024
+// Payload bytes per page (32 MiB); one oversized entry is allowed.
+const DEFAULT_RPL_MAX_BYTES = 32 * 1024 * 1024
 
 const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
@@ -29,7 +29,7 @@ const schemas = {
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
-  tickCount: z.bigint().min(0n),
+  tickCount: z.bigint().min(0n).max(MAX_INT),
   timems: z.number().int().min(0),
   buffer: z.custom(Buffer.isBuffer),
   bytes: z.custom((value) => value instanceof Uint8Array),
@@ -54,7 +54,7 @@ const raftSchemas = {
   voteRequest: z.looseObject({
     type: z.literal('vote_request'), term: schemas.term,
     termP: schemas.seq, seqP: schemas.seq,
-  }),
+  }).refine((msg) => (msg.seqP === -1n) === (msg.termP === -1n), { path: ['seqP'] }),
   vote: z.looseObject({
     type: z.literal('vote'), term: schemas.term, voteGranted: z.boolean(),
     termP: schemas.seq, seqP: schemas.seq,
@@ -66,13 +66,18 @@ const raftSchemas = {
     replCancelled: z.boolean().optional(),
   }).refine((msg) => msg.data === undefined
     ? msg.replCancelled !== undefined : msg.replCancelled === undefined,
-  { path: ['replCancelled'] }),
+  { path: ['replCancelled'] }).refine((msg) => msg.seqP < MAX_INT &&
+    (msg.data === undefined || msg.seqP + BigInt(msg.data.length) <= MAX_INT),
+  { path: ['seqP'] }),
 }
 
 function normalizeRaftOptions(opts = {}) {
   const options = {
-    electionTimeout: 1500, appendTimeout: 1500,
-    rpcMax: DEFAULT_RPC_MAX, rpcMaxBytes: DEFAULT_RPC_MAX_BYTES, ...opts,
+    ...opts,
+    electionTimeout: opts.electionTimeout === undefined ? 1500 : opts.electionTimeout,
+    appendTimeout: opts.appendTimeout === undefined ? 1500 : opts.appendTimeout,
+    rpcMax: opts.rpcMax === undefined ? envPositiveInt('FT_RPL_MAX', DEFAULT_RPL_MAX) : opts.rpcMax,
+    rpcMaxBytes: opts.rpcMaxBytes === undefined ? envPositiveInt('FT_RPL_MAX_BYTES', DEFAULT_RPL_MAX_BYTES) : opts.rpcMaxBytes,
   }
   for (const name of ['electionTimeout', 'appendTimeout', 'rpcMax', 'rpcMaxBytes']) {
     if (!Number.isSafeInteger(options[name]) || options[name] < (name === 'electionTimeout' ? 10 : 1)) {
@@ -173,13 +178,26 @@ function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
   throw new Err.ErrorWithCode(`${location} is ${problem}`, code)
 }
 
+function envPositiveInt(name, fallback) {
+  const value = process.env[name]
+  if (value === undefined) { return fallback }
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  return parsed
+}
+
 export {
   isCid, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
   HASH_BYTES, hash, hashParts,
-  oneShot,
+  oneShot, envPositiveInt,
   createSQLiteDirectory,
   deleteSQLiteFiles,
 }

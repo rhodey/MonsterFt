@@ -28,7 +28,7 @@ pub enum Code {
     RepairOutside,
     RepairNoQuorum,
     RepairNoRepl,
-    RepairStartup,
+    RepairCorrupt,
     Draining,
     MonsterIllegal,
     MonsterCorrupt,
@@ -74,7 +74,7 @@ impl Code {
             Self::RepairOutside => 10_019,
             Self::RepairNoQuorum => 10_020,
             Self::RepairNoRepl => 10_021,
-            Self::RepairStartup => 10_022,
+            Self::RepairCorrupt => 10_022,
             Self::Draining => 10_023,
             Self::MonsterIllegal => 10_024,
             Self::MonsterCorrupt => 10_025,
@@ -118,7 +118,7 @@ impl From<i64> for Code {
             10_019 => Self::RepairOutside,
             10_020 => Self::RepairNoQuorum,
             10_021 => Self::RepairNoRepl,
-            10_022 => Self::RepairStartup,
+            10_022 => Self::RepairCorrupt,
             10_023 => Self::Draining,
             10_024 => Self::MonsterIllegal,
             10_025 => Self::MonsterCorrupt,
@@ -193,6 +193,26 @@ impl Error {
     pub fn context(mut self, prefix: impl fmt::Display) -> Self {
         self.message = format!("{prefix}{}", self.message);
         self
+    }
+
+    pub fn is_corruption(&self) -> bool {
+        match self.code {
+            Some(Code::LogCorrupt | Code::MonsterCorrupt | Code::FsError) => true,
+            Some(Code::SqliteError) => self
+                .sql_code
+                .is_some_and(|code| matches!(code & 0xff, 10 | 11 | 26)),
+            _ => false,
+        }
+    }
+
+    pub fn is_startup_corruption(&self) -> bool {
+        match self.code {
+            Some(Code::LogCorrupt | Code::MonsterCorrupt | Code::FsError) => true,
+            Some(Code::SqliteError) => !self
+                .sql_code
+                .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+            _ => false,
+        }
     }
 }
 

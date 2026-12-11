@@ -31,14 +31,25 @@ function framed(frames) {
 }
 
 test('framing options validate limits and preserve their defaults', (t) => {
-  t.deepEqual(frameOptions(), { maxFrameBytes: 128 * 1024 * 1024, maxQueuedBytes: 256 * 1024 * 1024 })
+  t.deepEqual(frameOptions(), {
+    maxFrameBytes: 64 * 1024 * 1024,
+    maxQueuedBytes: 128 * 1024 * 1024,
+    maxQueuedMessages: 64,
+  })
   for (const value of [-1, 0x1_0000_0000, 1.5, NaN, Infinity, '1']) {
     t.throws(() => frameOptions({ maxFrameBytes: value }), /illegal maxFrameBytes/)
   }
   for (const value of [0, 3, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     t.throws(() => frameOptions({ maxQueuedBytes: value }), /illegal maxQueuedBytes/)
   }
-  t.deepEqual(frameOptions({ maxFrameBytes: 0, maxQueuedBytes: 4 }), { maxFrameBytes: 0, maxQueuedBytes: 4 })
+  for (const value of [0, -1, 1.5, NaN, Infinity, '1']) {
+    t.throws(() => frameOptions({ maxQueuedMessages: value }), /illegal maxQueuedMessages/)
+  }
+  t.deepEqual(frameOptions({ maxFrameBytes: 0, maxQueuedBytes: 4 }), {
+    maxFrameBytes: 0,
+    maxQueuedBytes: 4,
+    maxQueuedMessages: 64,
+  })
   t.end()
 })
 
@@ -69,6 +80,7 @@ test('framing caps readable buffering and resumes without losing input', async (
   socket.push(framed(frames))
   socket.push(null)
   await immediate()
+  t.equal(connection.readableHighWaterMark, 4, 'readable high water mark is capped at 4 frames')
   t.equal(connection.readableLength, connection.readableHighWaterMark, 'paused input stops at its high water mark')
   const received = []
   for await (const frame of connection) { received.push(frame) }
@@ -175,11 +187,15 @@ test('framing end includes its final payload in the queue limit', async (t) => {
   const socket = new Socket(true)
   const connection = new FrameSocket(socket, { maxQueuedBytes: 8 })
   const failed = event(connection, 'error')
+  let cbErr = null
   connection.write(Buffer.alloc(4))
-  connection.end(Buffer.alloc(0))
+  connection.end(Buffer.alloc(0), (err) => { cbErr = err })
   const err = await failed
+  await immediate()
   t.equal(err.code, Err.SEND_ERROR)
   t.equal(err.message, 'connection exceeds maxQueuedBytes')
+  t.equal(cbErr?.code, Err.SEND_ERROR, 'end callback receives the real write error')
+  t.equal(cbErr?.message, 'connection exceeds maxQueuedBytes')
   t.ok(socket.destroyed)
   t.end()
 })
@@ -214,5 +230,47 @@ test('framing retains external lifecycle listeners during teardown', async (t) =
   t.ok(connection.listeners('error').includes(external))
   t.ok(connection.listeners('close').includes(external))
   t.equal(socket.listenerCount('readable'), 0, 'detaches its own socket input listener')
+  t.end()
+})
+
+test('framing enforces maxQueuedMessages and writeOnly first-byte rejection', async (t) => {
+  const socket = new Socket(true)
+  const connection = new FrameSocket(socket, { maxQueuedMessages: 2 })
+  const failed = event(connection, 'error')
+  connection.cork()
+  t.ok(connection.canSend(Buffer.from('a')))
+  connection.write(Buffer.from('a'))
+  t.ok(connection.canSend(Buffer.from('b')))
+  connection.write(Buffer.from('b'))
+  t.equal(connection.queuedMessages, 2)
+  t.notOk(connection.canSend(Buffer.from('c')), 'rejects send past maxQueuedMessages')
+  connection.write(Buffer.from('c'))
+  const err = await failed
+  t.equal(err.code, Err.SEND_ERROR)
+  t.equal(err.message, 'connection exceeds maxQueuedMessages')
+  await immediate()
+  t.equal(connection.queuedMessages, 0, 'destroy releases queuedMessages count')
+
+  const outgoingSocket = new Socket()
+  const outgoing = new FrameSocket(outgoingSocket, { writeOnly: true })
+  const rejected = event(outgoing, 'error')
+  outgoingSocket.push(Buffer.from([0x7f]))
+  const outErr = await rejected
+  t.equal(outErr.code, Err.FRAME_CORRUPT)
+  t.equal(outErr.message, 'sent on an outgoing connection')
+  t.ok(outgoing.destroyed)
+  t.ok(outgoingSocket.destroyed)
+
+  const stallSocket = new Socket()
+  const stall = new FrameSocket(stallSocket, { bodyTimeout: 40 })
+  stall.resume()
+  const stallErrP = event(stall, 'error')
+  const hdr = Buffer.alloc(4)
+  hdr.writeUInt32BE(10)
+  stallSocket.push(Buffer.concat([hdr, Buffer.from('123')]))
+  const stallErr = await stallErrP
+  t.equal(stallErr.code, Err.FRAME_CORRUPT)
+  t.equal(stallErr.message, 'frame body read timed out')
+  t.ok(stall.destroyed)
   t.end()
 })

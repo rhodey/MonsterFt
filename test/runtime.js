@@ -117,8 +117,8 @@ test('random consumes the same full seed for identical jitter and CIDs', (t) => 
     t.notEqual(new Random(changed).cid(), new Random(seed).cid(),
       `the seed word at byte ${offset} contributes to the generator state`)
   }
-  t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.RPC_ILLEGAL)
-  t.throws(() => new Random(Buffer.alloc(15, 1)), (err) => err.code === Err.RPC_ILLEGAL)
+  t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.MONSTER_ILLEGAL)
+  t.throws(() => new Random(Buffer.alloc(15, 1)), (err) => err.code === Err.MONSTER_ILLEGAL)
   t.end()
 })
 
@@ -216,5 +216,67 @@ test('frames reject corrupt bytes and malformed payloads', (t) => {
     'checksum verification leaves payload decoding to the recipient')
   t.throws(() => decodeFrame(malformedFrame),
     (err) => err.code === Err.FRAME_CORRUPT, 'a valid checksum does not authorize malformed MessagePack')
+  t.end()
+})
+
+test('wire rejects truncated containers, trailing bytes, and detaches large slabs', (t) => {
+  const arrayBomb = Buffer.from([0xdd, 0x7f, 0xff, 0xff, 0xff])
+  t.throws(() => decodePayload(arrayBomb), (err) => err.code === Err.FRAME_CORRUPT,
+    'truncated array32 is rejected')
+  const mapBomb = Buffer.from([0xdf, 0x7f, 0xff, 0xff, 0xff])
+  t.throws(() => decodePayload(mapBomb), (err) => err.code === Err.FRAME_CORRUPT,
+    'truncated map32 is rejected')
+  const trailing = Buffer.concat([encodePayload({ a: 1 }), Buffer.from([0x01])])
+  t.throws(() => decodePayload(trailing), (err) => err.code === Err.FRAME_CORRUPT,
+    'trailing bytes after root value are rejected')
+  encodeFrame({ data: Buffer.alloc(256 * 1024, 0xab) })
+  const small = encodeFrame({ type: 'tick', tickCount: 7n })
+  t.ok(small.buffer.byteLength <= 64 * 1024, 'small encode after large frame does not pin oversized slab')
+  t.deepEqual(decodeFrame(small), { type: 'tick', tickCount: 7n })
+  const largePayload = encodePayload({ small: Buffer.from('hello'), pad: Buffer.alloc(128 * 1024, 1) })
+  const decoded = decodePayload(largePayload)
+  t.notEqual(decoded.small.buffer, largePayload.buffer,
+    'small buffers decoded from oversized frames are copied rather than pinning the large frame slab')
+  t.end()
+})
+
+test('FT_MAX_FRAME_BYTES, FT_MAX_QUEUED_BYTES, FT_NET_MAX_QUEUED_MESSAGES, FT_RPL_MAX, and FT_RPL_MAX_BYTES override defaults', async (t) => {
+  const { maxFrameBytes } = await import('../src/wire.js')
+  const { frameOptions } = await import('../src/net/stream.js')
+  const { normalizeRaftOptions } = await import('../src/util.js')
+  t.equal(maxFrameBytes(), 64 * 1024 * 1024, 'default maxFrameBytes is 64 MiB')
+  t.deepEqual(frameOptions(), {
+    maxFrameBytes: 64 * 1024 * 1024,
+    maxQueuedBytes: 128 * 1024 * 1024,
+    maxQueuedMessages: 64,
+  })
+  t.equal(normalizeRaftOptions().rpcMax, 1024)
+  t.equal(normalizeRaftOptions().rpcMaxBytes, 32 * 1024 * 1024, 'default rpcMaxBytes is 32 MiB')
+  const saved = {
+    frame: process.env.FT_MAX_FRAME_BYTES,
+    queued: process.env.FT_MAX_QUEUED_BYTES,
+    queuedMsgs: process.env.FT_NET_MAX_QUEUED_MESSAGES,
+    rpl: process.env.FT_RPL_MAX,
+    rplBytes: process.env.FT_RPL_MAX_BYTES,
+  }
+  try {
+    process.env.FT_MAX_FRAME_BYTES = '256'
+    process.env.FT_MAX_QUEUED_BYTES = '1024'
+    process.env.FT_NET_MAX_QUEUED_MESSAGES = '12'
+    process.env.FT_RPL_MAX = '17'
+    process.env.FT_RPL_MAX_BYTES = '4096'
+    t.equal(maxFrameBytes(), 256)
+    t.deepEqual(frameOptions(), { maxFrameBytes: 256, maxQueuedBytes: 1024, maxQueuedMessages: 12 })
+    t.throws(() => encodeFrame({ data: Buffer.alloc(300) }), (err) => err.code === Err.FRAME_CORRUPT,
+      'FT_MAX_FRAME_BYTES caps wire encoding')
+    t.equal(normalizeRaftOptions().rpcMax, 17)
+    t.equal(normalizeRaftOptions().rpcMaxBytes, 4096)
+  } finally {
+    if (saved.frame === undefined) { delete process.env.FT_MAX_FRAME_BYTES } else { process.env.FT_MAX_FRAME_BYTES = saved.frame }
+    if (saved.queued === undefined) { delete process.env.FT_MAX_QUEUED_BYTES } else { process.env.FT_MAX_QUEUED_BYTES = saved.queued }
+    if (saved.queuedMsgs === undefined) { delete process.env.FT_NET_MAX_QUEUED_MESSAGES } else { process.env.FT_NET_MAX_QUEUED_MESSAGES = saved.queuedMsgs }
+    if (saved.rpl === undefined) { delete process.env.FT_RPL_MAX } else { process.env.FT_RPL_MAX = saved.rpl }
+    if (saved.rplBytes === undefined) { delete process.env.FT_RPL_MAX_BYTES } else { process.env.FT_RPL_MAX_BYTES = saved.rplBytes }
+  }
   t.end()
 })

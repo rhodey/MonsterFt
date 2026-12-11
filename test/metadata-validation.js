@@ -64,6 +64,8 @@ test('startup rejects malformed protocol meta without executing Apply', (t) => {
     ['applied_local_digest = NULL'], ["applied_local_digest = 'bad'"],
     ['applied_seq = -2'], ["applied_seq = 'bad'"], ['applied_seq = -1'],
     ['id = 2'],
+    ['scrub_next_page = 2, scrub_cycle_end = 0'],
+    ['scrub_next_page = 5, scrub_cycle_end = 4'],
     ...[Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE].map((state) => [`repair_state = ${state}`, true]),
     ...[0, 8, 15, 17, 32].flatMap((size) => [
       [`applied_entry_hash = zeroblob(${size})`], [`applied_local_digest = zeroblob(${size})`],
@@ -105,7 +107,7 @@ test('damaged Apply meta is never reseeded beside established user state', (t) =
       }
       f.stop()
       t.throws(() => f.reopen(), (err) => err.code ===
-        (damage === 'empty log' ? Err.REPAIR_STARTUP : Err.MONSTER_CORRUPT), damage)
+        (damage === 'empty log' ? Err.REPAIR_CORRUPT : Err.MONSTER_CORRUPT), damage)
       t.equal(readDatabase(f.paths.apply, (db) => db.prepare('SELECT value FROM user_data').get().value), 'kept')
       if (damage === 'row') t.equal(readDatabase(f.paths.apply, (db) =>
         db.prepare('SELECT count(*) AS n FROM monsterft_meta_apply').get().n), 0n)
@@ -130,7 +132,7 @@ test('older retained receipts must match their own entry and pending sequence', 
       }
       const before = sql.readApply(f.db2)
       f.stop()
-      t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_STARTUP, damage)
+      t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_CORRUPT, damage)
       t.deepEqual(readDatabase(f.paths.apply, sql.readApply), before)
     } finally { f.close() }
   }

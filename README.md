@@ -8,7 +8,7 @@ change and the return value.
 
 MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
 MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
-plus faulty hard drives.
+plus hard drive faults.
 
 ## Minimal example
 
@@ -199,19 +199,19 @@ users in mind: space, aerospace, defense, fintech, ai (autonomy).
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.931ms | 1.637ms |
-| 256 | 1.974ms | 2.716ms |
-| 512 | 3.040ms | 3.964ms |
-| 1024 | 5.341ms | 5.785ms |
+| 1 | 0.860ms | 1.449ms |
+| 256 | 1.886ms | 2.438ms |
+| 512 | 3.223ms | 3.407ms |
+| 1024 | 4.976ms | 5.665ms |
 
 #### Throughput (rust)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,710/s | 934/s |
-| 256 | 149,868/s | 117,315/s |
-| 512 | 184,222/s | 158,443/s |
-| 1024 | 208,714/s | 191,659/s |
+| 1 | 1,796/s | 1,110/s |
+| 256 | 156,299/s | 127,457/s |
+| 512 | 195,144/s | 167,798/s |
+| 1024 | 218,336/s | 202,917/s |
 
 ### Collaborations
 
@@ -223,7 +223,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.1`. The primary purpose of this
+The software is on NPM with version `0.9.2`. The primary purpose of this
 README is introductory, not exhaustive. `1.0.0` will aim for exhaustive doc.
 
 ```sh

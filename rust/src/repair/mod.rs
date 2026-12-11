@@ -58,7 +58,7 @@ impl Engine {
     pub(crate) fn next_command(
         &mut self,
         completing: Option<PendingCommand>,
-    ) -> Option<CommandRequest> {
+    ) -> Result<Option<CommandRequest>> {
         if self.draining
             || self
                 .repair
@@ -66,18 +66,18 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|donor| donor.blocks_commands())
         {
-            return None;
+            return Ok(None);
         }
         if self.repair.next.as_ref().is_some_and(|next| next.due) {
             let next = self.repair.next.take().unwrap();
-            return Some(CommandRequest {
+            return Ok(Some(CommandRequest {
                 to: String::new(),
                 call_id: String::new(),
                 items: Vec::new(),
                 replied: false,
                 scrub: None,
                 repair_complete: Some(next.next),
-            });
+            }));
         }
         // decide() can append the next CMD together with a not-yet-applied SYNC.
         let count = i128::from(self.scrub_cmd_count)
@@ -97,7 +97,13 @@ impl Engine {
                 self.scrub_cycle_end
             };
             let start = self.scrub_next_page;
-            return Some(CommandRequest {
+            if cycle_end < start {
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "scrub progress is corrupt",
+                ));
+            }
+            return Ok(Some(CommandRequest {
                 to: String::new(),
                 call_id: String::new(),
                 items: Vec::new(),
@@ -108,9 +114,9 @@ impl Engine {
                     count: i64::from(scrub.pages).min(cycle_end - start + 1) as u32,
                     cycle_end: cycle_end as u32,
                 }),
-            });
+            }));
         }
-        self.commands.pop_front()
+        Ok(self.commands.pop_front())
     }
 
     pub(crate) fn write_command_decision(
@@ -152,6 +158,7 @@ impl Engine {
     pub(crate) fn scrub_leader_changed(&mut self, ctx: &mut Context<'_>) {
         self.cancel_scrub_timer(ctx);
         self.scrub_due = self.state == State::Leader
+            && !self.draining
             && self.opts.scrub.is_some_and(|scrub| scrub.interval_ms > 0);
     }
 

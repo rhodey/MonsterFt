@@ -386,8 +386,45 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   t.doesNotThrow(() => utilm.validateSyncEntry(node, {
     type: 'sync', cmdSeq: 2n, quorum: false, agree: [], disagree: nodes,
   }), 'quorum-impossible SYNC does not require an agreed digest')
-  t.doesNotThrow(() => utilm.validateSyncEntry(node, { ...sync, disagree: ['a', 'c'] }),
-    'existing SYNC overlap semantics remain unchanged')
+  t.throws(() => utilm.validateSyncEntry(node, { ...sync, disagree: ['a', 'c'] }),
+    isError(Err.MONSTER_CORRUPT), 'overlapping SYNC agree and disagree are rejected')
   t.throws(() => utilm.decodeEntry(Buffer.from([0xdb, 0, 0, 0, 10, 65])), isError(Err.MONSTER_CORRUPT))
+
+  // assertEncodable rejects excessive nesting and circular objects with APPLY_ERROR.
+  let deep = 1
+  for (let i = 0; i < 120; i++) { deep = [deep] }
+  t.throws(() => utilm.assertEncodable(deep), isError(Err.APPLY_ERROR))
+  const circular = {}
+  circular.self = circular
+  t.throws(() => utilm.assertEncodable(circular), isError(Err.APPLY_ERROR))
+
+  // decodeEntry uses wire.decodePayload (rejects trailing bytes, accepts Uint8Array).
+  const trailingEntry = Buffer.concat([pack(cmd), Buffer.from([0x01])])
+  t.throws(() => utilm.decodeEntry(trailingEntry), isError(Err.MONSTER_CORRUPT))
+  t.equal(utilm.decodeEntry(new Uint8Array(pack(cmd))).type, 'cmd')
+
+  // utilr validators reject Object.prototype keys with RPC_ILLEGAL (not TypeError).
+  for (const fn of [
+    utilr.validateRepairMessage,
+    utilr.validateRepairApplyRequest,
+    utilr.validateRepairProcRequest,
+  ]) {
+    t.throws(() => fn({ type: 'toString' }), isError(Err.RPC_ILLEGAL))
+    t.throws(() => fn({ type: 'constructor' }), isError(Err.RPC_ILLEGAL))
+  }
+
+  // validateEvent rejects overlapping agree/disagree and !quorum with non-empty agree.
+  const status = {
+    state: 'leader', leader: 'a', term: 1n, seq: 2n,
+    commitSeq: 2n, commitTerm: 1n, followers: ['b', 'c'],
+  }
+  t.throws(() => utilm.validateEvent({
+    type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: true,
+    agree: ['a', 'b'], disagree: ['b'],
+  }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
+  t.throws(() => utilm.validateEvent({
+    type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: false,
+    agree: ['a'], disagree: ['b', 'c'],
+  }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
   t.end()
 })

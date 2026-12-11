@@ -196,3 +196,23 @@ test('SQLite-generated generation templates install atomically with a fresh loca
   }
   t.end()
 })
+
+test('canonicalGenerationPage rejects truncated pages and corrupt cell content area offsets', (t) => {
+  const f = fixture()
+  try {
+    const db = f.seed('gen', 4096)
+    const { root, generation } = readGeneration(db)
+    const raw = Buffer.from(db.prepare('SELECT data FROM sqlite_dbpage WHERE pgno=?').get(root).data)
+    t.throws(() => canonicalGenerationPage(Buffer.alloc(4), generation), corrupt,
+      'truncated page fails with MONSTER_CORRUPT instead of RangeError')
+    const badLow = Buffer.from(raw)
+    badLow.writeUInt16BE(0, 5)
+    t.throws(() => canonicalGenerationPage(badLow, generation), corrupt,
+      'zero cell content area start is rejected')
+    const badHigh = Buffer.from(raw)
+    badHigh.writeUInt16BE(raw.readUInt16BE(8) + 1, 5)
+    t.throws(() => canonicalGenerationPage(badHigh, generation), corrupt,
+      'cell content area start past cell offset is rejected')
+  } finally { f.close() }
+  t.end()
+})

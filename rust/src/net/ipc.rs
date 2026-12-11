@@ -34,11 +34,12 @@ pub struct IpcOptions {
 }
 impl Default for IpcOptions {
     fn default() -> Self {
+        let max_frame_bytes = super::tcp::default_max_frame_bytes();
         Self {
             namespace: None,
-            max_frame_bytes: 128 * 1024 * 1024,
-            max_queued_bytes: 256 * 1024 * 1024,
-            max_queued_messages: 64,
+            max_frame_bytes,
+            max_queued_bytes: super::tcp::default_max_queued_bytes(max_frame_bytes),
+            max_queued_messages: super::tcp::default_max_queued_messages(),
         }
     }
 }
@@ -46,10 +47,10 @@ impl Default for IpcOptions {
 impl From<IpcOptions> for ShmemOptions {
     fn from(options: IpcOptions) -> Self {
         Self {
+            ring_bytes: super::shmem::DEFAULT_RING_BYTES,
             max_frame_bytes: options.max_frame_bytes,
             max_queued_bytes: options.max_queued_bytes,
             max_queued_messages: options.max_queued_messages,
-            ..Self::default()
         }
     }
 }
@@ -91,6 +92,12 @@ impl IpcEndpoint {
         options: IpcOptions,
         descriptors: Vec<OwnedFd>,
     ) -> io::Result<Self> {
+        if outgoing == incoming {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC directions must differ",
+            ));
+        }
         #[cfg(target_os = "linux")]
         {
             let _ = (outgoing, incoming);

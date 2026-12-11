@@ -51,7 +51,7 @@ fn free_leaves(
     header: &[u8],
     page_count: u32,
     mut read_page: impl FnMut(u32) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let expected = read_u32(header, 36);
     if expected >= page_count {
         return Err(corrupt("freelist count exceeds the image"));
@@ -96,7 +96,7 @@ fn free_leaves(
     if total != expected {
         return Err(corrupt("freelist count does not match its graph"));
     }
-    Ok(leaves)
+    Ok((seen, leaves))
 }
 
 fn mask_header(bytes: &mut [u8]) {
@@ -235,7 +235,7 @@ fn read_image(db: &Connection, schema: &str, db2: bool) -> Result<PageImage> {
             "writing SQLite version differs from the current build",
         ));
     }
-    let leaves = free_leaves(&header, page_count, |pgno| {
+    let (seen, leaves) = free_leaves(&header, page_count, |pgno| {
         read_page(&mut read, schema, pgno, page_size)
     })?;
     // Graph bounds alone cannot detect a free list that also names an active page.
@@ -255,6 +255,9 @@ fn read_image(db: &Connection, schema: &str, db2: bool) -> Result<PageImage> {
             return Err(corrupt("generation root is outside the image"));
         }
         let root = generation.root as u32;
+        if seen[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
+            return Err(corrupt("generation root is outside the image"));
+        }
         let template = canonical_generation_page(
             &read_page(&mut read, schema, root, page_size)?,
             &generation.generation,
@@ -287,6 +290,13 @@ pub fn read_db2_image(db: &Connection, schema: &str) -> Result<PageImage> {
 // metadata. The caller keeps its Apply transaction open until hashing finishes.
 pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Result<ScrubResult> {
     require_transaction(db)?;
+    if range.start < 1
+        || range.count < 1
+        || range.cycle_end > MAX_PAGE_COUNT
+        || u64::from(range.start) + u64::from(range.count) - 1 > u64::from(range.cycle_end)
+    {
+        return Err(Error::new(Code::MonsterIllegal, "scrub range is illegal"));
+    }
     let name = quoted(schema);
     let page_size: i64 = db.query_row(&format!("PRAGMA {name}.page_size"), [], |row| row.get(0))?;
     let page_count: i64 =
@@ -313,7 +323,7 @@ pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Resu
             "unsupported database header or reserved page bytes",
         ));
     }
-    let leaves = free_leaves(&header, page_count, |pgno| {
+    let (seen, leaves) = free_leaves(&header, page_count, |pgno| {
         read_page(&mut read, schema, pgno, page_size)
     })?;
     let generation = read_generation(db, schema)?;
@@ -321,6 +331,9 @@ pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Resu
         return Err(corrupt("generation root is outside the image"));
     }
     let root = generation.root as u32;
+    if seen[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
+        return Err(corrupt("generation root is outside the image"));
+    }
     let template = canonical_generation_page(
         &read_page(&mut read, schema, root, page_size)?,
         &generation.generation,
@@ -338,7 +351,8 @@ pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Resu
     }
     mask_header(&mut header);
     let zero = vec![0; page_size as usize];
-    for pgno in range.start..range.start + range.count {
+    for offset in 0..range.count {
+        let pgno = range.start + offset;
         let raw;
         let (kind, canonical) = if pgno > page_count {
             (MISSING, zero.as_slice())

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run the existing workload across three SSH-accessible hosts using private TCP.
-XT_IPC_POLL_US defaults to 60 on the benchmark hosts. Set it to 0 to disable polling.
+FT_IPC_POLL_US defaults to 60 on the benchmark hosts. Set it to 0 to disable polling.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -126,7 +126,7 @@ def host_run(node, directory, binary):
         try:
             process = subprocess.Popen([binary, 'node', node, str(config_path)], stdout=log,
                                        stderr=subprocess.STDOUT, start_new_session=True,
-                                       env=os.environ | MALLOC_ENV | {'XT_IPC_POLL_US': str(config['ipc_poll_us'])})
+                                       env=os.environ | MALLOC_ENV | {'FT_IPC_POLL_US': str(config['ipc_poll_us'])})
         except BaseException:
             monitor.terminate()
             monitor.wait(timeout=5)
@@ -262,7 +262,7 @@ def trial(args,remotes,name,window,*,before_start=None):
     config=dict(run_dir=str(remote_dir),base_port=args.base_port,hosts=args.private_hosts,
                 window=window,warmup_ms=round(args.warmup*1000),
                 measure_ms=round(args.seconds*1000),tick_ms=10,audit_batches=64,
-                batch_size=args.batch_size, ipc_poll_us=int(os.environ.get('XT_IPC_POLL_US', '60')))
+                batch_size=args.batch_size, ipc_poll_us=int(os.environ.get('FT_IPC_POLL_US', '60')))
     if args.append_timeout_ms is not None:
         config['append_timeout_ms']=args.append_timeout_ms
     write_json(local_dir/'config.json',config)

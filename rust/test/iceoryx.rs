@@ -21,16 +21,19 @@ fn names() -> (String, String) {
     );
     (format!("{id}/a"), format!("{id}/b"))
 }
-fn rt() -> tokio::runtime::Runtime {
+fn run(future: impl std::future::Future<Output = ()>) {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
+        .block_on(future);
 }
 
 #[test]
 fn bytes_roundtrip_and_notifications() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
@@ -66,7 +69,7 @@ fn bytes_roundtrip_and_notifications() {
 
 #[test]
 fn overflow_and_stop_are_terminal() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let options = IpcOptions {
             namespace: None,
@@ -80,13 +83,14 @@ fn overflow_and_stop_are_terminal() {
         sender.send(Bytes::from(vec![2; 16])).unwrap();
         assert!(sender.send(Bytes::new()).is_err());
         assert!(sender.is_stopped());
+        assert_eq!(sender.queued_bytes(), 0);
         assert!(sender.send(Bytes::new()).is_err());
     });
 }
 
 #[test]
 fn missing_subscriber_does_not_accept_delivery() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
@@ -104,7 +108,7 @@ fn child_process_echo() {
         return;
     };
     let bn = std::env::var("MFT_IPC_CHILD_B").unwrap();
-    rt().block_on(async {
+    run(async {
         let mut endpoint = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
         endpoint.ready().await.unwrap();
         let bytes = endpoint.recv().await.unwrap();
@@ -115,7 +119,7 @@ fn child_process_echo() {
 
 #[test]
 fn real_child_process_roundtrip() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut endpoint = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -146,17 +150,56 @@ fn real_child_process_roundtrip() {
 
 #[test]
 fn shared_memory_queue_does_not_overwrite() {
-    rt().block_on(async {
+    run(async {
         let (an, bn) = names();
         let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
         let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
         tokio::try_join!(a.ready(), b.ready()).unwrap();
-        for n in 1..=3 {
+        for n in 1u8..=40 {
             a.sender().send(Bytes::from(vec![n; 16])).unwrap();
         }
-        assert!(a.recv().await.is_err());
-        assert_eq!(b.recv().await.unwrap(), Bytes::from(vec![1; 16]));
-        assert_eq!(b.recv().await.unwrap(), Bytes::from(vec![2; 16]));
+        let pump_a = async {
+            let _ = a.recv().await;
+        };
+        let drain_b = async {
+            for n in 1u8..=40 {
+                assert_eq!(b.recv().await.unwrap(), Bytes::from(vec![n; 16]));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = drain_b => {},
+                _ = pump_a => panic!("sender should not fail while backpressured"),
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn idle_recv_observes_peer_drop_after_draining_buffered_frames() {
+    run(async {
+        let (an, bn) = names();
+        let mut a = IpcEndpoint::open(&an, &bn, IpcOptions::default()).unwrap();
+        let mut b = IpcEndpoint::open(&bn, &an, IpcOptions::default()).unwrap();
+        tokio::try_join!(a.ready(), b.ready()).unwrap();
+
+        // Dropping peer while receiver is idle wakes recv() with BrokenPipe.
+        let drop_peer = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(b);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), a.recv()),
+            drop_peer
+        );
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(a.sender().is_stopped());
+        assert!(a.ready().await.is_err());
     });
 }
 
@@ -169,7 +212,7 @@ fn namespace_child() {
     let prefix = std::env::var("MFT_NAMESPACE_PREFIX").unwrap();
     let an = std::env::var("MFT_NAMESPACE_A").unwrap();
     let bn = std::env::var("MFT_NAMESPACE_B").unwrap();
-    rt().block_on(async {
+    run(async {
         let options = IpcOptions {
             namespace: Some(IpcNamespace {
                 directory: directory.into(),
@@ -186,8 +229,8 @@ fn namespace_child() {
 #[test]
 fn only_owned_namespace_is_cleaned_after_child_exit() {
     use monsterft::net::iceoryx::{IpcNamespace, cleanup_namespace};
-    rt().block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+    run(async {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         let namespace = IpcNamespace {
             directory: directory.path().to_owned(),
             prefix: format!("mft{}x", std::process::id()),

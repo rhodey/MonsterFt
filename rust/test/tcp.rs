@@ -399,3 +399,263 @@ fn reconnect_never_replays_old_connection_queue() {
         a.close().await.unwrap();
     });
 }
+
+#[test]
+fn inbound_connection_limit_and_single_byte_outgoing_rejection() {
+    run(async {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `run()` holds PORT_ALLOCATION mutex serializing test execution.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("FT_NET_MAX_CONNECTIONS", v),
+                        None => std::env::remove_var("FT_NET_MAX_CONNECTIONS"),
+                    }
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("FT_NET_MAX_CONNECTIONS"));
+        // SAFETY: `run()` holds PORT_ALLOCATION mutex serializing test execution.
+        unsafe { std::env::set_var("FT_NET_MAX_CONNECTIONS", "2") };
+
+        let members = peers(&["a", "b"]);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, members["b"].port))
+            .await
+            .unwrap();
+        let mut a = TcpCluster::open("a", members.clone(), options())
+            .await
+            .unwrap();
+        let warnings = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = warnings.clone();
+        a.sender()
+            .on_warn(move |err| seen.borrow_mut().push(err.to_string()));
+
+        // A single unexpected byte on an outgoing socket immediately closes and triggers reconnect.
+        let (mut first_out, _) = listener.accept().await.unwrap();
+        connected(&a.sender(), &["b"]).await;
+        first_out.write_all(&[0x42]).await.unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(first_out.read(&mut buf).await.unwrap(), 0);
+        let (_second_out, _) = listener.accept().await.unwrap();
+
+        // Cap concurrent inbound TCP connections to max_connections = 2.
+        let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
+        let s1 = TcpStream::connect(addr).await.unwrap();
+        let s2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(s3.read(&mut buf).await.unwrap(), 0);
+        assert!(
+            warnings
+                .borrow()
+                .iter()
+                .any(|msg| msg.contains("incoming connection limit")),
+            "expected inbound connection limit warning, got: {:?}",
+            warnings.borrow()
+        );
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut s4 = TcpStream::connect(addr).await.unwrap();
+        tcp::write_frame(&mut s4, b"after-free", 100).await.unwrap();
+        assert_eq!(
+            a.recv().await.unwrap().unwrap(),
+            Bytes::from_static(b"after-free")
+        );
+        drop(s2);
+        drop(s4);
+        a.close().await.unwrap();
+    });
+}
+
+#[test]
+fn frame_reader_incremental_and_message_count_limit() {
+    run(async {
+        // Spoofed 16 MiB length followed by short EOF fails cleanly without pre-allocating 16 MiB.
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = FrameReader::new(server, 16 * 1024 * 1024).unwrap();
+        client
+            .write_all(&(16 * 1024 * 1024u32).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(b"tiny").await.unwrap();
+        drop(client);
+        let err = reader.recv().await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Large (> 64 KiB) frame mixed with pipelined small frames round-trips cleanly.
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let mut reader = FrameReader::new(reader, 256 * 1024).unwrap();
+        let big = vec![0xab; 90 * 1024];
+        let big_expected = big.clone();
+        let send = async move {
+            tcp::write_frame(&mut writer, b"before", 256 * 1024)
+                .await
+                .unwrap();
+            tcp::write_frame(&mut writer, &big, 256 * 1024)
+                .await
+                .unwrap();
+            tcp::write_frame(&mut writer, b"after", 256 * 1024)
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let recv = async {
+            assert_eq!(
+                reader.recv().await.unwrap(),
+                Some(Bytes::from_static(b"before"))
+            );
+            assert_eq!(
+                reader.recv().await.unwrap(),
+                Some(Bytes::from(big_expected))
+            );
+            assert_eq!(
+                reader.recv().await.unwrap(),
+                Some(Bytes::from_static(b"after"))
+            );
+            assert_eq!(reader.recv().await.unwrap(), None);
+        };
+        tokio::join!(send, recv);
+
+        // Outgoing queue enforces max_queued_messages even when byte budget has room.
+        let members = peers(&["a", "b"]);
+        let mut opts = options();
+        opts.frames.max_queued_bytes = 1024 * 1024;
+        opts.frames.max_queued_messages = 2;
+        let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
+        let mut b = TcpCluster::open("b", members, options()).await.unwrap();
+        connected(&a.sender(), &["b"]).await;
+        let sender = a.sender();
+        assert!(sender.send("b", Bytes::from_static(b"1")).unwrap());
+        assert!(sender.send("b", Bytes::from_static(b"2")).unwrap());
+        assert!(!sender.send("b", Bytes::from_static(b"3")).unwrap());
+        assert_eq!(b.recv().await.unwrap().unwrap(), Bytes::from_static(b"1"));
+        assert_eq!(b.recv().await.unwrap().unwrap(), Bytes::from_static(b"2"));
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    });
+}
+
+#[test]
+fn stalled_body_timeout_releases_inbound_budget_for_healthy_peer() {
+    run(async {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `run()` holds PORT_ALLOCATION mutex serializing test execution.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("FT_NET_BODY_TIMEOUT_MS", v),
+                        None => std::env::remove_var("FT_NET_BODY_TIMEOUT_MS"),
+                    }
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("FT_NET_BODY_TIMEOUT_MS"));
+        // SAFETY: `run()` holds PORT_ALLOCATION mutex serializing test execution.
+        unsafe { std::env::set_var("FT_NET_BODY_TIMEOUT_MS", "50") };
+
+        let members = peers(&["a", "b"]);
+        let mut opts = options();
+        opts.frames.max_frame_bytes = 256;
+        opts.inbound_bytes = 260;
+        let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
+
+        // Stalled peer sends a 256-byte header, pinning 100% of inbound_bytes, then sends nothing.
+        let mut stalled = TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(&256u32.to_be_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Healthy peer sends a small frame while budget is pinned; must arrive once stalled peer times out.
+        let mut healthy = TcpStream::connect(addr).await.unwrap();
+        tcp::write_frame(&mut healthy, b"recovered", 256)
+            .await
+            .unwrap();
+        assert_eq!(
+            a.recv().await.unwrap().unwrap(),
+            Bytes::from_static(b"recovered")
+        );
+        let mut buf = [0u8; 1];
+        assert_eq!(stalled.read(&mut buf).await.unwrap(), 0);
+        drop(healthy);
+        a.close().await.unwrap();
+    });
+}
+
+#[test]
+fn mixed_size_budget_waiters_reentrant_warn_and_recv_after_stop() {
+    run(async {
+        // Mixed-size inbound budget waiters: freeing space for a small waiter wakes it even if
+        // an earlier waiter needs more bytes than are currently free.
+        let members = peers(&["a", "b"]);
+        let mut opts = options();
+        opts.frames.max_frame_bytes = 200;
+        opts.inbound_bytes = 204;
+        let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
+
+        let mut filler = TcpStream::connect(addr).await.unwrap();
+        tcp::write_frame(&mut filler, &[1u8; 100], 200)
+            .await
+            .unwrap();
+        tcp::write_frame(&mut filler, &[2u8; 80], 200)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut big = TcpStream::connect(addr).await.unwrap();
+        tcp::write_frame(&mut big, &[3u8; 160], 200).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let mut small = TcpStream::connect(addr).await.unwrap();
+        tcp::write_frame(&mut small, &[4u8; 50], 200).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Drain 100-byte frame -> 120 bytes free: NOT enough for `big` (164), enough for `small` (54).
+        assert_eq!(a.recv().await.unwrap().unwrap().len(), 100);
+        // Next frame is the already-queued 80-byte frame, followed by `small` (50) and `big` (160).
+        let mut rest = vec![
+            a.recv().await.unwrap().unwrap().len(),
+            a.recv().await.unwrap().unwrap().len(),
+            a.recv().await.unwrap().unwrap().len(),
+        ];
+        rest.sort();
+        assert_eq!(rest, vec![50, 80, 160]);
+        drop(filler);
+        drop(big);
+        drop(small);
+        a.close().await.unwrap();
+
+        // Re-entrant warn listener (calling send on a full queue) must not panic or fatal TcpCluster.
+        let members = peers(&["a", "b"]);
+        let mut opts = options();
+        opts.frames.max_queued_bytes = 4;
+        let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
+        let mut b = TcpCluster::open("b", members, options()).await.unwrap();
+        connected(&a.sender(), &["b"]).await;
+        let sender = a.sender();
+        let nested = sender.clone();
+        let warned = Rc::new(Cell::new(0usize));
+        let count = warned.clone();
+        sender.on_warn(move |_| {
+            let n = count.get() + 1;
+            count.set(n);
+            if n == 1 {
+                let _ = nested.send("b", Bytes::from_static(b"nested-overflow"));
+            }
+        });
+        assert!(!sender.send("b", Bytes::from_static(b"overflow")).unwrap());
+        assert_eq!(warned.get(), 1);
+        assert!(a.is_open());
+        assert!(!a.is_stopped());
+
+        // recv() must not deliver buffered frames after stop().
+        assert!(b.sender().send("a", Bytes::from_static(b"queued")).unwrap());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a.stop();
+        assert!(a.recv().await.unwrap().is_none());
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    });
+}

@@ -57,7 +57,7 @@ function checkGeneration(db, table, generation, statement = null) {
 
 function claimGeneration(db, table, generation) {
   if (!util.isSeed(generation)) {
-    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
   }
   if (!db.isTransaction) {
     throw new Err.ErrorWithCode('generation claim requires a transaction', Err.MONSTER_ILLEGAL)
@@ -98,6 +98,9 @@ function createApply(db2, generation) {
 }
 
 function createMeta(db1, generation) {
+  if (!util.isSeed(generation)) {
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
+  }
   db1.exec(`
     CREATE TABLE monsterft_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -119,7 +122,9 @@ function createMeta(db1, generation) {
          length(applied_local_digest) = ${util.HASH_BYTES})
       ),
       CHECK (pending_cmd_seq IS NULL OR
-             (pending_cmd_seq >= 0 AND pending_cmd_seq <= applied_seq))
+             (pending_cmd_seq >= 0 AND pending_cmd_seq <= applied_seq)),
+      CHECK ((scrub_cycle_end = 0 AND scrub_next_page = 1) OR
+             (scrub_cycle_end > 0 AND scrub_next_page <= scrub_cycle_end))
     ) STRICT;
   `)
   db1.prepare(`
@@ -168,10 +173,18 @@ function readMeta(db1) {
   if (pending !== null && pending > meta.applied_seq) {
     corrupt('pending command sequence is corrupt')
   }
+  if ((meta.scrub_cycle_end === 0n && meta.scrub_next_page !== 1n) ||
+      (meta.scrub_cycle_end > 0n && meta.scrub_next_page > meta.scrub_cycle_end)) {
+    corrupt('scrub progress is corrupt')
+  }
   return meta
 }
 
 function copyApplyInto(db1, receipt) {
+  validateReceipt(receipt)
+  if (receipt.seq < 0n) {
+    corrupt('apply receipt sequence is corrupt')
+  }
   try {
     const result = db1.prepare(`
       UPDATE monsterft_meta

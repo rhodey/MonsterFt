@@ -8,10 +8,10 @@ use crate::{
     local,
     protocol::{Entry, Hash, State},
     rpc::{Output, OutputMessage},
-    storage::Receipt,
+    storage::{REPAIR_NONE, Receipt},
     wire,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn failed(message: impl Into<String>) -> Error {
@@ -148,10 +148,16 @@ pub(crate) struct Release {
     session: RepairSession,
     remote: Option<(String, String)>,
 }
+const MAX_RELEASE_ATTEMPTS: u32 = 8;
+const MAX_FOLLOWER_RELEASES: usize = 4;
+
 #[derive(Clone, Debug)]
 struct FollowerRelease {
     session: RepairSession,
     timer: Option<TimerId>,
+    attempts: u32,
+    deadline: u64,
+    order: u64,
 }
 #[derive(Clone, Debug)]
 pub enum RepairTask {
@@ -172,6 +178,7 @@ pub(crate) struct RepairState {
     pub releases: BTreeMap<String, Release>,
     retired: BTreeSet<AttemptKey>,
     followers: BTreeMap<(AttemptKey, String), FollowerRelease>,
+    follower_release_order: u64,
     ready: Option<Ready>,
     pub next: Option<NextRepair>,
     pin_after_commit: Option<RepairSession>,
@@ -187,19 +194,13 @@ impl RepairState {
             releases: BTreeMap::new(),
             retired: BTreeSet::new(),
             followers: BTreeMap::new(),
+            follower_release_order: 0,
             ready: None,
             next: None,
             pin_after_commit: None,
             last_receipt: receipt,
         }
     }
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InventoryResult {
-    page_count: u32,
-    #[serde(with = "super::pages::hashes")]
-    hashes: Vec<Hash>,
 }
 
 impl Engine {
@@ -286,6 +287,18 @@ impl Engine {
             return Err(Error::new(
                 Code::MonsterCorrupt,
                 "repair boundary is corrupt",
+            ));
+        }
+        if seq == 0 || self.repair.last_receipt.seq < 0 {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary precedes setup",
+            ));
+        }
+        if self.pending_command.is_some() {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "repair boundary while a CMD is pending",
             ));
         }
         self.advance_applied(ctx, seq, hash)?;
@@ -401,6 +414,9 @@ impl Engine {
                 local.pin_cid = None;
                 local.blocked = false;
                 if let Some(error) = reply.error {
+                    if error.is_corruption() {
+                        return Err(error);
+                    }
                     self.local_repair_failed(ctx, error, false)?;
                     return self.apply_ready(ctx);
                 }
@@ -443,6 +459,9 @@ impl Engine {
                 };
                 local.inventory_cid = None;
                 if let Some(error) = reply.error {
+                    if error.is_corruption() {
+                        return Err(error);
+                    }
                     return self.local_repair_failed(ctx, error, false);
                 }
                 let result: InventoryResult = decode(reply.result.expect("validated result"))?;
@@ -485,7 +504,12 @@ impl Engine {
                         local.db1 = Some(info);
                         self.choose_db2_groups(ctx)
                     }
-                    Err(error) => self.local_repair_failed(ctx, error, true),
+                    Err(error) => {
+                        if error.is_corruption() {
+                            return Err(error);
+                        }
+                        self.local_repair_failed(ctx, error, true)
+                    }
                 }
             }
             RepairInput::RepairDb2ReadResult { reply } => {
@@ -499,6 +523,11 @@ impl Engine {
                 };
                 let read = read.clone();
                 self.repair.reads.remove(&reply.cid);
+                if let Some(error) = reply.error.as_ref()
+                    && error.is_corruption()
+                {
+                    return Err(error.clone());
+                }
                 match read.action {
                     ReadAction::Direct { to, cid } => {
                         if let Some(error) = reply.error {
@@ -506,6 +535,12 @@ impl Engine {
                             Ok(())
                         } else {
                             let mut result = reply.result.expect("validated result");
+                            if !result.is_map() {
+                                return Err(Error::new(
+                                    Code::RpcIllegal,
+                                    "repair read result is illegal",
+                                ));
+                            }
                             add(&mut result, "session", value(&reply.session)?);
                             self.repair_ack(ctx, &to, &cid, result)
                         }
@@ -725,6 +760,7 @@ impl Engine {
                     .then_some(i as u32)
             })
             .collect();
+        donor.inventory = None;
         donor.db2 = Some(Db2Info {
             info,
             repair_pages: donor.pages,
@@ -786,11 +822,14 @@ impl Engine {
         };
         if phase == Phase::Draining {
             self.pump_commands(ctx)?;
-            if self
-                .repair
-                .donor
-                .as_ref()
-                .is_none_or(|d| d.phase != Phase::Draining)
+            if self.stopped
+                || self.fatal_error.is_some()
+                || self.repair_state != REPAIR_NONE
+                || self
+                    .repair
+                    .donor
+                    .as_ref()
+                    .is_none_or(|d| d.phase != Phase::Draining)
                 || self.state != State::Leader
                 || self.pending_apply.is_some()
                 || self.pending_command.is_some()
@@ -893,6 +932,12 @@ impl Engine {
         if self.repair.retired.contains(&session.key()) {
             return Err(failed("repair attempt is already retired"));
         }
+        if pages > self.opts.repair.pages {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "repair group size exceeds local limit",
+            ));
+        }
         if inventory
             .as_ref()
             .is_some_and(|i| i.hashes.len() != i.info.page_count.div_ceil(pages) as usize)
@@ -987,28 +1032,58 @@ impl Engine {
         if self.repair.followers.contains_key(&key) {
             return Ok(());
         }
+        let mut pending: Vec<((AttemptKey, String), u64)> = self
+            .repair
+            .followers
+            .iter()
+            .filter(|((_, peer), _)| peer == to)
+            .map(|(k, r)| (k.clone(), r.order))
+            .collect();
+        if pending.len() >= MAX_FOLLOWER_RELEASES {
+            pending.sort_by_key(|(_, order)| *order);
+            let remove_count = pending.len() + 1 - MAX_FOLLOWER_RELEASES;
+            for (old_key, _) in pending.into_iter().take(remove_count) {
+                if let Some(old) = self.repair.followers.remove(&old_key)
+                    && let Some(timer) = old.timer
+                {
+                    ctx.executor.cancel(timer);
+                }
+            }
+        }
+        self.repair.follower_release_order = self.repair.follower_release_order.wrapping_add(1);
+        let order = self.repair.follower_release_order;
+        let deadline = ctx
+            .executor
+            .timems()
+            .saturating_add(self.opts.election_timeout.saturating_mul(2));
         self.repair.followers.insert(
             key.clone(),
             FollowerRelease {
                 session: session.clone(),
                 timer: None,
+                attempts: 0,
+                deadline,
+                order,
             },
         );
         self.send_release(ctx, &key)
     }
     fn send_release(&mut self, ctx: &mut Context<'_>, key: &(AttemptKey, String)) -> Result<()> {
-        let Some(release) = self.repair.followers.get(key) else {
+        let Some(release) = self.repair.followers.get_mut(key) else {
             return Ok(());
         };
         if self.state != State::Leader || release.session.term != self.term {
             return Ok(());
         }
+        release.timer = None;
+        release.attempts = release.attempts.saturating_add(1);
+        let session = release.session.clone();
         self.repair_request(
             ctx,
             key.1.clone(),
             value(&RepairMessage::RepairRelease {
                 cid: String::new(),
-                session: release.session.clone(),
+                session,
             })?,
             RequestAction::Release { key: key.clone() },
         )
@@ -1227,13 +1302,17 @@ impl Engine {
                 Ok(())
             }
             RequestAction::Release { key } => {
+                let retry = self.opts.election_timeout.div_ceil(10).max(2);
+                let now = ctx.executor.timems();
                 let Some(release) = self.repair.followers.get_mut(&key) else {
                     return Ok(());
                 };
-                if error.is_none() {
+                if error.is_none()
+                    || release.attempts >= MAX_RELEASE_ATTEMPTS
+                    || now.saturating_add(retry) >= release.deadline
+                {
                     self.repair.followers.remove(&key);
                 } else {
-                    let retry = self.opts.election_timeout.div_ceil(10).max(2);
                     release.timer = Some(ctx.executor.after(
                         retry,
                         Task::Repair(RepairTask::Release(key)),
@@ -1243,13 +1322,29 @@ impl Engine {
                 Ok(())
             }
             RequestAction::Fetch(fetch) => {
-                let result = reply.map(|reply| {
-                    fields([(
-                        "pages",
-                        local::field(&reply, "pages").cloned().unwrap_or(Value::Nil),
-                    )])
-                });
-                self.fetch_received(ctx, fetch, error, result)
+                if error.is_some() {
+                    return self.fetch_received(ctx, fetch, error, None);
+                }
+                let pages = reply
+                    .as_ref()
+                    .and_then(|reply| local::field(reply, "pages"))
+                    .cloned();
+                match pages {
+                    Some(pages) => match validate_repair_pages(&pages) {
+                        Ok(()) => {
+                            self.fetch_received(ctx, fetch, None, Some(fields([("pages", pages)])))
+                        }
+                        Err(err) => {
+                            self.warn(ctx, err.clone());
+                            self.fetch_received(ctx, fetch, Some(err), None)
+                        }
+                    },
+                    None => {
+                        let err = Error::new(Code::RpcIllegal, "repair_fetch pages are missing");
+                        self.warn(ctx, err.clone());
+                        self.fetch_received(ctx, fetch, Some(err), None)
+                    }
+                }
             }
         }
     }
@@ -1277,14 +1372,20 @@ impl Engine {
                 );
                 return Ok(true);
             };
-            self.advance_term(ctx, term, None, true)?;
+            let error = if kind == "err" {
+                match decode::<Error>(message.clone()) {
+                    Ok(error) => Some(error),
+                    Err(error) => {
+                        self.warn(ctx, error.context(format!("err from {from}: ")));
+                        return Ok(true);
+                    }
+                }
+            } else {
+                None
+            };
+            self.advance_term(ctx, term, None, self.state == State::Leader)?;
             if let Some(request) = self.repair.requests.remove(cid) {
                 ctx.executor.cancel(request.timer);
-                let error = if kind == "err" {
-                    Some(decode(message.clone())?)
-                } else {
-                    None
-                };
                 self.complete_repair_request(ctx, request, error, Some(message.clone()))?;
             }
             return Ok(true);
@@ -1363,13 +1464,24 @@ impl Engine {
                 if self.state != State::Leader {
                     return Err(Error::new(Code::NotLeader, "node not leader"));
                 }
-                let Some(donor) = self.repair.donor.as_ref().filter(|d| {
-                    d.session.target == from && d.session.attempt == attempt && term == self.term
-                }) else {
+                if term != self.term {
+                    return Err(Error::new(Code::TermDiff, "repair leader term changed"));
+                }
+                let Some(donor) = self
+                    .repair
+                    .donor
+                    .as_ref()
+                    .filter(|d| d.session.target == from && d.session.attempt == attempt)
+                else {
                     let error = self
                         .repair
                         .ready
                         .as_ref()
+                        .filter(|r| {
+                            r.session.target == from
+                                && r.session.attempt == attempt
+                                && r.session.term == term
+                        })
                         .and_then(|r| r.error.clone())
                         .unwrap_or_else(|| failed("repair attempt is not active"));
                     self.rpc_error(ctx, from.into(), cid, error, None);
@@ -1441,7 +1553,7 @@ impl Engine {
                         .repair
                         .local
                         .as_ref()
-                        .is_none_or(|l| !l.session.same_session(&session))
+                        .is_none_or(|l| l.report.is_none() || !l.session.same_session(&session))
                 {
                     return Err(failed("repair snapshot is unavailable"));
                 }
@@ -1490,8 +1602,15 @@ impl Engine {
                 start,
                 count,
             } => {
-                if self.require_donor(from, &session)?.phase != Phase::Ready {
+                let donor = self.require_donor(from, &session)?;
+                if donor.phase != Phase::Ready {
                     return Err(failed("repair image is not ready"));
+                }
+                if count > donor.pages || count > self.opts.repair.pages {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "DB1 repair group is too large",
+                    ));
                 }
                 let result = ctx.repair1.read(&session, start, count)?;
                 let mut result = value(&result)?;

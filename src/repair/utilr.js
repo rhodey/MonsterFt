@@ -76,6 +76,23 @@ const resultReply = (identity, result) => z.union([
 const inventoryResult = resultReply(sessionRequest, z.object({
   pageCount: page, hashes: z.array(schemas.digest),
 }))
+const repairPagesSchema = z.array(z.object({
+  pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
+}))
+const repairStatusSchema = z.looseObject({
+  session: sessionSchema,
+  boundary: z.looseObject({
+    seq: schemas.nonnegativeSeq,
+    hash: schemas.digest,
+    receipt: receiptSchema,
+  }),
+  db1: format,
+  db2: format.extend({
+    repairPages: page,
+    hashes: z.array(schemas.digest),
+  }),
+  groups: z.array(z.number().int().min(0)),
+})
 const repairInputSchemas = {
   repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
   repair_db2_pin_result: z.object({
@@ -83,9 +100,7 @@ const repairInputSchemas = {
   }),
   repair_db2_inventory_result: z.object({ reply: inventoryResult }),
   repair_db2_read_result: z.object({
-    reply: resultReply(sessionRequest, z.object({ pages: z.array(z.object({
-      pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
-    })) })),
+    reply: resultReply(sessionRequest, z.object({ pages: repairPagesSchema })),
   }),
   repair_db2_release_result: z.object({ reply: resultReply(releaseRequest, z.object({})) }),
 }
@@ -132,19 +147,22 @@ const sameSession = (left, right) => sameAttempt(left, right) && left.seq === ri
   Buffer.from(left.hash).equals(Buffer.from(right.hash))
 const validateFence = (message) => validate(fenceSchema, message, 'repair fence')
 const validateRepairMessage = (message) => {
-  const schema = clusterRequests[message?.type]
+  const type = message?.type
+  const schema = typeof type === 'string' && Object.hasOwn(clusterRequests, type) ? clusterRequests[type] : null
   if (!schema) { throw new Err.ErrorWithCode('unknown repair request', Err.RPC_ILLEGAL) }
-  return validate(schema, message, message.type)
+  return validate(schema, message, type)
 }
 const validateRepairApplyRequest = (message) => {
-  const schema = localApplyRequests[message?.type]
+  const type = message?.type
+  const schema = typeof type === 'string' && Object.hasOwn(localApplyRequests, type) ? localApplyRequests[type] : null
   if (!schema) { throw new Err.ErrorWithCode('unknown Apply repair request', Err.RPC_ILLEGAL) }
-  return validate(schema, message, message.type)
+  return validate(schema, message, type)
 }
 const validateRepairProcRequest = (message) => {
-  const schema = localProcRequests[message?.type]
+  const type = message?.type
+  const schema = typeof type === 'string' && Object.hasOwn(localProcRequests, type) ? localProcRequests[type] : null
   if (!schema) { throw new Err.ErrorWithCode('unknown Proc repair request', Err.RPC_ILLEGAL) }
-  return validate(schema, message, message.type)
+  return validate(schema, message, type)
 }
 const validateRepairProcResult = (message) =>
   validate(procResultSchema, message, 'DB1 repair preparation result')
@@ -163,5 +181,5 @@ export {
   attemptKey, sameAttempt, sameSession,
   validateRepairMessage, validateRepairBegin, sessionSchema, inventorySchema, reportSchema,
   validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
-  validateRepairInventoryResult, repairInputSchemas,
+  validateRepairInventoryResult, repairInputSchemas, repairPagesSchema, repairStatusSchema,
 }

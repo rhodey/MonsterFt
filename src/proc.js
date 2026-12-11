@@ -22,6 +22,9 @@ class MonsterProc extends EventEmitter {
     if (!nodes.includes(id) || new Set(nodes).size < 3) {
       throw new Err.ErrorWithCode('nodes must contain at least 3 ids including its id', Err.ARGUMENT_ILLEGAL)
     }
+    if (nodes.some((node) => ['procA', 'procB', 'procC', 'apply', 'gate'].includes(node))) {
+      throw new Err.ErrorWithCode('node ids must not name local destinations', Err.ARGUMENT_ILLEGAL)
+    }
     if (typeof localSend !== 'function') {
       throw new Err.ErrorWithCode('localSend must be a function', Err.ARGUMENT_ILLEGAL)
     }
@@ -65,11 +68,11 @@ class MonsterProc extends EventEmitter {
     }
   }
 
-  _fatal(err) {
+  _fatal(err, reply = null) {
     if (this._stopped) { return }
     err = Err.wrapError(err)
     this._fatalError = err
-    try { this._close(err) } catch { }
+    try { this._close(err, reply) } catch { }
   }
 
   _send(message) {
@@ -81,6 +84,13 @@ class MonsterProc extends EventEmitter {
     } catch (err) {
       this._fatal(Err.wrapError(err, Err.SEND_ERROR, 'Proc send '))
     }
+  }
+
+  _sendBestEffort(message) {
+    try {
+      const work = this._localSend('gate', wire.encodeFrame(message))
+      Promise.resolve(work).catch(() => {})
+    } catch { }
   }
 
   _ack(message, fields={}) {
@@ -119,7 +129,7 @@ class MonsterProc extends EventEmitter {
 
   close() { this._close() }
 
-  _close(error = null) {
+  _close(error = null, reply = null) {
     if (this._stopped) {
       if (this._closeError !== null) { throw this._closeError }
       return
@@ -143,6 +153,9 @@ class MonsterProc extends EventEmitter {
       failures.push(Err.wrapError(err))
     }
     this._closeError = failures[0] ?? null
+    // Send best-effort fatal ERR after closing storage and before local error
+    // listeners run (a child owner may exit synchronously inside an error listener).
+    if (reply !== null) { this._sendBestEffort(reply) }
     if (error !== null) { this._emitSafe('error', error) }
     for (const failure of failures) { this._emitSafe('error', failure) }
     if (this._closeError !== null) { throw this._closeError }
@@ -195,13 +208,19 @@ class MonsterProc extends EventEmitter {
     this._outputs = null
     this._localEvents = null
     if (fatalError && repairError === null) {
-      this._fatal(fatalError)
+      let err = Err.wrapError(fatalError)
+      if (Err.isCorruptionError(err)) { err = Err.wrapError(err, Err.REPAIR_CORRUPT) }
+      const reply = isCid(message?.cid)
+        ? { type: 'err', cid: message.cid, ...wire.errorToWire(err, false) } : null
+      this._fatal(err, reply)
       return
     }
     if (repairError !== null) {
       // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
       this._fenced = true
-      this.engine.stop()
+      try { this.engine.stop() } catch (err) {
+        localEvents.push({ type: 'error', error: Err.wrapError(err) })
+      }
       this.executor.clear()
     }
     // Complete startup after commit, before synchronous ACK delivery can reenter.
@@ -253,15 +272,14 @@ class MonsterProc extends EventEmitter {
       err = Err.wrapError(err)
       this._outputs = null
       this._localEvents = null
-      if (this._startup !== null && ['open', 'capture', 'adopt', 'reconcile'].includes(message?.type) &&
-          [Err.SQLITE_ERROR, Err.FS_ERROR, Err.LOG_CORRUPT, Err.MONSTER_CORRUPT].includes(err.code) && isCid(message.cid)) {
-        // SQLITE_BUSY (5) and SQLITE_LOCKED (6), including extended codes,
-        // require an ordinary restart, not database replacement.
-        const locked = err.code === Err.SQLITE_ERROR && [5, 6].includes(err.sqlCode & 0xff)
-        if (!locked) { err = Err.wrapError(err, Err.REPAIR_STARTUP) }
-        this._send({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
+      const startupDb = this._startup !== null &&
+        ['open', 'capture', 'adopt', 'reconcile'].includes(message?.type)
+      if (startupDb ? Err.isStartupCorruptionError(err) : Err.isCorruptionError(err)) {
+        err = Err.wrapError(err, Err.REPAIR_CORRUPT)
       }
-      this._fatal(err)
+      const reply = isCid(message?.cid)
+        ? { type: 'err', cid: message.cid, ...wire.errorToWire(err, false) } : null
+      this._fatal(err, reply)
     }
   }
 }

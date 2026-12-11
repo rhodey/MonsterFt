@@ -287,11 +287,13 @@ Retires a local repair attempt and releases its snapshots and pending work.
 
 ### findings
 
-no findings
+- **Accepted:** `repairRetired` (and the matching `retired` sets in `RepairDb1` and `RepairDb2`) is append-only for the lifetime of the process and never evicts older attempt keys.
 
 ## `releaseFollower`
 
-Requests follower snapshot release until acknowledged or leadership invalidates the attempt.
+Requests follower snapshot release until acknowledged, leadership invalidates
+the attempt, or the bounded retry window (`2 × electionTimeout` / 8 attempts /
+4 pending entries per follower) expires.
 
 ### findings
 
@@ -338,7 +340,7 @@ Serves the target's requested DB2 group from the selected providers.
 
 ### findings
 
-no findings
+- **Accepted:** concurrent per-session `db2Reads` / `db2Releases` tracking maps are not independently capped beyond the active repair session lifetime.
 
 ## `receive`
 

@@ -46,14 +46,27 @@ use four children with Gate and Supervisor in the parent.
   retention, and repair fences.
 - Apply callbacks stay inside the library transaction. If SQLite ends it,
   propagate the error without further SQL. Ordinary item errors roll back their
-  savepoint. Patchsets are hashed, never applied; local backtraces stay out of digests.
+  savepoint, while corruption-class SQLite errors promote to `REPAIR_CORRUPT`.
+  Patchsets are hashed, never applied; local backtraces stay out of digests.
 - Repair fences commit before notification. Procs report repair errors and remain
   inert with watchdogs and cleanup available; Gate coordinates shutdown after
-  all three agree. Startup BUSY/LOCKED errors use ordinary restart, not repair.
+  all three agree. Startup or runtime storage corruption (`LOG_CORRUPT`,
+  `MONSTER_CORRUPT`, `FS_ERROR`, corruption-class `SQLITE_ERROR`, and non-busy/
+  locked startup `SQLITE_ERROR`, including donor self-read corruption) promotes
+  to `REPAIR_CORRUPT` without a stored fence; startup BUSY/LOCKED errors use
+  ordinary restart, not repair.
 - Repair writes affect only the offline target. Pin snapshots at committed
-  `repair_begin`, validate installed DB1/DB2 before activation, and retain the
-  durable marker until validation succeeds. Preserve session/term checks,
-  echoed vote coordinates, and total deadlines that retries cannot extend.
+  `repair_begin`, validate installed DB1/DB2 before activation (reporting
+  `REPAIR_FAILED` on format or verification mismatches), and retain the durable
+  marker until validation succeeds. Preserve session/term checks, echoed vote
+  coordinates, and total deadlines that retries cannot extend.
+- Preserve error-code boundaries (`ARGUMENT_ILLEGAL` for public APIs, constructors,
+  and env vars; `RPC_ILLEGAL` at receive boundaries; `RAFT_ILLEGAL` and
+  `MONSTER_ILLEGAL` for internal invariants) and best-effort fatal `ERR` replies
+  from owners (after closing storage and before local error listeners run). Keep
+  queues, mailboxes, buffers, and retries strictly bounded (`FT_*` / `FT_NET_*`
+  env overrides); Gate rejects or fatals on saturation rather than exceeding
+  mailbox capacity.
 - Gate admits operations when called. Dropping a result future stops waiting,
   not execution. Timeouts do not undo effects or make retries safe. Preserve the
   JS limitations around duplicate forwarding and retention/backtracking.
@@ -61,9 +74,12 @@ use four children with Gate and Supervisor in the parent.
 ## Development
 
 Keep tests under `test/`, registered in `Cargo.toml`. Use focused regressions,
-then formatting, Clippy, the full suite, and all three examples for runtime changes.
-[CI](../.github/workflows/rust.yml) lists the full checks. Isolate test databases
-and IPC resources; prefer deterministic fault injection over timing thresholds.
-See [README.md](README.md#tests) and [bench/README.md](bench/README.md) for commands.
+then formatting, Clippy, the full suite, all three examples, and supervised
+failure tests (`test/supervised_fault_smoke.py --no-build`) for runtime changes.
+[CI](../.github/workflows/rust.yml) lists the full checks. Run the JS reference
+suite via `npm run testnix` (using [../nix/run.sh](../nix/run.sh)) so SQLite
+`sqlite_dbpage` is enabled. Isolate test databases and IPC resources; prefer
+deterministic fault injection over timing thresholds. See
+[README.md](README.md#tests) and [bench/README.md](bench/README.md) for commands.
 Keep dependencies pinned, README introductory, and review notes focused on what
 functions do and their accepted or deferred findings.

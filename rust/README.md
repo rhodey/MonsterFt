@@ -1,6 +1,6 @@
 # MonsterFt
 
-[MonsterFt](https://github.com/rhodey/MonsterFt) for Rust lives here. The Rust crate is given version `0.5.x` even though it follows JS `0.9.x`.
+MonsterFt lives [here](https://github.com/rhodey/MonsterFt).
 
 MonsterFt is architected around 5 processes: Gate, Proc A/B/C, Apply and `send` and `localSend` for IPC.
 
@@ -8,7 +8,7 @@ This design lends itself to a very literal JS-to-Rust port with one current-thre
 
 IPC on linux uses [shmem-ipc](https://github.com/diwic/shmem-ipc). IPC on macOS uses [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2).
 
-The Rust crate will version match the JS upon closer review.
+The Rust crate will version match the JS soon.
 
 ## Build
 
@@ -39,19 +39,19 @@ python3 test/supervised_fault_smoke.py --no-build
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.931ms | 1.637ms |
-| 256 | 1.974ms | 2.716ms |
-| 512 | 3.040ms | 3.964ms |
-| 1024 | 5.341ms | 5.785ms |
+| 1 | 0.860ms | 1.449ms |
+| 256 | 1.886ms | 2.438ms |
+| 512 | 3.223ms | 3.407ms |
+| 1024 | 4.976ms | 5.665ms |
 
 #### Throughput
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,710/s | 934/s |
-| 256 | 149,868/s | 117,315/s |
-| 512 | 184,222/s | 158,443/s |
-| 1024 | 208,714/s | 191,659/s |
+| 1 | 1,796/s | 1,110/s |
+| 256 | 156,299/s | 127,457/s |
+| 512 | 195,144/s | 167,798/s |
+| 1024 | 218,336/s | 202,917/s |
 
 ## License
 

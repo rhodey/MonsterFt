@@ -88,7 +88,9 @@ test('Proc hello retains one seed and initializes randomness only on leaving hel
     t.equal(f.procs[0].random, null, 'hello does not initialize or advance RNG')
     t.equal(f.request(0, { type: 'open' }).type, 'ack')
     t.equal(f.procs[0].random.cid(), new Random(seed).cid(), 'first draw uses complete shared state')
-    t.equal(f.request(0, { type: 'hello', seed }), undefined, 'post-hello startup cannot ACK another run')
+    const badHello = f.request(0, { type: 'hello', seed })
+    t.equal(badHello?.type, 'err', 'post-hello startup returns ERR instead of ACK')
+    t.equal(badHello?.code, Err.MONSTER_ILLEGAL)
     t.equal(f.events[0].filter((event) => event.type === 'error').length, 1)
     t.equal(f.events[0].find(({ type }) => type === 'error').value.code, Err.MONSTER_ILLEGAL)
     t.notOk(f.events[0].some((event) => event.type === 'fatal'), 'failure uses only the local error event')
@@ -105,7 +107,7 @@ test('Proc startup locks retain their SQLite codes instead of requesting repair'
         throw Object.assign(new Error('SQLite capture failed'), { code: 'ERR_SQLITE_ERROR', errcode: sqlCode })
       }
       const reply = f.request(0, { type: 'capture' })
-      const code = sqlCode === 11 ? Err.REPAIR_STARTUP : Err.SQLITE_ERROR
+      const code = sqlCode === 11 ? Err.REPAIR_CORRUPT : Err.SQLITE_ERROR
       t.equal(reply.type, 'err')
       t.equal(reply.code, code, `SQLite ${sqlCode}: corruption requests repair, locks do not`)
       t.equal(reply.sqlCode, sqlCode, 'Gate retains the extended SQLite result')
@@ -124,7 +126,8 @@ test('Proc distinguishes startup work before hello from malformed seeds', (t) =>
     const f = fixture()
     try {
       const reply = f.request(0, message)
-      t.equal(reply, undefined, 'invalid startup request sends no reply')
+      t.equal(reply?.type, 'err', 'invalid startup request returns best-effort ERR')
+      t.equal(reply?.code, code)
       t.equal(f.events[0].find((event) => event.type === 'error').value.code, code)
       t.notOk(fs.existsSync(f.paths.procA), 'invalid request creates no database')
     } finally { f.cleanup() }
@@ -151,7 +154,8 @@ test('Proc rejects skipped and repeated startup steps before changing durable st
       const reply = type === 'start' || type === 'tick'
         ? f.input(0, type) : f.request(0, type === 'hello' ? { type, seed } : { type })
       const context = `${type} after ${step}`
-      t.equal(reply, undefined, `${context}: no success or fatal ERR reply`)
+      t.equal(reply?.type, 'err', `${context}: returns best-effort fatal ERR reply`)
+      t.equal(reply?.code, Err.MONSTER_ILLEGAL)
       t.equal(f.events[0].find(({ type }) => type === 'error').value.code,
         Err.MONSTER_ILLEGAL, `${context}: startup violation is fatal`)
       t.notOk(proc.isOpen, `${context}: runtime is unavailable`)
@@ -176,8 +180,9 @@ test('Proc rejects unsupported operations before hello and throughout startup', 
       if (step === 'runtime') { f.input(0, 'start') }
       const tick = proc.tickCount
       const before = step === 'new' ? null : readDatabase(f.paths.procA, (db) => stateDigest(readState(db)))
-      t.equal(f.input(0, type, { kind: step === 'runtime' ? 'tick' : 'start' }), undefined,
-        `${type} at ${step}: no compatibility routing or ACK`)
+      const reply = f.input(0, type, { kind: step === 'runtime' ? 'tick' : 'start' })
+      t.equal(reply?.type, 'err', `${type} at ${step}: returns ERR instead of ACK`)
+      t.equal(reply?.code, Err.RPC_ILLEGAL)
       t.equal(f.events[0].find(({ type }) => type === 'error').value.code, Err.RPC_ILLEGAL)
       t.notOk(proc.isOpen, 'unsupported local request stops Proc')
       t.equal(proc.tickCount, tick, 'unsupported request does not consume an input')
@@ -263,7 +268,9 @@ test('Proc reports fatal errors before close listeners can remove diagnostics', 
       })
       proc.on('error', (err) => { reported = err })
       proc.on('close', () => proc.removeAllListeners())
-      t.equal(f.request(0, { type: 'invalid' }), undefined, 'fatal failure sends no error reply')
+      const bad = f.request(0, { type: 'invalid' })
+      t.equal(bad?.type, 'err', 'fatal failure sends best-effort ERR reply')
+      t.equal(bad?.code, Err.RPC_ILLEGAL)
       t.deepEqual(f.events[0].map(({ type }) => type), ['error', 'close'],
         `${started ? 'runtime' : 'startup'}: original error precedes the single close notification`)
       t.equal(reported, proc._fatalError, 'later listeners receive the original fatal error')
@@ -400,7 +407,7 @@ test('Proc failures discard success outputs and rollback uncommitted work on clo
         }
       }
       const reply = f.input(0, 'start')
-      t.equal(reply, undefined, `${boundary}: no completion or fatal ERR is sent`)
+      t.equal(reply?.type, 'err', `${boundary}: sends best-effort fatal ERR`)
       t.notOk(proc.isOpen, 'failed startup remains unavailable')
       t.equal(checks, ['handler', 'continuation', 'timer'].includes(boundary) ? 0 : 1,
         'only successfully processed inputs reach the final comparison')
@@ -449,7 +456,8 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
       const response = forwarded ? receive({
         type: 'fwd_cmd', cid: rpcId('forwarded'), term: 1n, items: [Buffer.from('cmd')],
       }) : f.input(0, 'append', { clientId: rpcId('local'), items: [Buffer.from('cmd')] })
-      t.equal(response, undefined, `${forwarded ? 'forwarded' : 'local'} SQL failure aborts input without a reply`)
+      t.equal(response?.type, 'err', `${forwarded ? 'forwarded' : 'local'} SQL failure returns best-effort ERR`)
+      t.equal(response?.code, Err.SQLITE_ERROR)
       t.notOk(proc.isOpen, 'node cannot keep a half-started command in runtime')
       t.match(f.events[0].find((event) => event.type === 'error').value.message, /injected CMD insert/,
         'failed input reports its diagnostic locally')
@@ -492,9 +500,10 @@ test('Proc independently matches Apply replies to the original execution identit
         t.equal(applied, 0n, 'the completed setup receipt is copied')
         t.ok(proc.isOpen)
       } else {
-        t.equal(completion, undefined, `${kind}: mismatched identity sends no completion`)
         const code = kind === 'delivery tick' || kind === 'wrong cid'
           ? Err.MONSTER_ILLEGAL : Err.RPC_ILLEGAL
+        t.equal(completion?.type, 'err', `${kind}: mismatched identity sends best-effort ERR`)
+        t.equal(completion?.code, code)
         t.equal(f.events[0].find(({ type }) => type === 'error').value.code, code)
         t.equal(applied, -1n, 'rejected reply cannot advance durable checkpoint')
         t.notOk(proc.isOpen)
@@ -590,7 +599,13 @@ test('Proc does not publish or report repair when its fence transaction fails', 
       CREATE TRIGGER fail_fence BEFORE UPDATE OF repair_state ON monsterft_meta
       BEGIN SELECT RAISE(ABORT, 'failed fence'); END
     `)
-    t.equal(repairDecision(f, Err.REPAIR_NO_QUORUM), undefined)
+    const sent = []
+    f.onSend = (proc, reply) => sent.push(reply)
+    const badFence = repairDecision(f, Err.REPAIR_NO_QUORUM)
+    t.equal(badFence, undefined)
+    const errs = sent.filter((reply) => reply.type === 'err')
+    t.equal(errs.length, 3)
+    t.ok(errs.every((reply) => reply.code === Err.SQLITE_ERROR))
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
     t.equal(f.state().meta.applied_seq, 1n)
     t.ok(f.procs.every((proc) => !proc.isOpen && !proc._fenced))
@@ -626,7 +641,8 @@ test('Proc independently verifies nested cluster frames before applying them', (
     } })
     frame[0] ^= 1
     const reply = f.input(0, 'cluster_message', { frame })
-    t.equal(reply, undefined, 'corrupt frame sends no fatal ERR reply')
+    t.equal(reply?.type, 'err', 'corrupt frame sends best-effort fatal ERR reply')
+    t.equal(reply?.code, Err.FRAME_CORRUPT)
     t.equal(f.events[0].find((event) => event.type === 'error').value.code, Err.FRAME_CORRUPT)
     t.equal(readDatabase(f.paths.procA, (db) => db.prepare('SELECT current_term FROM raft_election').get().current_term),
       0n, 'corrupt cluster frame does not change election')
@@ -708,7 +724,9 @@ test('remote decode and envelope warnings cannot hide generation failures', (t) 
       f.input(0, 'start')
       const proc = f.procs[0]
       proc.db.prepare('UPDATE monsterft_meta SET generation = ?').run(Buffer.alloc(16, 9))
-      t.equal(f.input(0, 'cluster_message', { frame }), undefined)
+      const genReply = f.input(0, 'cluster_message', { frame })
+      t.equal(genReply?.type, 'err')
+      t.equal(genReply?.code, Err.GENERATION_DIFF)
       t.notOk(proc.isOpen)
       t.equal(proc._fatalError.code, Err.GENERATION_DIFF)
       t.notOk(f.events[0].some(({ type }) => type === 'warn'), 'the failed input publishes no warning')
@@ -840,7 +858,12 @@ test('Proc rejects malformed inputs, input reordering, and clock regressions', (
     try {
       f.input(0, 'start', { timems: 5 })
       const reply = f.input(0, 'tick', bad)
-      t.equal(reply, undefined, 'bad input sends no fatal ERR reply')
+      if (Object.hasOwn(bad, 'cid')) {
+        t.equal(reply, undefined, 'bad input without valid cid sends no ERR reply')
+      } else {
+        t.equal(reply?.type, 'err', 'bad input sends best-effort ERR reply')
+        t.equal(reply?.code, code)
+      }
       t.equal(f.events[0].find((event) => event.type === 'error').value.code, code)
       t.notOk(f.procs[0].isOpen)
       t.equal(f.procs[0].tickCount, 1n, 'rejected input cannot advance the clock')
@@ -864,6 +887,35 @@ test('Proc watchdog is inactive during startup and only closes on Gate silence',
     t.notOk(f.procs[0].isOpen)
     t.equal(f.events[0].find((event) => event.type === 'error').value.code, Err.LOCAL_TIMEOUT)
     t.equal(f.procs[0].executor.timems, 0, 'watchdog does not advance supplied time')
+  } finally { f.cleanup() }
+  t.end()
+})
+
+test('Proc rejects reserved local destination names and closes repair1 on fence', (t) => {
+  for (const reserved of ['procA', 'procB', 'procC', 'apply', 'gate']) {
+    t.throws(
+      () => new MonsterProc('procA', 'a', ['a', 'b', reserved], () => {}, '/tmp/monsterft-reserved-test'),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL,
+      `nodes cannot include reserved local destination ${reserved}`,
+    )
+  }
+  const f = fixture().startup()
+  try {
+    const proc = f.procs[0]
+    f.input(0, 'start')
+    let closed = 0
+    const realClose = proc._repair1.close.bind(proc._repair1)
+    proc._repair1.close = () => {
+      closed++
+      realClose()
+      if (closed === 1) { throw new Error('repair1 close failed') }
+    }
+    proc.engine.fatal(new Err.ErrorWithCode('repair required', Err.REPAIR_OUTSIDE))
+    const reply = f.input(0, 'tick')
+    t.equal(reply?.type, 'ack', 'fenced Proc still acknowledges its fence input even if repair1.close fails')
+    t.equal(closed, 1, 'fenced Proc closes repair1 once before waiting for shutdown')
+    t.ok(f.events[0].some((event) => event.type === 'error' && event.value.message.includes('repair1 close failed')),
+      'repair1 close failure is still reported as a local error diagnostic')
   } finally { f.cleanup() }
   t.end()
 })

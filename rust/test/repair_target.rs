@@ -1,7 +1,7 @@
 use super::*;
 
-fn target(timeout: u64) -> (RepairTarget, mpsc::UnboundedReceiver<Outgoing>) {
-    let (send, receive) = mpsc::unbounded_channel();
+fn target(timeout: u64) -> (RepairTarget, mpsc::Receiver<Outgoing>) {
+    let (send, receive) = mpsc::channel(64);
     let target = RepairTarget::new(
         "a".into(),
         vec!["a".into(), "b".into(), "c".into()],
@@ -196,4 +196,142 @@ fn installed_notification_retries_fresh_cids_and_stops_on_ack_or_new_term() {
         followers: vec![],
     });
     assert!(installed.on_time().unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_err_reply_delivers_rpc_illegal_instead_of_node_not_open() {
+    let (target, mut outgoing) = target(500);
+    let req = target.request("b", "repair_status", vec![], false);
+    let peer = async {
+        let message = outgoing.recv().await.unwrap();
+        let bad_err = frame(
+            &message.to,
+            "a",
+            "err",
+            &message.cid,
+            vec![("term", 4.into()), ("message", 123.into())],
+        )
+        .unwrap();
+        target.receive(&bad_err).unwrap();
+    };
+    let (result, ()) = tokio::join!(req, peer);
+    assert_eq!(result.unwrap_err().code, Some(Code::RpcIllegal));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
+    use super::super::pages::ImageInfo;
+    for case in 0..3 {
+        let (target, mut outgoing) = target(500);
+        let attempt = target.0.borrow().attempt.clone();
+        let admission = RepairSession {
+            target: "a".into(),
+            attempt: attempt.clone(),
+            leader: "b".into(),
+            term: 4,
+            seq: None,
+            hash: None,
+        };
+        let poll = target.status(&admission);
+        let peer = async {
+            let msg = outgoing.recv().await.unwrap();
+            let mut status = RepairStatus {
+                session: RepairSession {
+                    seq: Some(10),
+                    hash: Some([9; 16]),
+                    ..admission.clone()
+                },
+                boundary: RepairBoundary {
+                    seq: 10,
+                    hash: [9; 16],
+                    receipt: storage::Receipt {
+                        seq: 9,
+                        entry_hash: Some([1; 16]),
+                        local_digest: Some([2; 16]),
+                    },
+                },
+                db1: ImageInfo {
+                    page_size: 4096,
+                    page_count: 2,
+                    auto_vacuum: 0,
+                },
+                db2: Db2Info {
+                    info: ImageInfo {
+                        page_size: 4096,
+                        page_count: 8,
+                        auto_vacuum: 0,
+                    },
+                    repair_pages: 8,
+                    hashes: vec![[3; 16]],
+                },
+                groups: vec![0],
+            };
+            match case {
+                0 => {
+                    status.db2.info.page_count = 0;
+                    status.db2.hashes.clear();
+                }
+                1 => status.boundary.receipt = storage::Receipt::empty(),
+                _ => status.groups = vec![1],
+            }
+            let Value::Map(entries) = value(&status).unwrap() else {
+                unreachable!()
+            };
+            let fields: Vec<_> = entries
+                .into_iter()
+                .map(|(k, v)| (k.as_str().unwrap().to_owned(), v))
+                .collect();
+            let mut message = vec![
+                ("from".into(), "b".into()),
+                ("type".into(), "ack".into()),
+                ("cid".into(), msg.cid.into()),
+            ];
+            for (k, v) in fields {
+                message.push((k.into(), v));
+            }
+            let raw = wire::encode_frame(&Envelope {
+                to: "a".into(),
+                message: Value::Map(message),
+            })
+            .unwrap();
+            target.receive(&raw).unwrap();
+        };
+        let (result, ()) = tokio::join!(poll, peer);
+        assert_eq!(result.unwrap_err().code, Some(Code::RpcIllegal));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn admit_ignores_negative_discovery_terms_and_deduplicates_leaders() {
+    let (target, mut outgoing) = target(500);
+    let admission = target.admit(&None);
+    let peer = async {
+        // Round 1: b reports negative term for c; c reports valid term 4 for b.
+        for _ in 0..2 {
+            let msg = outgoing.recv().await.unwrap();
+            let fields = if msg.to == "b" {
+                vec![("leader", "c".into()), ("term", (-1).into())]
+            } else {
+                vec![("leader", "b".into()), ("term", 4.into())]
+            };
+            ack(&target, &msg, fields);
+        }
+        // Only b should receive a repair_request (c with term -1 must be skipped).
+        let req = outgoing.recv().await.unwrap();
+        assert_eq!(req.to, "b");
+        let parsed: Envelope<Value> = wire::decode_frame(&req.frame).unwrap();
+        let attempt = field(&parsed.message, "attempt").unwrap().clone();
+        ack(
+            &target,
+            &req,
+            vec![
+                ("accepted", true.into()),
+                ("attempt", attempt),
+                ("leader", "b".into()),
+                ("term", 4.into()),
+            ],
+        );
+    };
+    let (result, ()) = tokio::join!(admission, peer);
+    assert_eq!(result.unwrap().leader, "b");
 }

@@ -19,17 +19,18 @@ class SQLiteLog {
         'SQLiteLog DB path must be a non-empty file path', Err.ARGUMENT_ILLEGAL)
     }
 
-    opts = { ...defaults, ...opts }
-    if (!Number.isSafeInteger(opts.iterStepSize) || opts.iterStepSize <= 0) {
+    const iterStepSize = opts?.iterStepSize === undefined ? defaults.iterStepSize : opts.iterStepSize
+    if (!Number.isSafeInteger(iterStepSize) || iterStepSize <= 0) {
       throw new Err.ErrorWithCode(
         'iterStepSize must be int > 0', Err.ARGUMENT_ILLEGAL)
     }
 
     this.path = databasePath
-    this.iterStepSize = opts.iterStepSize
+    this.iterStepSize = iterStepSize
     this.db = null
     this._statements = null
     this.term = null
+    this._prevTerm = null
     this.head = null
     this.seq = null
     this.begin = null
@@ -51,7 +52,7 @@ class SQLiteLog {
     }
   }
 
-  _validateSeq(seq, empty=false, code=Err.ARGUMENT_ILLEGAL, name='seq') {
+  _validateSeq(seq, empty=false, code=Err.RAFT_ILLEGAL, name='seq') {
     const min = empty ? -1n : 0n
     if (typeof seq !== 'bigint') {
       throw new Err.ErrorWithCode(`${name} must be bigint`, code)
@@ -64,7 +65,7 @@ class SQLiteLog {
     }
   }
 
-  _validateEntry(data, code=Err.ARGUMENT_ILLEGAL) {
+  _validateEntry(data, code=Err.RAFT_ILLEGAL) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       throw new Err.ErrorWithCode('data must be object', code)
     }
@@ -74,7 +75,7 @@ class SQLiteLog {
     }
   }
 
-  _validateElection(term, votedFor, code=Err.ARGUMENT_ILLEGAL) {
+  _validateElection(term, votedFor, code=Err.RAFT_ILLEGAL) {
     this._validateSeq(term, false, code, 'term')
     if (votedFor !== null &&
         (typeof votedFor !== 'string' || votedFor.length <= 0)) {
@@ -98,10 +99,18 @@ class SQLiteLog {
       this._validateSeq(seq)
       if (!Number.isSafeInteger(limit) || limit <= 0) {
         throw new Err.ErrorWithCode(
-          'limit must be int > 0', Err.ARGUMENT_ILLEGAL)
+          'limit must be int > 0', Err.RAFT_ILLEGAL)
       }
-      return this._statements.sizes.all(seq, this.seq, limit)
-        .map((row) => Number(row.bytes))
+      return this._statements.sizes.all(seq, this.seq, limit).map((row, idx) => {
+        const expected = seq + BigInt(idx)
+        if (row.seq !== expected) {
+          throw new Err.ErrorWithCode(`seq ${row.seq} !== ${expected}`, Err.LOG_CORRUPT)
+        }
+        if (typeof row.bytes !== 'bigint' || row.bytes < 0n || row.bytes > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Err.ErrorWithCode('stored log size is illegal', Err.LOG_CORRUPT)
+        }
+        return Number(row.bytes)
+      })
     } catch (err) {
       throw this._wrapError(err, 'sizes')
     }
@@ -126,19 +135,46 @@ class SQLiteLog {
     }
     util.validate(util.logSchemas.election, election, 'stored election', Err.LOG_CORRUPT)
 
+    const begin = this._statements.begin.get()
+    let beginSeq = -1n
+    if (begin !== undefined) {
+      util.validate(util.schemas.nonnegativeSeq, begin.seq, 'stored log begin', Err.LOG_CORRUPT)
+      beginSeq = begin.seq
+    }
+
     this.seq = seq
     this.term = term
+    this._prevTerm = -1n
     this.head = head
+    this.begin = beginSeq
     this.elec.term = election.term
     this.elec.votedFor = election.votedFor
+  }
 
-    const begin = this._statements.begin.get()
-    if (begin === undefined) {
-      this.begin = -1n
-      return
+  termAt(seq) {
+    try {
+      this._assertOpen()
+      if (typeof seq !== 'bigint') {
+        throw new Err.ErrorWithCode('seq must be bigint', Err.RAFT_ILLEGAL)
+      }
+      if (seq < 0n || seq > this.seq || seq < this.begin) {
+        return null
+      }
+      if (seq === this.seq) {
+        return this.term
+      }
+      if (this._prevTerm >= 0n && seq === this.seq - 1n) {
+        return this._prevTerm
+      }
+      const row = this._statements.termAt.get(seq)
+      if (row === undefined) {
+        return null
+      }
+      util.validate(util.schemas.nonnegativeSeq, row.term, 'stored log term', Err.LOG_CORRUPT)
+      return row.term
+    } catch (err) {
+      throw this._wrapError(err, 'termAt')
     }
-    util.validate(util.schemas.nonnegativeSeq, begin.seq, 'stored log begin', Err.LOG_CORRUPT)
-    this.begin = begin.seq
   }
 
   iter(seq=0n, opts={}) {
@@ -149,7 +185,7 @@ class SQLiteLog {
       const iterStepSize = opts.iterStepSize ?? this.iterStepSize
       if (!Number.isSafeInteger(iterStepSize) || iterStepSize <= 0) {
         throw new Err.ErrorWithCode(
-          'iterStepSize must be int > 0', Err.ARGUMENT_ILLEGAL)
+          'iterStepSize must be int > 0', Err.RAFT_ILLEGAL)
       }
 
       const log = this
@@ -158,6 +194,7 @@ class SQLiteLog {
         let next = seq
         try {
           while (next <= last) {
+            log._assertOpen()
             const rows = log._statements.range.all(next, last, iterStepSize)
             if (rows.length <= 0) { return }
 
@@ -212,11 +249,12 @@ class SQLiteLog {
       this._validateEntry(data)
       if (next !== seq) {
         throw new Err.ErrorWithCode(
-          `next ${next} !== ${seq}`, Err.ARGUMENT_ILLEGAL)
+          `next ${next} !== ${seq}`, Err.RAFT_ILLEGAL)
       }
 
       const { term, entry: head } = data
       this._statements.insert.run(seq, term, head.length ? head : EMPTY_ENTRY)
+      this._prevTerm = this.seq >= 0n ? this.term : -1n
       this.term = term
       this.head = head
       this.seq = seq
@@ -231,11 +269,11 @@ class SQLiteLog {
     try {
       this._assertOpen()
       if (!Array.isArray(data)) {
-        throw new Err.ErrorWithCode('data must be array', Err.ARGUMENT_ILLEGAL)
+        throw new Err.ErrorWithCode('data must be array', Err.RAFT_ILLEGAL)
       }
       if (data.length <= 0) {
         throw new Err.ErrorWithCode(
-          'data must be array with length > 0', Err.ARGUMENT_ILLEGAL)
+          'data must be array with length > 0', Err.RAFT_ILLEGAL)
       }
       data.forEach((entry) => this._validateEntry(entry))
 
@@ -244,7 +282,7 @@ class SQLiteLog {
       this._validateSeq(seq)
       if (next !== seq) {
         throw new Err.ErrorWithCode(
-          `next ${next} !== ${seq}`, Err.ARGUMENT_ILLEGAL)
+          `next ${next} !== ${seq}`, Err.RAFT_ILLEGAL)
       }
 
       const end = seq + BigInt(data.length - 1)
@@ -259,6 +297,9 @@ class SQLiteLog {
         this._statements.insert.run(seq + BigInt(idx), term, entry.length ? entry : EMPTY_ENTRY)
       })
 
+      this._prevTerm = data.length >= 2
+        ? data[data.length - 2].term
+        : (this.seq >= 0n ? this.term : -1n)
       this.term = term
       this.head = head
       this.seq = end
@@ -281,6 +322,7 @@ class SQLiteLog {
     this.db = null
     this._statements = null
     this.term = null
+    this._prevTerm = null
     this.head = null
     this.seq = null
     this.begin = null
@@ -345,6 +387,7 @@ class SQLiteLog {
         insert: db.prepare('INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)'),
         head: db.prepare('SELECT seq, term, entry FROM raft_log ORDER BY seq DESC LIMIT 1'),
         begin: db.prepare('SELECT seq FROM raft_log ORDER BY seq LIMIT 1'),
+        termAt: db.prepare('SELECT term FROM raft_log WHERE seq = ?'),
         range: db.prepare(`
           SELECT seq, term, entry FROM raft_log
           WHERE seq >= ? AND seq <= ?
@@ -352,7 +395,7 @@ class SQLiteLog {
           LIMIT ?
         `),
         sizes: db.prepare(`
-          SELECT length(entry) AS bytes FROM raft_log
+          SELECT seq, length(entry) AS bytes FROM raft_log
           WHERE seq >= ? AND seq <= ?
           ORDER BY seq
           LIMIT ?
@@ -375,6 +418,7 @@ class SQLiteLog {
       this.db = null
       this._statements = null
       this.term = null
+      this._prevTerm = null
       this.head = null
       this.seq = null
       this.begin = null

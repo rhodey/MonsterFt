@@ -26,7 +26,7 @@ Retires a repair attempt and releases its matching DB1 snapshot.
 
 ### findings
 
-no findings
+- **Accepted:** the `retired` set of attempt keys is append-only for the lifetime of the Proc and is never evicted.
 
 ## `prepare`
 

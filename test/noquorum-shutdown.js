@@ -102,6 +102,10 @@ for (const size of [3, 5]) {
       n.elect('a')
       const first = n.members.get('a')
       t.equal(first.proc.engine.state, 'leader', 'real peer votes elect the first leader')
+      // Followers whose seq-0 ACK arrived after quorum learn commitSeq on the next heartbeat.
+      n.invoke('a', (member) => member.tick(
+        member.proc.executor.timers.get(member.proc.engine.heartbeatTimer).due))
+      n.drain()
       t.ok([...n.members.values()].every((member) => member.proc.engine.appliedSeq === 0n),
         'the election no-op/setup is committed and applied everywhere')
 

@@ -48,7 +48,13 @@ class RaftEngine {
     this.term = this.log.elec.term
     this.votedFor = this.log.elec.votedFor
     this.commitSeq = this.store.load().applied_seq
-    this.commitTerm = this.commitSeq < 0n ? -1n : this.entry(this.commitSeq).term
+    if (this.commitSeq < 0n) {
+      this.commitTerm = -1n
+    } else {
+      const applied = this.entry(this.commitSeq)
+      if (!applied) { throw failure('applied entry is missing', Err.MONSTER_CORRUPT) }
+      this.commitTerm = applied.term
+    }
     this.appliedSeq = this.commitSeq
     this.requests = new Map()
     this.replication = new Map()
@@ -113,7 +119,7 @@ class RaftEngine {
   }
 
   request(to, message, timeout, callback, validate = () => true, timeoutError = null) {
-    const cid = message.cid ?? this.random.cid()
+    const cid = this.random.cid()
     const timer = this.executor.after(timeout, () => {
       if (!this.requests.delete(cid)) { return }
       callback(timeoutError ?? failure(`${message.type} timeout`, Err.RPC_TIMEOUT))
@@ -224,7 +230,7 @@ class RaftEngine {
   voteReply(from, msg) {
     try { util.validate(util.raftSchemas.vote, msg, `vote from ${from}`) }
     catch (err) { this.warn(err); return }
-    if (this.advanceTerm(msg.term)) { return }
+    if (this.advanceTerm(msg.term, null, this.state === LEADER)) { return }
     if (this.state !== CANDIDATE || msg.term !== this.term || !msg.voteGranted) { return }
     if (msg.termP !== this.log.term || msg.seqP !== this.seq) { return }
     this.votes.add(from)
@@ -278,21 +284,25 @@ class RaftEngine {
 
   checkCommit() {
     if (this.state !== LEADER) { return }
-    const matches = [this.seq, ...this.followers.map((id) => this.replication.get(id)?.matchIndex ?? -1n)]
+    const followers = this.followers
+    const matches = [this.seq, ...followers.map((id) => this.replication.get(id)?.matchIndex ?? -1n)]
       .sort((a, b) => a > b ? -1 : a < b ? 1 : 0)
     const seq = matches[this.quorum - 1] ?? -1n
     if (seq <= this.commitSeq) { return }
-    const record = this.entry(seq)
-    if (!record) { throw failure(`check commit ${seq} not found`, Err.RAFT_ILLEGAL) }
-    if (record.term !== this.term) { return }
+    const term = this.log.termAt(seq)
+    if (term === null) { throw failure(`check commit ${seq} not found`, Err.LOG_CORRUPT) }
+    if (term !== this.term) { return }
     this.commitSeq = seq
-    this.commitTerm = record.term
+    this.commitTerm = term
     this.event('commit', { seq })
     this.executor.enqueue(() => this.applyNextReady())
     for (const waiter of [...this.appendWaiters]) {
       if (waiter.seq <= seq) { this.finishAppend(waiter) }
     }
-    for (const state of this.replication.values()) { this.heartbeatFollower(state) }
+    for (const id of followers) {
+      const state = this.replication.get(id)
+      if (state && state.heartbeatCids.size < 4) { this.heartbeatFollower(state) }
+    }
   }
 
   heartbeatFollower(state) {
@@ -348,8 +358,8 @@ class RaftEngine {
       this.warn(failure(`replication wants forgotten ${requiredSeq} have ${this.log.begin}`, Err.REPL_FORGOT))
       return
     }
-    const previous = seqP < 0n ? null : this.entry(seqP)
-    if (seqP >= 0n && !previous) { throw failure(`replication predecessor ${seqP} not found`, Err.RAFT_ILLEGAL) }
+    const termP = seqP < 0n ? -1n : this.log.termAt(seqP)
+    if (seqP >= 0n && termP === null) { throw failure(`replication predecessor ${seqP} not found`, Err.LOG_CORRUPT) }
     const data = []
     let bytes = 0
     let rows = 0
@@ -359,12 +369,14 @@ class RaftEngine {
       bytes += size
       rows++
     }
+    if (rows === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     for (const record of this.log.iter(begin, { iterStepSize: rows })) {
       data.push(record)
       if (data.length >= rows) { break }
     }
+    if (data.length === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     const term = this.term
-    const msg = { type: 'append', term, seqP, termP: previous?.term ?? -1n, commitSeq: this.commitSeq, data }
+    const msg = { type: 'append', term, seqP, termP, commitSeq: this.commitSeq, data }
     const matched = seqP + BigInt(data.length)
     const onReply = (err, reply) => {
       state.cid = null
@@ -418,6 +430,9 @@ class RaftEngine {
       if (data !== undefined && !util.isSeq(seqP + BigInt(data.length))) {
         throw failure('append sequence is illegal', Err.RPC_ILLEGAL)
       }
+      if (data !== undefined && data.some((record) => record.term > term)) {
+        throw failure('append entry term is illegal', Err.RPC_ILLEGAL)
+      }
     } catch (err) {
       if (util.isCid(cid)) { this.rpcError(from, cid, err) }
       else { this.warn(Err.wrapError(err, null, `from ${from}: `)) }
@@ -440,8 +455,8 @@ class RaftEngine {
           this.rpcError(from, cid, err)
           return
         }
-        const prev = this.entry(seqP)
-        if (seqP >= 0n && !prev || (seqP < 0n ? -1n : prev.term) !== termP) {
+        const prev = this.log.termAt(seqP)
+        if ((seqP >= 0n && prev === null) || (seqP < 0n ? -1n : prev) !== termP) {
           this.rpcError(from, cid, failure(`predecessor mismatch at ${seqP}`, Err.REPL_BACKTRACK), { logSeq: this.seq })
           return
         }
@@ -466,10 +481,10 @@ class RaftEngine {
     if (matched) {
       const next = min(commitSeq, seqP + BigInt(data?.length ?? 0))
       if (next > this.commitSeq) {
-        const record = this.entry(next)
-        if (!record) { throw failure(`rx append commit ${next} not found`, Err.RAFT_ILLEGAL) }
+        const term = this.log.termAt(next)
+        if (term === null) { throw failure(`rx append commit ${next} not found`, Err.LOG_CORRUPT) }
         this.commitSeq = next
-        this.commitTerm = record.term
+        this.commitTerm = term
         this.event('commit', { seq: next })
         this.executor.enqueue(() => this.applyNextReady())
       }

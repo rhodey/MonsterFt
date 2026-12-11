@@ -3,10 +3,14 @@ import type { ListenOptions, NetConnectOpts, Server, Socket } from 'node:net'
 import { Duplex, type Readable } from 'node:stream'
 
 export interface FrameOptions {
-  /** Defaults to 128 MiB. */
+  /** Defaults to 64 MiB. */
   maxFrameBytes?: number
-  /** Per connection; defaults to 256 MiB. */
+  /** Per connection; defaults to 128 MiB (at least 2x maxFrameBytes). */
   maxQueuedBytes?: number
+  /** Per connection; defaults to 64. */
+  maxQueuedMessages?: number
+  /** Idle timeout in milliseconds while reading a frame body; defaults to 10,000. */
+  bodyTimeout?: number
 }
 
 export interface FrameConnectOptions extends FrameOptions {
@@ -39,7 +43,9 @@ export class FrameSocket extends Duplex {
   socket: Socket
   maxFrameBytes: number
   maxQueuedBytes: number
+  maxQueuedMessages: number
   queuedBytes: number
+  queuedMessages: number
   canSend(frame: Buffer): boolean
   read(size?: number): Buffer | null
   write(frame: Buffer, callback?: (error?: Error | null) => void): boolean
@@ -59,7 +65,11 @@ export class FrameSocket extends Duplex {
 /** connection is null for a listener error and present for a connection error. */
 export type FrameErrorHandler = (error: Error, connection: FrameSocket | null) => void
 
-export function frameOptions(opts?: FrameOptions): Required<FrameOptions>
+export function frameOptions(opts?: FrameOptions): {
+  maxFrameBytes: number
+  maxQueuedBytes: number
+  maxQueuedMessages: number
+}
 export function connectFrames(address: NetConnectOpts, opts?: FrameConnectOptions): Promise<FrameSocket>
 export function listenFrames(
   address: ListenOptions,

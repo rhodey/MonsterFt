@@ -196,6 +196,10 @@ impl Proc {
         }
     }
 
+    fn send_best_effort(&mut self, reply: LocalReply) {
+        let _ = wire::encode_frame(&reply).and_then(|frame| (self.local_send)("gate", frame));
+    }
+
     fn startup_request(&mut self, request: StartupRequest) -> Result<()> {
         if !is_cid(request.cid()) {
             return Err(Error::new(Code::RpcIllegal, "Proc request cid is illegal"));
@@ -439,13 +443,27 @@ impl Proc {
         self.engine.as_mut().unwrap().after_commit(&self.repair1)?;
         if let Some(error) = fatal_error {
             if repair_code.is_none() {
-                self.fatal(error);
+                let error = if error.is_corruption() {
+                    error.with_code(Code::RepairCorrupt)
+                } else {
+                    error
+                };
+                self.fatal(error.clone());
+                if is_cid(&input.cid) {
+                    self.send_best_effort(LocalReply::Err {
+                        cid: input.cid,
+                        error: error.without_stack(),
+                        tick_count: Some(input.tick_count),
+                    });
+                }
                 return Ok(());
             }
             // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
             self.fenced = true;
             self.engine.as_mut().unwrap().stop();
-            self.repair1.close()?;
+            if let Err(close_error) = self.repair1.close() {
+                diagnostics.push(Diagnostic::Error(close_error));
+            }
             self.preparation = None;
             self.executor.clear();
             diagnostics.push(Diagnostic::Error(error));
@@ -489,15 +507,20 @@ impl Proc {
             }
             return;
         }
+        let mut reply_cid: Option<String> = None;
         let processed = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let value: Value = wire::decode_frame(&frame)?;
+            reply_cid = local::field(&value, "cid")
+                .and_then(Value::as_str)
+                .filter(|cid| is_cid(cid))
+                .map(ToOwned::to_owned);
             let kind = local::kind(&value)?;
             if matches!(
                 kind,
                 "hello" | "open" | "capture" | "adopt" | "reconcile" | "ready" | "close"
             ) {
                 let request: StartupRequest = local::decode_value(value)?;
-                let cid = request.cid().to_owned();
+                let close = matches!(request, StartupRequest::Close { .. });
                 let repair_startup = self.startup.is_some()
                     && matches!(
                         request,
@@ -507,37 +530,11 @@ impl Proc {
                             | StartupRequest::Reconcile { .. }
                     );
                 return self.startup_request(request).map_err(|error| {
-                    if repair_startup
-                        && is_cid(&cid)
-                        && matches!(
-                            error.code,
-                            Some(
-                                Code::SqliteError
-                                    | Code::FsError
-                                    | Code::LogCorrupt
-                                    | Code::MonsterCorrupt
-                            )
-                        )
-                    {
-                        // BUSY/LOCKED, including extended SQLite codes, need a
-                        // normal restart rather than database replacement.
-                        let locked = error.code == Some(Code::SqliteError)
-                            && error
-                                .sql_code
-                                .is_some_and(|code| matches!(code & 0xff, 5 | 6));
-                        let error = if locked {
-                            error
-                        } else {
-                            error.with_code(Code::RepairStartup)
-                        };
-                        let mut wire_error = error.clone();
-                        wire_error.stack = None;
-                        self.send_reply(LocalReply::Err {
-                            cid,
-                            error: wire_error,
-                            tick_count: None,
-                        });
-                        error
+                    if close {
+                        reply_cid = None;
+                    }
+                    if repair_startup && error.is_startup_corruption() {
+                        error.with_code(Code::RepairCorrupt)
                     } else {
                         error
                     }
@@ -560,16 +557,41 @@ impl Proc {
                 }
                 identity.session.validate(true)?;
                 let work = self.repair1.prepare(&identity.session);
-                self.send_reply(LocalReply::ack(&identity.cid));
+                let cid = identity.cid.clone();
                 self.preparation = Some((identity, work));
+                self.send_reply(LocalReply::ack(cid));
                 return Ok(());
             }
             self.input(local::decode_value(value)?)
         }));
         match processed {
             Ok(Ok(())) => (),
-            Ok(Err(error)) => self.fatal(error),
-            Err(panic) => self.fatal(panic_error(panic)),
+            Ok(Err(error)) => {
+                let error = if error.is_corruption() {
+                    error.with_code(Code::RepairCorrupt)
+                } else {
+                    error
+                };
+                self.fatal(error.clone());
+                if let Some(cid) = reply_cid {
+                    self.send_best_effort(LocalReply::Err {
+                        cid,
+                        error: error.without_stack(),
+                        tick_count: None,
+                    });
+                }
+            }
+            Err(panic) => {
+                let error = panic_error(panic);
+                self.fatal(error.clone());
+                if let Some(cid) = reply_cid {
+                    self.send_best_effort(LocalReply::Err {
+                        cid,
+                        error: error.without_stack(),
+                        tick_count: None,
+                    });
+                }
+            }
         }
     }
 

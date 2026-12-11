@@ -502,7 +502,7 @@ test('real startup database failures reach Gate over IPC before coordinated owne
         localTimeout: 3_000,
         beforeRepair(context) {
           callbacks += 1
-          t.equal(context.reason.code, Err.REPAIR_STARTUP, `${fault}: startup failure requests repair`)
+          t.equal(context.reason.code, Err.REPAIR_CORRUPT, `${fault}: startup failure requests repair`)
           t.ok(cleaned && [...children.values()].every(exited), `${fault}: callback follows confirmed owner cleanup`)
           return false
         },
@@ -526,13 +526,13 @@ test('real startup database failures reach Gate over IPC before coordinated owne
     supervisor.on('error', (error) => errors.push(error))
     try {
       const failure = await supervisor.open().catch((error) => error)
-      t.equal(failure.code, Err.REPAIR_STARTUP)
+      t.equal(failure.code, Err.REPAIR_CORRUPT)
       t.ok(supervisor.isStopped)
       t.equal(callbacks, 1, `${fault}: unreadable startup enters repair directly`)
       t.equal(attempts, 1, 'the child exit does not turn repair into an ordinary restart')
       t.ok(ownersAliveAtStop,
         'owners remain alive until Supervisor starts coordinated cleanup')
-      t.deepEqual(errors.map((error) => error.code), [Err.REPAIR_STARTUP], 'Gate owns the startup failure diagnostic')
+      t.deepEqual(errors.map((error) => error.code), [Err.REPAIR_CORRUPT], 'Gate owns the startup failure diagnostic')
     } finally {
       await supervisor.close()
       fs.rmSync(directory, { recursive: true, force: true })
@@ -646,7 +646,7 @@ for (const brokenRole of roles) {
           callbacks++
           const run = h.runs[0]
           t.equal(context.id, 'a')
-          t.equal(context.reason.code, Err.REPAIR_STARTUP)
+          t.equal(context.reason.code, Err.REPAIR_CORRUPT)
           t.equal(run.cleaned, 1, 'transport cleanup precedes operator approval')
           t.ok([...run.children.values()].every(exited), 'every old owner has been reaped')
           return false
@@ -662,14 +662,14 @@ for (const brokenRole of roles) {
         }
         if (message.type === 'open' && to === brokenRole) {
           reply(to, { type: 'err', cid: message.cid,
-            message: 'database cannot open', code: Err.REPAIR_STARTUP })
+            message: 'database cannot open', code: Err.REPAIR_CORRUPT })
           return true
         }
       },
     })
     try {
       const failure = await h.supervisor.open().catch((err) => err)
-      t.equal(failure.code, Err.REPAIR_STARTUP)
+      t.equal(failure.code, Err.REPAIR_CORRUPT)
       t.equal(callbacks, 1)
       t.equal(h.supervisor.isStopped, true, 'a veto leaves the node stopped')
       t.equal(h.runs.length, 1, 'unreadable startup does not loop through reconciliation')
@@ -712,7 +712,7 @@ test('Supervisor repairs on a fresh transport before launching replacement owner
       }
       if (run.number === 0 && message.type === 'open' && to === 'procC') {
         reply(to, { type: 'err', cid: message.cid,
-          message: 'DB1 cannot open', code: Err.REPAIR_STARTUP })
+          message: 'DB1 cannot open', code: Err.REPAIR_CORRUPT })
         return true
       }
     },
@@ -752,7 +752,7 @@ test('Supervisor awaits retired target work before transport cleanup', async (t)
       }
       if (run.number === 0 && message.type === 'open' && to === 'apply') {
         reply(to, { type: 'err', cid: message.cid,
-          message: 'DB2 cannot open', code: Err.REPAIR_STARTUP })
+          message: 'DB2 cannot open', code: Err.REPAIR_CORRUPT })
         return true
       }
     },
@@ -1316,5 +1316,146 @@ test('Supervisor retains a drain failure after forced cleanup and does not repla
     t.notOk(pending.runs[1].requests.some(({ message }) => message.type === 'append'),
       'Supervisor cannot replay a caller command onto its replacement')
   } finally { await pending.supervisor.close() }
+  t.end()
+})
+
+test('Supervisor retries invalid setup, handles drain/close ordering, avoids duplicate diagnostics, and restarts on direct Gate stop', async (t) => {
+  // 1. Invalid setup (null / missing gate) retries cleanly without crashing _loop.
+  let attempts = 0
+  const errors = []
+  const h1 = harness()
+  const invalid = new Supervisor(async () => {
+    attempts += 1
+    if (attempts === 1) { return null }
+    return h1.supervisor._setup()
+  }, { restartDelay: 5, startupTimeout: 1_000 })
+  invalid.on('error', (err) => errors.push(err))
+  try {
+    await invalid.open()
+    t.equal(attempts, 2, 'invalid setup retries cleanly')
+    t.equal(errors.length, 1)
+    t.equal(errors[0].code, Err.SUPERVISOR_ERROR)
+  } finally {
+    await invalid.close()
+    await h1.supervisor.close()
+  }
+
+  // 2. close(true) waits for pending drainCmd(), while close(false) preempts it.
+  {
+    const held = []
+    const h = harness({
+      local(run, to, message, reply) {
+        if (message.type !== 'drain') { return false }
+        held.push(() => {
+          const out = wire.encodePayload({
+            to: 'gate', message: { type: 'ack', clientId: message.clientId },
+          })
+          reply(to, {
+            type: 'ack', cid: message.cid, tickCount: message.tickCount,
+            outputs: completionOutputs(to, [out]),
+          })
+        })
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      const run = h.runs[0]
+      const draining = h.supervisor.drainCmd()
+      await until(() => held.length === 3, 'drain in flight')
+      const graceful = h.supervisor.close(true)
+      await pause(15)
+      t.equal(run.cleaned, 0, 'close(true) waits for pending drain')
+      t.ok([...run.children.values()].every((child) => !exited(child)))
+      for (const reply of held) { reply() }
+      await Promise.all([draining, graceful])
+      t.equal(run.gateClosed, 1)
+      t.equal(run.cleaned, 1)
+      t.equal(h.closes, 1)
+      t.deepEqual(h.errors, [])
+    } finally { await h.supervisor.close() }
+  }
+  {
+    const held = []
+    const h = harness({
+      local(run, to, message) {
+        if (message.type !== 'drain') { return false }
+        held.push(to)
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      const run = h.runs[0]
+      const draining = h.supervisor.drainCmd().catch((err) => err)
+      await until(() => held.length === 3, 'drain in flight for forced preempt')
+      await h.supervisor.close(false)
+      t.equal((await draining).code, Err.NODE_NOT_OPEN, 'close(false) preempts pending drain')
+      t.equal(run.cleaned, 1)
+      t.equal(h.closes, 1)
+      t.deepEqual(h.errors, [])
+    } finally { await h.supervisor.close() }
+  }
+
+  // 3. Failed drain + failed cleanup emits cleanup error only once, and close(true) owner error is not emitted.
+  {
+    const h = harness({
+      local(run, to, message, reply) {
+        if (message.type !== 'drain') { return false }
+        const out = wire.encodePayload({
+          to: 'gate', message: {
+            type: 'err', clientId: message.clientId,
+            error: { msg: 'cannot drain', code: Err.NOT_LEADER },
+          },
+        })
+        reply(to, {
+          type: 'ack', cid: message.cid, tickCount: message.tickCount,
+          outputs: completionOutputs(to, [out]),
+        })
+        return true
+      },
+      cleanup() { throw new Error('cleanup failed after drain') },
+    })
+    try {
+      await h.supervisor.open()
+      const err = await h.supervisor.drainCmd().catch((e) => e)
+      t.equal(err.code, Err.NOT_LEADER)
+      await pause(10)
+      t.equal(h.errors.length, 1, 'cleanup failure after failed drain is emitted once')
+      t.match(h.errors[0].message, /cleanup failed after drain/)
+    } finally { await h.supervisor.close().catch(() => {}) }
+  }
+  {
+    const h = harness({
+      local(run, to, message, reply) {
+        if (message.type !== 'close' || to !== 'apply') { return false }
+        reply(to, {
+          type: 'err', cid: message.cid,
+          error: wire.errorToWire(new Err.ErrorWithCode('owner close error', Err.SQLITE_ERROR, 10)),
+        })
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      const err = await h.supervisor.close(true).catch((e) => e)
+      t.equal(err.code, Err.SQLITE_ERROR)
+      t.deepEqual(h.errors, [], 'graceful Gate close failure is not emitted as Supervisor diagnostic')
+    } finally { await h.supervisor.close().catch(() => {}) }
+  }
+
+  // 4. Direct gate.stop() restarts the supervised group.
+  {
+    const h = harness()
+    try {
+      await h.supervisor.open()
+      const first = h.runs[0]
+      first.gate.stop()
+      await until(() => h.opens.length === 2, 'replacement after direct Gate stop')
+      t.ok([...first.children.values()].every(exited))
+      t.equal(first.cleaned, 1)
+      t.deepEqual(h.errors, [])
+    } finally { await h.supervisor.close() }
+  }
   t.end()
 })

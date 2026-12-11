@@ -78,7 +78,9 @@ test('cached Proc generation checks observe takeover without preparing another S
       t.equal(f.input(0, 'tick')?.type, 'ack', 'unchanged generation permits another input')
     }
     next.open(replacement)
-    t.equal(f.input(0, 'tick'), undefined, 'a stale Proc publishes no completion')
+    const staleReply = f.input(0, 'tick')
+    t.equal(staleReply?.type, 'err', 'a stale Proc sends best-effort ERR instead of ACK')
+    t.equal(staleReply?.code, Err.GENERATION_DIFF, 'stale ERR carries GENERATION_DIFF')
     t.equal(f.errors[0].at(-1)?.code, Err.GENERATION_DIFF,
       'cached SELECT observes the replacement generation')
     t.notOk(proc.isOpen, 'takeover still stops the old owner')
@@ -97,9 +99,11 @@ test('cached Proc generation checks reject changed corrupt or missing rows', (t)
     try {
       t.equal(f.input(0, 'tick')?.type, 'ack', 'generation is valid before corruption')
       other.exec(sql)
-      t.equal(f.input(0, 'tick'), undefined, 'invalid generation prevents completion')
-      t.equal(f.errors[0].at(-1)?.code, Err.MONSTER_CORRUPT,
-        'cached SELECT preserves corruption classification')
+      const badReply = f.input(0, 'tick')
+      t.equal(badReply?.type, 'err', 'invalid generation prevents completion')
+      t.equal(badReply?.code, Err.REPAIR_CORRUPT, 'corrupt generation ERR carries REPAIR_CORRUPT')
+      t.equal(f.errors[0].at(-1)?.code, Err.REPAIR_CORRUPT,
+        'cached SELECT promotes corrupt generation to REPAIR_CORRUPT')
       t.equal(f.errors[0].at(-1)?.message, 'DB1 generation is corrupt')
       t.notOk(f.procs[0].isOpen, 'corrupt generation stops the Proc')
     } finally { other.close(); f.close() }

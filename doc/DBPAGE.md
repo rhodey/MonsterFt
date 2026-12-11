@@ -67,12 +67,11 @@ pages visible before commit.
 
 ### findings
 
-- **Deferred: donor/recipient auto-vacuum mode mismatches.** A recipient opened
+- **Accepted: donor/recipient auto-vacuum mode mismatches.** A recipient opened
   with FULL auto-vacuum can fail or change the installed image at COMMIT even
-  after successful page readback. Replacing page 1 does not clear its cached
-  auto-vacuum behavior. A damaged recipient header can cause this mismatch.
-  Matching NONE, FULL, and INCREMENTAL modes passed the tested controls; this
-  does not establish a requirement to use NONE exclusively. Current local DB1
-  adoption rejects a changed image during postcommit verification. Handling
-  mismatched modes there remains deferred; online repair can recreate an
-  incompatible recipient (see `openRepairWriter` in [repair/PAGES.md](repair/PAGES.md)).
+  after successful page readback because replacing page 1 does not clear its
+  cached auto-vacuum behavior. Accepted because local DB1s are all created with
+  matching settings (a mismatch requires a damaged header or external change),
+  postcommit verification rejects any altered image safely without silent
+  corruption, and online repair recreates incompatible recipients (see
+  `openRepairWriter` in [repair/PAGES.md](repair/PAGES.md)).

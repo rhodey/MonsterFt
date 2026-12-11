@@ -149,7 +149,7 @@ function checkLocals(paths) {
 
 function openApplyDatabase(base, generation) {
   if (!util.isSeed(generation)) {
-    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
   }
   const paths = databasePaths(base)
   checkLocals(paths)
@@ -233,6 +233,7 @@ class ProtocolStore {
     let failure
     try { this._releaseDonor() } catch (err) { failure = err }
     try { this.log.close() } catch (err) { failure ??= err }
+    this._generation = null
     this._generationGet = null
     this._captured = null
     this._adopted = false
@@ -247,20 +248,32 @@ class ProtocolStore {
 
   open(generation) {
     if (!util.isSeed(generation)) {
-      throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+      throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
     }
-    if (this.log.isOpen) { this.checkGeneration(); return }
+    if (this.log.isOpen) {
+      if (this._generation === null || !generation.equals(this._generation)) {
+        throw new Err.ErrorWithCode('DB1 generation different', Err.GENERATION_DIFF)
+      }
+      this.checkGeneration()
+      return
+    }
     checkLocals(this.paths)
-    // Proc owns teardown if startup fails, including rollback of open transactions.
-    this.log.open({ initialize: (db1) => sql.createMeta(db1, generation) })
-    this.db.exec('BEGIN IMMEDIATE')
-    sql.readMeta(this.db)
-    sql.claimGeneration(this.db, 'monsterft_meta', generation)
-    this.log.readHead()
-    // Generation checks run on the hot path, so cache the prepared query.
-    this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
-    this.db.exec('COMMIT')
-    this._generation = generation
+    // Proc owns teardown if startup fails; only roll back any open transaction here
+    // so native db.close() is attempted once and cleanup failures are not swallowed.
+    try {
+      this.log.open({ initialize: (db1) => sql.createMeta(db1, generation) })
+      this.db.exec('BEGIN IMMEDIATE')
+      sql.readMeta(this.db)
+      sql.claimGeneration(this.db, 'monsterft_meta', generation)
+      this.log.readHead()
+      // Generation checks run on the hot path, so cache the prepared query.
+      this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
+      this.db.exec('COMMIT')
+      this._generation = generation
+    } catch (err) {
+      if (this.db?.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
+      throw err
+    }
   }
 
   capture() {
@@ -339,6 +352,8 @@ class ProtocolStore {
       }
       this.log.readHead()
     } catch (err) {
+      this._captured = null
+      this._adopted = false
       try { this._releaseDonor() } catch { }
       throw err
     }
@@ -348,10 +363,15 @@ class ProtocolStore {
 
   pageDigest() {
     this.db.exec('BEGIN')
-    this.checkGeneration()
-    const digest = readDb1Image(this.db).digest
-    this.db.exec('COMMIT')
-    return digest
+    try {
+      this.checkGeneration()
+      const digest = readDb1Image(this.db).digest
+      this.db.exec('COMMIT')
+      return digest
+    } catch (err) {
+      if (this.db.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
+      throw err
+    }
   }
 
   reconcile() {
@@ -359,10 +379,15 @@ class ProtocolStore {
       throw new Err.ErrorWithCode('DB1 state has not been adopted', Err.MONSTER_ILLEGAL)
     }
     this.db.exec('BEGIN IMMEDIATE')
-    this.checkGeneration()
-    const meta = sql.reconcileReceipt(this.db, this._captured.receipt)
-    this.db.exec('COMMIT')
-    return meta
+    try {
+      this.checkGeneration()
+      const meta = sql.reconcileReceipt(this.db, this._captured.receipt)
+      this.db.exec('COMMIT')
+      return meta
+    } catch (err) {
+      if (this.db.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
+      throw err
+    }
   }
 }
 

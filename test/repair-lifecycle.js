@@ -361,7 +361,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-target-startup-'))
   try {
     for (const stage of ['open', 'capture', 'adopt', 'reconcile', 'ready']) {
-      for (const code of [Err.SQLITE_ERROR, Err.REPAIR_STARTUP]) {
+      for (const code of [Err.SQLITE_ERROR, Err.REPAIR_CORRUPT]) {
         const repair = { ...settings(), databasePath: path.join(directory, 'node') }
         let gate
         gate = new Gate('a', ['a', 'b', 'c'], () => {}, (to, frame) => {
@@ -378,7 +378,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
         gate.on('error', () => {})
         const failure = await gate.open().catch((error) => error)
         t.equal(failure.code, code, `${stage}: the reported code is retained`)
-        t.equal(gate.repairNeeded, code === Err.REPAIR_STARTUP, `${stage}: only the explicit startup repair notice changes the lifecycle`)
+        t.equal(gate.repairNeeded, code === Err.REPAIR_CORRUPT, `${stage}: only the explicit startup repair notice changes the lifecycle`)
         gate.stop()
       }
     }
@@ -388,7 +388,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
 
 test('Gate fatal startup repair errors retain the reason for automatic repair', (t) => {
   const gate = new Gate('a', ['a', 'b', 'c'], () => {}, () => {})
-  const error = new Err.ErrorWithCode('startup database cannot be read', Err.REPAIR_STARTUP)
+  const error = new Err.ErrorWithCode('startup database cannot be read', Err.REPAIR_CORRUPT)
   gate.on('error', () => {})
   gate._fatal(error)
   t.ok(gate.repairNeeded)
@@ -582,6 +582,84 @@ test('Gate stops when a local Apply repair exchange fails', async (t) => {
       t.deepEqual(inputs, [], `${failure}: no operation reply is invented`)
       t.equal(gate._requests.size, 0, `${failure}: pending request is retired`)
     } finally { gate.stop() }
+  }
+  t.end()
+})
+
+test('repair target validates status, discovery terms, deduplication, and page elements', async (t) => {
+  // status() rejects malformed payloads with RPC_ILLEGAL before install can touch disk
+  const validStatus = (target) => {
+    const sess = { target: 'a', attempt: target.attempt, leader: 'b', term: 4n,
+      seq: 10n, hash: Buffer.alloc(16, 9) }
+    return {
+      session: sess,
+      boundary: { seq: 10n, hash: Buffer.alloc(16, 9), receipt: {
+        seq: 9n, entry_hash: Buffer.alloc(16, 1), local_digest: Buffer.alloc(16, 2),
+      } },
+      db1: { pageSize: 4096, pageCount: 2, autoVacuum: 0 },
+      db2: { pageSize: 4096, pageCount: 8, autoVacuum: 0, repairPages: 8, hashes: [Buffer.alloc(16, 3)] },
+      groups: [0],
+    }
+  }
+  const mutations = [
+    ['missing db1', (s) => { delete s.db1 }],
+    ['zero db2 pageCount', (s) => { s.db2.pageCount = 0; s.db2.hashes = [] }],
+    ['missing boundary receipt', (s) => { delete s.boundary.receipt }],
+    ['group out of bounds', (s) => { s.groups = [1] }],
+    ['missing session seq/hash', (s) => { delete s.session.seq; delete s.boundary.seq; delete s.session.hash; delete s.boundary.hash }],
+  ]
+  for (const [name, mutate] of mutations) {
+    let target
+    const gate = remoteGate((message) => {
+      const payload = validStatus(target)
+      mutate(payload)
+      target.receive(respond(message, payload))
+    })
+    target = new RepairTarget(gate, settings())
+    try {
+      const err = await target.status({ leader: 'b', term: 4n }).catch((e) => e)
+      t.equal(err.code, Err.RPC_ILLEGAL, `status rejects ${name} with RPC_ILLEGAL`)
+    } finally { target.close() }
+  }
+
+  // admit() ignores negative discovery terms and deduplicates duplicate leader responses
+  {
+    let reqCount = 0
+    let target
+    const gate = remoteGate((message, to) => {
+      if (message.type === 'repair_discover') {
+        if (to === 'b') { target.receive(respond(message, { leader: 'c', term: -1n }, to)) }
+        else { target.receive(respond(message, { leader: 'b', term: 4n }, to)) }
+      } else if (message.type === 'repair_request') {
+        reqCount++
+        if (reqCount === 1) {
+          target.receive(respond(message, { type: 'err', term: 4n, code: Err.REPAIR_BUSY, message: 'busy' }, to))
+        } else {
+          target.receive(respond(message, { accepted: true, attempt: message.attempt, leader: 'b', term: 4n }, to))
+        }
+      }
+    })
+    gate.nodes = ['a', 'b', 'c', 'd']
+    target = new RepairTarget(gate, settings())
+    try {
+      const admitted = await target.admit(null)
+      t.equal(admitted.leader, 'b', 'negative term discovery reply is ignored and valid leader succeeds')
+      t.equal(reqCount, 2, 'duplicate leader discovery replies are deduplicated per round')
+    } finally { target.close() }
+  }
+
+  // read() rejects non-object elements in pages with RPC_ILLEGAL rather than TypeError
+  {
+    let target
+    const gate = remoteGate((message) => {
+      target.receive(respond(message, { session: target.session, pages: [null] }))
+    })
+    target = new RepairTarget(gate, settings())
+    target.session = session()
+    try {
+      const err = await target.read('repair_read_db2', { group: 0 }, 1, 1).catch((e) => e)
+      t.equal(err.code, Err.RPC_ILLEGAL, 'null page element fails with RPC_ILLEGAL, not TypeError')
+    } finally { target.close() }
   }
   t.end()
 })

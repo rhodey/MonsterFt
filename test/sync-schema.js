@@ -59,7 +59,7 @@ test('SYNC membership and configured quorum remain contextual checks', (t) => {
   }
   t.throws(() => validateSyncEntry({ ...node, quorum: 3 }, sync()), corrupt,
     'receiving node still applies its configured quorum')
-  t.doesNotThrow(() => validateSyncEntry(node, sync({ disagree: ['a', 'c'] })),
-    'existing overlap policy is preserved')
+  t.throws(() => validateSyncEntry(node, sync({ disagree: ['a', 'c'] })), corrupt,
+    'overlapping agree and disagree are rejected')
   t.end()
 })

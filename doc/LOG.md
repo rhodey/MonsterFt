@@ -10,9 +10,7 @@ Prepares a file-backed log from the supplied configuration.
 
 ### findings
 
-- **Deferred: an explicit `undefined` does not select the default.**
-  Passing `iterStepSize: undefined` overrides the default and fails validation
-  with `ARGUMENT_ILLEGAL`. Leave this behavior unchanged for now.
+no findings
 
 ## `_assertOpen`
 
@@ -69,9 +67,9 @@ Restores the cached head, retained boundary, and election state from storage.
 
 ### findings
 
-- **Skipped by decision:** the saved election term is not compared with the
+- **Accepted:** the saved election term is not compared with the
   log head's term.
-- **Skipped by decision:** a saved vote is not checked against cluster
+- **Accepted:** a saved vote is not checked against cluster
   membership. Any null or nonempty string vote is accepted.
 
 ## `iter`

@@ -36,7 +36,7 @@ reader has not yet been created.
 
 ### findings
 
-no findings
+- **Accepted:** the `retired` set of attempt keys is append-only for the lifetime of Apply and is never evicted.
 
 ## `inventory`
 

@@ -215,6 +215,12 @@ test('Apply repair pin checks receipt coordinates while leaving digest disagreem
     const differentDigest = await f.pin(session(), { receipt: { ...receipt, local_digest: Buffer.alloc(16, 2) } })
     t.equal(differentDigest.type, 'ack')
     t.deepEqual(differentDigest.receipt.local_digest, Buffer.from(receipt.local_digest), 'reply reports actual receipt')
+    const wrongPages = await f.pin(session(), { pages: 128 })
+    t.equal(wrongPages.type, 'err')
+    t.equal(wrongPages.code, Err.MONSTER_ILLEGAL, 'duplicate pin with different pages is rejected')
+    const wrongDupReceipt = await f.pin(session(), { receipt: { ...receipt, seq: receipt.seq + 1n } })
+    t.equal(wrongDupReceipt.type, 'err')
+    t.equal(wrongDupReceipt.code, Err.MONSTER_ILLEGAL, 'duplicate pin with different receipt is rejected')
     t.equal(f.errors.length, 0, 'operation rejection does not stop ordinary Apply')
     t.equal((await f.execute(1n, [Buffer.from('8')])).type, 'ack')
   } finally { await f.close() }

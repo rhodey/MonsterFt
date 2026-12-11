@@ -4,7 +4,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as utilm from './utilm.js'
 import * as sql from './utils.js'
-import { errorFromWire, errorToWire } from './wire.js'
+import { errorFromWire, errorToWire, maxFrameBytes } from './wire.js'
 
 const MONSTER_OUTCOME = 'monster_outcome'
 const MONSTER_OUTCOME_REQUEST = 'monster_outcome_request'
@@ -14,16 +14,19 @@ const PHASE_DECISION = 'decision'
 const PHASE_SYNC = 'sync'
 
 const failure = (message, code) => new Err.ErrorWithCode(message, code)
-const MAX_SQLITE_BYTES = 999_999_000
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
 
 // Monster's pending operations are resumed only by later executor inputs.
 class MonsterEngine extends RaftEngine {
   constructor(proc, opts = {}) {
     super(proc, opts)
     const meta = this.store.load()
-    const pendingEntry = meta.pending_cmd_seq === null ? null : utilm.decodeEntry(this.entry(meta.pending_cmd_seq).entry)
+    let pendingEntry = null
+    if (meta.pending_cmd_seq !== null) {
+      const record = this.entry(meta.pending_cmd_seq)
+      if (!record) { throw failure('pending CMD entry is missing', Err.MONSTER_CORRUPT) }
+      pendingEntry = utilm.decodeEntry(record.entry)
+      utilm.validateCmdEntry(this, pendingEntry, meta.pending_cmd_seq)
+    }
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
@@ -39,6 +42,14 @@ class MonsterEngine extends RaftEngine {
     this.drainRequests = []
     this.fatalError = null
     this.tickCount = 0n
+    this.maxCommands = util.envPositiveInt('FT_MAX_COMMANDS', 1_024)
+    this.maxRequests = util.envPositiveInt('FT_MAX_REQUESTS', 1_024)
+    this._forwarded = 0
+  }
+
+  stop() {
+    this._forwarded = 0
+    super.stop()
   }
 
   repairError(state = this.repairState) {
@@ -347,7 +358,7 @@ class MonsterEngine extends RaftEngine {
           if (this.repairState !== Err.REPAIR_NONE) { this.fatal(this.repairError()); return }
           utilm.validateCmdEntry(this, entry, seq)
           if (this.pendingCommand !== null) {
-            throw failure('CMD entry while another CMD is pending', Err.MONSTER_ILLEGAL)
+            throw failure('CMD entry while another CMD is pending', Err.MONSTER_CORRUPT)
           }
           this.execute(record, seq, hash, entry)
           return
@@ -376,6 +387,7 @@ class MonsterEngine extends RaftEngine {
       if (!pending.scrub || error.code !== Err.REPAIR_OUTSIDE) { throw error }
       this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
       this.repairState = Err.REPAIR_OUTSIDE
+      if (this.state === LEADER) { this.follower() }
       this.fatal(error)
       return
     }
@@ -413,18 +425,29 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (commandBytes(items, this.nodes.length) > MAX_SQLITE_BYTES) {
-        throw failure('command items are illegal', Err.ARGUMENT_ILLEGAL)
+      if (utilm.commandBytes(items, this.nodes.length) > maxFrameBytes()) {
+        throw failure('command items are illegal', Err.RPC_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
         throw failure('forward no leader', Err.NO_LEADER)
       }
     } catch (err) { this.reply(request, err); return }
     if (this.state === LEADER) {
+      if (this.commands.length >= this.maxCommands) {
+        this.reply(request, failure('leader command queue is full', Err.SEND_ERROR))
+        return
+      }
       this.commands.push(request)
       this.pumpLeader()
     } else {
+      if (this._forwarded >= this.maxRequests) {
+        this.reply(request, failure('forwarded command request queue is full', Err.SEND_ERROR))
+        return
+      }
+      this._forwarded++
+      let settled = false
       const onReply = (err, reply) => {
+        if (!settled) { settled = true; this._forwarded = Math.max(0, this._forwarded - 1) }
         if (err) {
           // This stack came from another node.
           if (!request.replied) {
@@ -435,7 +458,7 @@ class MonsterEngine extends RaftEngine {
       }
       const validateReply = (reply) => {
         if (reply.type === 'err') { return true }
-        utilm.validateCommandResult(reply, items.length)
+        utilm.validateCommandResult(reply, items.length, Err.RPC_ILLEGAL)
         return true
       }
       this.request(this.leader, { type: 'fwd_cmd', term: this.term, items },
@@ -454,12 +477,15 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (commandBytes(msg.items, this.nodes.length) > MAX_SQLITE_BYTES) {
+        if (utilm.commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) { throw failure('node not leader', Err.NOT_LEADER) }
         if (msg.term !== this.term) { throw failure('node term different', Err.TERM_DIFF) }
         this.available()
+        if (this.commands.length >= this.maxCommands) {
+          throw failure('leader command queue is full', Err.SEND_ERROR)
+        }
       } catch (err) { this.reply(request, err); this.warn(err); return }
       this.commands.push(request)
       this.pumpLeader()

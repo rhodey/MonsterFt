@@ -4,6 +4,7 @@ import { pack, unpack } from 'msgpackr'
 import { readApply, readMeta } from '../src/utils.js'
 import { readDatabase, readState, stateDigest } from '../src/storage.js'
 import { decodeFrame } from '../src/wire.js'
+import * as Err from '../src/error.js'
 import { cluster, until, roles } from './helper.js'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 
@@ -39,7 +40,9 @@ test('a failed second paired insert rolls back SYNC and releases no outputs', (t
     f.onSend = (proc, reply) => sent.push({ role: proc.role, reply })
     t.equal(f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest }), undefined,
       'failed input sends no completion')
-    t.equal(sent.length, 0, 'neither the prior caller result nor replication is published')
+    t.equal(sent.length, 3, 'each Proc sends only its best-effort fatal ERR')
+    t.ok(sent.every(({ reply }) => reply.type === 'err' && reply.code === Err.SQLITE_ERROR),
+      'neither the prior caller result nor replication is published')
     t.deepEqual(f.rows(), rows, 'the first insert is rolled back with the failed second insert')
     t.deepEqual(f.state(), before, 'checkpoint and pending command remain unchanged')
     t.equal(readApply(f.db2).seq, 1n, 'the completed first Apply is retained')

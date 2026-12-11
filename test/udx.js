@@ -139,7 +139,7 @@ test('UDX readable backpressure preserves buffered frame boundaries', async (t) 
   let accept
   const accepted = new Promise((resolve) => { accept = resolve })
   const f = await fixture(accept)
-  const client = await udxClient(f.path)
+  const client = await udxClient(f.path, { maxQueuedMessages: 100 })
   client.resume()
   try {
     const receiver = await accepted

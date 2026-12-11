@@ -218,7 +218,7 @@ test('oversized commands reject before log mutation or leadership change', (t) =
     engine.queueLocalEvent = (type, error) => warnings.push({ type, error })
     for (const items of [[large], [large, Buffer.alloc(0)]]) {
       f.proc.executor.run(f.proc.executor.timems, () => engine.submit(rpcId('oversized'), items))
-      t.equal(outputs.at(-1).message.code, Err.ARGUMENT_ILLEGAL)
+      t.equal(outputs.at(-1).message.code, Err.RPC_ILLEGAL)
     }
     f.proc.executor.run(f.proc.executor.timems, () => engine.receive('b', {
       type: 'fwd_cmd', cid: rpcId('oversized-forward'), term, items: [large],
@@ -423,8 +423,7 @@ test('drain rejects on transaction loss, pending SYNC failure, and terminal clos
         heldPage()
       }
       const err = await draining
-      t.equal(err.code, fault === 'close' ? Err.SQLITE_ERROR :
-        fault === 'transaction' ? Err.APPLY_TIMEOUT : Err.LOCAL_TIMEOUT, fault)
+      t.equal(err.code, Err.SQLITE_ERROR, fault)
       t.equal(closed, 0, 'failed drain never claims coordinated shutdown succeeded')
       t.ok(c.errors.some(({ id, role, error }) => id === target && role !== 'gate' &&
         (fault === 'transaction' ? error.sqlCode === 1555 : /drain SYNC|terminal close/.test(error.message))),

@@ -43,7 +43,7 @@ const proc = new MonsterApply(id, localSend, databasePath, apply)
 let repairExit = null
 proc.on('error', (err) => {
   console.error(`${id}/apply`, err.message, err)
-  if (err.code === ErrorCodes.REPAIR_STARTUP) {
+  if (err.code === ErrorCodes.REPAIR_CORRUPT) {
     // Give Gate time to receive the startup failure and coordinate shutdown.
     repairExit ??= setTimeout(() => process.exit(1), 5_000)
   } else { process.exit(1) }

@@ -13,6 +13,28 @@ pub type Seed = [u8; 16];
 pub type Seq = i64;
 pub type Term = i64;
 
+pub(crate) fn env_positive_usize(name: &str, fallback: usize) -> Result<usize> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Ok(value) => {
+            if let Ok(parsed) = value.parse::<usize>()
+                && parsed >= 1
+                && value == parsed.to_string()
+            {
+                return Ok(parsed);
+            }
+            Err(Error::new(
+                Code::ArgumentIllegal,
+                format!("{name} must be a positive integer"),
+            ))
+        }
+        Err(_) => Err(Error::new(
+            Code::ArgumentIllegal,
+            format!("{name} must be a positive integer"),
+        )),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -88,12 +110,19 @@ impl Event {
             Self::Sync {
                 cmd_seq,
                 sync_seq,
+                quorum,
                 agree,
                 disagree,
                 ..
             } if *cmd_seq >= 0 && *sync_seq >= 0 => {
                 validate_members(agree, nodes, None, Code::RpcIllegal)?;
                 validate_members(disagree, nodes, None, Code::RpcIllegal)?;
+                if (!*quorum && !agree.is_empty()) || agree.iter().any(|id| disagree.contains(id)) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "sync event decision is illegal",
+                    ));
+                }
             }
             _ => return Err(Error::new(Code::RpcIllegal, "event fields are illegal")),
         }
@@ -320,7 +349,9 @@ impl Entry {
                 session
                     .validate(false)
                     .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
-                if !nodes.contains(&session.target)
+                if session.seq.is_some()
+                    || session.hash.is_some()
+                    || !nodes.contains(&session.target)
                     || !nodes.contains(&session.leader)
                     || session.target == session.leader
                     || *repair_pages == 0
@@ -344,6 +375,9 @@ impl Entry {
                 }
                 validate_members(agree, nodes, None, Code::MonsterCorrupt)?;
                 validate_members(disagree, nodes, None, Code::MonsterCorrupt)?;
+                if agree.iter().any(|id| disagree.contains(id)) {
+                    return Err(illegal("SYNC entry agree and disagree overlap"));
+                }
             }
         }
         Ok(())
@@ -471,6 +505,13 @@ pub fn validate_members(
     } else {
         Ok(())
     }
+}
+
+pub(crate) fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
+    items.iter().fold(
+        64usize.saturating_add(9usize.saturating_mul(nodes)),
+        |total, item| total.saturating_add(item.len()).saturating_add(5),
+    )
 }
 
 pub fn membership(

@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import * as Err from './error.js'
 import * as wire from './wire.js'
 import * as utilm from './utilm.js'
-import { oneShot } from './util.js'
+import { oneShot, envPositiveInt } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
 import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
 import { readRepairMarker } from './repair/repair-pages.js'
@@ -45,12 +45,14 @@ class Gate extends EventEmitter {
     this.tickInterval = opts.tickInterval ?? 10
     this.localTimeout = opts.localTimeout ?? 1_000
     this.applyTimeout = opts.applyTimeout ?? null
+    this.mailboxCapacity = opts.mailboxCapacity ?? envPositiveInt('FT_MAILBOX_CAPACITY', 1_024)
+    this.maxWaiters = envPositiveInt('FT_MAX_WAITERS', 1_024)
     this._appendTimeout = null
     if (opts.beforeRepair !== undefined && typeof opts.beforeRepair !== 'function') {
       throw illegal('beforeRepair must be a function')
     }
     this._beforeRepair = opts.beforeRepair
-    for (const name of ['tickInterval', 'localTimeout', 'applyTimeout']) {
+    for (const name of ['tickInterval', 'localTimeout', 'applyTimeout', 'mailboxCapacity']) {
       if (name === 'applyTimeout' && this.applyTimeout === null) { continue }
       if (!Number.isSafeInteger(this[name]) || this[name] < 1) {
         throw illegal(`${name} must be a positive safe integer`)
@@ -75,6 +77,7 @@ class Gate extends EventEmitter {
     this._closeWork = null
     this._drainWork = null
     this._shutdownError = null
+    this._stoppedWait = oneShot()
     this._requests = new Map()
     this._clients = new Map()
     this._eventWaiters = new Set()
@@ -183,12 +186,21 @@ class Gate extends EventEmitter {
 
   _enqueue(input) {
     if (this._stopped) { return }
+    if (this._queue.length >= this.mailboxCapacity) {
+      if (input.type === 'cluster_message') { return }
+      if (input.type === 'tick') { this._tickQueued = false; return }
+      this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
+      return
+    }
     this._queue.push({ input, resolve: noop, reject: noop })
     this._schedulePump()
   }
 
   _clientApiCall(type, fields = {}) {
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
+    if (this._queue.length >= this.mailboxCapacity || this._clients.size >= this.mailboxCapacity) {
+      return Promise.reject(new Err.ErrorWithCode('Gate command capacity is exhausted', Err.SEND_ERROR))
+    }
     const clientId = crypto.randomUUID()
     return new Promise((resolve, reject) => {
       if (this._clients.has(clientId)) {
@@ -214,6 +226,9 @@ class Gate extends EventEmitter {
     if (!this.isOpen) { throw this._shutdownError ?? nodeClosed() }
     if (this._drainWork !== null) { throw new Err.ErrorWithCode('node draining', Err.DRAINING) }
     if (!Buffer.isBuffer(data)) { throw illegal('data must be buffer') }
+    if (utilm.commandBytes([data], this.nodes.length) > wire.maxFrameBytes()) {
+      throw illegal('command items are illegal')
+    }
     const result = await this._clientApiCall('append', { items: [data] })
     const [outcome] = utilm.outcomesPublic(result.results)
     if (outcome.status === 'rejected') { throw outcome.reason }
@@ -223,9 +238,16 @@ class Gate extends EventEmitter {
   async appendBatch(items) {
     if (!this.isOpen) { throw this._shutdownError ?? nodeClosed() }
     if (this._drainWork !== null) { throw new Err.ErrorWithCode('node draining', Err.DRAINING) }
-    if (!Array.isArray(items) || items.length === 0 ||
-        !items.every((item) => Buffer.isBuffer(item))) {
+    if (!Array.isArray(items) || items.length === 0) {
       throw illegal('data must be non-empty array of buffers')
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (!Object.hasOwn(items, i) || !Buffer.isBuffer(items[i])) {
+        throw illegal('data must be non-empty array of buffers')
+      }
+    }
+    if (utilm.commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
+      throw illegal('command items are illegal')
     }
     const result = await this._clientApiCall('append', { items })
     return [result.cmdSeq, utilm.outcomesPublic(result.results)]
@@ -237,6 +259,9 @@ class Gate extends EventEmitter {
       return Promise.reject(this._shutdownError ?? nodeClosed())
     }
     const waiters = isClose ? this._closeWaiters : this._eventWaiters
+    if (waiters.size >= this.maxWaiters) {
+      return Promise.reject(new Err.ErrorWithCode('Gate waiter capacity is exhausted', Err.SEND_ERROR))
+    }
     const wait = oneShot()
     const finish = (settle, value) => {
       if (!settle(value)) { return }
@@ -275,6 +300,7 @@ class Gate extends EventEmitter {
     this._open = false
     this._opening = false
     this._shutdownError = err
+    this._stoppedWait.resolve(err)
     this._repairTarget?.close(err)
     this._repairInstalled?.close()
     this._repairInstalled = null
@@ -294,7 +320,7 @@ class Gate extends EventEmitter {
   _fatal(error) {
     if (this._stopped) { return }
     const err = Err.wrapError(error)
-    if ([Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM, Err.REPAIR_NO_REPL, Err.REPAIR_STARTUP].includes(err.code)) {
+    if ([Err.REPAIR_OUTSIDE, Err.REPAIR_NO_QUORUM, Err.REPAIR_NO_REPL, Err.REPAIR_CORRUPT].includes(err.code)) {
       this._repairReason = err
     }
     this._stop(err)
@@ -380,6 +406,9 @@ class Gate extends EventEmitter {
   drainCmd() {
     if (this._drainWork !== null) { return this._drainWork }
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
+    if (this._queue.length >= this.mailboxCapacity || this._clients.size >= this.mailboxCapacity) {
+      return Promise.reject(new Err.ErrorWithCode('Gate command capacity is exhausted', Err.SEND_ERROR))
+    }
     this._drainWork = this._clientApiCall('drain').then(() => this.close())
     this._drainWork.catch(noop)
     return this._drainWork
@@ -434,6 +463,7 @@ class Gate extends EventEmitter {
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_db1_prepare') {
+        utilr.validateRepairProcRequest(message)
         this._db1PrepareWork.set(message.cid, { message, ready: new Set() })
         Promise.all(PROCS.map((role) => this._request(role, message))).catch((err) => this._fatal(err))
       } else if (message.type === 'fence') {
@@ -457,6 +487,9 @@ class Gate extends EventEmitter {
     utilr.validateRepairProcResult(message)
     const work = this._db1PrepareWork.get(message.cid)
     if (!work) { return }
+    if (!utilr.sameSession(message.session, work.message.session)) {
+      throw new Err.ErrorWithCode('DB1 preparation session disagrees', Err.LOCAL_DISAGREE)
+    }
     work.ready.add(from)
     if (work.ready.size !== PROCS.length) { return }
     this._db1PrepareWork.delete(message.cid)
@@ -565,13 +598,20 @@ class Gate extends EventEmitter {
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
       if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
-        // Execution and repair ACK/ERR are replies for the ordered Proc input.
+        if (request.message.type === 'execute' && message.type === 'err') {
+          const error = wire.errorFromWire(message.error ?? message)
+          if (error.code !== Err.REPAIR_OUTSIDE) {
+            if (error.code === Err.REPAIR_CORRUPT) { this._repairReason = error }
+            request.finish(error, message)
+            return
+          }
+        }
+        // Execution ACK, scrub REPAIR_OUTSIDE, and repair ACK/ERR are replies for the ordered Proc input.
         request.finish(null, message)
         return
       }
       const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
-      if (error?.code === Err.REPAIR_STARTUP &&
-          ['open', 'capture', 'adopt', 'reconcile', 'ready'].includes(request.message.type)) {
+      if (error?.code === Err.REPAIR_CORRUPT) {
         this._repairReason = error
       }
       request.finish(error, message)
@@ -628,6 +668,9 @@ class Gate extends EventEmitter {
       }
       const [ready] = await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
+      if (this._queue.length >= this.mailboxCapacity) {
+        throw new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR)
+      }
       this._open = true
       await new Promise((resolve, reject) => {
         this._queue.unshift({ input: { type: 'start', pageCount: ready.pageCount }, resolve, reject })

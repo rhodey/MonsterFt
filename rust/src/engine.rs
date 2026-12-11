@@ -64,8 +64,9 @@ impl Default for Options {
         Self {
             election_timeout: 1500,
             append_timeout: 1500,
-            rpc_max: 1024,
-            rpc_max_bytes: 67_108_864,
+            rpc_max: protocol::env_positive_usize("FT_RPL_MAX", 1024).unwrap_or(0),
+            rpc_max_bytes: protocol::env_positive_usize("FT_RPL_MAX_BYTES", 32 * 1024 * 1024)
+                .unwrap_or(0),
             quorum: None,
             keep: Some(Retention::default()),
             scrub: Some(Scrub::default()),
@@ -319,6 +320,8 @@ pub struct Engine {
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<String>,
     pub(crate) fatal_error: Option<Error>,
+    pub(crate) max_commands: usize,
+    pub(crate) max_requests: usize,
     pub(crate) repair: RepairState,
 }
 
@@ -331,6 +334,8 @@ impl Engine {
         store: &ProtocolStore,
     ) -> Result<Self> {
         opts.validate()?;
+        let max_commands = protocol::env_positive_usize("FT_MAX_COMMANDS", 1024)?;
+        let max_requests = protocol::env_positive_usize("FT_MAX_REQUESTS", 1024)?;
         opts.keep = opts.keep.filter(|keep| keep.target != 0);
         opts.scrub = opts.scrub.filter(|scrub| scrub.pages != 0);
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
@@ -359,13 +364,19 @@ impl Engine {
                     })?;
                 let entry: Entry = crate::wire::decode_payload(&record.entry)
                     .map_err(|error| error.with_code(Code::MonsterCorrupt))?;
+                entry.validate(&nodes, quorum, seq)?;
                 let (scrub, repair_complete) = match entry {
                     Entry::Cmd {
                         scrub,
                         repair_complete,
                         ..
                     } => (scrub, repair_complete),
-                    _ => (None, None),
+                    _ => {
+                        return Err(Error::new(
+                            Code::MonsterCorrupt,
+                            "pending CMD entry is not CMD",
+                        ));
+                    }
                 };
                 Ok(PendingCommand {
                     seq,
@@ -414,6 +425,8 @@ impl Engine {
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
+            max_commands,
+            max_requests,
             repair: RepairState::new(store.captured_receipt()?),
         })
     }

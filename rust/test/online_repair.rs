@@ -363,7 +363,7 @@ impl Cluster {
             owner.abort();
             match owner.await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => assert_eq!(error.code, Some(Code::RepairStartup)),
+                Ok(Err(error)) => assert_eq!(error.code, Some(Code::RepairCorrupt)),
                 Err(error) => assert!(error.is_cancelled()),
             }
         }
@@ -739,14 +739,14 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
                 .await
                 .unwrap()
                 .unwrap_err();
-            assert_eq!(error.code, Some(Code::RepairStartup));
+            assert_eq!(error.code, Some(Code::RepairCorrupt));
             assert!(gate.repair_needed());
             let gate = cluster.stop_node(&target).await;
             cluster.allow_repair.set(false);
             assert!(gate.prepare_auto_repair().await.unwrap().is_none());
             cluster.allow_repair.set(true);
             let prepared = gate.prepare_auto_repair().await.unwrap().unwrap();
-            assert_eq!(prepared.context.reason.code, Some(Code::RepairStartup));
+            assert_eq!(prepared.context.reason.code, Some(Code::RepairCorrupt));
             let repaired = cluster.repair(&target, prepared).await;
             let status = cluster
                 .network
@@ -767,8 +767,8 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
             assert_eq!(
                 cluster.repair_checks.borrow().as_slice(),
                 [
-                    (target.clone(), Some(Code::RepairStartup)),
-                    (target.clone(), Some(Code::RepairStartup))
+                    (target.clone(), Some(Code::RepairCorrupt)),
+                    (target.clone(), Some(Code::RepairCorrupt))
                 ]
             );
             repaired.open().await.unwrap();

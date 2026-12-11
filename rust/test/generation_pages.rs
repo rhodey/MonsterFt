@@ -304,3 +304,33 @@ fn sqlite_generation_templates_install_atomically_with_a_fresh_generation() -> R
     }
     Ok(())
 }
+
+#[test]
+fn canonical_generation_page_rejects_corrupt_cell_content_area() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = seed(&dir.path().join("gen"), 4096)?;
+    let info = read_generation(&db, "main")?;
+    let raw: Vec<u8> = db.query_row(
+        "SELECT data FROM sqlite_dbpage WHERE pgno=?",
+        [info.root],
+        |row| row.get(0),
+    )?;
+    let mut bad_low = raw.clone();
+    bad_low[5..7].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(
+        monsterft::generation::canonical_generation_page(&bad_low, &info.generation)
+            .unwrap_err()
+            .code,
+        Some(Code::MonsterCorrupt)
+    );
+    let cell = u16::from_be_bytes([raw[8], raw[9]]);
+    let mut bad_high = raw.clone();
+    bad_high[5..7].copy_from_slice(&(cell + 1).to_be_bytes());
+    assert_eq!(
+        monsterft::generation::canonical_generation_page(&bad_high, &info.generation)
+            .unwrap_err()
+            .code,
+        Some(Code::MonsterCorrupt)
+    );
+    Ok(())
+}

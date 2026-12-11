@@ -147,7 +147,8 @@ function output(reply, to, type) {
 }
 
 function fenced(t, group, role, reply, label) {
-  t.equal(reply, undefined, `${label}: stale owner sends no completion`)
+  t.equal(reply?.type, 'err', `${label}: stale owner sends best-effort ERR instead of completion`)
+  t.equal(reply?.code, Err.GENERATION_DIFF, `${label}: stale owner ERR carries GENERATION_DIFF`)
   t.equal(group.errors[role].at(-1)?.code, Err.GENERATION_DIFF,
     `${label}: different generation is reported locally`)
   t.notOk(group.components[role].isOpen, `${label}: stale owner stops`)

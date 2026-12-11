@@ -1,6 +1,7 @@
 import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
-import { protocol, messages } from './fixtures/protocol.js'
+import { protocol, messages, append, record, cmd } from './fixtures/protocol.js'
+import { pack } from 'msgpackr'
 import { Gate } from '../src/gate.js'
 import * as Err from '../src/error.js'
 import * as wire from '../src/wire.js'
@@ -813,5 +814,185 @@ test('leader DB2 read failures may use follower quorum but DB1 donation must rem
       }
     } finally { f.close() }
   }
+  t.end()
+})
+
+test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t) => {
+  const beginEntry = pack({
+    type: 'repair_begin',
+    session: { target: 'c', attempt: rpcId('bad-boundary'), leader: 'b', term: 1n },
+    repairPages: 2,
+  })
+  {
+    const f = protocol({}, ['a', 'b', 'c'])
+    try {
+      f.rpc(append({ seqP: -1n, termP: -1n, data: [record(1n, beginEntry)], commitSeq: 0n }), 'b')
+      const err = f.diagnostics.find(({ type }) => type === 'error')?.error
+      t.equal(err?.code, Err.REPAIR_CORRUPT, 'repair_begin at seq 0 promotes to REPAIR_CORRUPT')
+      t.match(err?.message, /precedes setup/)
+    } finally { f.close() }
+  }
+  {
+    const f = protocol({}, ['a', 'b', 'c']).setup()
+    try {
+      const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }), 'b')
+      f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], hash(7))
+      f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry)], commitSeq: 2n }), 'b')
+      const err = f.diagnostics.find(({ type }) => type === 'error')?.error
+      t.equal(err?.code, Err.REPAIR_CORRUPT, 'repair_begin while CMD pending promotes to REPAIR_CORRUPT')
+      t.match(err?.message, /CMD is pending/)
+    } finally { f.close() }
+  }
+  t.end()
+})
+
+test('receiveRepairDb1PrepareFinish fails with MONSTER_ILLEGAL when preparation result is missing', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ finishDb1: false })
+    for (const proc of f.procs) { proc._repair1.close() }
+    f.input('repair_db1_prepare_finish', { reply: { cid: f.db1Request.cid, session: f.db1Request.session } })
+    const err = f.diagnostics.find(({ type }) => type === 'error')?.error
+    t.equal(err?.code, Err.MONSTER_ILLEGAL, 'missing DB1 preparation reports MONSTER_ILLEGAL, not TypeError')
+    t.match(err?.message, /DB1 preparation result is missing/)
+  } finally { f.close() }
+  t.end()
+})
+
+test('leaderChanged keeps scrubDue cleared while draining', (t) => {
+  const f = protocol({ scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 1_000 }, ['a', 'b', 'c'])
+  try {
+    f.input('drain', { clientId: rpcId('drain-before-election') })
+    f.leader()
+    t.ok(f.procs.every((proc) => proc.engine.scrubDue === false), 'draining leader does not mark scrubDue')
+  } finally { f.close() }
+  t.end()
+})
+
+test('repair_status only returns readyRepair.error for the matching target, attempt, and term', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ finishDb1: false })
+    const session = f.getSession()
+    const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
+    f.finishDb1(f.db1Request, f.procs.map(() => ({ error })))
+    const same = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'e')
+    t.equal(envelope(same, 'err', 'e').code, Err.SQLITE_ERROR, 'matching attempt receives its saved failure')
+    const otherAttempt = f.rpcRepair('repair_status', { term: session.term, attempt: rpcId('other-attempt') }, 'e')
+    t.equal(envelope(otherAttempt, 'err', 'e').code, Err.REPAIR_FAILED, 'different attempt does not inherit previous failure')
+    const otherTarget = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'd')
+    t.equal(envelope(otherTarget, 'err', 'd').code, Err.REPAIR_FAILED, 'different target does not inherit previous failure')
+    const staleTerm = f.rpcRepair('repair_status', { term: session.term + 1n, attempt: session.attempt }, 'e')
+    t.equal(envelope(staleTerm, 'err', 'e').code, Err.TERM_DIFF, 'mismatched term returns TERM_DIFF')
+  } finally { f.close() }
+  t.end()
+})
+
+test('fetchGroup rejects malformed repair_fetch ACKs and fails over to the next provider', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ localReport: f.report({ hashes: [hash(9), hash(2)] }), inventory: null })
+    for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
+    const donor = f.proc.engine.donor
+    const initial = f.rpcRepair('repair_read_db2', { session: donor.session, group: 0 })
+    const first = envelope(initial, 'repair_fetch', 'b')
+    const fallback = f.rpc({ type: 'ack', term: donor.session.term, cid: first.cid }, 'b')
+    t.ok(donor.unavailable.has('b'), 'provider sending an ACK without pages is marked unavailable')
+    const replacement = envelope(fallback, 'repair_fetch', 'c')
+    t.ok(replacement, 'fetchGroup fails over to the next agreeing provider')
+    const pages = [1, 2].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
+    const relayed = f.rpc({ type: 'ack', term: donor.session.term, cid: replacement.cid, pages }, 'c')
+    t.deepEqual(envelope(relayed, 'ack', 'e').pages, pages, 'the replacement provider completes the group read')
+  } finally { f.close() }
+  t.end()
+})
+
+test('pumpLeader does not append repair_begin when leader is fenced or fatal during draining', (t) => {
+  const f = fixture()
+  try {
+    f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('draining-fenced'),
+      repairPages: 2, inventory: null })
+    const seqBefore = f.proc.engine.seq
+    for (const proc of f.procs) {
+      proc.engine.donor.phase = 'draining'
+      proc.engine.repairState = Err.REPAIR_NO_QUORUM
+    }
+    f.tick(f.proc.executor.timems + 1)
+    t.equal(f.proc.engine.seq, seqBefore, 'fenced draining leader appends no repair_begin')
+    t.equal(f.proc.engine.donor.phase, 'draining')
+  } finally { f.close() }
+  t.end()
+})
+
+test('repair_request and repair_read_db1 reject group sizes exceeding local repairPages', (t) => {
+  const f = fixture()
+  try {
+    const tooLarge = f.rpcRepair('repair_request', {
+      term: f.proc.engine.term, attempt: rpcId('too-large'), repairPages: 3, inventory: null,
+    })
+    t.equal(envelope(tooLarge, 'err', 'e').code, Err.RPC_ILLEGAL,
+      'repair_request exceeding local repairPages is rejected')
+    t.equal(f.proc.engine.donor, null, 'rejected repair_request does not admit a donor')
+    f.begin({ localReport: f.report(), inventory: null })
+    for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
+    const donor = f.proc.engine.donor
+    t.equal(donor.inventory, null, 'donor releases target inventory after choosing DB2 groups')
+    const oversizedRead = f.rpcRepair('repair_read_db1', {
+      session: donor.session, start: 1, count: 3,
+    })
+    t.equal(envelope(oversizedRead, 'err', 'e').code, Err.RPC_ILLEGAL,
+      'repair_read_db1 count exceeding donor repairPages is rejected')
+  } finally { f.close() }
+  t.end()
+})
+
+test('follower release retries are bounded by deadline, attempt cap, and per-follower limit', (t) => {
+  // 1. Timeout retries stop once the 2 * electionTimeout deadline is reached.
+  const f = fixture(undefined, { electionTimeout: 1_000, appendTimeout: 20, repairTimeout: 80 })
+  try {
+    f.begin()
+    const deadline = f.proc.executor.timers.get(f.proc.engine.donor.timer).due
+    let out = f.tick(deadline)
+    let count = messages(out, 'repair_release', 'b').length
+    t.equal(count, 1)
+    const end = deadline + 3_000
+    while (f.proc.executor.timems < end) {
+      for (const peer of ['c', 'd']) {
+        for (const item of messages(out, 'append', peer)) {
+          f.rpc({ type: 'ack', cid: item.cid, term: f.proc.engine.term, seq: item.seqP + 1n }, peer)
+        }
+      }
+      out = f.tick(f.proc.executor.timems + 100)
+      count += messages(out, 'repair_release', 'b').length
+    }
+    t.ok(count >= 2 && count <= 8, `bounded timeout retries (${count})`)
+    t.equal([...f.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 0,
+      'expired follower release is removed')
+  } finally { f.close() }
+
+  // 2. Rapid SEND_ERROR retries stop at 8 attempts and rapid repairs cap per-follower entries at 4.
+  const f2 = fixture(undefined, { electionTimeout: 5_000, appendTimeout: 20, repairTimeout: 80 })
+  try {
+    f2.begin()
+    const session = f2.getSession()
+    let out = f2.rpcRepair('repair_cancel', { session })
+    let attempts = 0
+    for (let i = 0; i < 15; i++) {
+      const rel = envelope(out, 'repair_release', 'b')
+      if (!rel) { break }
+      attempts += 1
+      f2.rpc({ type: 'err', cid: rel.cid, term: session.term, code: Err.SEND_ERROR, message: 'offline' }, 'b')
+      out = f2.tick(f2.proc.executor.timems + f2.proc.engine.retryms)
+    }
+    t.equal(attempts, 8, 'rapid SEND_ERROR retries stop at 8 attempts')
+
+    for (let i = 0; i < 6; i++) {
+      const attempt = rpcId(`rapid-${i}`)
+      f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt, repairPages: 2, inventory: null })
+      f2.rpcRepair('repair_cancel', { session: { target: 'e', attempt, leader: 'a', term: f2.proc.engine.term } })
+    }
+    t.equal([...f2.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 4,
+      'pending releases per follower are capped at 4')
+  } finally { f2.close() }
   t.end()
 })

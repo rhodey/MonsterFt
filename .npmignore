@@ -8,6 +8,8 @@ example1/data/
 example2/data/
 example3/data/
 doc/
-.cargo/
 rust/
+nix/
+AGENTS.md
+FETCH.md
 PLAN.md

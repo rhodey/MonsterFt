@@ -40,7 +40,7 @@ for (const damaged of ['procB', 'apply']) {
       fs.writeFileSync(paths[damaged], 'unreadable SQLite database')
       const failed = c.makeNode(id)
       const failure = await failed.gate.open().catch((error) => error)
-      t.equal(failure.code, Err.REPAIR_STARTUP, 'startup reports the unreadable file')
+      t.equal(failure.code, Err.REPAIR_CORRUPT, 'startup reports the unreadable file')
       t.ok(failed.gate.repairNeeded, 'startup failure selects the online repair path')
       await stopOwners(failed)
       const context = await failed.gate.prepareAutoRepair()
@@ -184,7 +184,7 @@ test('a checksummed altered page commits before full post-reopen validation reje
     t.ok(changed, 'the test supplied a changed application-data byte')
     t.ok(c.warnings.some(({ id, error }) => id === targetId && error.code === Err.FRAME_CORRUPT),
       'a bad transport checksum is still rejected')
-    t.equal(failure.code, Err.MONSTER_CORRUPT)
+    t.equal(failure.code, Err.REPAIR_FAILED)
     t.equal(failure.message, 'repair pages: DB2 donation group digest differs',
       'full installed-image validation detects the changed bytes')
     const db = new DatabaseSync(databasePaths(context.databasePath).apply, { readOnly: true })

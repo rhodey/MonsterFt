@@ -1951,3 +1951,170 @@ test('Gate valid command errors and rejected outcomes remain nonfatal', async (t
   } finally { await h.gate.close() }
   t.end()
 })
+
+test('Gate rejects repair_db1_prepare_result whose session disagrees with the requested session', async (t) => {
+  const cid = '1'.repeat(32)
+  const session = {
+    target: 'c', attempt: '2'.repeat(32), leader: 'a', term: 1n, seq: 1n, hash: Buffer.alloc(16, 3),
+  }
+  const wrongSession = { ...session, term: 2n }
+  let dispatched = false
+  const h = harness({
+    outputs(input) {
+      if (input.type === 'append' && !dispatched) {
+        dispatched = true
+        return [wire.encodePayload({ to: 'gate', message: { type: 'repair_db1_prepare', cid, session } })]
+      }
+      return []
+    },
+  })
+  try {
+    await h.gate.open()
+    const pending = h.gate.append(Buffer.from('trigger')).catch((err) => err)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    h.gate.onReceive(wire.encodeFrame({
+      type: 'repair_db1_prepare_result', cid, session: wrongSession,
+    }), 'procA')
+    const failure = await pending
+    t.equal(failure.code, Err.LOCAL_DISAGREE, 'session mismatch on repair_db1_prepare_result fatals with LOCAL_DISAGREE')
+  } finally { await h.gate.close() }
+  t.end()
+})
+
+test('Gate enforces FT_MAILBOX_CAPACITY and FT_MAX_WAITERS overrides', async (t) => {
+  const prevCap = process.env.FT_MAILBOX_CAPACITY
+  const prevWait = process.env.FT_MAX_WAITERS
+  process.env.FT_MAILBOX_CAPACITY = '2'
+  process.env.FT_MAX_WAITERS = '2'
+  const held = []
+  let h
+  try {
+    h = harness({
+      local({ to, message, complete }) {
+        if (message.type !== 'append') { return false }
+        held.push(() => complete(to, message, [client(message)]))
+        return true
+      },
+    })
+    t.equal(h.gate.mailboxCapacity, 2, 'FT_MAILBOX_CAPACITY overrides default')
+    t.equal(h.gate.maxWaiters, 2, 'FT_MAX_WAITERS overrides default')
+    await h.gate.open()
+    const first = h.gate.append(Buffer.from('a'))
+    first.catch(() => {})
+    await immediate()
+    const second = h.gate.append(Buffer.from('b'))
+    second.catch(() => {})
+    await assert.rejects(h.gate.append(Buffer.from('c')), { code: Err.SEND_ERROR })
+    await assert.rejects(h.gate.drainCmd(), { code: Err.SEND_ERROR })
+    t.equal(h.gate._drainWork, null, 'capacity-rejected drainCmd is not cached')
+    t.ok(h.gate.isOpen, 'command capacity rejection does not stop Gate')
+    const w1 = h.gate.awaitEvent('change', () => false)
+    const w2 = h.gate.awaitEvent('change', () => false)
+    w1.catch(() => {}); w2.catch(() => {})
+    await assert.rejects(h.gate.awaitEvent('change', () => false), { code: Err.SEND_ERROR })
+    t.ok(h.gate.isOpen, 'waiter capacity rejection does not stop Gate')
+  } finally {
+    if (prevCap === undefined) { delete process.env.FT_MAILBOX_CAPACITY } else { process.env.FT_MAILBOX_CAPACITY = prevCap }
+    if (prevWait === undefined) { delete process.env.FT_MAX_WAITERS } else { process.env.FT_MAX_WAITERS = prevWait }
+    if (h) { await h.gate.close() }
+  }
+  t.end()
+})
+
+test('Gate appendBatch rejects sparse arrays', async (t) => {
+  const h = harness()
+  try {
+    await h.gate.open()
+    const sparse1 = new Array(2)
+    sparse1[1] = Buffer.from('x')
+    const sparse2 = [Buffer.from('a'), , Buffer.from('b')] // eslint-disable-line no-sparse-arrays
+    await assert.rejects(h.gate.appendBatch(sparse1), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch(sparse2), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch(new Array(1)), { code: Err.ARGUMENT_ILLEGAL })
+  } finally {
+    await h.gate.close()
+  }
+  t.end()
+})
+
+test('Gate handles runtime REPAIR_CORRUPT from Proc and Apply and stops immediately on fatal Apply ERR', async (t) => {
+  // 1. Runtime REPAIR_CORRUPT from Proc sets repairNeeded and reports REPAIR_CORRUPT.
+  const h1 = harness({
+    local({ to, message, reply }) {
+      if (message.type !== 'append' || to !== 'procB') { return false }
+      reply(to, { type: 'err', cid: message.cid, code: Err.REPAIR_CORRUPT, message: 'log corrupt', sqlCode: 11 })
+      return true
+    },
+  })
+  try {
+    await h1.gate.open()
+    await assert.rejects(h1.gate.append(Buffer.from('x')), { code: Err.REPAIR_CORRUPT })
+    t.ok(h1.gate.repairNeeded, 'Proc runtime REPAIR_CORRUPT marks Gate for online repair')
+    t.equal(h1.errors[0]?.code, Err.REPAIR_CORRUPT)
+  } finally { await h1.gate.close() }
+
+  // 2. Runtime REPAIR_CORRUPT from Apply execute stops Gate immediately and sets repairNeeded.
+  const h2 = harness({
+    local({ to, message, complete, reply }) {
+      if (message.type === 'execute') {
+        reply(to, { type: 'err', cid: message.cid, tickCount: message.tickCount,
+          code: Err.REPAIR_CORRUPT, message: 'db2 corrupt', sqlCode: 11 })
+        return true
+      }
+      if (message.type !== 'append') { return false }
+      complete(to, message, [
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('exec-corrupt'), message.tickCount) }),
+      ])
+      return true
+    },
+  })
+  try {
+    await h2.gate.open()
+    await assert.rejects(h2.gate.append(Buffer.from('y')), { code: Err.REPAIR_CORRUPT })
+    t.ok(h2.gate.repairNeeded, 'Apply runtime REPAIR_CORRUPT marks Gate for online repair')
+    t.equal(h2.errors[0]?.code, Err.REPAIR_CORRUPT)
+  } finally { await h2.gate.close() }
+
+  // 3. Non-corruption runtime APPLY_ERROR from Apply execute fails Gate immediately without repairNeeded.
+  const h3 = harness({
+    local({ to, message, complete, reply }) {
+      if (message.type === 'execute') {
+        reply(to, { type: 'err', cid: message.cid, tickCount: message.tickCount,
+          code: Err.APPLY_ERROR, message: 'rollback failed' })
+        return true
+      }
+      if (message.type !== 'append') { return false }
+      complete(to, message, [
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('exec-err'), message.tickCount) }),
+      ])
+      return true
+    },
+  })
+  try {
+    await h3.gate.open()
+    await assert.rejects(h3.gate.append(Buffer.from('z')), { code: Err.APPLY_ERROR })
+    t.notOk(h3.gate.repairNeeded, 'ordinary APPLY_ERROR does not trigger online repair')
+    t.equal(h3.errors[0]?.code, Err.APPLY_ERROR)
+  } finally { await h3.gate.close() }
+  t.end()
+})
+
+test('Gate rejects oversized commands with ARGUMENT_ILLEGAL before local IPC', async (t) => {
+  let sent = 0
+  const h = harness({
+    local({ message }) {
+      if (message.type === 'append') { sent++ }
+      return false
+    },
+  })
+  try {
+    await h.gate.open()
+    const large = Buffer.alloc(1)
+    Object.defineProperty(large, 'byteLength', { value: 999_999_000 })
+    await assert.rejects(h.gate.append(large), { code: Err.ARGUMENT_ILLEGAL })
+    await assert.rejects(h.gate.appendBatch([large]), { code: Err.ARGUMENT_ILLEGAL })
+    t.equal(sent, 0, 'oversized command is rejected at Gate without sending IPC')
+    t.ok(h.gate.isOpen, 'rejected oversized command leaves Gate open')
+  } finally { await h.gate.close() }
+  t.end()
+})

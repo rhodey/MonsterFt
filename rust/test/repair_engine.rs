@@ -935,3 +935,323 @@ fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repe
     a.rpc("b", fresh_b);
     assert_eq!(a.status.as_ref().unwrap().state, State::Leader);
 }
+
+#[test]
+fn repair_status_scopes_saved_failure_and_checks_term() {
+    let mut f = leader();
+    let (session, _) = boundary(&mut f);
+    f.tick(f.clock + 201);
+    let same = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("same"),
+            attempt: session.attempt.clone(),
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&same, "c").code, Some(Code::RepairTimeout));
+    let other_attempt = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("other-attempt"),
+            attempt: cid("unrelated"),
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&other_attempt, "c").code, Some(Code::RepairFailed));
+    let other_target = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairStatus {
+            cid: cid("other-target"),
+            attempt: session.attempt.clone(),
+            term: session.term,
+        },
+    );
+    assert_eq!(error(&other_target, "b").code, Some(Code::RepairFailed));
+    let stale_term = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairStatus {
+            cid: cid("stale-term"),
+            attempt: session.attempt,
+            term: session.term + 1,
+        },
+    );
+    assert_eq!(error(&stale_term, "c").code, Some(Code::TermDiff));
+}
+
+#[test]
+fn malformed_correlated_repair_err_warns_without_crashing_or_advancing_term() {
+    let mut f = leader();
+    let (_session, _) = boundary(&mut f);
+    let out = f.tick(f.clock + 201);
+    let release = named(&out, "b", "repair_release")[0].clone();
+    let release_cid = rpc::field(&release, "cid")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let term_before = f.status.as_ref().unwrap().term;
+    // Malformed err (non-string `message`) with higher term must not advance term or crash Proc.
+    let message = Value::Map(vec![
+        ("from".into(), "b".into()),
+        ("type".into(), "err".into()),
+        ("cid".into(), release_cid.into()),
+        ("term".into(), (term_before + 5).into()),
+        ("message".into(), 123.into()),
+    ]);
+    f.input(Input::ClusterMessage {
+        frame: wire::encode_frame(&Envelope {
+            to: f.id.clone(),
+            message,
+        })
+        .unwrap(),
+    });
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+    assert_eq!(f.status.as_ref().unwrap().term, term_before);
+    assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+}
+
+#[test]
+fn repair_report_rejects_negative_receipt_seq() {
+    use monsterft::repair::{pages::ImageInfo, types::RepairReport};
+    let mut f = leader();
+    let (session, _) = boundary(&mut f);
+    let out = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairReport {
+            cid: cid("neg-receipt"),
+            session,
+            report: Some(RepairReport {
+                info: ImageInfo {
+                    page_size: 4096,
+                    page_count: 2,
+                    auto_vacuum: 0,
+                },
+                receipt: monsterft::storage::Receipt::empty(),
+                hashes: vec![[1; 16]],
+            }),
+            error: None,
+        },
+    );
+    assert_eq!(error(&out, "b").code, Some(Code::RpcIllegal));
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+}
+
+#[test]
+fn repair_request_rejects_group_size_exceeding_local_limit() {
+    let mut f = leader();
+    let term = f.status.as_ref().unwrap().term;
+    let out = send(
+        &mut f,
+        "c",
+        RepairMessage::RepairRequest {
+            cid: cid("too-large"),
+            term,
+            attempt: cid("attempt-large"),
+            repair_pages: 257,
+            inventory: None,
+        },
+    );
+    assert_eq!(error(&out, "c").code, Some(Code::RpcIllegal));
+    assert!(f.procs.iter().all(|proc| proc.fatal_error().is_none()));
+}
+
+#[test]
+fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower_limit() {
+    // 1. Timeout retries stop once the 2 * election_timeout (3000ms) deadline is reached.
+    // Default options(): election_timeout=1500, rpc_timeout=450, retry=150 (600ms/cycle -> 5 attempts).
+    let mut f = leader();
+    let term = f.status.as_ref().unwrap().term;
+    let (_session, _) = boundary(&mut f);
+    let mut out = f.tick(f.clock + 201);
+    let mut releases = named(&out, "b", "repair_release").len();
+    assert_eq!(releases, 1);
+    let end = f.clock + 3_600;
+    while f.clock < end {
+        for msg in named(&out, "c", "append") {
+            let cid = rpc::field(&msg, "cid")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
+            f.rpc(
+                "c",
+                Rpc::Ack {
+                    cid,
+                    term,
+                    seq: Some(seq_p + 1),
+                    cmd_seq: None,
+                    results: None,
+                },
+            );
+        }
+        out = f.tick(f.clock + 50);
+        releases += named(&out, "b", "repair_release").len();
+    }
+    assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
+    assert_eq!(releases, 5);
+    // No more retries after the deadline window has elapsed.
+    let later = f.tick(f.clock + 1_000);
+    assert!(named(&later, "b", "repair_release").is_empty());
+
+    // 2. Rapid synchronous SEND_ERROR retries stop at 8 attempts.
+    let mut f2 = leader();
+    let term2 = f2.status.as_ref().unwrap().term;
+    let (session2, _) = boundary(&mut f2);
+    let mut out2 = send(
+        &mut f2,
+        "c",
+        RepairMessage::RepairCancel {
+            cid: cid("cancel-cap"),
+            session: session2,
+        },
+    );
+    let mut attempts = 0;
+    for _ in 0..20 {
+        for msg in named(&out2, "c", "append") {
+            let cid = rpc::field(&msg, "cid")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
+            f2.rpc(
+                "c",
+                Rpc::Ack {
+                    cid,
+                    term: term2,
+                    seq: Some(seq_p + 1),
+                    cmd_seq: None,
+                    results: None,
+                },
+            );
+        }
+        let rels = named(&out2, "b", "repair_release");
+        if rels.is_empty() {
+            break;
+        }
+        attempts += rels.len();
+        let rel_cid = rpc::field(&rels[0], "cid")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f2.rpc(
+            "b",
+            Rpc::Err {
+                cid: rel_cid,
+                term: term2,
+                error: Error::new(Code::SendError, "offline"),
+                log_seq: None,
+            },
+        );
+        out2 = f2.tick(f2.clock + 150);
+    }
+    assert_eq!(attempts, 8);
+
+    // 3. Rapid repeated repairs cap pending releases per offline follower at 4 (evicting oldest).
+    let mut f3 = leader();
+    let term3 = f3.status.as_ref().unwrap().term;
+    for i in 0..6 {
+        let attempt = cid(&format!("rapid-{i}"));
+        let req_out = send(
+            &mut f3,
+            "c",
+            RepairMessage::RepairRequest {
+                cid: cid(&format!("req-{i}")),
+                term: term3,
+                attempt: attempt.clone(),
+                repair_pages: 4,
+                inventory: None,
+            },
+        );
+        assert_eq!(named(&req_out, "c", "ack").len(), 1);
+        let cancel_out = send(
+            &mut f3,
+            "c",
+            RepairMessage::RepairCancel {
+                cid: cid(&format!("can-{i}")),
+                session: monsterft::repair::types::RepairSession {
+                    target: "c".into(),
+                    attempt,
+                    leader: "a".into(),
+                    term: term3,
+                    seq: None,
+                    hash: None,
+                },
+            },
+        );
+        assert_eq!(named(&cancel_out, "b", "repair_release").len(), 1);
+    }
+    // Advance past one rpc_timeout (450ms) + retry (150ms) to trigger one retry wave; at most 4 attempts remain active for b.
+    f3.tick(f3.clock + 450);
+    let retry_wave = f3.tick(f3.clock + 150);
+    assert_eq!(named(&retry_wave, "b", "repair_release").len(), 4);
+}
+
+#[test]
+fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
+    use monsterft::local::Input;
+    use monsterft::repair::types::{RepairInput, RepairResult};
+
+    // 1. Non-corruption SqliteError (no corruption sql_code) aborts only the target's repair; donor stays healthy.
+    let mut f = leader();
+    let (session, pin_msg) = boundary(&mut f);
+    let pin_cid = rpc::field(&pin_msg, "cid")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let abort_out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
+        reply: RepairResult {
+            cid: pin_cid,
+            session: session.clone(),
+            result: None,
+            error: Some(Error::new(Code::SqliteError, "transient busy")),
+        },
+    }));
+    assert!(
+        f.procs
+            .iter()
+            .all(|proc| proc.is_open() && proc.fatal_error().is_none())
+    );
+    assert!(
+        !named(&abort_out, "c", "repair_abort").is_empty()
+            || !named(&abort_out, "b", "repair_release").is_empty(),
+        "non-corruption donor read failure aborts repair without killing donor"
+    );
+
+    // 2. Corruption-class SqliteError (SQLITE_CORRUPT=11) promotes donor itself to RepairCorrupt.
+    let mut f2 = leader();
+    let (session2, pin_msg2) = boundary(&mut f2);
+    let pin_cid2 = rpc::field(&pin_msg2, "cid")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut corrupt = Error::new(Code::SqliteError, "database disk image is malformed");
+    corrupt.sql_code = Some(11);
+    assert!(
+        f2.try_input(Input::Repair(RepairInput::RepairDb2PinResult {
+            reply: RepairResult {
+                cid: pin_cid2,
+                session: session2,
+                result: None,
+                error: Some(corrupt),
+            },
+        }))
+        .is_none()
+    );
+    for proc in &f2.procs {
+        assert!(proc.is_stopped());
+        let err = proc.fatal_error().unwrap();
+        assert_eq!(err.code, Some(Code::RepairCorrupt));
+        assert_eq!(err.sql_code, Some(11));
+    }
+}

@@ -2,7 +2,7 @@
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State},
+    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State, command_bytes},
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
@@ -10,14 +10,6 @@ use crate::{
 use bytes::Bytes;
 use rusqlite::{Params, params};
 use std::collections::BTreeMap;
-
-const MAX_SQLITE_BYTES: usize = 999_999_000;
-fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
-    items.iter().fold(
-        64usize.saturating_add(9usize.saturating_mul(nodes)),
-        |total, item| total.saturating_add(item.len()).saturating_add(5),
-    )
-}
 
 impl Engine {
     fn repair_error(&self, state: Option<i64>) -> Error {
@@ -451,7 +443,7 @@ impl Engine {
         if has_quorum && !agrees {
             return self.fence_leader(ctx);
         }
-        if agrees && let Some(command) = self.next_command(self.pending_command.clone()) {
+        if agrees && let Some(command) = self.next_command(self.pending_command.clone())? {
             return self.append_command(ctx, command, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();
@@ -604,7 +596,7 @@ impl Engine {
         if self.finish_drain(ctx) {
             return Ok(());
         }
-        if let Some(command) = self.next_command(None) {
+        if let Some(command) = self.next_command(None)? {
             self.append_command(ctx, command, None)?;
         }
         Ok(())
@@ -664,7 +656,7 @@ impl Engine {
                     entry.validate(&self.nodes, self.quorum, seq)?;
                     if self.pending_command.is_some() {
                         return Err(Error::new(
-                            Code::MonsterIllegal,
+                            Code::MonsterCorrupt,
                             "CMD entry while another CMD is pending",
                         ));
                     }
@@ -708,6 +700,9 @@ impl Engine {
             "write repair",
         )?;
         self.repair_state = REPAIR_OUTSIDE;
+        if self.state == State::Leader {
+            self.follower(ctx, None, true)?;
+        }
         self.fatal(ctx, error);
         Ok(())
     }
@@ -797,12 +792,10 @@ impl Engine {
             scrub: None,
             repair_complete: None,
         };
+        let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
-                Err(Error::new(
-                    Code::ArgumentIllegal,
-                    "command items are illegal",
-                ))
+            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                Err(Error::new(Code::RpcIllegal, "command items are illegal"))
             } else if self.state != State::Leader && self.leader.is_none() {
                 Err(Error::new(Code::NoLeader, "forward no leader"))
             } else {
@@ -814,9 +807,37 @@ impl Engine {
             return Ok(());
         }
         if self.state == State::Leader {
+            if self.commands.len() >= self.max_commands {
+                self.reply(
+                    ctx,
+                    &mut request,
+                    Some(Error::new(Code::SendError, "leader command queue is full")),
+                    -1,
+                    None,
+                );
+                return Ok(());
+            }
             self.commands.push_back(request);
             self.pump_leader(ctx)?;
         } else {
+            let forwarded = self
+                .requests
+                .values()
+                .filter(|r| matches!(r.kind, RequestKind::Forward { .. }))
+                .count();
+            if forwarded >= self.max_requests {
+                self.reply(
+                    ctx,
+                    &mut request,
+                    Some(Error::new(
+                        Code::SendError,
+                        "forwarded command request queue is full",
+                    )),
+                    -1,
+                    None,
+                );
+                return Ok(());
+            }
             let to = self.leader.clone().expect("leader checked");
             let cid = self.random.cid();
             let message = Rpc::FwdCmd {
@@ -851,16 +872,22 @@ impl Engine {
                     scrub: None,
                     repair_complete: None,
                 };
-                let validation =
-                    if command_bytes(&request.items, self.nodes.len()) > MAX_SQLITE_BYTES {
-                        Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
-                    } else if self.state != State::Leader {
-                        Err(Error::new(Code::NotLeader, "node not leader"))
-                    } else if term != self.term {
-                        Err(Error::new(Code::TermDiff, "node term different"))
-                    } else {
-                        self.available()
-                    };
+                let max_bytes = wire::max_frame_bytes()?;
+                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                    Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
+                } else if self.state != State::Leader {
+                    Err(Error::new(Code::NotLeader, "node not leader"))
+                } else if term != self.term {
+                    Err(Error::new(Code::TermDiff, "node term different"))
+                } else {
+                    self.available().and_then(|()| {
+                        if self.commands.len() >= self.max_commands {
+                            Err(Error::new(Code::SendError, "leader command queue is full"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                };
                 if let Err(error) = validation {
                     self.reply(ctx, &mut request, Some(error.clone()), -1, None);
                     self.warn(ctx, error);

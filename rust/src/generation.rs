@@ -112,9 +112,12 @@ pub fn canonical_generation_page(raw: &[u8], generation: &[u8; 16]) -> Result<Ve
     let invalid = || corrupt("generation root is not the expected singleton leaf");
     let pointer = raw.get(8..10).ok_or_else(invalid)?;
     let cell = u16::from_be_bytes([pointer[0], pointer[1]]) as usize;
+    let content_start = u16::from_be_bytes([raw[5], raw[6]]) as usize;
     if raw.first() != Some(&13)
         || raw.get(3..5) != Some(&[0, 1])
         || cell < 10
+        || content_start < 10
+        || content_start > cell
         || raw.get(cell..cell + 5) != Some(&[19, 1, 3, 0, 44])
         || raw.get(cell + 5..cell + 21) != Some(generation.as_slice())
     {

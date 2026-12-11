@@ -338,11 +338,20 @@ test('Raft read failures abort replication, commitment, and application inputs',
       const before = stateDigest(f.state())
       const request = f.input('append', { clientId: rpcId('command'), items: [Buffer.from('one')] })
       for (const proc of f.procs) {
-        const all = proc.log._statements.range.all.bind(proc.log._statements.range)
-        let reads = 0
-        proc.log._statements.range.all = (...args) => {
-          if (++reads === (stage === 'apply' ? 2 : 1)) throw new Error(`${stage} read failed`)
-          return all(...args)
+        if (stage === 'commit') {
+          const termAt = proc.log.termAt.bind(proc.log)
+          let reads = 0
+          proc.log.termAt = (...args) => {
+            if (++reads === 1) throw new Error(`${stage} read failed`)
+            return termAt(...args)
+          }
+        } else {
+          const all = proc.log._statements.range.all.bind(proc.log._statements.range)
+          let reads = 0
+          proc.log._statements.range.all = (...args) => {
+            if (++reads === 1) throw new Error(`${stage} read failed`)
+            return all(...args)
+          }
         }
       }
       const r = stage === 'predecessor'

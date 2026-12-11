@@ -95,7 +95,7 @@ class Transport extends EventEmitter {
     this._emitSafe('error', this._error)
   }
 
-  async _listen(address, onConnection) {
+  async _listen(address, onConnection, extraOpts = {}) {
     const server = await listenFrames(address, (connection) => {
       this._track(connection)
       if (this._stopped) { connection.destroy(); return }
@@ -104,7 +104,7 @@ class Transport extends EventEmitter {
       if (this._stopped) { return }
       if (connection) { this._connectionError(connection, err) }
       else { this._fatal(err) }
-    }, { ...this._limits, signal: this._abort.signal })
+    }, { ...this._limits, ...extraOpts, signal: this._abort.signal })
     this._servers.add(server)
     if (this._stopped) { this._closeServer(server); this._throwIfStopped() }
     return server

@@ -32,6 +32,9 @@ const GROUP_DOMAIN: &[u8] = b"monsterft:db2:repair:v1\0";
 fn corrupt(message: impl std::fmt::Display) -> Error {
     Error::new(Code::MonsterCorrupt, format!("repair pages: {message}"))
 }
+fn repair_failed(message: impl std::fmt::Display) -> Error {
+    Error::new(Code::RepairFailed, format!("repair pages: {message}"))
+}
 fn closed() -> Error {
     Error::new(Code::NodeNotOpen, "repair image is closed")
 }
@@ -309,7 +312,7 @@ impl RepairImage {
                 return Err(corrupt("generation root is outside the allocated image"));
             }
             let root = generation.root as u32;
-            if leaves[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
+            if seen[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
                 return Err(corrupt("generation root is outside the allocated image"));
             }
             Some((
@@ -376,7 +379,7 @@ impl RepairImage {
     ) -> Result<Inventory> {
         if !(1..=MAX_PAGE).contains(&group_pages) {
             return Err(Error::new(
-                Code::ArgumentIllegal,
+                Code::MonsterIllegal,
                 "repair group size is illegal",
             ));
         }
@@ -498,7 +501,7 @@ impl RepairWriter {
             auto_vacuum,
         } = format;
         if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() || auto_vacuum > 2 {
-            return Err(corrupt("recipient format is illegal"));
+            return Err(repair_failed("recipient format is illegal"));
         }
         if full {
             for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -523,7 +526,7 @@ impl RepairWriter {
         let size: u32 = db.query_row("PRAGMA repair.page_size", [], |row| row.get(0))?;
         let mode: u8 = db.query_row("PRAGMA repair.auto_vacuum", [], |row| row.get(0))?;
         if size != page_size || mode != auto_vacuum {
-            return Err(corrupt(
+            return Err(repair_failed(
                 "recipient page size or auto-vacuum mode differs from the donor",
             ));
         }
@@ -643,7 +646,7 @@ pub fn integrity(db: &Connection) -> Result<()> {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if checks.len() != 1 || checks[0] != "ok" {
-        return Err(corrupt(format!(
+        return Err(repair_failed(format!(
             "integrity_check failed: {}",
             checks.join("; ")
         )));
@@ -685,7 +688,7 @@ pub async fn validate_repair(
             || image.info().page_size != db1.page_size
             || db1_digest(&image, check).await? != db1.digest
         {
-            return Err(corrupt(format!(
+            return Err(repair_failed(format!(
                 "{} donation digest differs",
                 role.as_str()
             )));
@@ -704,7 +707,7 @@ pub async fn validate_repair(
                     .map(|head| storage::digest_entry(head.term, &head.entry))
                     != Some(boundary.hash)
             {
-                return Err(corrupt(format!(
+                return Err(repair_failed(format!(
                     "{} does not contain the donated repair boundary",
                     role.as_str()
                 )));
@@ -724,10 +727,10 @@ pub async fn validate_repair(
     claim(&paths.apply, "monsterft_generation", &generation)?;
     let image = RepairImage::pin(&paths.apply, true)?;
     if image.info().page_count != db2.page_count {
-        return Err(corrupt("DB2 donation page count differs"));
+        return Err(repair_failed("DB2 donation page count differs"));
     }
     if image.inventory(db2.group_pages, check).await?.hashes != db2.hashes {
-        return Err(corrupt("DB2 donation group digest differs"));
+        return Err(repair_failed("DB2 donation group digest differs"));
     }
     check()?;
     let receipt = image.with_db(|db| {
@@ -735,7 +738,9 @@ pub async fn validate_repair(
         storage::read_apply(db)
     })?;
     if receipt != boundary.receipt {
-        return Err(corrupt("DB2 receipt differs from the repair boundary"));
+        return Err(repair_failed(
+            "DB2 receipt differs from the repair boundary",
+        ));
     }
     image.close()?;
     let mut agreed = None;
@@ -744,7 +749,7 @@ pub async fn validate_repair(
         let image = RepairImage::pin(paths.proc(role), false)?;
         let digest = db1_digest(&image, check).await?;
         if agreed.is_some_and(|prior| prior != digest) {
-            return Err(corrupt("DB1 generations do not agree"));
+            return Err(repair_failed("DB1 generations do not agree"));
         }
         agreed = Some(digest);
         image.with_db(|db| storage::reconcile_receipt(db, &receipt).map(|_| ()))?;

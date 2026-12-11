@@ -154,7 +154,7 @@ impl Engine {
         term_p: i64,
         seq_p: i64,
     ) -> Result<()> {
-        if self.advance_term(ctx, term, None, true)? {
+        if self.advance_term(ctx, term, None, self.state == State::Leader)? {
             return Ok(());
         }
         if self.state != State::Candidate || term != self.term || !granted {
@@ -295,9 +295,10 @@ impl Engine {
         if self.state != State::Leader {
             return Ok(());
         }
+        let followers = self.followers(ctx.executor.timems());
         let mut matches = vec![ctx.store.log.seq];
         matches.extend(
-            self.followers(ctx.executor.timems())
+            followers
                 .iter()
                 .map(|id| self.replication.get(id).map_or(-1, |s| s.match_index)),
         );
@@ -306,14 +307,15 @@ impl Engine {
         if seq <= self.commit_seq {
             return Ok(());
         }
-        let record = self.entry(ctx, seq)?.ok_or_else(|| {
-            Error::new(Code::RaftIllegal, format!("check commit {seq} not found"))
-        })?;
-        if record.term != self.term {
+        let term =
+            ctx.store.log.term_at(seq)?.ok_or_else(|| {
+                Error::new(Code::LogCorrupt, format!("check commit {seq} not found"))
+            })?;
+        if term != self.term {
             return Ok(());
         }
         self.commit_seq = seq;
-        self.commit_term = record.term;
+        self.commit_term = term;
         self.event(
             ctx,
             Event::Commit {
@@ -331,10 +333,14 @@ impl Engine {
         for id in ids {
             self.finish_append(ctx, id, None);
         }
-        let states: Vec<_> = self
-            .replication
-            .iter()
-            .map(|(to, s)| (to.clone(), s.id))
+        let states: Vec<_> = followers
+            .into_iter()
+            .filter_map(|to| {
+                self.replication
+                    .get(&to)
+                    .filter(|s| s.heartbeat_cids.len() < 4)
+                    .map(|s| (to, s.id))
+            })
             .collect();
         for (to, id) in states {
             self.heartbeat_follower(ctx, &to, id)?;
@@ -473,13 +479,16 @@ impl Engine {
             );
             return Ok(());
         }
-        let previous = self.entry(ctx, seq_p)?;
-        if seq_p >= 0 && previous.is_none() {
-            return Err(Error::new(
-                Code::RaftIllegal,
-                format!("replication predecessor {seq_p} not found"),
-            ));
-        }
+        let term_p = if seq_p < 0 {
+            -1
+        } else {
+            ctx.store.log.term_at(seq_p)?.ok_or_else(|| {
+                Error::new(
+                    Code::LogCorrupt,
+                    format!("replication predecessor {seq_p} not found"),
+                )
+            })?
+        };
         let mut bytes = 0usize;
         let mut rows = 0usize;
         for size in ctx.store.log.sizes(begin, self.opts.rpc_max)? {
@@ -492,7 +501,7 @@ impl Engine {
             rows += 1;
         }
         if rows == 0 {
-            return Err(Error::new(Code::RaftIllegal, "replication page is missing"));
+            return Err(Error::new(Code::LogCorrupt, "replication page is missing"));
         }
         let data: Vec<_> = ctx
             .store
@@ -505,7 +514,7 @@ impl Engine {
             })
             .collect();
         if data.is_empty() {
-            return Err(Error::new(Code::RaftIllegal, "replication page is missing"));
+            return Err(Error::new(Code::LogCorrupt, "replication page is missing"));
         }
         let matched = seq_p
             .checked_add(data.len() as i64)
@@ -515,7 +524,7 @@ impl Engine {
             cid: cid.clone(),
             term: self.term,
             seq_p,
-            term_p: previous.map_or(-1, |r| r.term),
+            term_p,
             commit_seq: self.commit_seq,
             data: Some(data),
             repl_cancelled: None,
@@ -709,7 +718,7 @@ impl Engine {
                         .is_none_or(|r| r.len() != request.items.len())
                 {
                     return Err(Error::new(
-                        Code::MonsterIllegal,
+                        Code::RpcIllegal,
                         "command result fields are illegal",
                     ));
                 }
@@ -765,10 +774,8 @@ impl Engine {
                     self.rpc_error(ctx, from, cid, error, None);
                     return Ok(());
                 }
-                let previous = self.entry(ctx, seq_p)?;
-                if (seq_p >= 0 && previous.is_none())
-                    || previous.as_ref().map_or(-1, |p| p.term) != term_p
-                {
+                let previous = ctx.store.log.term_at(seq_p)?;
+                if (seq_p >= 0 && previous.is_none()) || previous.unwrap_or(-1) != term_p {
                     self.rpc_error(
                         ctx,
                         from,
@@ -812,14 +819,14 @@ impl Engine {
         if matched {
             let next = commit_seq.min(seq_p + count);
             if next > self.commit_seq {
-                let record = self.entry(ctx, next)?.ok_or_else(|| {
+                let term = ctx.store.log.term_at(next)?.ok_or_else(|| {
                     Error::new(
-                        Code::RaftIllegal,
+                        Code::LogCorrupt,
                         format!("rx append commit {next} not found"),
                     )
                 })?;
                 self.commit_seq = next;
-                self.commit_term = record.term;
+                self.commit_term = term;
                 self.event(
                     ctx,
                     Event::Commit {
@@ -864,7 +871,7 @@ impl Engine {
             .to_owned();
         let cid = rpc::field(&value, "cid")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::repair::types::is_cid(s))
             .map(str::to_owned);
         let message = match Rpc::parse(value) {
             Ok(message) => message,

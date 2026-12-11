@@ -2,7 +2,8 @@ import test from 'tape'
 import { rpcId } from './fixtures/rpc-id.js'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { schemas, logSchemas, raftSchemas, isCid, validate } from '../src/util.js'
+import { schemas, logSchemas, raftSchemas, isCid, validate, normalizeRaftOptions } from '../src/util.js'
+import { SQLiteLog } from '../src/log.js'
 import { Random } from '../src/random.js'
 import * as Err from '../src/error.js'
 
@@ -59,7 +60,7 @@ test('protocol schemas retain bigint and hash boundaries without coercion', (t) 
     ['term', [0n, max], [-1n, max + 1n, 1, '1']],
     ['seq', [-1n, 0n, max], [-2n, max + 1n, 1, '1']],
     ['nonnegativeSeq', [0n, max], [-1n, max + 1n, 1]],
-    ['tickCount', [0n, max + 1n], [-1n, 1, '1']],
+    ['tickCount', [0n, max], [-1n, max + 1n, 1, '1']],
     ['timems', [0, Number.MAX_SAFE_INTEGER], [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, 1n]],
   ]) {
     for (const value of good) t.ok(schemas[name].validate(value), `${name} accepts ${value}`)
@@ -117,5 +118,29 @@ test('Raft ack_err headers leave success fields and error normalization to their
   t.notOk(raftSchemas.ack_err.validate({ ...error, term: max + 1n }))
   t.notOk(raftSchemas.ack_err.validate({ ...error, cid: '' }))
   t.notOk(raftSchemas.ack_err.validate({ ...error, type: 'vote' }))
+  t.end()
+})
+
+test('append schema rejects MAX_INT seqP and undefined options fall back to defaults', (t) => {
+  t.throws(() => validate(raftSchemas.append, append({ seqP: max }), 'append'),
+    (err) => err.code === Err.RPC_ILLEGAL, 'heartbeat with seqP = MAX_INT is rejected as RPC_ILLEGAL')
+  t.throws(() => validate(raftSchemas.append,
+    append({ seqP: max - 1n, data: [{ term: 1n, entry: Buffer.alloc(0) }, { term: 1n, entry: Buffer.alloc(0) }] }), 'append'),
+  (err) => err.code === Err.RPC_ILLEGAL, 'data append overflowing MAX_INT is rejected as RPC_ILLEGAL')
+  t.doesNotThrow(() => validate(raftSchemas.append, append({ seqP: max - 1n }), 'append'))
+
+  const opts = normalizeRaftOptions({
+    electionTimeout: undefined, appendTimeout: undefined, rpcMax: undefined, rpcMaxBytes: undefined,
+  })
+  t.equal(opts.electionTimeout, 1500)
+  t.equal(opts.appendTimeout, 1500)
+  t.ok(opts.rpcMax > 0)
+  t.ok(opts.rpcMaxBytes > 0)
+  t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
+
+  const log = new SQLiteLog('/tmp/unused-log-opts.sqlite', { iterStepSize: undefined })
+  t.equal(log.iterStepSize, 1024)
+  t.throws(() => new SQLiteLog('/tmp/unused-log-opts.sqlite', { iterStepSize: null }),
+    (err) => err.code === Err.ARGUMENT_ILLEGAL)
   t.end()
 })

@@ -182,7 +182,7 @@ test('election term and vote state persist', (t) => {
       t.fail(`${label} should throw`)
     } catch (err) {
       t.match(err.message, message, `${label} explains the invalid argument`)
-      t.equal(err.code, ARGUMENT_ILLEGAL, `${label} has ARGUMENT_ILLEGAL code`)
+      t.equal(err.code, RAFT_ILLEGAL, `${label} has RAFT_ILLEGAL code`)
       t.equal(err.sqlCode, null, `${label} has no SQLite code`)
     }
   }
@@ -466,7 +466,7 @@ test('append and trim validate arguments', (t) => {
       t.fail(`${label} should throw`)
     } catch (err) {
       t.match(err.message, message, `${label} explains the invalid argument`)
-      t.equal(err.code, ARGUMENT_ILLEGAL, `${label} has ARGUMENT_ILLEGAL code`)
+      t.equal(err.code, RAFT_ILLEGAL, `${label} has RAFT_ILLEGAL code`)
       t.equal(err.sqlCode, null, `${label} has no SQLite code`)
     }
   }
@@ -498,7 +498,7 @@ test('append and trim validate arguments', (t) => {
     log.trim(-2n)
     t.fail('invalid trim sequence should throw')
   } catch (err) {
-    t.equal(err.code, ARGUMENT_ILLEGAL, 'caller sequence has ARGUMENT_ILLEGAL code')
+    t.equal(err.code, RAFT_ILLEGAL, 'caller sequence has RAFT_ILLEGAL code')
     t.equal(err.sqlCode, null, 'caller sequence has no SQLite code')
   }
   t.end()
@@ -531,10 +531,10 @@ test('append prevalidates every record before writing', (t) => {
   log._statements.insert.run = (...args) => { writes++; return insert(...args) }
   try {
     for (const [name, record] of cases) {
-      t.throws(() => log.append(record), (err) => err.code === ARGUMENT_ILLEGAL,
+      t.throws(() => log.append(record), (err) => err.code === RAFT_ILLEGAL,
         `append rejects ${name}`)
       t.throws(() => log.appendBatch([toEntry('valid', 3n), record]),
-        (err) => err.code === ARGUMENT_ILLEGAL, `batch rejects ${name}`)
+        (err) => err.code === RAFT_ILLEGAL, `batch rejects ${name}`)
     }
   } finally {
     delete log.db.exec
@@ -743,5 +743,51 @@ test('delete removes persisted log', (t) => {
   log.open()
   t.equal(log.seq, -1n, 'deleted log reopens empty')
   t.equal(log.head, null, 'deleted head is empty')
+  t.end()
+})
+
+test('sizes detects gaps, readHead stays atomic on bad begin, and iter reports LOG_NOT_OPEN after close', (t) => {
+  const { create } = logFixture(t, '03-hardening')
+  const log = create()
+  t.teardown(() => { if (log.isOpen) { log.close() } })
+  log.open()
+  log.append(toEntry('zero', 1n))
+  log.append(toEntry('one', 2n))
+  log.append(toEntry('two', 3n))
+  t.deepEqual(log.sizes(0n, 10), [4, 3, 3])
+  t.equal(log.termAt(-1n), null, 'termAt(-1n) returns null')
+  t.equal(log.termAt(0n), 1n, 'termAt reads older entry from SQLite')
+  t.equal(log.termAt(1n), 2n, 'termAt reads cached previous term')
+  t.equal(log.termAt(2n), 3n, 'termAt reads cached head term')
+  t.equal(log.termAt(3n), null, 'termAt past head returns null')
+  log.db.exec('BEGIN')
+  log.appendBatch([toEntry('three', 4n), toEntry('four', 5n)])
+  log.db.exec('COMMIT')
+  t.equal(log.termAt(3n), 4n, 'termAt after appendBatch caches prev term')
+  t.equal(log.termAt(4n), 5n, 'termAt after appendBatch caches head term')
+  log.trim(2n)
+  t.equal(log.termAt(1n), 2n, 'termAt after trim reads surviving predecessor')
+  t.equal(log.termAt(2n), 3n, 'termAt after trim reads new head')
+  t.equal(log.termAt(3n), null, 'termAt after trim returns null past head')
+
+  // Closing mid-iteration reports LOG_NOT_OPEN instead of TypeError.
+  const it = log.iter(0n, { iterStepSize: 1 })
+  t.equal(it.next().value.entry.toString(), 'zero')
+  log.close()
+  t.throws(() => it.next(), (err) => err.code === LOG_NOT_OPEN, 'closed iterator throws LOG_NOT_OPEN')
+
+  // Gap in sizes() reports LOG_CORRUPT.
+  log.open()
+  log.db.exec('DELETE FROM raft_log WHERE seq = 1')
+  t.throws(() => log.sizes(0n, 10), (err) => err.code === LOG_CORRUPT, 'sizes detects mid-range gap')
+  t.throws(() => log.sizes(1n, 10), (err) => err.code === LOG_CORRUPT, 'sizes detects missing start seq')
+
+  // Corrupt begin row leaves prior cached head untouched if readHead throws.
+  log.db.exec('DELETE FROM raft_log; INSERT INTO raft_log(seq, term, entry) VALUES (-5, 1, zeroblob(1)), (9, 2, zeroblob(2))')
+  const prevSeq = log.seq
+  const prevTerm = log.term
+  t.throws(() => log.readHead(), (err) => err.code === LOG_CORRUPT, 'corrupt begin throws LOG_CORRUPT')
+  t.equal(log.seq, prevSeq, 'failed readHead preserves cached seq')
+  t.equal(log.term, prevTerm, 'failed readHead preserves cached term')
   t.end()
 })

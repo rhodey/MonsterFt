@@ -193,7 +193,7 @@ test('partial page repair handles growth and shrinking while rejecting incompati
     claim(f.filename('target'))
     t.deepEqual(await f.pin('target').inventory(4), smaller, 'the final truncation removes the old tail')
     t.throws(() => openRepairWriter(f.filename('target'), { pageSize: 1024, autoVacuum: 1 }),
-      (error) => error.code === Err.MONSTER_CORRUPT, 'a cached auto-vacuum mismatch requires fresh recipients')
+      (error) => error.code === Err.REPAIR_FAILED, 'a cached auto-vacuum mismatch requires fresh recipients')
   } finally { f.close() }
   t.end()
 })
@@ -322,12 +322,13 @@ test('final repair validation checks all DB1 copies, DB2 groups and pairing befo
     const wrong = { ...donated, digest: Buffer.alloc(16) }
     const badDb1 = await validateRepair(base, { db1: wrong, db2: manifest, boundary, generation })
       .then(() => null, (error) => error)
-    t.equal(badDb1?.code, Err.MONSTER_CORRUPT, 'a bad DB1 completion digest rejects installation')
+    t.equal(badDb1?.code, Err.REPAIR_FAILED, 'a bad DB1 completion digest rejects installation')
     const damaged = new DatabaseSync(paths.apply)
     damaged.prepare('UPDATE items SET value=? WHERE id=0').run(Buffer.alloc(2500, 42))
     damaged.close()
     const badDb2 = await validateRepair(base, { db1: donated, db2: manifest, boundary, generation })
       .then(() => null, (error) => error)
+    t.equal(badDb2?.code, Err.REPAIR_FAILED, 'a bad DB2 group digest rejects installation with REPAIR_FAILED')
     t.equal(badDb2?.message, 'repair pages: DB2 donation group digest differs',
       'final verification rereads all installed DB2 groups')
     t.ok(readRepairMarker(base), 'failed verification keeps repair-in-progress durable')

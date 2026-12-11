@@ -30,19 +30,37 @@ fn set_flags(fd: RawFd, command: libc::c_int, flags: libc::c_int) -> io::Result<
 impl LifetimePipe {
     pub fn new() -> io::Result<Self> {
         let mut descriptors = [-1; 2];
-        // SAFETY: pipe initializes both descriptors on success; neither is shared yet.
-        if unsafe { libc::pipe(descriptors.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: pipe2 initializes both descriptors on success; neither is shared yet.
+            if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+            let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+            Ok(Self {
+                reader,
+                _writer: writer,
+            })
         }
-        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-        set_flags(reader.as_raw_fd(), libc::F_GETFD, libc::FD_CLOEXEC)?;
-        set_flags(writer.as_raw_fd(), libc::F_GETFD, libc::FD_CLOEXEC)?;
-        set_flags(reader.as_raw_fd(), libc::F_GETFL, libc::O_NONBLOCK)?;
-        Ok(Self {
-            reader,
-            _writer: writer,
-        })
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: pipe initializes both descriptors on success; neither is shared yet.
+            if unsafe { libc::pipe(descriptors.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+            let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+            set_flags(reader.as_raw_fd(), libc::F_GETFD, libc::FD_CLOEXEC)?;
+            set_flags(writer.as_raw_fd(), libc::F_GETFD, libc::FD_CLOEXEC)?;
+            set_flags(reader.as_raw_fd(), libc::F_GETFL, libc::O_NONBLOCK)?;
+            Ok(Self {
+                reader,
+                _writer: writer,
+            })
+        }
     }
 
     /// Pass this descriptor with command-fds; never pass the write end.

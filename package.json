@@ -2,7 +2,7 @@
   "name": "monsterft",
   "author": "rhodey",
   "description": "Write apps that survive cosmic radiation.",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "license": "AGPL-3.0-only",
   "type": "module",
   "main": "src/index.js",
@@ -17,6 +17,7 @@
   },
   "scripts": {
     "test": "tape test/*.js",
+    "testnix": "./nix/run.sh npm run test",
     "test:types": "node test/types/run.js"
   },
   "dependencies": {

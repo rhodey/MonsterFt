@@ -197,7 +197,7 @@ for (const delayed of [false, true]) {
         await until(() => roles.filter((role) => role !== missing)
           .every((role) => node[role].log.elec.term === 1n), 'two Procs processed vote')
         t.equal(node.sent.length, 0, `${missing}: two durable votes cannot release an RPC`)
-        t.equal((await opening).code, Err.LOCAL_TIMEOUT, 'incomplete startup fails')
+        t.equal((await opening).code, Err.MONSTER_ILLEGAL, 'incomplete startup fails')
         t.equal(node.sent.length, 0, 'timeout cannot release buffered outputs')
         t.equal(node.calls.length, 0, 'Apply never executes')
       } finally {
@@ -222,10 +222,10 @@ for (const delayed of [false, true]) {
     const before = histories()
     try {
       const failure = await node.gate.open().then(() => null, (error) => error)
-      t.equal(failure?.code, Err.REPAIR_STARTUP, 'capture failure prevents startup completion')
+      t.equal(failure?.code, Err.REPAIR_CORRUPT, 'capture failure prevents startup completion')
       t.ok(node.gate.repairNeeded, 'capture corruption can enter online repair after cleanup')
       t.ok(node.errors.some(({ role, error }) => roles.includes(role) &&
-        error.code === Err.REPAIR_STARTUP && /no majority/.test(error.message)),
+        error.code === Err.REPAIR_CORRUPT && /no majority/.test(error.message)),
       'the different interior pages prevent a false A/B majority')
       t.deepEqual(histories(), before, 'no damaged donor history is copied into another owner')
       t.equal(node.calls.length, 0, 'no application callback runs')

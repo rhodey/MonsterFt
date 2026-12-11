@@ -49,7 +49,8 @@ impl Default for GateOptions {
             tick_interval: Duration::from_millis(10),
             local_timeout: Duration::from_millis(1000),
             apply_timeout: None,
-            mailbox_capacity: 1024,
+            mailbox_capacity: protocol::env_positive_usize("FT_MAILBOX_CAPACITY", 1024)
+                .unwrap_or(0),
             before_repair: None,
         }
     }
@@ -144,7 +145,6 @@ enum Command {
     Stop,
     Drain(Reply<()>),
     Append(Vec<Bytes>, Instant, Reply<CommandResult>),
-    Listen(EventKind, Listener),
     Wait(EventKind, Condition, Reply<GateEvent>),
     Leader(bool, Reply<()>),
 }
@@ -158,6 +158,8 @@ pub struct Gate {
     commands: mpsc::Sender<Command>,
     incoming: mpsc::Sender<GateMessage>,
     view: Rc<RefCell<View>>,
+    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    waiters: Rc<RefCell<Vec<EventWait>>>,
 }
 impl Gate {
     pub fn new(
@@ -181,6 +183,7 @@ impl Gate {
                 "Gate timeouts and mailbox capacity must be positive",
             ));
         }
+        let max_waiters = protocol::env_positive_usize("FT_MAX_WAITERS", 1024)?;
         let (commands, command_rx) = mpsc::channel(options.mailbox_capacity);
         let (incoming, incoming_rx) = mpsc::channel(options.mailbox_capacity);
         let view = Rc::new(RefCell::new(View {
@@ -202,14 +205,18 @@ impl Gate {
             repair_reason: None,
             before_repair: options.before_repair.clone(),
         }));
+        let listeners = Rc::new(RefCell::new(Vec::new()));
+        let waiters = Rc::new(RefCell::new(Vec::new()));
         let gate = Self {
             id: id.clone(),
             nodes: nodes.clone(),
             commands,
             incoming,
             view: view.clone(),
+            listeners: listeners.clone(),
+            waiters: waiters.clone(),
         };
-        let (repair_outgoing, repair_outgoing_rx) = mpsc::unbounded_channel();
+        let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(options.mailbox_capacity);
         let runner = GateRunner {
             id,
             nodes,
@@ -254,9 +261,10 @@ impl Gate {
             draining: false,
             drain_ready: false,
             shutdown_error: None,
-            listeners: Vec::new(),
-            waiters: Vec::new(),
+            listeners,
+            waiters,
             leader_waiters: Vec::new(),
+            max_waiters,
         };
         Ok((gate, runner))
     }
@@ -394,6 +402,16 @@ impl Gate {
                 "data must be non-empty array of buffers",
             ));
         }
+        let max_bytes = match wire::max_frame_bytes() {
+            Ok(limit) => limit,
+            Err(error) => return Operation::failed(error),
+        };
+        if protocol::command_bytes(&items, self.nodes.len()) > max_bytes {
+            return Operation::failed(Error::new(
+                Code::ArgumentIllegal,
+                "command items are illegal",
+            ));
+        }
         let admitted = Instant::now();
         self.operation(|reply| Command::Append(items, admitted, reply))
     }
@@ -419,12 +437,29 @@ impl Gate {
         kind: EventKind,
         matches: impl FnMut(&GateEvent) -> Result<bool> + 'static,
     ) -> Operation<GateEvent> {
-        self.operation(|reply| Command::Wait(kind, Box::new(matches), reply))
+        if kind == EventKind::Close {
+            return self.operation(|reply| Command::Wait(kind, Box::new(matches), reply));
+        }
+        if self.commands.is_closed() || !self.view.borrow().open {
+            let error = self.view.borrow().error.clone().unwrap_or_else(closed);
+            return Operation::failed(error);
+        }
+        let (tx, rx) = oneshot::channel();
+        let mut waiters = self.waiters.borrow_mut();
+        waiters.retain(|wait| !wait.reply.is_closed());
+        waiters.push(EventWait {
+            kind,
+            condition: Box::new(matches),
+            reply: tx,
+        });
+        Operation(rx)
     }
     pub fn on(&self, kind: EventKind, listener: impl FnMut(&GateEvent) + 'static) -> Result<()> {
-        self.commands
-            .try_send(Command::Listen(kind, Box::new(listener)))
-            .map_err(|_| closed())
+        if self.commands.is_closed() {
+            return Err(closed());
+        }
+        self.listeners.borrow_mut().push((kind, Box::new(listener)));
+        Ok(())
     }
 }
 
@@ -486,8 +521,8 @@ pub struct GateRunner {
     stage: Stage,
     hello_done: BTreeSet<String>,
     hello_settings: BTreeMap<String, (u64, Option<RepairSettings>)>,
-    repair_outgoing: mpsc::UnboundedSender<Outgoing>,
-    repair_outgoing_rx: mpsc::UnboundedReceiver<Outgoing>,
+    repair_outgoing: mpsc::Sender<Outgoing>,
+    repair_outgoing_rx: mpsc::Receiver<Outgoing>,
     repair_target: Option<RepairTarget>,
     repair_work: Option<LocalBoxFuture<'static, Result<RepairSession>>>,
     repair_reply: Option<Reply<()>>,
@@ -515,9 +550,10 @@ pub struct GateRunner {
     draining: bool,
     drain_ready: bool,
     shutdown_error: Option<Error>,
-    listeners: Vec<(EventKind, Listener)>,
-    waiters: Vec<EventWait>,
+    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    waiters: Rc<RefCell<Vec<EventWait>>>,
     leader_waiters: Vec<(bool, Reply<()>)>,
+    max_waiters: usize,
 }
 impl GateRunner {
     pub fn diagnostics(&mut self) -> &mut Diagnostics {
@@ -632,14 +668,16 @@ impl GateRunner {
         for (_, reply) in self.leader_waiters.drain(..) {
             let _ = reply.send(Err(error.clone()));
         }
-        let waits = std::mem::take(&mut self.waiters);
+        let waits = std::mem::take(&mut *self.waiters.borrow_mut());
+        let mut close_waits = Vec::new();
         for wait in waits {
             if wait.kind == EventKind::Close {
-                self.waiters.push(wait);
+                close_waits.push(wait);
             } else {
                 let _ = wait.reply.send(Err(error.clone()));
             }
         }
+        self.waiters.borrow_mut().extend(close_waits);
     }
     fn fatal(&mut self, error: Error) {
         if self.stopped() {
@@ -652,7 +690,7 @@ impl GateRunner {
                 Code::RepairOutside
                     | Code::RepairNoQuorum
                     | Code::RepairNoRepl
-                    | Code::RepairStartup
+                    | Code::RepairCorrupt
             )
         ) {
             self.view.borrow_mut().repair_reason = Some(error.clone());
@@ -680,6 +718,7 @@ impl GateRunner {
                 if self.stage != Stage::Idle
                     || self.stopped()
                     || self.repair_work.is_some()
+                    || self.repair_session.is_some()
                     || prepared.context.id != self.id
                 {
                     let _ = reply.send(Err(Error::new(
@@ -720,6 +759,14 @@ impl GateRunner {
                     let _ = reply.send(Ok(()));
                     return Ok(());
                 }
+                self.open_waiters.retain(|waiter| !waiter.is_closed());
+                if self.open_waiters.len() >= self.max_waiters {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate waiter capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 self.open_waiters.push(reply);
                 if self.stage != Stage::Idle {
                     return Ok(());
@@ -738,6 +785,14 @@ impl GateRunner {
             }
             Command::Stop => self.stop_with(closed()),
             Command::Close(reply) => {
+                self.close_waiters.retain(|waiter| !waiter.is_closed());
+                if self.close_waiters.len() >= self.max_waiters {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate waiter capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 self.close_waiters.push(reply);
                 self.begin_close()?;
             }
@@ -746,12 +801,29 @@ impl GateRunner {
                     if let Some(result) = self.drain_result.clone() {
                         let _ = reply.send(result);
                     } else {
+                        self.drain_waiters.retain(|waiter| !waiter.is_closed());
+                        if self.drain_waiters.len() >= self.max_waiters {
+                            let _ = reply.send(Err(Error::new(
+                                Code::SendError,
+                                "Gate waiter capacity is exhausted",
+                            )));
+                            return Ok(());
+                        }
                         self.drain_waiters.push(reply);
                     }
                     return Ok(());
                 }
                 if !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
+                    return Ok(());
+                }
+                if self.queue.len() >= self.options.mailbox_capacity
+                    || self.clients.len() >= self.options.mailbox_capacity
+                {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate command capacity is exhausted",
+                    )));
                     return Ok(());
                 }
                 self.draining = true;
@@ -803,13 +875,21 @@ impl GateRunner {
                 );
                 self.enqueue(Input::Append { client_id, items })?;
             }
-            Command::Listen(kind, listener) => self.listeners.push((kind, listener)),
             Command::Wait(kind, condition, reply) => {
                 if kind != EventKind::Close && !self.view.borrow().open {
                     let _ = reply.send(Err(self.error()));
                     return Ok(());
                 }
-                self.waiters.retain(|wait| !wait.reply.is_closed());
+                self.waiters
+                    .borrow_mut()
+                    .retain(|wait| !wait.reply.is_closed());
+                if self.waiters.borrow().len() >= self.max_waiters {
+                    let _ = reply.send(Err(Error::new(
+                        Code::SendError,
+                        "Gate waiter capacity is exhausted",
+                    )));
+                    return Ok(());
+                }
                 let wait = EventWait {
                     kind,
                     condition,
@@ -819,7 +899,7 @@ impl GateRunner {
                     // This registration observes the completed close; it is not
                     // another close event for earlier unsatisfied predicates.
                     if let Some(wait) = self.resolve_waiter(wait, &GateEvent::Close) {
-                        self.waiters.push(wait);
+                        self.waiters.borrow_mut().push(wait);
                     }
                 } else if kind == EventKind::Close && matches!(self.close_result, Some(Err(_))) {
                     let _ = wait.reply.send(
@@ -829,7 +909,7 @@ impl GateRunner {
                             .map(|()| GateEvent::Close),
                     );
                 } else {
-                    self.waiters.push(wait);
+                    self.waiters.borrow_mut().push(wait);
                 }
             }
             Command::Leader(commit, reply) => {
@@ -838,6 +918,15 @@ impl GateRunner {
                 } else if leader_ready(&self.view.borrow().status, commit) {
                     let _ = reply.send(Ok(()));
                 } else {
+                    self.leader_waiters
+                        .retain(|(_, waiter)| !waiter.is_closed());
+                    if self.leader_waiters.len() >= self.max_waiters {
+                        let _ = reply.send(Err(Error::new(
+                            Code::SendError,
+                            "Gate waiter capacity is exhausted",
+                        )));
+                        return Ok(());
+                    }
                     self.leader_waiters.push((commit, reply));
                 }
             }
@@ -971,6 +1060,12 @@ impl GateRunner {
                     .ok_or_else(|| {
                         Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
                     })?;
+                if self.queue.len() >= self.options.mailbox_capacity {
+                    return Err(Error::new(
+                        Code::SendError,
+                        "Gate ordered input capacity is exhausted",
+                    ));
+                }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
                 self.queue.push_front(Input::Start { page_count });
@@ -1035,14 +1130,16 @@ impl GateRunner {
         settle(&mut self.drain_waiters, result);
     }
     fn fail_close_waits(&mut self, error: Error) {
-        let waits = std::mem::take(&mut self.waiters);
+        let waits = std::mem::take(&mut *self.waiters.borrow_mut());
+        let mut kept = Vec::new();
         for wait in waits {
             if wait.kind == EventKind::Close {
                 let _ = wait.reply.send(Err(error.clone()));
             } else {
-                self.waiters.push(wait);
+                kept.push(wait);
             }
         }
+        self.waiters.borrow_mut().extend(kept);
     }
     fn on_time(&mut self) -> Result<()> {
         let now = Instant::now();
@@ -1185,11 +1282,16 @@ impl GateRunner {
                 "local reply has invalid sender",
             ));
         }
-        if self.stopped() && self.requests.is_empty() {
+        if (self.stage == Stage::Idle && !self.stopped())
+            || (self.stopped() && self.requests.is_empty())
+        {
             return Ok(());
         }
         let message: Value = wire::decode_frame(&frame)?;
         if local::kind(&message)? == "repair_db1_prepare_result" {
+            if self.stopped() {
+                return Ok(());
+            }
             let reply: RepairIdentity = local::decode_value(message)?;
             reply.session.validate(true)?;
             if !is_cid(&reply.cid) || !PROCS.contains(&from.as_str()) {
@@ -1199,6 +1301,12 @@ impl GateRunner {
                 ));
             }
             if let Some((original, ready)) = self.db1_prepare.get_mut(&reply.cid) {
+                if !reply.session.same_session(&original.session) {
+                    return Err(Error::new(
+                        Code::LocalDisagree,
+                        "DB1 preparation session disagrees",
+                    ));
+                }
                 ready.insert(from);
                 if ready.len() == 3 {
                     let reply = original.clone();
@@ -1209,6 +1317,9 @@ impl GateRunner {
             return Ok(());
         }
         if local::kind(&message)? == "repair_db2_inventory_result" {
+            if self.stopped() {
+                return Ok(());
+            }
             if from != "apply" {
                 return Err(Error::new(
                     Code::RpcIllegal,
@@ -1341,6 +1452,9 @@ impl GateRunner {
                             Code::MonsterIllegal,
                             "Apply completion tickCount is illegal",
                         ));
+                    }
+                    if error.code != Some(Code::RepairOutside) {
+                        return Err(error);
                     }
                     return self.enqueue(Input::ApplyResult {
                         reply: ApplyReply::Failure(ApplyFailure {
@@ -1652,7 +1766,7 @@ impl GateRunner {
         Ok(())
     }
     fn resolve_waiters(&mut self, event: &GateEvent) {
-        let waits = std::mem::take(&mut self.waiters);
+        let waits = std::mem::take(&mut *self.waiters.borrow_mut());
         for wait in waits {
             if wait.reply.is_closed() {
                 continue;
@@ -1662,11 +1776,11 @@ impl GateRunner {
                 continue;
             }
             if wait.kind != event.kind() {
-                self.waiters.push(wait);
+                self.waiters.borrow_mut().push(wait);
                 continue;
             }
             if let Some(wait) = self.resolve_waiter(wait, event) {
-                self.waiters.push(wait);
+                self.waiters.borrow_mut().push(wait);
             }
         }
     }
@@ -1693,7 +1807,7 @@ impl GateRunner {
         }
     }
     fn emit(&mut self, event: GateEvent) -> Result<()> {
-        let mut listeners = std::mem::take(&mut self.listeners);
+        let mut listeners = std::mem::take(&mut *self.listeners.borrow_mut());
         for (kind, listener) in &mut listeners {
             if *kind != event.kind() {
                 continue;
@@ -1709,8 +1823,10 @@ impl GateRunner {
                 }
             }
         }
-        listeners.append(&mut self.listeners);
-        self.listeners = listeners;
+        let mut current = self.listeners.borrow_mut();
+        listeners.append(&mut current);
+        *current = listeners;
+        drop(current);
         self.resolve_waiters(&event);
         Ok(())
     }

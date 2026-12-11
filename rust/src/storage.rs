@@ -144,6 +144,11 @@ impl Meta {
         {
             return Err(corrupt("pending command sequence is corrupt"));
         }
+        if (self.scrub_cycle_end == 0 && self.scrub_next_page != 1)
+            || (self.scrub_cycle_end > 0 && self.scrub_next_page > self.scrub_cycle_end)
+        {
+            return Err(corrupt("scrub progress is corrupt"));
+        }
         Ok(())
     }
 }
@@ -197,7 +202,7 @@ fn corrupt(message: impl Into<String>) -> Error {
 pub fn validate_generation(generation: &[u8; 16]) -> Result<()> {
     if generation.iter().all(|byte| *byte == 0) {
         return Err(Error::new(
-            Code::ArgumentIllegal,
+            Code::MonsterIllegal,
             "generation must be nonzero 16-byte data",
         ));
     }
@@ -556,7 +561,8 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
         scrub_page_count INTEGER NOT NULL CHECK(scrub_page_count BETWEEN 0 AND 4294967294),
         CHECK((applied_seq=-1 AND applied_entry_hash IS NULL AND applied_local_digest IS NULL) OR
             (applied_seq>=0 AND applied_entry_hash IS NOT NULL AND length(applied_entry_hash)=16 AND applied_local_digest IS NOT NULL AND length(applied_local_digest)=16)),
-        CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq))
+        CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq)),
+        CHECK((scrub_cycle_end=0 AND scrub_next_page=1) OR (scrub_cycle_end>0 AND scrub_next_page<=scrub_cycle_end))
     ) STRICT;")?;
     db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count) VALUES(1,?,-1,NULL,0,NULL,NULL,1,0,0,0)", [generation.as_slice()])?;
     Ok(())
@@ -575,7 +581,7 @@ fn generation_queries(table: &str) -> Result<(&'static str, &'static str, &'stat
             "DB2",
         )),
         _ => Err(Error::new(
-            Code::ArgumentIllegal,
+            Code::MonsterIllegal,
             "generation table is illegal",
         )),
     }
@@ -677,10 +683,10 @@ pub fn verify_entry(db: &Connection, seq: i64, hash: &Digest, name: &str) -> Res
 
 pub fn copy_apply_into(db: &Connection, receipt: &Receipt) -> Result<()> {
     receipt.validate()?;
-    let previous = receipt
-        .seq
-        .checked_sub(1)
-        .ok_or_else(|| corrupt("apply receipt sequence is illegal"))?;
+    if receipt.seq < 0 {
+        return Err(corrupt("apply receipt sequence is illegal"));
+    }
+    let previous = receipt.seq - 1;
     let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,pending_cmd_seq=?,applied_local_digest=?
         WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10021)")?
         .execute(params![receipt.seq, receipt.entry_hash.as_ref().map(|h| h.as_slice()), if receipt.seq == 0 {None} else {Some(receipt.seq)},
@@ -842,19 +848,29 @@ impl ProtocolStore {
     pub fn open(&mut self, generation: &Digest) -> Result<()> {
         validate_generation(generation)?;
         if self.log.is_open() {
+            if self.generation.as_ref() != Some(generation) {
+                return Err(Error::new(Code::GenerationDiff, "DB1 generation different"));
+            }
             return self.check_generation();
         }
         check_locals(&self.paths)?;
-        self.log.open(|db| create_meta(db, generation))?;
-        self.db()?.execute_batch("BEGIN IMMEDIATE")?;
-        read_meta(self.db()?)?;
-        claim_generation(self.db()?, "monsterft_meta", generation)?;
-        self.log.read_head()?;
-        // Prepare once here; subsequent checks reuse the connection's statement cache.
-        self.db()?
-            .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
-        self.db()?.execute_batch("COMMIT")?;
-        self.generation = Some(*generation);
+        let result = (|| {
+            self.log.open(|db| create_meta(db, generation))?;
+            self.db()?.execute_batch("BEGIN IMMEDIATE")?;
+            read_meta(self.db()?)?;
+            claim_generation(self.db()?, "monsterft_meta", generation)?;
+            self.log.read_head()?;
+            // Prepare once here; subsequent checks reuse the connection's statement cache.
+            self.db()?
+                .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
+            self.db()?.execute_batch("COMMIT")?;
+            self.generation = Some(*generation);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = self.close();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -970,6 +986,8 @@ impl ProtocolStore {
             self.log.read_head()
         })();
         if let Err(error) = result {
+            self.captured = None;
+            self.adopted = false;
             let _ = self.release_donor();
             return Err(error);
         }
@@ -979,11 +997,18 @@ impl ProtocolStore {
     }
 
     pub fn page_digest(&self) -> Result<Digest> {
-        self.db()?.execute_batch("BEGIN")?;
-        self.check_generation()?;
-        let digest = read_db1_image(self.db()?, "main")?.digest;
-        self.db()?.execute_batch("COMMIT")?;
-        Ok(digest)
+        let db = self.db()?;
+        db.execute_batch("BEGIN")?;
+        let result = (|| {
+            self.check_generation()?;
+            let digest = read_db1_image(db, "main")?.digest;
+            db.execute_batch("COMMIT")?;
+            Ok(digest)
+        })();
+        if result.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        result
     }
 
     pub fn reconcile(&mut self) -> Result<Meta> {
@@ -993,12 +1018,24 @@ impl ProtocolStore {
                 "DB1 state has not been adopted",
             ));
         }
-        let receipt = &self.captured.as_ref().expect("adopted capture").receipt;
-        self.db()?.execute_batch("BEGIN IMMEDIATE")?;
-        self.check_generation()?;
-        let meta = reconcile_receipt(self.db()?, receipt)?;
-        self.db()?.execute_batch("COMMIT")?;
-        Ok(meta)
+        let receipt = self
+            .captured
+            .as_ref()
+            .expect("adopted capture")
+            .receipt
+            .clone();
+        let db = self.db()?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            self.check_generation()?;
+            let meta = reconcile_receipt(db, &receipt)?;
+            db.execute_batch("COMMIT")?;
+            Ok(meta)
+        })();
+        if result.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        result
     }
 
     pub fn close(&mut self) -> Result<()> {

@@ -49,7 +49,7 @@ async fn run() -> Result<()> {
                 Code::RepairNoQuorum
                     | Code::RepairOutside
                     | Code::RepairNoRepl
-                    | Code::RepairStartup
+                    | Code::RepairCorrupt
             )
         ) {
             // Gate/Supervisor coordinates repair shutdown; bound the wait if it cannot.
@@ -72,7 +72,7 @@ async fn run() -> Result<()> {
 
     let owner = async {
         if let Err(error) = proc.run(receiver).await {
-            if error.code != Some(Code::RepairStartup) {
+            if error.code != Some(Code::RepairCorrupt) {
                 return Err(error);
             }
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
