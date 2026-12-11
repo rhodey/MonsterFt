@@ -192,7 +192,9 @@ fn crash_child() {
     let phase = std::env::var("MONSTERFT_REPAIR_CRASH_PHASE").unwrap();
     let signal = |point: &str| {
         if point == phase {
-            fs::write(directory.join("child-ready"), point).unwrap();
+            let tmp = directory.join("child-ready.tmp");
+            fs::write(&tmp, point).unwrap();
+            fs::rename(&tmp, directory.join("child-ready")).unwrap();
             loop {
                 std::thread::park();
             }
@@ -205,6 +207,24 @@ fn crash_child() {
             .await;
     });
     panic!("requested interruption point was not reached: {phase}");
+}
+
+struct ChildGuard(Option<std::process::Child>);
+impl ChildGuard {
+    fn as_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().unwrap()
+    }
+    fn take(&mut self) -> std::process::Child {
+        self.0.take().unwrap()
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[test]
@@ -224,28 +244,29 @@ fn killed_processes_leave_a_marker_until_the_complete_pair_is_validated() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         seed(directory.path());
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "crash_child", "--nocapture"])
-            .env("MONSTERFT_REPAIR_CRASH_DIR", directory.path())
-            .env("MONSTERFT_REPAIR_CRASH_PHASE", phase)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+        let mut child = ChildGuard(Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "crash_child", "--nocapture"])
+                .env("MONSTERFT_REPAIR_CRASH_DIR", directory.path())
+                .env("MONSTERFT_REPAIR_CRASH_PHASE", phase)
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        ));
         let ready = directory.path().join("child-ready");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready.exists() {
-            if let Some(status) = child.try_wait().unwrap() {
+            if let Some(status) = child.as_mut().try_wait().unwrap() {
                 panic!("child exited before {phase}: {status}");
             }
             if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
                 panic!("child did not reach {phase}");
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(fs::read_to_string(&ready).unwrap(), phase);
+        let mut child = child.take();
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let base = directory.path().join("target");

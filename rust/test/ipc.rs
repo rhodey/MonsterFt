@@ -7,6 +7,26 @@ fn rt() -> tokio::runtime::Runtime {
         .build()
         .unwrap()
 }
+
+fn run_ipc(future: impl std::future::Future<Output = ()>) {
+    #[cfg(target_os = "macos")]
+    let _guard = {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|error| error.into_inner())
+    };
+    rt().block_on(future);
+}
+
+fn ipc_tempdir() -> tempfile::TempDir {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir().unwrap()
+    }
+}
 #[test]
 fn lifeline_read_end_does_not_keep_parent_alive() {
     use monsterft::net::lifeline::{LifetimePipe, ParentLifetime};
@@ -88,8 +108,8 @@ fn options(path: &std::path::Path) -> IpcOptions {
 
 #[test]
 fn platform_endpoint_preserves_fifo_and_frame_bytes() {
-    rt().block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+    run_ipc(async {
+        let directory = ipc_tempdir();
         let opts = options(directory.path());
         let (mut a, handles) = IpcEndpoint::parent("gate", "child", opts.clone()).unwrap();
         let mut b = IpcEndpoint::child("gate", "child", opts.clone(), handles).unwrap();
@@ -124,8 +144,8 @@ fn platform_endpoint_preserves_fifo_and_frame_bytes() {
 
 #[test]
 fn platform_endpoint_size_limits_and_stop() {
-    rt().block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+    run_ipc(async {
+        let directory = ipc_tempdir();
         let mut opts = options(directory.path());
         opts.max_frame_bytes = 8;
         opts.max_queued_bytes = 16;
@@ -164,8 +184,8 @@ fn platform_child() {
 #[test]
 fn platform_endpoint_inherited_by_real_child() {
     use command_fds::{CommandFdExt, FdMapping};
-    rt().block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+    run_ipc(async {
+        let directory = ipc_tempdir();
         let opts = options(directory.path());
         let (mut endpoint, handles) = IpcEndpoint::parent("gate", "child", opts.clone()).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -192,7 +212,7 @@ fn platform_endpoint_inherited_by_real_child() {
             endpoint.sender().send(frame.clone())?;
             assert_eq!(endpoint.recv().await?, frame);
             endpoint.sender().send(Bytes::from_static(b"exit"))?;
-            let _ = tokio::time::timeout(Duration::from_millis(100), endpoint.recv()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.recv()).await;
             loop {
                 if let Some(status) = child.try_wait()? {
                     assert!(status.success());
@@ -215,8 +235,8 @@ fn platform_endpoint_inherited_by_real_child() {
 
 #[test]
 fn platform_endpoint_streams_large_bidirectional_and_burst_under_backpressure() {
-    rt().block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+    run_ipc(async {
+        let directory = ipc_tempdir();
         let mut opts = options(directory.path());
         opts.max_frame_bytes = 8 * 1024 * 1024;
         opts.max_queued_bytes = 16 * 1024 * 1024;

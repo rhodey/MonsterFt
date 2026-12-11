@@ -7,7 +7,12 @@
 
 use bytes::Bytes;
 use iceoryx2::{
-    port::{listener::Listener, notifier::Notifier, publisher::Publisher, subscriber::Subscriber},
+    port::{
+        listener::{Listener, ListenerWaitError},
+        notifier::Notifier,
+        publisher::Publisher,
+        subscriber::Subscriber,
+    },
     prelude::*,
     service::port_factory::{event, publish_subscribe},
 };
@@ -23,6 +28,10 @@ use tokio::{io::unix::AsyncFd, sync::Notify};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const RING_SLOTS: usize = 32;
+// macOS sockaddr_un.sun_path is 104 bytes (103 usable + NUL). iceoryx2-bb-posix
+// checks against Linux's 108-byte limit, so bound `<dir>/<prefix><u128>.event`
+// here (1 '/' + 39 max u128 decimal digits + 6 ".event" = 46 bytes).
+const MAX_NAMESPACE_PATH_AND_PREFIX_BYTES: usize = 57;
 
 type DataService = publish_subscribe::PortFactory<ipc::Service, [u8], ()>;
 type EventService = event::PortFactory<ipc::Service>;
@@ -144,6 +153,13 @@ fn configuration(namespace: Option<&IpcNamespace>) -> io::Result<Config> {
         let path = namespace.directory.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "IPC directory must be UTF-8")
         })?;
+        let dir_len = path.trim_end_matches('/').len().max(1);
+        if dir_len.saturating_add(namespace.prefix.len()) > MAX_NAMESPACE_PATH_AND_PREFIX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC namespace path and prefix are too long for macOS Unix domain sockets",
+            ));
+        }
         config
             .global
             .set_root_path(&path.try_into().map_err(other)?);
@@ -303,6 +319,23 @@ impl IpcEndpoint {
             || self.incoming.dynamic_config().number_of_publishers() == 0
     }
 
+    fn notify_peer(&self) -> io::Result<()> {
+        // iceoryx2's Notifier::notify swallows EINTR with a warning and returns Ok(0).
+        // Retry briefly while the peer listener is still registered.
+        for _ in 0..8 {
+            if self.notifier.notify().map_err(other)? == 1 {
+                return Ok(());
+            }
+            if self.outgoing_event.dynamic_config().number_of_listeners() == 0 {
+                break;
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "IPC notification was not delivered",
+        ))
+    }
+
     fn publish(&self) -> io::Result<bool> {
         let publisher = self
             .publisher
@@ -342,12 +375,7 @@ impl IpcEndpoint {
                         "IPC frame was not delivered",
                     ));
                 }
-                if self.notifier.notify().map_err(other)? != 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "IPC notification was not delivered",
-                    ));
-                }
+                self.notify_peer()?;
                 return Ok(true);
             }
             published = true;
@@ -359,11 +387,8 @@ impl IpcEndpoint {
                 q.sent = 0;
             }
         }
-        if published && self.notifier.notify().map_err(other)? != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "IPC notification was not delivered",
-            ));
+        if published {
+            self.notify_peer()?;
         }
         Ok(false)
     }
@@ -452,8 +477,14 @@ impl IpcEndpoint {
                 ready = self.notification.readable() => {
                     let mut ready = ready?;
                     let result = ready.try_io(|fd| {
-                        let count = fd.get_ref().0.try_wait(|_| {}).map_err(other)?;
-                        if count == 0 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(()) }
+                        loop {
+                            match fd.get_ref().0.try_wait(|_| {}) {
+                                Ok(0) => return Err(io::ErrorKind::WouldBlock.into()),
+                                Ok(_) => return Ok(()),
+                                Err(ListenerWaitError::InterruptSignal) => continue,
+                                Err(error) => return Err(other(error)),
+                            }
+                        }
                     });
                     if let Ok(result) = result { result?; }
                 },
