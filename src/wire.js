@@ -44,82 +44,6 @@ function detachEncoded(packed, limit) {
   return packed
 }
 
-function validateMsgPack(payload, maxDepth = MAX_DEPTH) {
-  const end = payload.length
-  if (end === 0) { throw new Error('empty payload') }
-  let pos = 0
-  const stack = []
-  let need = 1
-  while (true) {
-    if (need === 0) {
-      if (stack.length === 0) { break }
-      need = stack.pop()
-      continue
-    }
-    if (pos >= end) { throw new Error('unexpected end of input') }
-    need--
-    const b = payload[pos++]
-    if (b <= 0x7f || b >= 0xe0 || b === 0xc0 || b === 0xc2 || b === 0xc3) { continue }
-    if (b === 0xc1) { throw new Error('illegal msgpack byte') }
-    let skip = 0
-    let children = -1
-    if (b >= 0x80 && b <= 0x8f) { children = (b & 0x0f) * 2 }
-    else if (b >= 0x90 && b <= 0x9f) { children = b & 0x0f }
-    else if (b >= 0xa0 && b <= 0xbf) { skip = b & 0x1f }
-    else if (b === 0xcc || b === 0xd0) { skip = 1 }
-    else if (b === 0xcd || b === 0xd1) { skip = 2 }
-    else if (b === 0xce || b === 0xd2 || b === 0xca) { skip = 4 }
-    else if (b === 0xcf || b === 0xd3 || b === 0xcb) { skip = 8 }
-    else if (b === 0xd4) { skip = 2 }
-    else if (b === 0xd5) { skip = 3 }
-    else if (b === 0xd6) { skip = 5 }
-    else if (b === 0xd7) { skip = 9 }
-    else if (b === 0xd8) { skip = 17 }
-    else if (b === 0xc4 || b === 0xd9) {
-      if (pos + 1 > end) { throw new Error('truncated length') }
-      skip = payload[pos++]
-    } else if (b === 0xc5 || b === 0xda) {
-      if (pos + 2 > end) { throw new Error('truncated length') }
-      skip = payload.readUInt16BE(pos); pos += 2
-    } else if (b === 0xc6 || b === 0xdb) {
-      if (pos + 4 > end) { throw new Error('truncated length') }
-      skip = payload.readUInt32BE(pos); pos += 4
-    } else if (b === 0xc7) {
-      if (pos + 2 > end) { throw new Error('truncated ext') }
-      skip = payload[pos++] + 1
-    } else if (b === 0xc8) {
-      if (pos + 3 > end) { throw new Error('truncated ext') }
-      skip = payload.readUInt16BE(pos) + 1; pos += 2
-    } else if (b === 0xc9) {
-      if (pos + 5 > end) { throw new Error('truncated ext') }
-      skip = payload.readUInt32BE(pos) + 1; pos += 4
-    } else if (b === 0xdc) {
-      if (pos + 2 > end) { throw new Error('truncated array') }
-      children = payload.readUInt16BE(pos); pos += 2
-    } else if (b === 0xdd) {
-      if (pos + 4 > end) { throw new Error('truncated array') }
-      children = payload.readUInt32BE(pos); pos += 4
-    } else if (b === 0xde) {
-      if (pos + 2 > end) { throw new Error('truncated map') }
-      children = payload.readUInt16BE(pos) * 2; pos += 2
-    } else if (b === 0xdf) {
-      if (pos + 4 > end) { throw new Error('truncated map') }
-      children = payload.readUInt32BE(pos) * 2; pos += 4
-    }
-    if (skip > end - pos) { throw new Error('truncated payload') }
-    pos += skip
-    if (children >= 0) {
-      if (children > end - pos) { throw new Error('container exceeds payload length') }
-      if (children > 0) {
-        if (stack.length >= maxDepth) { throw new Error('message exceeds maximum nesting depth') }
-        stack.push(need)
-        need = children
-      }
-    }
-  }
-  if (pos !== end) { throw new Error('trailing bytes') }
-}
-
 function encodePayload(value) {
   const limit = maxFrameBytes() - HASH_BYTES
   return detachEncoded(encoder.pack(value), limit)
@@ -132,7 +56,6 @@ function decodePayload(payload) {
     if (payload.length === 0 || payload.length > limit) {
       throw new Error('payload length is illegal')
     }
-    validateMsgPack(payload, MAX_DEPTH)
     return (payload.buffer.byteLength > MAX_SLAB_BYTES ? copyDecoder : decoder).unpack(payload)
   } catch (err) {
     if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }

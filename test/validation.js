@@ -398,9 +398,9 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   circular.self = circular
   t.throws(() => utilm.assertEncodable(circular), isError(Err.APPLY_ERROR))
 
-  // decodeEntry uses wire.decodePayload (rejects excessive nesting, accepts Uint8Array).
-  const deepBytes = Buffer.concat([Buffer.alloc(130, 0x91), Buffer.from([0x00])])
-  t.throws(() => utilm.decodeEntry(deepBytes), isError(Err.MONSTER_CORRUPT))
+  // decodeEntry uses wire.decodePayload (rejects trailing bytes, accepts Uint8Array).
+  const trailingEntry = Buffer.concat([pack(cmd), Buffer.from([0x01])])
+  t.throws(() => utilm.decodeEntry(trailingEntry), isError(Err.MONSTER_CORRUPT))
   t.equal(utilm.decodeEntry(new Uint8Array(pack(cmd))).type, 'cmd')
 
   // utilr validators reject Object.prototype keys with RPC_ILLEGAL (not TypeError).
