@@ -953,17 +953,17 @@ test('follower release retries are bounded by deadline, attempt cap, and per-fol
     f.begin()
     const deadline = f.proc.executor.timers.get(f.proc.engine.donor.timer).due
     let out = f.tick(deadline)
-    let count = messages(out, 'repair_release').filter((item) => item.to === 'b').length
+    let count = messages(out, 'repair_release', 'b').length
     t.equal(count, 1)
     const end = deadline + 3_000
     while (f.proc.executor.timems < end) {
       for (const peer of ['c', 'd']) {
-        for (const item of messages(out, 'append').filter((m) => m.to === peer)) {
-          f.rpc({ type: 'ack', cid: item.message.cid, term: f.proc.engine.term, seq: item.message.seqP + 1n }, peer)
+        for (const item of messages(out, 'append', peer)) {
+          f.rpc({ type: 'ack', cid: item.cid, term: f.proc.engine.term, seq: item.seqP + 1n }, peer)
         }
       }
       out = f.tick(f.proc.executor.timems + 100)
-      count += messages(out, 'repair_release').filter((item) => item.to === 'b').length
+      count += messages(out, 'repair_release', 'b').length
     }
     t.ok(count >= 2 && count <= 8, `bounded timeout retries (${count})`)
     t.equal([...f.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 0,

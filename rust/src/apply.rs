@@ -481,15 +481,15 @@ impl<C: ApplyCallback> Apply<C> {
                     if !self.ready {
                         let cid = request.identity().cid;
                         let error = Error::new(Code::MonsterIllegal, "Apply is not ready");
+                        let _ = self.fail::<()>(error.clone());
                         let _ = send_reply(
                             &mut send,
                             LocalReply::Err {
                                 cid,
                                 tick_count: None,
-                                error: error.clone(),
+                                error: error.without_stack(),
                             },
                         );
-                        let _ = self.fail::<()>(error);
                         break;
                     }
                     let seed = self.seed.unwrap_or_default();
@@ -600,6 +600,7 @@ impl<C: ApplyCallback> Apply<C> {
                         self.fatal_error.get_or_insert(error);
                     }
                     if self.is_stopped() {
+                        let closed = self.close();
                         if close_requests.is_empty()
                             && let Err(error) = result
                         {
@@ -612,7 +613,6 @@ impl<C: ApplyCallback> Apply<C> {
                                 },
                             );
                         }
-                        let closed = self.close();
                         for cid in close_requests {
                             let reply = match &closed {
                                 Ok(()) => LocalReply::ack(cid),

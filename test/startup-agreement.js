@@ -197,7 +197,7 @@ for (const delayed of [false, true]) {
         await until(() => roles.filter((role) => role !== missing)
           .every((role) => node[role].log.elec.term === 1n), 'two Procs processed vote')
         t.equal(node.sent.length, 0, `${missing}: two durable votes cannot release an RPC`)
-        t.equal((await opening).code, Err.LOCAL_TIMEOUT, 'incomplete startup fails')
+        t.equal((await opening).code, Err.MONSTER_ILLEGAL, 'incomplete startup fails')
         t.equal(node.sent.length, 0, 'timeout cannot release buffered outputs')
         t.equal(node.calls.length, 0, 'Apply never executes')
       } finally {

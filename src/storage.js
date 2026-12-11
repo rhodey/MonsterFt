@@ -258,6 +258,8 @@ class ProtocolStore {
       return
     }
     checkLocals(this.paths)
+    // Proc owns teardown if startup fails; only roll back any open transaction here
+    // so native db.close() is attempted once and cleanup failures are not swallowed.
     try {
       this.log.open({ initialize: (db1) => sql.createMeta(db1, generation) })
       this.db.exec('BEGIN IMMEDIATE')
@@ -269,7 +271,7 @@ class ProtocolStore {
       this.db.exec('COMMIT')
       this._generation = generation
     } catch (err) {
-      try { this.close() } catch { }
+      if (this.db?.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
       throw err
     }
   }

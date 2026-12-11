@@ -65,6 +65,33 @@ class MonsterApply extends EventEmitter {
     }
   }
 
+  _closeResources() {
+    let repairErr = null
+    try {
+      this._repair.close()
+    } catch (err) {
+      repairErr = Err.wrapError(err)
+    }
+    let dbErr = null
+    if (this.db !== null) {
+      try {
+        this.db.close()
+        this.db = null
+      } catch (err) {
+        dbErr = Err.wrapError(err, Err.SQLITE_ERROR, 'DB2 close ')
+      }
+    }
+    return repairErr ?? dbErr
+  }
+
+  _finishClose(closeErr) {
+    if (closeErr !== null) {
+      this._emitSafe('error', closeErr)
+      throw closeErr
+    }
+    this._emitSafe('close')
+  }
+
   close() {
     if (this._closeWork !== null) { return this._closeWork }
     this._stopped = true
@@ -88,22 +115,30 @@ class MonsterApply extends EventEmitter {
           dbErr = Err.wrapError(err, Err.SQLITE_ERROR, 'DB2 close ')
         }
       }
-      const closeErr = repairErr ?? dbErr
-      if (closeErr !== null) {
-        this._emitSafe('error', closeErr)
-        throw closeErr
-      }
-      this._emitSafe('close')
+      this._finishClose(repairErr ?? dbErr)
     })
     this._closeWork.catch(noop)
     return this._closeWork
   }
 
-  _fatal(err) {
+  _fatal(err, reply = null) {
     if (this._stopped) { return }
     err = Err.wrapError(err)
     this._fatalError = err
+    if (this._work === null && this._closeWork === null) {
+      this._stopped = true
+      this._ready = false
+      const closeErr = this._closeResources()
+      this._closeWork = Promise.resolve().then(() => this._finishClose(closeErr))
+      this._closeWork.catch(noop)
+      // Send best-effort fatal ERR after closing DB2 and before local error
+      // listeners run (a child owner may exit synchronously inside an error listener).
+      if (reply !== null) { this._sendBestEffort(reply) }
+      this._emitSafe('error', err)
+      return
+    }
     const closing = this.close()
+    if (reply !== null) { this._sendBestEffort(reply) }
     this._emitSafe('error', err)
     closing.catch(noop)
   }
@@ -337,12 +372,12 @@ class MonsterApply extends EventEmitter {
       if (startupDb ? Err.isStartupCorruptionError(err) : Err.isCorruptionError(err)) {
         err = Err.wrapError(err, Err.REPAIR_CORRUPT)
       }
+      let reply = null
       if (isCid(msg?.cid)) {
-        const reply = { type: 'err', cid: msg.cid, ...errorToWire(err, false) }
+        reply = { type: 'err', cid: msg.cid, ...errorToWire(err, false) }
         if (msg.tickCount !== undefined) { reply.tickCount = msg.tickCount }
-        this._sendBestEffort(reply)
       }
-      this._fatal(err)
+      this._fatal(err, reply)
     }
   }
 }

@@ -194,7 +194,8 @@ test('Raft cannot replace committed history even with identical payload bytes', 
   try {
     const before = f.state()
     const reply = f.rpc(append({ term: 2n, data: [{ term: 2n, entry: Buffer.alloc(0) }] }))
-    t.equal(reply, undefined, 'fatal replication failure sends no local reply')
+    t.equal(reply?.type, 'err', 'fatal replication failure sends best-effort fatal ERR')
+    t.equal(reply?.code, Err.RAFT_ILLEGAL)
     t.equal(f.proc._fatalError.code, Err.RAFT_ILLEGAL)
     t.notOk(f.proc.isOpen)
     t.ok(stateDigest(f.state()).equals(stateDigest(before)),

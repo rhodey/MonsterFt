@@ -9,7 +9,7 @@ import {
   ProtocolStore, databasePaths, openApplyDatabase, readDatabase, receiptDigest,
 } from '../src/storage.js'
 import { readMeta, readApply } from '../src/utils.js'
-import { encodeFrame } from '../src/wire.js'
+import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
 const seed = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
@@ -121,15 +121,17 @@ test('Apply rejects invalid hello seeds before creating a database', async (t) =
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-generation-hello-'))
     const base = path.join(directory, 'node')
     const errors = []
-    let sends = 0
-    const apply = new MonsterApply('a', () => { sends++ }, base, () => {})
+    const sent = []
+    const apply = new MonsterApply('a', (to, frame) => { sent.push(decodeFrame(frame)) }, base, () => {})
     apply.on('error', (err) => errors.push(err))
     try {
       const message = { type: 'hello', cid: rpcId('hello') }
       if (value !== undefined) { message.seed = value }
       await apply.onReceive(encodeFrame(message), 'gate')
       t.equal(errors[0]?.code, Err.RPC_ILLEGAL, 'invalid seed reports a local protocol error')
-      t.equal(sends, 0, 'invalid hello is not acknowledged')
+      t.equal(sent.length, 1, 'invalid hello sends best-effort ERR')
+      t.equal(sent[0]?.type, 'err', 'invalid hello is not acknowledged')
+      t.equal(sent[0]?.code, Err.RPC_ILLEGAL, 'invalid hello ERR carries RPC_ILLEGAL')
       t.deepEqual(fs.readdirSync(directory), [], 'invalid hello creates no database files')
     } finally {
       await apply.close()

@@ -320,7 +320,7 @@ async fn a_checksummed_bad_page_commits_then_fails_final_install_validation() {
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code, Some(Code::MonsterCorrupt));
+    assert_eq!(error.code, Some(Code::RepairFailed));
     assert_eq!(
         error.message,
         "repair pages: DB2 donation group digest differs"

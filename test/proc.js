@@ -599,9 +599,13 @@ test('Proc does not publish or report repair when its fence transaction fails', 
       CREATE TRIGGER fail_fence BEFORE UPDATE OF repair_state ON monsterft_meta
       BEGIN SELECT RAISE(ABORT, 'failed fence'); END
     `)
+    const sent = []
+    f.onSend = (proc, reply) => sent.push(reply)
     const badFence = repairDecision(f, Err.REPAIR_NO_QUORUM)
-    t.equal(badFence?.type, 'err')
-    t.equal(badFence?.code, Err.SQLITE_ERROR)
+    t.equal(badFence, undefined)
+    const errs = sent.filter((reply) => reply.type === 'err')
+    t.equal(errs.length, 3)
+    t.ok(errs.every((reply) => reply.code === Err.SQLITE_ERROR))
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
     t.equal(f.state().meta.applied_seq, 1n)
     t.ok(f.procs.every((proc) => !proc.isOpen && !proc._fenced))
@@ -637,7 +641,8 @@ test('Proc independently verifies nested cluster frames before applying them', (
     } })
     frame[0] ^= 1
     const reply = f.input(0, 'cluster_message', { frame })
-    t.equal(reply, undefined, 'corrupt frame sends no fatal ERR reply')
+    t.equal(reply?.type, 'err', 'corrupt frame sends best-effort fatal ERR reply')
+    t.equal(reply?.code, Err.FRAME_CORRUPT)
     t.equal(f.events[0].find((event) => event.type === 'error').value.code, Err.FRAME_CORRUPT)
     t.equal(readDatabase(f.paths.procA, (db) => db.prepare('SELECT current_term FROM raft_election').get().current_term),
       0n, 'corrupt cluster frame does not change election')

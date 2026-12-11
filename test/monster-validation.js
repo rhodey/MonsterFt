@@ -280,8 +280,8 @@ test('forwarded responses validate complete tuples and settle only their correla
       to === 'gate' && ['ack', 'err'].includes(message.type)).length, 0)
     t.ok(f.proc.engine.requests.has(request.cid), 'a result count mismatch keeps the request pending')
     t.deepEqual(f.diagnostics.slice(before).map(({ type, error }) => [type, error.code]),
-      Array.from({ length: 3 }, () => ['warn', Err.MONSTER_ILLEGAL]),
-      'a count mismatch warns about the pending request relationship')
+      Array.from({ length: 3 }, () => ['warn', Err.RPC_ILLEGAL]),
+      'a count mismatch warns about the peer wire response')
     const result = outputs(f.rpc(valid)).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type)).message
     t.deepEqual(result.results, valid.results)

@@ -423,8 +423,7 @@ test('drain rejects on transaction loss, pending SYNC failure, and terminal clos
         heldPage()
       }
       const err = await draining
-      t.equal(err.code, fault === 'close' ? Err.SQLITE_ERROR :
-        fault === 'transaction' ? Err.APPLY_TIMEOUT : Err.LOCAL_TIMEOUT, fault)
+      t.equal(err.code, Err.SQLITE_ERROR, fault)
       t.equal(closed, 0, 'failed drain never claims coordinated shutdown succeeded')
       t.ok(c.errors.some(({ id, role, error }) => id === target && role !== 'gate' &&
         (fault === 'transaction' ? error.sqlCode === 1555 : /drain SYNC|terminal close/.test(error.message))),

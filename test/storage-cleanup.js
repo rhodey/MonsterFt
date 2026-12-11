@@ -109,7 +109,10 @@ test('Proc startup preserves operation failures and attempts database cleanup on
       if (phase === 'open') {
         t.equal(response?.type, 'err', 'failed open never sends a successful completion')
         t.equal(response?.code, Err.REPAIR_CORRUPT, 'database startup failure is offered to repair')
-      } else { t.equal(response, undefined, `${phase}: stale generation sends no completion`) }
+      } else {
+        t.equal(response?.type, 'err', `${phase}: stale generation sends best-effort ERR`)
+        t.equal(response?.code, Err.GENERATION_DIFF, `${phase}: stale generation reports GENERATION_DIFF`)
+      }
       t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'error'],
         `${phase}: reports original and cleanup failures without close`)
       const original = group.events[0][0].error
@@ -158,7 +161,9 @@ test('temporary reader cleanup preserves a stale Proc generation failure', (t) =
       ownerCloses++
       return nativeClose.call(this)
     }
-    t.equal(old.request(0, 'capture'), undefined, 'stale capture sends no completion')
+    const response = old.request(0, 'capture')
+    t.equal(response?.type, 'err', 'stale capture sends best-effort ERR')
+    t.equal(response?.code, Err.GENERATION_DIFF, 'stale capture ERR carries GENERATION_DIFF')
     t.deepEqual(old.events[0].map(({ type }) => type), ['error', 'close'],
       'original failure precedes successful owner close notification')
     const error = old.events[0][0].error
@@ -188,7 +193,7 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
       if (++writes === 2) { throw new Error('adoption rejected') }
       return write()
     })
-    try { t.equal(group.request(0, 'adopt'), undefined, 'failed adoption sends no completion') }
+    try { t.equal(group.request(0, 'adopt')?.type, 'err', 'failed adoption sends best-effort ERR') }
     finally { restore() }
     t.equal(writes, 2, 'one page is written before the injected failure')
     t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
@@ -351,7 +356,7 @@ test('captured donor readers are released on adoption, cancellation, failure, an
           if (++writes === 2) { throw new Error('interrupted install') }
           return write()
         })
-        t.equal(group.request(0, 'adopt'), undefined, 'failed installation sends no completion')
+        t.equal(group.request(0, 'adopt')?.type, 'err', 'failed installation sends best-effort ERR')
         t.equal(writes, 2, 'the failure follows an actual page write')
       } else {
         t.equal(group.request(0, 'adopt').type, 'ack')

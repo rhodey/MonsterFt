@@ -219,7 +219,7 @@ async fn partial_copy_grows_and_shrinks_and_requires_compatible_cached_format() 
             false
         ),
         Err(Error {
-            code: Some(Code::MonsterCorrupt),
+            code: Some(Code::RepairFailed),
             ..
         })
     ));
@@ -381,18 +381,19 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
             .await
             .unwrap_err()
             .code,
-        Some(Code::MonsterCorrupt)
+        Some(Code::RepairFailed)
     );
     let damage = Connection::open(&paths.apply).unwrap();
     damage
         .execute("UPDATE items SET value=? WHERE id=0", [vec![42; 2500]])
         .unwrap();
     drop(damage);
+    let bad_db2 = validate_repair(&base, &db1, &manifest, &boundary, &active)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_db2.code, Some(Code::RepairFailed));
     assert_eq!(
-        validate_repair(&base, &db1, &manifest, &boundary, &active)
-            .await
-            .unwrap_err()
-            .message,
+        bad_db2.message,
         "repair pages: DB2 donation group digest differs"
     );
     assert!(read_repair_marker(&base).unwrap().is_some());

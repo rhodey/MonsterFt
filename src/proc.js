@@ -68,11 +68,11 @@ class MonsterProc extends EventEmitter {
     }
   }
 
-  _fatal(err) {
+  _fatal(err, reply = null) {
     if (this._stopped) { return }
     err = Err.wrapError(err)
     this._fatalError = err
-    try { this._close(err) } catch { }
+    try { this._close(err, reply) } catch { }
   }
 
   _send(message) {
@@ -129,7 +129,7 @@ class MonsterProc extends EventEmitter {
 
   close() { this._close() }
 
-  _close(error = null) {
+  _close(error = null, reply = null) {
     if (this._stopped) {
       if (this._closeError !== null) { throw this._closeError }
       return
@@ -153,6 +153,9 @@ class MonsterProc extends EventEmitter {
       failures.push(Err.wrapError(err))
     }
     this._closeError = failures[0] ?? null
+    // Send best-effort fatal ERR after closing storage and before local error
+    // listeners run (a child owner may exit synchronously inside an error listener).
+    if (reply !== null) { this._sendBestEffort(reply) }
     if (error !== null) { this._emitSafe('error', error) }
     for (const failure of failures) { this._emitSafe('error', failure) }
     if (this._closeError !== null) { throw this._closeError }
@@ -207,10 +210,9 @@ class MonsterProc extends EventEmitter {
     if (fatalError && repairError === null) {
       let err = Err.wrapError(fatalError)
       if (Err.isCorruptionError(err)) { err = Err.wrapError(err, Err.REPAIR_CORRUPT) }
-      if (isCid(message?.cid)) {
-        this._sendBestEffort({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
-      }
-      this._fatal(err)
+      const reply = isCid(message?.cid)
+        ? { type: 'err', cid: message.cid, ...wire.errorToWire(err, false) } : null
+      this._fatal(err, reply)
       return
     }
     if (repairError !== null) {
@@ -275,10 +277,9 @@ class MonsterProc extends EventEmitter {
       if (startupDb ? Err.isStartupCorruptionError(err) : Err.isCorruptionError(err)) {
         err = Err.wrapError(err, Err.REPAIR_CORRUPT)
       }
-      if (isCid(message?.cid)) {
-        this._sendBestEffort({ type: 'err', cid: message.cid, ...wire.errorToWire(err, false) })
-      }
-      this._fatal(err)
+      const reply = isCid(message?.cid)
+        ? { type: 'err', cid: message.cid, ...wire.errorToWire(err, false) } : null
+      this._fatal(err, reply)
     }
   }
 }

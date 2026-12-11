@@ -448,14 +448,14 @@ impl Proc {
                 } else {
                     error
                 };
+                self.fatal(error.clone());
                 if is_cid(&input.cid) {
                     self.send_best_effort(LocalReply::Err {
                         cid: input.cid,
-                        error: error.clone().without_stack(),
+                        error: error.without_stack(),
                         tick_count: Some(input.tick_count),
                     });
                 }
-                self.fatal(error);
                 return Ok(());
             }
             // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
@@ -572,25 +572,25 @@ impl Proc {
                 } else {
                     error
                 };
+                self.fatal(error.clone());
                 if let Some(cid) = reply_cid {
                     self.send_best_effort(LocalReply::Err {
                         cid,
-                        error: error.clone().without_stack(),
+                        error: error.without_stack(),
                         tick_count: None,
                     });
                 }
-                self.fatal(error);
             }
             Err(panic) => {
                 let error = panic_error(panic);
+                self.fatal(error.clone());
                 if let Some(cid) = reply_cid {
                     self.send_best_effort(LocalReply::Err {
                         cid,
-                        error: error.clone().without_stack(),
+                        error: error.without_stack(),
                         tick_count: None,
                     });
                 }
-                self.fatal(error);
             }
         }
     }

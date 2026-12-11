@@ -25,6 +25,9 @@ const scalar = (db, statement) => Object.values(db.prepare(statement).get())[0]
 const corrupt = (message) => {
   throw new Err.ErrorWithCode(`repair pages: ${message}`, Err.MONSTER_CORRUPT)
 }
+const repairFailed = (message) => {
+  throw new Err.ErrorWithCode(`repair pages: ${message}`, Err.REPAIR_FAILED)
+}
 const active = ({ signal, checkActive } = {}) => {
   checkActive?.()
   if (signal?.aborted) {
@@ -248,7 +251,7 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
   const { pageSize, autoVacuum } = format
   if (!Number.isInteger(pageSize) || pageSize < 512 || pageSize > 65536 ||
       (pageSize & (pageSize - 1)) !== 0 || ![0, 1, 2].includes(autoVacuum)) {
-    corrupt('recipient format is illegal')
+    repairFailed('recipient format is illegal')
   }
   if (full) {
     for (const suffix of ['', '-wal', '-shm', '-journal']) { fs.rmSync(filename + suffix, { force: true }) }
@@ -265,7 +268,7 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
     db.prepare('ATTACH DATABASE ? AS repair').run(filename)
     if (Number(scalar(db, 'PRAGMA repair.page_size')) !== pageSize ||
         Number(scalar(db, 'PRAGMA repair.auto_vacuum')) !== autoVacuum) {
-      corrupt('recipient page size or auto-vacuum mode differs from the donor')
+      repairFailed('recipient page size or auto-vacuum mode differs from the donor')
     }
     db.exec('PRAGMA repair.journal_mode=WAL; PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE')
     const write = db.prepare('INSERT INTO main.sqlite_dbpage(pgno,data,schema) VALUES(?,?,?)')
@@ -336,7 +339,7 @@ function removeRepairMarker(base) {
 function integrity(db) {
   const checks = db.prepare('PRAGMA integrity_check').all()
   if (checks.length !== 1 || Object.values(checks[0])[0] !== 'ok') {
-    corrupt(`integrity_check failed: ${checks.map((row) => Object.values(row)[0]).join('; ')}`)
+    repairFailed(`integrity_check failed: ${checks.map((row) => Object.values(row)[0]).join('; ')}`)
   }
 }
 async function db1Digest(image, options) {
@@ -367,14 +370,14 @@ async function validateRepair(base, { db1, db2, generation=randomBytes(16), boun
     const image = pinRepairImage(paths[role], 'db1')
     try {
       if (image.pageCount !== db1.pageCount || image.pageSize !== db1.pageSize ||
-          !same(await db1Digest(image, options), db1.digest)) { corrupt(`${role} donation digest differs`) }
+          !same(await db1Digest(image, options), db1.digest)) { repairFailed(`${role} donation digest differs`) }
       integrity(image.db)
       const state = readState(image.db)
       if (state.meta.pending_cmd_seq !== null || state.meta.repair_state !== 0n ||
           state.meta.applied_seq !== boundary.seq || state.head?.seq !== boundary.seq ||
           !same(state.meta.applied_entry_hash, boundary.hash) ||
           !same(digestEntry(state.head.term, state.head.entry), boundary.hash)) {
-        corrupt(`${role} does not contain the donated repair boundary`)
+        repairFailed(`${role} does not contain the donated repair boundary`)
       }
     } finally { image.close() }
   }
@@ -387,11 +390,11 @@ async function validateRepair(base, { db1, db2, generation=randomBytes(16), boun
   let receipt
   const image = pinRepairImage(paths.apply, 'db2')
   try {
-    if (image.pageCount !== db2.pageCount) { corrupt('DB2 donation page count differs') }
+    if (image.pageCount !== db2.pageCount) { repairFailed('DB2 donation page count differs') }
     const result = await image.inventory(db2.groupPages, options)
     if (result.hashes.length !== db2.hashes.length ||
         result.hashes.some((digest, index) => !same(digest, db2.hashes[index]))) {
-      corrupt('DB2 donation group digest differs')
+      repairFailed('DB2 donation group digest differs')
     }
     active(options)
     integrity(image.db)
@@ -399,7 +402,7 @@ async function validateRepair(base, { db1, db2, generation=randomBytes(16), boun
     if (receipt.seq !== boundary.receipt.seq ||
         !same(receipt.entry_hash, boundary.receipt.entry_hash) ||
         !same(receipt.local_digest, boundary.receipt.local_digest)) {
-      corrupt('DB2 receipt differs from the repair boundary')
+      repairFailed('DB2 receipt differs from the repair boundary')
     }
   } finally { image.close() }
   let agreed = null
@@ -408,7 +411,7 @@ async function validateRepair(base, { db1, db2, generation=randomBytes(16), boun
     const image = pinRepairImage(paths[role], 'db1')
     try {
       const digest = await db1Digest(image, options)
-      if (agreed !== null && !same(digest, agreed)) { corrupt('DB1 generations do not agree') }
+      if (agreed !== null && !same(digest, agreed)) { repairFailed('DB1 generations do not agree') }
       agreed = digest
       reconcileReceipt(image.db, receipt)
     } finally { image.close() }

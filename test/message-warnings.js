@@ -100,7 +100,7 @@ test('malformed forwarded ACKs warn and preserve the caller until a valid delaye
     const snapshot = f.state()
     for (const [fields, field, code] of [
       [{ cmdSeq: -1n }, 'cmdSeq'], [{ results: undefined }, 'results'],
-      [{ results: [[0, 'one']] }, 'results', Err.MONSTER_ILLEGAL],
+      [{ results: [[0, 'one']] }, 'results', Err.RPC_ILLEGAL],
       [{ results: [[0], [0, 'two']] }, 'results'],
       [{ results: [[0, 'one'], [1, 'failure', 17, 19, 42]] }, 'results'],
     ]) {
