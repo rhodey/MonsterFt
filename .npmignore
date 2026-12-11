@@ -10,4 +10,7 @@ example3/data/
 doc/
 .cargo/
 rust/
+nix/
+AGENTS.md
+FETCH.md
 PLAN.md

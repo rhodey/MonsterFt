@@ -1,6 +1,6 @@
 # MonsterFt
 
-[MonsterFt](https://github.com/rhodey/MonsterFt) for Rust lives here. The Rust crate is given version `0.5.x` even though it follows JS `0.9.x`.
+MonsterFt lives [here](https://github.com/rhodey/MonsterFt).
 
 MonsterFt is architected around 5 processes: Gate, Proc A/B/C, Apply and `send` and `localSend` for IPC.
 
@@ -8,7 +8,7 @@ This design lends itself to a very literal JS-to-Rust port with one current-thre
 
 IPC on linux uses [shmem-ipc](https://github.com/diwic/shmem-ipc). IPC on macOS uses [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2).
 
-The Rust crate will version match the JS upon closer review.
+The Rust crate will version match the JS soon.
 
 ## Build
 

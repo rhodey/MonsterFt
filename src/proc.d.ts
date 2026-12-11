@@ -13,7 +13,7 @@ export interface ProcOptions {
   quorum?: number
   /** Maximum entries per replication request; defaults to 1,024. */
   rpcMax?: number
-  /** Replication byte budget; defaults to 64 MiB. */
+  /** Replication byte budget; defaults to 32 MiB. */
   rpcMaxBytes?: number
   /** Entries per SQLite iteration step; defaults to 1,024. */
   iterStepSize?: number
