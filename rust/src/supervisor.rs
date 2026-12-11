@@ -209,6 +209,7 @@ type OpenListener = Box<dyn FnMut(&Gate)>;
 struct View {
     gate: Option<Gate>,
     stopped: bool,
+    draining: bool,
     opened: bool,
     close_result: Option<Result<()>>,
     drain_result: Option<Result<()>>,
@@ -241,6 +242,7 @@ impl Supervisor {
         let view = Rc::new(RefCell::new(View {
             gate: None,
             stopped: false,
+            draining: false,
             opened: false,
             close_result: None,
             drain_result: None,
@@ -286,7 +288,19 @@ impl Supervisor {
         if let Some(result) = self.view.borrow().close_result.clone() {
             return Operation::ready(result);
         }
-        self.shutdown_operation(|reply| Control::Close { graceful, reply })
+        let preempt_gate = {
+            let view = self.view.borrow();
+            !view.stopped || (!graceful && view.draining)
+        };
+        let (operation, sent) =
+            self.shutdown_operation(|reply| Control::Close { graceful, reply }, false);
+        if sent && preempt_gate {
+            self.view.borrow_mut().draining = false;
+            if let Some(gate) = self.view.borrow().gate.clone() {
+                let _ = gate.stop();
+            }
+        }
+        operation
     }
     pub fn drain_cmd(&self) -> Operation<()> {
         if let Some(result) = self.view.borrow().drain_result.clone() {
@@ -295,15 +309,27 @@ impl Supervisor {
         if self.view.borrow().close_result.is_some() {
             return Operation::ready(Err(stopped()));
         }
-        self.shutdown_operation(Control::Drain)
+        self.shutdown_operation(Control::Drain, true).0
     }
-    fn shutdown_operation(&self, make: impl FnOnce(Reply) -> Control) -> Operation<()> {
+    fn shutdown_operation(
+        &self,
+        make: impl FnOnce(Reply) -> Control,
+        draining: bool,
+    ) -> (Operation<()>, bool) {
         let (tx, rx) = oneshot::channel();
         if self.commands.try_send(make(tx)).is_err() {
-            return Operation::ready(Err(failure("Supervisor API queue is full or stopped")));
+            return (
+                Operation::ready(Err(failure("Supervisor API queue is full or stopped"))),
+                false,
+            );
         }
-        self.view.borrow_mut().stopped = true;
-        Operation(rx)
+        let mut view = self.view.borrow_mut();
+        let was_stopped = view.stopped;
+        view.stopped = true;
+        if draining && !was_stopped {
+            view.draining = true;
+        }
+        (Operation(rx), true)
     }
     pub fn on_open(&self, listener: impl FnMut(&Gate) + 'static) -> Result<()> {
         self.commands
@@ -391,8 +417,15 @@ impl SupervisorRunner {
             }
             Some(Control::Close { graceful, reply }) => {
                 self.close_waiters.push(reply);
-                if self.requested.is_none() {
-                    self.requested = Some(Shutdown::Close { graceful });
+                match self.requested {
+                    None => {
+                        self.requested = Some(Shutdown::Close { graceful });
+                    }
+                    Some(Shutdown::Drain) if !graceful => {
+                        self.requested = Some(Shutdown::Close { graceful: false });
+                        self.view.borrow_mut().draining = false;
+                    }
+                    _ => {}
                 }
                 self.view.borrow_mut().stopped = true;
                 settle(&mut self.open_waiters, Err(stopped()));
@@ -401,6 +434,7 @@ impl SupervisorRunner {
                 self.drain_waiters.push(reply);
                 if self.requested.is_none() {
                     self.requested = Some(Shutdown::Drain);
+                    self.view.borrow_mut().draining = true;
                 }
                 self.view.borrow_mut().stopped = true;
                 settle(&mut self.open_waiters, Err(stopped()));
@@ -433,6 +467,7 @@ impl SupervisorRunner {
         {
             let mut view = self.view.borrow_mut();
             view.stopped = true;
+            view.draining = false;
             view.gate = None;
             view.close_result = Some(result.clone());
             if let Some(result) = &drain_result {
@@ -525,7 +560,9 @@ impl SupervisorRunner {
         } else {
             None
         };
-        self.view.borrow_mut().gate = Some(gate.clone());
+        if spawn && error.is_none() && self.requested.is_none() {
+            self.view.borrow_mut().gate = Some(gate.clone());
+        }
         (
             Attempt {
                 gate,
@@ -540,20 +577,28 @@ impl SupervisorRunner {
             error,
         )
     }
-    async fn repair_setup(&mut self, setup: &mut Setup, prepared: PreparedRepair) -> Result<()> {
+    async fn repair_setup(
+        &mut self,
+        setup: &mut Setup,
+        prepared: PreparedRepair,
+    ) -> std::result::Result<(), (Error, bool)> {
         let work = setup.gate.repair(prepared);
         tokio::pin!(work);
         loop {
             if self.requested.is_some() {
-                return Err(stopped());
+                return Err((stopped(), false));
             }
             tokio::select! {biased;
                 command=self.commands.recv()=>self.control(command),
                 result=async {match setup.failed.as_mut(){Some(work)=>AssertUnwindSafe(work).catch_unwind().await,None=>std::future::pending().await}}=>{
                     setup.failed=None;
-                    result.map_err(|panic|panic_error(panic).with_code(Code::SupervisorError))??;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => return Err((error, false)),
+                        Err(panic) => return Err((panic_error(panic).with_code(Code::SupervisorError), true)),
+                    }
                 },
-                result=&mut work=>return result,
+                result=&mut work=>return result.map_err(|error| (error, true)),
             }
         }
     }
@@ -614,13 +659,8 @@ impl SupervisorRunner {
     ) -> std::result::Result<(), StopFailure> {
         self.view.borrow_mut().gate = None;
         let mut gate_error = None;
-        if !attempt.gate.is_stopped() {
-            match attempt.gate.stop() {
-                Ok(()) => {
-                    attempt.gate.wait_stopped().await;
-                }
-                Err(error) => gate_error = Some(error),
-            }
+        if !attempt.gate.is_stopped() && attempt.gate.stop().is_ok() {
+            attempt.gate.wait_stopped().await;
         }
         if graceful && let Err(error) = attempt.gate.close().await {
             gate_error = Some(error);
@@ -690,11 +730,14 @@ impl SupervisorRunner {
         // A successful drain stops Gate before coordinated owner close completes.
         // Its result, rather than the stopped notification, determines success.
         loop {
+            if matches!(self.requested, Some(Shutdown::Close { graceful: false })) {
+                return Err(stopped());
+            }
             tokio::select! {biased;
                 result=&mut draining=>return result,
+                command=self.commands.recv(),if !self.commands.is_closed()=>self.control(command),
                 (error,report)=&mut attempt.failed=>{if report{self.report(error.clone())}return Err(error)},
-                exited=attempt.exits.recv()=>if let Some((role,result))=exited{let error=exit_error(role,result);self.report(error.clone());return Err(error)},
-                command=self.commands.recv()=>self.control(command),
+                exited=attempt.exits.recv(),if !attempt.exits.is_closed()=>if let Some((role,result))=exited{let error=exit_error(role,result);self.report(error.clone());return Err(error)},
             }
         }
     }
@@ -713,10 +756,11 @@ impl SupervisorRunner {
         } else {
             None
         };
+        self.view.borrow_mut().draining = false;
         let result = if let Some(attempt) = attempt.as_mut() {
             self.stop_attempt(
                 attempt,
-                matches!(shutdown, Shutdown::Close { graceful: true }),
+                matches!(self.requested, Some(Shutdown::Close { graceful: true })),
             )
             .await
         } else {
@@ -741,7 +785,7 @@ impl SupervisorRunner {
             let command = self.commands.recv().await;
             self.control(command);
         }
-        let mut repair = None;
+        let mut repair: Option<PreparedRepair> = None;
         loop {
             if self.requested.is_some() {
                 self.explicit_shutdown(None).await;
@@ -761,36 +805,46 @@ impl SupervisorRunner {
                     continue;
                 }
             };
-            let repair_error = if let Some(prepared) = repair.take() {
-                self.repair_setup(&mut setup, prepared).await.err()
-            } else {
-                None
-            };
+            let mut active_repair = repair.take();
+            let mut repair_error = None;
+            if let Some(prepared) = active_repair.as_ref() {
+                if setup.gate.is_open() || setup.gate.is_stopped() {
+                    repair_error = Some((failure("setup requires a fresh Gate"), true));
+                } else {
+                    self.view.borrow_mut().gate = Some(setup.gate.clone());
+                    match self.repair_setup(&mut setup, prepared.clone()).await {
+                        Ok(()) => {
+                            active_repair = None;
+                        }
+                        Err(err) => {
+                            repair_error = Some(err);
+                        }
+                    }
+                }
+            }
             let (mut attempt, setup_error) = self.attempt(setup, repair_error.is_none());
-            let error = repair_error.or(setup_error);
+            let error = repair_error.or_else(|| setup_error.map(|error| (error, true)));
             if self.requested.is_some() {
                 self.explicit_shutdown(Some(attempt)).await;
                 return;
             }
-            let ended = if let Some(error) = error {
-                AttemptEnd::Failed {
-                    error,
-                    report: true,
-                }
+            let ended = if let Some((error, report)) = error {
+                AttemptEnd::Failed { error, report }
             } else {
                 self.run_attempt(&mut attempt).await
             };
-            match ended {
+            let attempt_error = match ended {
                 AttemptEnd::Shutdown => {
                     self.explicit_shutdown(Some(attempt)).await;
                     return;
                 }
                 AttemptEnd::Failed { error, report } => {
                     if report {
-                        self.report(error.with_code(Code::SupervisorError));
+                        self.report(error.clone().with_code(Code::SupervisorError));
                     }
+                    error
                 }
-            }
+            };
             if let Err(failure) = self.stop_attempt(&mut attempt, false).await {
                 self.view.borrow_mut().stopped = true;
                 if failure.report {
@@ -808,7 +862,11 @@ impl SupervisorRunner {
                 match self.prepare_auto_repair(&attempt.gate).await {
                     Ok(Some(prepared)) => repair = Some(prepared),
                     Ok(None) => {
-                        let reason = attempt.gate.wait_stopped().await;
+                        let reason = if active_repair.is_some() {
+                            attempt_error
+                        } else {
+                            attempt.gate.wait_stopped().await
+                        };
                         self.repair_stopped(reason).await;
                         return;
                     }
@@ -816,11 +874,14 @@ impl SupervisorRunner {
                         if self.requested.is_some() {
                             continue;
                         }
+                        self.view.borrow_mut().stopped = true;
                         self.report(error.clone());
                         self.repair_stopped(error).await;
                         return;
                     }
                 }
+            } else if let Some(prepared) = active_repair {
+                repair = Some(prepared);
             }
             self.delay().await;
         }

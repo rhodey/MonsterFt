@@ -982,3 +982,189 @@ fn before_repair_veto_runs_after_reaping_and_cleanup_and_stops_restarts() {
         Ok(())
     });
 }
+
+#[test]
+fn close_stops_gate_synchronously_preempts_drain_only_when_forced_and_dropped_handle_drains_cleanly() {
+    run(async {
+        // 1. close(false) stops Gate admission synchronously before yielding.
+        {
+            let record = Rc::new(Run::default());
+            let copy = record.clone();
+            let (supervisor, runner) = Supervisor::new(
+                move || {
+                    let copy = copy.clone();
+                    async move { setup(copy, false, false, false) }
+                },
+                options(),
+            )?;
+            let task = tokio::task::spawn_local(runner.run());
+            supervisor.open().await?;
+            let gate = supervisor.gate().unwrap();
+            let closing = supervisor.close(false);
+            assert!(!gate.is_open(), "close must stop Gate admission synchronously");
+            closing.await?;
+            task.await.unwrap();
+        }
+
+        // 2. close(true) waits for pending drain, while close(false) preempts it.
+        for forced in [false, true] {
+            let record = Rc::new(Run::default());
+            record.close_delay.set(Duration::from_millis(25));
+            let copy = record.clone();
+            let (supervisor, runner) = Supervisor::new(
+                move || {
+                    let copy = copy.clone();
+                    async move { setup(copy, false, false, false) }
+                },
+                options(),
+            )?;
+            let task = tokio::task::spawn_local(runner.run());
+            supervisor.open().await?;
+            let gate = supervisor.gate().unwrap();
+            let drain = supervisor.drain_cmd();
+            until(|| gate.is_stopped()).await;
+            let close = supervisor.close(!forced);
+            if forced {
+                close.await?;
+                assert_eq!(drain.await.unwrap_err().code, Some(Code::NodeNotOpen));
+            } else {
+                drain.await?;
+                close.await?;
+            }
+            assert_eq!(record.cleanups.get(), 1);
+            task.await.unwrap();
+        }
+
+        // 3. Dropping Supervisor handle while draining finishes without spinning.
+        {
+            let record = Rc::new(Run::default());
+            record.close_delay.set(Duration::from_millis(20));
+            let copy = record.clone();
+            let (supervisor, runner) = Supervisor::new(
+                move || {
+                    let copy = copy.clone();
+                    async move { setup(copy, false, false, false) }
+                },
+                options(),
+            )?;
+            let task = tokio::task::spawn_local(runner.run());
+            supervisor.open().await?;
+            let drain = supervisor.drain_cmd();
+            drop(supervisor);
+            drain.await?;
+            task.await.unwrap();
+            assert_eq!(record.cleanups.get(), 1);
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repair_error_observes_stopped() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Rc::new(RefCell::new(Vec::<Rc<Run>>::new()));
+        let copy = records.clone();
+        let path = dir.path().to_path_buf();
+        let calls = Rc::new(Cell::new(0usize));
+        let call_count = calls.clone();
+        let (supervisor, mut runner) = Supervisor::new(
+            move || {
+                let copy = copy.clone();
+                let path = path.clone();
+                let call_count = call_count.clone();
+                let index = copy.borrow().len();
+                async move {
+                    let record = Rc::new(Run::default());
+                    if index == 0 {
+                        record.fence.set(Some(Code::RepairOutside));
+                    }
+                    *record.repair.borrow_mut() = Some(RepairSettings {
+                        database_path: path,
+                        repair_pages: 8,
+                        repair_timeout: 500,
+                        rpc_timeout: 20,
+                        retryms: 2,
+                    });
+                    *record.before_repair.borrow_mut() = Some(Rc::new(move |_| {
+                        let n = call_count.get();
+                        call_count.set(n + 1);
+                        Box::pin(async move {
+                            if n == 0 {
+                                Ok(true)
+                            } else {
+                                Err(Error::new(Code::FsError, "before_repair failed"))
+                            }
+                        })
+                    }));
+                    copy.borrow_mut().push(record.clone());
+                    setup(record, false, false, false)
+                }
+            },
+            options(),
+        )?;
+        let observed = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+        let obs = observed.clone();
+        let handle = supervisor.clone();
+        runner.diagnostics().on_error(move |error| {
+            obs.borrow_mut()
+                .push((error.message.clone(), handle.is_stopped()));
+        });
+        let task = tokio::task::spawn_local(runner.run());
+        let opening = supervisor.open();
+        until(|| {
+            records
+                .borrow()
+                .first()
+                .is_some_and(|r| r.held_fence.borrow().is_some())
+        })
+        .await;
+        let first = records.borrow()[0].clone();
+        let message = first.held_fence.borrow_mut().take().unwrap();
+        first
+            .gate
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .receiver()
+            .try_send(message)
+            .unwrap();
+        // Wait for attempt 1 to enter repair_setup and verify supervisor.gate() is exposed.
+        until(|| records.borrow().len() == 2 && supervisor.gate().is_some()).await;
+        let second = records.borrow()[1].clone();
+        assert!(second.children.borrow().is_empty(), "repair_setup spawns no owners");
+        assert!(
+            supervisor.gate().is_some(),
+            "supervisor.gate() must be published during repair_setup"
+        );
+        // Trigger transport failure during repair_setup: must not forward diagnostic,
+        // and must enter prepare_auto_repair again (not spawn owners).
+        second
+            .failed
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .send(Err(Error::new(Code::SendError, "transport lost in repair")))
+            .unwrap();
+        let err = opening.await.unwrap_err();
+        assert_eq!(err.code, Some(Code::FsError));
+        assert!(second.children.borrow().is_empty());
+        assert_eq!(records.borrow().len(), 2);
+        {
+            let errors = observed.borrow();
+            assert_eq!(
+                errors.len(),
+                1,
+                "transport failure during repair_setup must not be forwarded"
+            );
+            assert_eq!(errors[0].0, "before_repair failed");
+            assert!(
+                errors[0].1,
+                "before_repair error diagnostic must observe stopped state"
+            );
+        }
+        supervisor.close(false).await?;
+        task.await.unwrap();
+        Ok(())
+    });
+}

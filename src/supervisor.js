@@ -32,7 +32,9 @@ class Supervisor extends EventEmitter {
     this._run = null
     this._openWait = null
     this._loopWork = null
+    this._closing = null
     this._closeWork = null
+    this._closeStarted = false
     this._drainWork = null
     this._stopped = false
     this._closed = false
@@ -188,6 +190,7 @@ class Supervisor extends EventEmitter {
       if (stopError !== null) { throw stopError }
       if (this._run === run) { this._run = null }
     }).catch((err) => {
+      run.reportStopError = true
       throw Err.wrapError(err, Err.SUPERVISOR_ERROR)
     }).then(() => {
       if (closeError !== null) { throw closeError }
@@ -195,13 +198,11 @@ class Supervisor extends EventEmitter {
     return run.stopWork
   }
 
-  close(graceful = false) {
-    this._stopped = true
-    this._openWait?.reject(closed())
-    this._wake?.()
-    if (this._closeWork !== null) { return this._closeWork }
-    if (this._closed) { return Promise.resolve() }
-    const closing = oneShot()
+  _finishClose(graceful) {
+    if (this._closeStarted) { return this._closeWork }
+    this._closeStarted = true
+    const closing = this._closing ?? oneShot()
+    this._closing = closing
     this._closeWork = closing.promise
     const gate = this._gate
     // Reserve this shutdown before stopping Gate can wake the supervision loop.
@@ -216,6 +217,22 @@ class Supervisor extends EventEmitter {
     }
     finish().then(closing.resolve, closing.reject)
     return this._closeWork
+  }
+
+  close(graceful = false) {
+    this._stopped = true
+    this._openWait?.reject(closed())
+    this._wake?.()
+    if (this._closeStarted) { return this._closeWork }
+    if (this._drainWork !== null && graceful) {
+      if (this._closing === null) {
+        this._closing = oneShot()
+        this._closeWork = this._closing.promise
+      }
+      return this._closeWork
+    }
+    if (this._closed) { return Promise.resolve() }
+    return this._finishClose(graceful)
   }
 
   drainCmd() {
@@ -237,10 +254,9 @@ class Supervisor extends EventEmitter {
     const finish = async () => {
       let error = null
       try { await work } catch (err) { error = err }
-      try { await this.close() }
+      try { await this._finishClose(false) }
       catch (err) {
         if (error === null) { error = err }
-        else { this._emitSafe('error', Err.wrapError(err)) }
       }
       if (error !== null) { throw error }
     }
@@ -263,8 +279,8 @@ class Supervisor extends EventEmitter {
       }
       const run = {
         setup, children: new Map(), records: new Map(), failed: oneShot(),
-        error: null, stopping: false, stopWork: null, timer: null, onError: null,
-        repair, repairWork: null,
+        error: null, stopping: false, stopWork: null, reportStopError: false,
+        stopReported: false, timer: null, onError: null, repair, repairWork: null,
       }
       this._run = run
       if (setup?.failed !== undefined) {
@@ -278,6 +294,9 @@ class Supervisor extends EventEmitter {
           if (run.opened && !setup.gate.isOpen) { this._fail(run, err, false) }
         }
         setup.gate.on('error', run.onError)
+        setup.gate._stoppedWait.promise.then((err) => {
+          if (run.opened && this._drainWork === null) { this._fail(run, err, false) }
+        })
         if (repair === null) {
           run.timer = setTimeout(() => {
             this._fail(run, failure('supervisor startup timeout'))
@@ -308,11 +327,14 @@ class Supervisor extends EventEmitter {
         } catch (err) {
           this._stopped = true
           this._openWait.reject(err)
-          this._emitSafe('error', err)
+          if (run.reportStopError && !run.stopReported) {
+            run.stopReported = true
+            this._emitSafe('error', err)
+          }
           return
         }
       }
-      if (!this._stopped && setup.gate.repairNeeded) {
+      if (!this._stopped && setup?.gate instanceof Gate && setup.gate.repairNeeded) {
         try {
           repair = await setup.gate.prepareAutoRepair()
           if (repair === null) {
