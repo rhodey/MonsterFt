@@ -223,7 +223,7 @@ fn setup(
         }
         Ok(())
     });
-    let (gate, mut runner) = Gate::new(
+    let (gate, runner) = Gate::new(
         "1",
         vec!["1".into(), "2".into(), "3".into()],
         Box::new(|_, _| Ok(())),
@@ -238,9 +238,7 @@ fn setup(
     *receiver.borrow_mut() = Some(gate.receiver());
     *record.gate.borrow_mut() = Some(gate.clone());
     let diagnostics = record.clone();
-    runner
-        .diagnostics()
-        .on_error(move |error| diagnostics.gate_errors.borrow_mut().push(error.clone()));
+    gate.on_error(move |error| diagnostics.gate_errors.borrow_mut().push(error.clone()));
     let gate_task = tokio::task::spawn_local(runner.run());
     let (failed_tx, failed_rx) = oneshot::channel();
     *record.failed.borrow_mut() = Some(failed_tx);
@@ -382,7 +380,7 @@ fn failed_transport_restarts_without_forwarding_its_diagnostic() {
     run(async {
         let records = Rc::new(RefCell::new(Vec::<Rc<Run>>::new()));
         let copy = records.clone();
-        let (supervisor, mut runner) = Supervisor::new(
+        let (supervisor, runner) = Supervisor::new(
             move || {
                 let copy = copy.clone();
                 async move {
@@ -395,9 +393,7 @@ fn failed_transport_restarts_without_forwarding_its_diagnostic() {
         )?;
         let errors = Rc::new(RefCell::new(Vec::new()));
         let copy = errors.clone();
-        runner
-            .diagnostics()
-            .on_error(move |error| copy.borrow_mut().push(error.clone()));
+        supervisor.on_error(move |error| copy.borrow_mut().push(error.clone()));
         let task = tokio::task::spawn_local(runner.run());
         supervisor.open().await?;
         records.borrow()[0]
@@ -655,7 +651,7 @@ fn spawn_failure_retries_with_fresh_setup() {
     run(async {
         let records = Rc::new(RefCell::new(Vec::<Rc<Run>>::new()));
         let copy = records.clone();
-        let (supervisor, mut runner) = Supervisor::new(
+        let (supervisor, runner) = Supervisor::new(
             move || {
                 let copy = copy.clone();
                 async move {
@@ -673,9 +669,7 @@ fn spawn_failure_retries_with_fresh_setup() {
         )?;
         let errors = Rc::new(RefCell::new(Vec::new()));
         let copy = errors.clone();
-        runner
-            .diagnostics()
-            .on_error(move |e| copy.borrow_mut().push(e.clone()));
+        supervisor.on_error(move |e| copy.borrow_mut().push(e.clone()));
         let task = tokio::task::spawn_local(runner.run());
         supervisor.open().await?;
         assert_eq!(records.borrow().len(), 2);
@@ -802,7 +796,7 @@ fn listener_panics_preserve_later_diagnostics_and_reentrant_close() {
     run(async {
         let record = Rc::new(Run::default());
         let copy = record.clone();
-        let (supervisor, mut runner) = Supervisor::new(
+        let (supervisor, runner) = Supervisor::new(
             move || {
                 let copy = copy.clone();
                 async move { setup(copy, false, false, false) }
@@ -810,11 +804,9 @@ fn listener_panics_preserve_later_diagnostics_and_reentrant_close() {
             options(),
         )?;
         let diagnostics = Rc::new(RefCell::new(Vec::new()));
-        runner.diagnostics().on_error(|_| panic!("error listener"));
+        supervisor.on_error(|_| panic!("error listener"));
         let copy = diagnostics.clone();
-        runner
-            .diagnostics()
-            .on_error(move |e| copy.borrow_mut().push(e.clone()));
+        supervisor.on_error(move |e| copy.borrow_mut().push(e.clone()));
         supervisor.on_open(|_| panic!("open listener"))?;
         let copy = supervisor.clone();
         supervisor.on_open(move |_| {
@@ -838,7 +830,7 @@ fn failed_drain_preserves_original_error_after_cleanup_failure() {
         *record.drain_error.borrow_mut() =
             Some(Error::new(Code::RepairOutside, "repair blocked drain"));
         let copy = record.clone();
-        let (supervisor, mut runner) = Supervisor::new(
+        let (supervisor, runner) = Supervisor::new(
             move || {
                 let copy = copy.clone();
                 async move { setup(copy, true, false, false) }
@@ -847,9 +839,7 @@ fn failed_drain_preserves_original_error_after_cleanup_failure() {
         )?;
         let diagnostics = Rc::new(RefCell::new(Vec::new()));
         let copy = diagnostics.clone();
-        runner
-            .diagnostics()
-            .on_error(move |e| copy.borrow_mut().push(e.clone()));
+        supervisor.on_error(move |e| copy.borrow_mut().push(e.clone()));
         let task = tokio::task::spawn_local(runner.run());
         supervisor.open().await?;
         let error = supervisor.drain_cmd().await.unwrap_err();
@@ -870,7 +860,7 @@ fn terminal_cleanup_errors_observe_stopped_and_reentrant_close_keeps_failure() {
         for stop_fails in [false, true] {
             let record = Rc::new(Run::default());
             let copy = record.clone();
-            let (supervisor, mut runner) = Supervisor::new(
+            let (supervisor, runner) = Supervisor::new(
                 move || {
                     let copy = copy.clone();
                     async move { setup(copy, !stop_fails, stop_fails, false) }
@@ -882,7 +872,7 @@ fn terminal_cleanup_errors_observe_stopped_and_reentrant_close_keeps_failure() {
             let reentrant = Rc::new(RefCell::new(None));
             let closing = reentrant.clone();
             let owner = supervisor.clone();
-            runner.diagnostics().on_error(move |error| {
+            supervisor.on_error(move |error| {
                 copy.borrow_mut()
                     .push((error.message.clone(), owner.is_stopped()));
                 if error.message.starts_with("injected") {
@@ -1070,7 +1060,7 @@ fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repai
         let path = dir.path().to_path_buf();
         let calls = Rc::new(Cell::new(0usize));
         let call_count = calls.clone();
-        let (supervisor, mut runner) = Supervisor::new(
+        let (supervisor, runner) = Supervisor::new(
             move || {
                 let copy = copy.clone();
                 let path = path.clone();
@@ -1108,7 +1098,7 @@ fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repai
         let observed = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
         let obs = observed.clone();
         let handle = supervisor.clone();
-        runner.diagnostics().on_error(move |error| {
+        supervisor.on_error(move |error| {
             obs.borrow_mut()
                 .push((error.message.clone(), handle.is_stopped()));
         });
@@ -1170,6 +1160,50 @@ fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repai
         }
         supervisor.close(false).await?;
         task.await.unwrap();
+        Ok(())
+    });
+}
+
+#[test]
+fn supervisor_off_removes_open_close_and_error_listeners() {
+    run(async {
+        let record = Rc::new(Run::default());
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            options(),
+        )?;
+        let open_count = Rc::new(Cell::new(0usize));
+        let close_count = Rc::new(Cell::new(0usize));
+        let err_count = Rc::new(Cell::new(0usize));
+
+        let c1 = open_count.clone();
+        let o1 = supervisor.on_open(move |_| c1.set(c1.get() + 1))?;
+        let c2 = open_count.clone();
+        let _o2 = supervisor.on_open(move |_| c2.set(c2.get() + 1))?;
+        assert!(supervisor.off(o1));
+        assert!(!supervisor.off(o1));
+
+        let k1 = close_count.clone();
+        let cl1 = supervisor.on_close(move || k1.set(k1.get() + 1))?;
+        let k2 = close_count.clone();
+        let _cl2 = supervisor.on_close(move || k2.set(k2.get() + 1))?;
+        assert!(supervisor.off(cl1));
+
+        let e1_count = err_count.clone();
+        let e1 = supervisor.on_error(move |_| e1_count.set(e1_count.get() + 1));
+        assert!(supervisor.off(e1));
+
+        let task = tokio::task::spawn_local(runner.run());
+        supervisor.open().await?;
+        assert_eq!(open_count.get(), 1);
+        supervisor.close(false).await?;
+        task.await.unwrap();
+        assert_eq!(close_count.get(), 1);
+        assert_eq!(err_count.get(), 0);
         Ok(())
     });
 }

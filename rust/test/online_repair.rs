@@ -170,7 +170,7 @@ impl Cluster {
         let local: SendFrame = Box::new(move |to, frame| enqueue(senders.get(to).unwrap(), frame));
         let allowed = self.allow_repair.clone();
         let repair_checks = self.repair_checks.clone();
-        let (gate, mut runner) = Gate::new(
+        let (gate, runner) = Gate::new(
             id,
             self.ids.clone(),
             remote,
@@ -197,7 +197,7 @@ impl Cluster {
         .unwrap();
         let errors = self.errors.clone();
         let own = id.to_owned();
-        runner.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             errors
                 .borrow_mut()
                 .push((own.clone(), "gate".into(), error.clone()))
@@ -223,7 +223,7 @@ impl Cluster {
                 },
                 ..Default::default()
             };
-            let mut proc = Proc::new(
+            let proc = Proc::new(
                 role,
                 id,
                 self.ids.clone(),
@@ -266,7 +266,7 @@ impl Cluster {
                 }
             },
         );
-        let mut apply = Apply::new(id, &base, callback).unwrap();
+        let apply = Apply::new(id, &base, callback).unwrap();
         let errors = self.errors.clone();
         let own = id.to_owned();
         apply.diagnostics().on_error(move |error| {

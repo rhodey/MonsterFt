@@ -28,7 +28,7 @@ async fn run() -> Result<()> {
 
     let nodes = common::NODES.iter().map(|id| (*id).into()).collect();
 
-    let mut proc = Proc::new(
+    let proc = Proc::new(
         ProcRole::B,
         &args.id,
         nodes,

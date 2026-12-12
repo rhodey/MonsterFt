@@ -30,13 +30,13 @@ async fn run() -> Result<()> {
 
     // Supervisor calls this factory again for every replacement attempt.
     let factory_id = id.clone();
-    let (supervisor, mut driver) = Supervisor::new(
+    let (supervisor, driver) = Supervisor::new(
         move || setup::setup(factory_id.clone(), database_path.clone(), "example2", 30400),
         SupervisorOptions::default(),
     )?;
 
     let diagnostic_id = id.clone();
-    driver.diagnostics().on_error(move |error| {
+    supervisor.on_error(move |error| {
         eprintln!("{diagnostic_id}/supervisor: {error}");
     });
 

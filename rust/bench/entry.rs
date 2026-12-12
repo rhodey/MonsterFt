@@ -47,7 +47,7 @@ async fn node(id: String, config: Config) -> Result<()> {
     let factory_id = id.clone();
     let factory_config = config.clone();
     let factory_shared = shared.clone();
-    let (supervisor, mut driver) = Supervisor::new(
+    let (supervisor, driver) = Supervisor::new(
         move || {
             runtime::setup(
                 factory_id.clone(),
@@ -60,7 +60,7 @@ async fn node(id: String, config: Config) -> Result<()> {
     )?;
     let diagnostic_id = id.clone();
     let diagnostics = shared.clone();
-    driver.diagnostics().on_error(move |e| {
+    supervisor.on_error(move |e| {
         eprintln!("{diagnostic_id}/supervisor: {e}");
         diagnostics.fail(format!("Supervisor: {e}"));
     });

@@ -33,7 +33,7 @@ impl Harness {
         let (local_tx, local) = mpsc::unbounded_channel();
         let (remote_tx, remote) = mpsc::unbounded_channel();
         let (error_tx, errors) = mpsc::unbounded_channel();
-        let (gate, mut runner) = Gate::new(
+        let (gate, runner) = Gate::new(
             "a",
             vec!["a".into(), "b".into(), "c".into()],
             Box::new(move |to, frame| {
@@ -47,7 +47,7 @@ impl Harness {
             options,
         )
         .unwrap();
-        runner.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             error_tx.send(error.clone()).unwrap();
         });
         Self {
@@ -483,7 +483,7 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
                     let observed = Rc::new(RefCell::new(Vec::new()));
                     let errors = observed.clone();
                     let gate = h.gate.clone();
-                    h.runner.as_mut().unwrap().diagnostics().on_error(move |_| {
+                    h.gate.on_error(move |_| {
                         assert!(gate.is_stopped());
                         errors.borrow_mut().push("shutdown");
                     });
@@ -812,7 +812,7 @@ async fn late_close_wait_does_not_reinvoke_earlier_false_conditions() {
 async fn panicking_local_transport_stops_gate_and_reports_local_failure() {
     LocalSet::new()
         .run_until(async {
-            let (gate, mut runner) = Gate::new(
+            let (gate, runner) = Gate::new(
                 "a",
                 vec!["a".into(), "b".into(), "c".into()],
                 Box::new(|_, _| Ok(())),
@@ -822,9 +822,7 @@ async fn panicking_local_transport_stops_gate_and_reports_local_failure() {
             .unwrap();
             let errors = Rc::new(RefCell::new(Vec::new()));
             let capture = errors.clone();
-            runner
-                .diagnostics()
-                .on_error(move |error| capture.borrow_mut().push(error.clone()));
+            gate.on_error(move |error| capture.borrow_mut().push(error.clone()));
             let driver = tokio::task::spawn_local(runner.run());
             assert!(gate.open().await.is_err());
             assert!(
@@ -1089,23 +1087,15 @@ async fn warning_listener_failure_stops_gate_before_later_listeners() {
         .run_until(async {
             let mut h = Harness::new();
             let observed = Rc::new(RefCell::new(false));
-            h.runner
-                .as_mut()
-                .unwrap()
-                .diagnostics()
-                .on_warn(|_| panic!("warning listener failed"));
+            h.gate.on_warn(|_| panic!("warning listener failed"));
             let gate = h.gate.clone();
             let later = observed.clone();
-            h.runner.as_mut().unwrap().diagnostics().on_warn(move |_| {
+            h.gate.on_warn(move |_| {
                 *later.borrow_mut() = gate.is_stopped();
             });
-            h.runner
-                .as_mut()
-                .unwrap()
-                .diagnostics()
-                .on_error(|_| panic!("error listener failed"));
+            h.gate.on_error(|_| panic!("error listener failed"));
             let (notice, mut received) = mpsc::unbounded_channel();
-            h.runner.as_mut().unwrap().diagnostics().on_error(move |_| {
+            h.gate.on_error(move |_| {
                 notice.send(()).unwrap();
             });
             let driver = h.start();
@@ -2123,4 +2113,96 @@ async fn gate_rejects_oversized_append_with_argument_illegal_and_internal_codes_
             .code,
         Some(Code::MonsterIllegal)
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_listener_off_removes_protocol_warn_and_error_listeners() {
+    use monsterft::protocol::{Event, State, Status};
+    use std::cell::Cell;
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+
+            let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+            let removed_warn_id = Rc::new(Cell::new(None));
+            let self_warn_id = Rc::new(Cell::new(None));
+
+            let gate_for_warn = h.gate.clone();
+            let ev = events.clone();
+            let target_warn = removed_warn_id.clone();
+            let own_warn = self_warn_id.clone();
+            let w1 = h.gate.on_warn(move |_| {
+                ev.borrow_mut().push("warn1");
+                if let Some(id) = own_warn.get() {
+                    assert!(gate_for_warn.off(id));
+                }
+                if let Some(id) = target_warn.get() {
+                    assert!(gate_for_warn.off(id));
+                    assert!(!gate_for_warn.off(id));
+                }
+            });
+            self_warn_id.set(Some(w1));
+            let ev2 = events.clone();
+            let w2 = h.gate.on_warn(move |_| ev2.borrow_mut().push("warn2"));
+            removed_warn_id.set(Some(w2));
+
+            let ev3 = events.clone();
+            let c1 = h
+                .gate
+                .on(EventKind::Commit, move |_| ev3.borrow_mut().push("commit1"))
+                .unwrap();
+            let ev4 = events.clone();
+            let _c2 = h
+                .gate
+                .on(EventKind::Commit, move |_| ev4.borrow_mut().push("commit2"))
+                .unwrap();
+            assert!(h.gate.off(c1));
+            assert!(!h.gate.off(c1));
+
+            let ev5 = events.clone();
+            let e1 = h.gate.on_error(move |_| ev5.borrow_mut().push("err1"));
+            assert!(h.gate.off(e1));
+
+            // Bad cluster frame triggers warn listeners without stopping Gate.
+            h.gate.on_receive(Bytes::from_static(b"bad"), None).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(*events.borrow(), vec!["warn1"]);
+
+            // Next warning sees neither w1 nor w2.
+            h.gate.on_receive(Bytes::from_static(b"bad"), None).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(*events.borrow(), vec!["warn1"]);
+
+            // Trigger a Commit event via Proc outputs: only c2 runs.
+            h.trigger();
+            let requests = h.next_input().await;
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "gate".into(),
+                message: OutputMessage::Event(Event::Commit {
+                    status: Status {
+                        state: State::Leader,
+                        leader: Some("a".into()),
+                        term: 1,
+                        seq: 1,
+                        commit_seq: 1,
+                        commit_term: 1,
+                        followers: vec!["b".into(), "c".into()],
+                    },
+                    seq: 1,
+                }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(*events.borrow(), vec!["warn1", "commit2"]);
+
+            h.close().await;
+            driver.abort();
+        })
+        .await;
 }

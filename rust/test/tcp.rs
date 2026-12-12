@@ -650,6 +650,17 @@ fn mixed_size_budget_waiters_reentrant_warn_and_recv_after_stop() {
         assert!(a.is_open());
         assert!(!a.is_stopped());
 
+        // Listener removal works across TcpSender and TcpCluster.
+        let extra = Rc::new(Cell::new(0usize));
+        let extra_hit = extra.clone();
+        let w_id = a.on_warn(move |_| extra_hit.set(extra_hit.get() + 1));
+        assert!(sender.off(w_id));
+        assert!(!a.off(w_id));
+        let err_id = sender.on_error(|_| {});
+        assert!(a.off(err_id));
+        assert!(!sender.send("b", Bytes::from_static(b"overflow2")).unwrap());
+        assert_eq!(extra.get(), 0);
+
         // recv() must not deliver buffered frames after stop().
         assert!(b.sender().send("a", Bytes::from_static(b"queued")).unwrap());
         tokio::time::sleep(Duration::from_millis(20)).await;

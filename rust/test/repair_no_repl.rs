@@ -70,7 +70,7 @@ impl Node {
                 })
                 .map_err(|e| Error::new(Code::SendError, e.to_string()))
         });
-        let (gate, mut driver) = Gate::new(
+        let (gate, driver) = Gate::new(
             "a",
             ids.clone(),
             send,
@@ -85,9 +85,7 @@ impl Node {
         .unwrap();
         let errors = Rc::new(RefCell::new(Vec::new()));
         let capture = errors.clone();
-        driver
-            .diagnostics()
-            .on_error(move |error| capture.borrow_mut().push(("gate".into(), error.clone())));
+        gate.on_error(move |error| capture.borrow_mut().push(("gate".into(), error.clone())));
         let hold_fence = Rc::new(Cell::new(false));
         let fences = Rc::new(RefCell::new(BTreeMap::new()));
         let mut owners = Vec::new();
@@ -120,7 +118,7 @@ impl Node {
                 ..Default::default()
             };
             opts.protocol.election_timeout = 60_000;
-            let mut proc = Proc::new(role, "a", ids.clone(), send, base, opts).unwrap();
+            let proc = Proc::new(role, "a", ids.clone(), send, base, opts).unwrap();
             let capture = errors.clone();
             proc.diagnostics.on_error(move |error| {
                 capture
@@ -173,7 +171,7 @@ impl Node {
                 Ok(Value::Nil)
             },
         );
-        let mut apply = Apply::new("a", base, callback).unwrap();
+        let apply = Apply::new("a", base, callback).unwrap();
         let apply_stop = apply.stop_handle();
         let capture = errors.clone();
         apply

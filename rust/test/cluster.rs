@@ -109,7 +109,7 @@ impl Cluster {
                     frame,
                 )
             });
-            let (gate, mut driver) = Gate::new(
+            let (gate, driver) = Gate::new(
                 id,
                 ids.clone(),
                 remote,
@@ -130,9 +130,7 @@ impl Cluster {
             .unwrap();
             synced.push(sync_rx);
             let capture = errors.clone();
-            driver
-                .diagnostics()
-                .on_error(move |e| capture.borrow_mut().push(e.clone()));
+            gate.on_error(move |e| capture.borrow_mut().push(e.clone()));
             routes.borrow_mut().insert(id.clone(), gate.clone());
             for role in ProcRole::ALL {
                 let tx = gate.clone();
@@ -144,7 +142,7 @@ impl Cluster {
                     ..Default::default()
                 };
                 opts.protocol.append_timeout = 10_000;
-                let mut proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
+                let proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
                 let capture = errors.clone();
                 proc.diagnostics
                     .on_error(move |e| capture.borrow_mut().push(e.clone()));
@@ -188,7 +186,7 @@ impl Cluster {
                     }
                 },
             );
-            let mut apply = Apply::new(id, &base, callback).unwrap();
+            let apply = Apply::new(id, &base, callback).unwrap();
             let capture = errors.clone();
             apply
                 .diagnostics()

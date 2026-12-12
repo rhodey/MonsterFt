@@ -169,15 +169,14 @@ impl Proc {
     }
 
     fn warn(&mut self, error: Error) {
-        let mut listeners = self.diagnostics.take_warnings();
-        crate::diagnostics::warn(&mut listeners, &error, |failure| {
+        let diagnostics = self.diagnostics.clone();
+        diagnostics.warn(&error, |failure| {
             if self.stopped {
                 self.diagnostics.error(&failure);
             } else {
                 self.fatal(failure);
             }
         });
-        self.diagnostics.restore_warnings(listeners);
         if self.stop.is_stopped() && !self.stopped {
             let _ = self.close();
         }

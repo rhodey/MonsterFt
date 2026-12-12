@@ -1,8 +1,9 @@
 //! Gate orders inputs and releases only outputs committed by all three Procs.
+pub use crate::diagnostics::ListenerId;
 pub use crate::repair::target::{PreparedRepair, RepairContext};
 use crate::{
     Value,
-    diagnostics::{Diagnostics, panic_error},
+    diagnostics::{ErrorListener, Listeners, emit_error, emit_warn, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
     protocol::{self, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
@@ -21,6 +22,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
+    ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     rc::Rc,
@@ -155,7 +157,9 @@ pub struct Gate {
     commands: mpsc::Sender<Command>,
     incoming: mpsc::Sender<GateMessage>,
     view: Rc<RefCell<View>>,
-    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    listeners: Listeners<(EventKind, Listener)>,
+    warnings: Listeners<ErrorListener>,
+    errors: Listeners<ErrorListener>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
 }
 impl Gate {
@@ -202,7 +206,9 @@ impl Gate {
             repair_reason: None,
             before_repair: options.before_repair.clone(),
         }));
-        let listeners = Rc::new(RefCell::new(Vec::new()));
+        let listeners = Listeners::default();
+        let warnings = Listeners::default();
+        let errors = Listeners::default();
         let waiters = Rc::new(RefCell::new(Vec::new()));
         let gate = Self {
             id: id.clone(),
@@ -211,6 +217,8 @@ impl Gate {
             incoming,
             view: view.clone(),
             listeners: listeners.clone(),
+            warnings: warnings.clone(),
+            errors: errors.clone(),
             waiters: waiters.clone(),
         };
         let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(options.mailbox_capacity);
@@ -223,7 +231,8 @@ impl Gate {
             view,
             commands: command_rx,
             incoming: incoming_rx,
-            diagnostics: Diagnostics::default(),
+            warnings,
+            errors,
             seed: [0; 16],
             append_timeout: Duration::ZERO,
             stage: Stage::Idle,
@@ -453,12 +462,24 @@ impl Gate {
         });
         Operation(rx)
     }
-    pub fn on(&self, kind: EventKind, listener: impl FnMut(&GateEvent) + 'static) -> Result<()> {
+    pub fn on(
+        &self,
+        kind: EventKind,
+        listener: impl FnMut(&GateEvent) + 'static,
+    ) -> Result<ListenerId> {
         if self.commands.is_closed() {
             return Err(closed());
         }
-        self.listeners.borrow_mut().push((kind, Box::new(listener)));
-        Ok(())
+        Ok(self.listeners.add((kind, Box::new(listener))))
+    }
+    pub fn on_warn(&self, listener: impl FnMut(&Error) + 'static) -> ListenerId {
+        self.warnings.add(Box::new(listener))
+    }
+    pub fn on_error(&self, listener: impl FnMut(&Error) + 'static) -> ListenerId {
+        self.errors.add(Box::new(listener))
+    }
+    pub fn off(&self, id: ListenerId) -> bool {
+        self.listeners.remove(id) || self.warnings.remove(id) || self.errors.remove(id)
     }
 }
 
@@ -544,7 +565,8 @@ pub struct GateRunner {
     view: Rc<RefCell<View>>,
     commands: mpsc::Receiver<Command>,
     incoming: mpsc::Receiver<GateMessage>,
-    diagnostics: Diagnostics,
+    warnings: Listeners<ErrorListener>,
+    errors: Listeners<ErrorListener>,
     seed: [u8; 16],
     append_timeout: Duration,
     stage: Stage,
@@ -581,15 +603,12 @@ pub struct GateRunner {
     draining: bool,
     drain_ready: bool,
     shutdown_error: Option<Error>,
-    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    listeners: Listeners<(EventKind, Listener)>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
     leader_waiters: Vec<(bool, Reply<()>)>,
     max_waiters: usize,
 }
 impl GateRunner {
-    pub fn diagnostics(&mut self) -> &mut Diagnostics {
-        &mut self.diagnostics
-    }
     pub async fn run(mut self) {
         loop {
             self.observe_stop();
@@ -727,19 +746,18 @@ impl GateRunner {
             self.view.borrow_mut().repair_reason = Some(error.clone());
         }
         self.stop_with(error.clone());
-        self.diagnostics.error(&error);
+        emit_error(&self.errors, &error);
     }
     fn warning(&mut self, error: Error) -> Result<()> {
-        let mut listeners = self.diagnostics.take_warnings();
-        let failure = crate::diagnostics::warn(&mut listeners, &error, |failure| {
+        let listeners = self.warnings.clone();
+        let failure = emit_warn(&listeners, &error, |failure| {
             self.observe_stop();
             if self.stopped() {
-                self.diagnostics.error(&failure);
+                emit_error(&self.errors, &failure);
             } else {
                 self.fatal(failure);
             }
         });
-        self.diagnostics.restore_warnings(listeners);
         self.observe_stop();
         failure.map_or(Ok(()), Err)
     }
@@ -1833,26 +1851,22 @@ impl GateRunner {
         }
     }
     fn emit(&mut self, event: GateEvent) -> Result<()> {
-        let mut listeners = std::mem::take(&mut *self.listeners.borrow_mut());
-        for (kind, listener) in &mut listeners {
+        self.listeners.clone().emit(|(kind, listener)| {
             if *kind != event.kind() {
-                continue;
+                return ControlFlow::Continue(());
             }
             let result = catch_unwind(AssertUnwindSafe(|| listener(&event)));
             self.observe_stop();
             if let Err(panic) = result {
                 let error = panic_error(panic);
                 if self.stopped() {
-                    self.diagnostics.error(&error);
+                    emit_error(&self.errors, &error);
                 } else {
                     self.fatal(error);
                 }
             }
-        }
-        let mut current = self.listeners.borrow_mut();
-        listeners.append(&mut current);
-        *current = listeners;
-        drop(current);
+            ControlFlow::Continue(())
+        });
         self.resolve_waiters(&event);
         Ok(())
     }

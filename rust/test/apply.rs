@@ -312,7 +312,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
     let released = Rc::new(tokio::sync::Notify::new());
     let callback_entered = entered.clone();
     let callback_released = released.clone();
-    let mut apply = Apply::new(
+    let apply = Apply::new(
         "one",
         &path,
         apply_async(

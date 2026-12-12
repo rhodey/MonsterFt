@@ -1,8 +1,9 @@
 //! Process supervision is independent of the selected local transport. Generation
 //! guards in DB1/DB2 remain the last defense against an owner left behind by a
 //! failed supervisor; normal replacement still waits for every old owner to exit.
+pub use crate::diagnostics::ListenerId;
 use crate::{
-    diagnostics::{Diagnostics, panic_error},
+    diagnostics::{ErrorListener, Listeners, emit_error, panic_error},
     error::{Code, Error, Result},
     gate::{Gate, PreparedRepair},
 };
@@ -17,6 +18,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     future::Future,
+    ops::ControlFlow,
     os::fd::OwnedFd,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -206,6 +208,7 @@ impl<T> Future for Operation<T> {
 
 type Reply = oneshot::Sender<Result<()>>;
 type OpenListener = Box<dyn FnMut(&Gate)>;
+type CloseListener = Box<dyn FnMut()>;
 struct View {
     gate: Option<Gate>,
     stopped: bool,
@@ -218,13 +221,14 @@ enum Control {
     Open(Reply),
     Close { graceful: bool, reply: Reply },
     Drain(Reply),
-    OnOpen(OpenListener),
-    OnClose(Box<dyn FnMut()>),
 }
 #[derive(Clone)]
 pub struct Supervisor {
     commands: mpsc::Sender<Control>,
     view: Rc<RefCell<View>>,
+    open_listeners: Listeners<OpenListener>,
+    close_listeners: Listeners<CloseListener>,
+    error_listeners: Listeners<ErrorListener>,
 }
 impl Supervisor {
     pub fn new<F, Fut>(mut setup: F, options: SupervisorOptions) -> Result<(Self, SupervisorRunner)>
@@ -247,21 +251,27 @@ impl Supervisor {
             close_result: None,
             drain_result: None,
         }));
+        let open_listeners = Listeners::default();
+        let close_listeners = Listeners::default();
+        let error_listeners = Listeners::default();
         let handle = Self {
             commands,
             view: view.clone(),
+            open_listeners: open_listeners.clone(),
+            close_listeners: close_listeners.clone(),
+            error_listeners: error_listeners.clone(),
         };
         let runner = SupervisorRunner {
             factory: Box::new(move || Box::pin(setup())),
             options,
             commands: receiver,
             view,
-            diagnostics: Diagnostics::default(),
+            error_listeners,
             open_waiters: Vec::new(),
             close_waiters: Vec::new(),
             drain_waiters: Vec::new(),
-            open_listeners: Vec::new(),
-            close_listeners: Vec::new(),
+            open_listeners,
+            close_listeners,
             requested: None,
             started: false,
         };
@@ -331,15 +341,25 @@ impl Supervisor {
         }
         (Operation(rx), true)
     }
-    pub fn on_open(&self, listener: impl FnMut(&Gate) + 'static) -> Result<()> {
-        self.commands
-            .try_send(Control::OnOpen(Box::new(listener)))
-            .map_err(|_| stopped())
+    pub fn on_open(&self, listener: impl FnMut(&Gate) + 'static) -> Result<ListenerId> {
+        if self.commands.is_closed() {
+            return Err(stopped());
+        }
+        Ok(self.open_listeners.add(Box::new(listener)))
     }
-    pub fn on_close(&self, listener: impl FnMut() + 'static) -> Result<()> {
-        self.commands
-            .try_send(Control::OnClose(Box::new(listener)))
-            .map_err(|_| stopped())
+    pub fn on_close(&self, listener: impl FnMut() + 'static) -> Result<ListenerId> {
+        if self.commands.is_closed() {
+            return Err(stopped());
+        }
+        Ok(self.close_listeners.add(Box::new(listener)))
+    }
+    pub fn on_error(&self, listener: impl FnMut(&Error) + 'static) -> ListenerId {
+        self.error_listeners.add(Box::new(listener))
+    }
+    pub fn off(&self, id: ListenerId) -> bool {
+        self.open_listeners.remove(id)
+            || self.close_listeners.remove(id)
+            || self.error_listeners.remove(id)
     }
     fn operation(&self, make: impl FnOnce(Reply) -> Control) -> Operation<()> {
         let (tx, rx) = oneshot::channel();
@@ -388,23 +408,18 @@ pub struct SupervisorRunner {
     options: SupervisorOptions,
     commands: mpsc::Receiver<Control>,
     view: Rc<RefCell<View>>,
-    diagnostics: Diagnostics,
+    error_listeners: Listeners<ErrorListener>,
     open_waiters: Vec<Reply>,
     close_waiters: Vec<Reply>,
     drain_waiters: Vec<Reply>,
-    open_listeners: Vec<OpenListener>,
-    close_listeners: Vec<Box<dyn FnMut()>>,
+    open_listeners: Listeners<OpenListener>,
+    close_listeners: Listeners<CloseListener>,
     requested: Option<Shutdown>,
     started: bool,
 }
 impl SupervisorRunner {
-    pub fn diagnostics(&mut self) -> &mut Diagnostics {
-        &mut self.diagnostics
-    }
     fn control(&mut self, command: Option<Control>) {
         match command {
-            Some(Control::OnOpen(listener)) => self.open_listeners.push(listener),
-            Some(Control::OnClose(listener)) => self.close_listeners.push(listener),
             Some(Control::Open(reply)) => {
                 if self.view.borrow().stopped {
                     let _ = reply.send(Err(stopped()));
@@ -448,17 +463,18 @@ impl SupervisorRunner {
         }
     }
     fn report(&mut self, error: Error) {
-        self.diagnostics.error(&error);
+        emit_error(&self.error_listeners, &error);
     }
     fn opened(&mut self, gate: &Gate) {
         self.view.borrow_mut().opened = true;
         settle(&mut self.open_waiters, Ok(()));
         let mut errors = Vec::new();
-        for listener in &mut self.open_listeners {
+        self.open_listeners.emit(|listener| {
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| listener(gate))) {
                 errors.push(panic_error(panic).with_code(Code::SupervisorError));
             }
-        }
+            ControlFlow::Continue(())
+        });
         for error in errors {
             self.report(error);
         }
@@ -485,11 +501,12 @@ impl SupervisorRunner {
         );
         if result.is_ok() {
             let mut errors = Vec::new();
-            for listener in &mut self.close_listeners {
+            self.close_listeners.emit(|listener| {
                 if let Err(panic) = catch_unwind(AssertUnwindSafe(listener)) {
                     errors.push(panic_error(panic).with_code(Code::SupervisorError));
                 }
-            }
+                ControlFlow::Continue(())
+            });
             for error in errors {
                 self.report(error);
             }

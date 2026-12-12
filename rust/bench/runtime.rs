@@ -169,7 +169,7 @@ pub async fn setup(
                 .send(frame)
                 .map_err(io_error)
         });
-        let (gate, mut driver) = Gate::new(
+        let (gate, driver) = Gate::new(
             &id,
             NODES.iter().map(|id| (*id).to_owned()).collect(),
             send,
@@ -181,7 +181,7 @@ pub async fn setup(
         )?;
         let diagnostic_id = id.clone();
         let gate_diagnostics = shared.clone();
-        driver.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             eprintln!("{diagnostic_id}/gate: {error}");
             gate_diagnostics.fail(format!("Gate: {error}"));
         });

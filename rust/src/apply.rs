@@ -16,12 +16,10 @@ use crate::{
 use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use rusqlite::{Connection, session::Session};
 use std::{
-    cell::{RefCell, RefMut},
     future::Future,
     ops::AsyncFnMut,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
 /// Context shared by all items in one CMD. Setup receives sequence zero and no command.
@@ -94,7 +92,7 @@ pub struct Apply<C> {
     stop: StopHandle,
     close_result: Option<Result<()>>,
     fatal_error: Option<Error>,
-    diagnostics: Rc<RefCell<Diagnostics>>,
+    diagnostics: Diagnostics,
     repair: RepairDb2,
 }
 impl<C: ApplyCallback> Apply<C> {
@@ -126,7 +124,7 @@ impl<C: ApplyCallback> Apply<C> {
             stop: StopHandle::default(),
             close_result: None,
             fatal_error: None,
-            diagnostics: Rc::new(RefCell::new(Diagnostics::default())),
+            diagnostics: Diagnostics::default(),
             repair,
         })
     }
@@ -142,8 +140,8 @@ impl<C: ApplyCallback> Apply<C> {
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
     }
-    pub fn diagnostics(&mut self) -> RefMut<'_, Diagnostics> {
-        self.diagnostics.borrow_mut()
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
     pub fn fatal_error(&self) -> Option<&Error> {
         self.fatal_error.as_ref()
@@ -227,7 +225,7 @@ impl<C: ApplyCallback> Apply<C> {
             self.stop.stop();
             self.ready = false;
             self.fatal_error = Some(error.clone());
-            self.diagnostics.borrow_mut().error(&error);
+            self.diagnostics.error(&error);
         }
         let _ = self.close();
         Err(error)
@@ -417,8 +415,8 @@ impl<C: ApplyCallback> Apply<C> {
         let result = repair_result.and(db_result);
         self.close_result = Some(result.clone());
         match &result {
-            Ok(()) => self.diagnostics.borrow_mut().close(),
-            Err(error) => self.diagnostics.borrow_mut().error(error),
+            Ok(()) => self.diagnostics.close(),
+            Err(error) => self.diagnostics.error(error),
         }
         result
     }
@@ -715,25 +713,22 @@ fn startup_error(error: Error) -> Error {
 
 fn emit_warning(
     stop: &StopHandle,
-    diagnostics: &Rc<RefCell<Diagnostics>>,
+    diagnostics: &Diagnostics,
     failure: &mut Option<Error>,
     warning: &Error,
 ) -> Option<Error> {
-    let mut listeners = diagnostics.borrow_mut().take_warnings();
-    let first = crate::diagnostics::warn(&mut listeners, warning, |error| {
+    diagnostics.warn(warning, |error| {
         if stop.is_stopped() {
-            diagnostics.borrow_mut().error(&error);
+            diagnostics.error(&error);
         } else {
             control_fatal(stop, diagnostics, failure, error);
         }
-    });
-    diagnostics.borrow_mut().restore_warnings(listeners);
-    first
+    })
 }
 
 fn control_fatal(
     stop: &StopHandle,
-    diagnostics: &Rc<RefCell<Diagnostics>>,
+    diagnostics: &Diagnostics,
     failure: &mut Option<Error>,
     error: Error,
 ) {
@@ -742,7 +737,7 @@ fn control_fatal(
     }
     stop.stop();
     *failure = Some(error.clone());
-    diagnostics.borrow_mut().error(&error);
+    diagnostics.error(&error);
 }
 
 fn check_transaction(db: &Connection, stop: &StopHandle) -> Result<()> {

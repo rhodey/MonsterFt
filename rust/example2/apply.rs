@@ -43,7 +43,7 @@ async fn run() -> Result<()> {
         Ok(count.into())
     });
 
-    let mut apply = Apply::new(&args.id, &args.database_path, callback)?;
+    let apply = Apply::new(&args.id, &args.database_path, callback)?;
     let id = args.id.clone();
 
     apply.diagnostics().on_error(move |error| {
