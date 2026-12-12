@@ -126,7 +126,7 @@ test('repair admission binds discovery terms and rediscovers after a term mismat
   })
   const target = new RepairTarget(gate, settings())
   try {
-    const admission = await target.admit(null)
+    const admission = await target.admit()
     const requests = gate.sent.filter((message) => message.type === 'repair_request')
     t.equal(requests[0].term, 4n, 'the first request uses its discovery term')
     t.equal(requests.at(-1).term, 5n, 'rediscovery supplies the replacement term')
@@ -167,7 +167,7 @@ test('repair discovery remembers only the highest validated Raft term', async (t
   })
   const target = new RepairTarget(gate, settings())
   try {
-    const admission = await target.admit(null)
+    const admission = await target.admit()
     t.equal(admission.term, 5n, 'malformed higher terms and validated lower terms do not replace the observation')
     t.deepEqual(gate.sent.filter((message) => message.type === 'repair_request').map((message) => message.term),
       [5n], 'stale discovery responses cannot initiate admission')
@@ -191,7 +191,7 @@ test('a newer Raft term while admission is pending invalidates its delayed ACK',
   const deadline = target.settings.deadline
   const timer = target.timer
   try {
-    const admission = await target.admit(null)
+    const admission = await target.admit()
     t.equal(admission.term, 5n, 'the old ACK cannot establish a term-4 session')
     t.deepEqual(gate.sent.filter((message) => message.type === 'repair_request').map((message) => message.term),
       [4n, 5n], 'the target rediscovers before requesting the new term')
@@ -212,8 +212,8 @@ test('admission records its session before handing control back to repair run', 
   const target = new RepairTarget(gate, settings())
   const admit = target.admit.bind(target)
   target.inventory = async () => null
-  target.admit = async (inventory) => {
-    const reply = await admit(inventory)
+  target.admit = async () => {
+    const reply = await admit()
     observeTerm(target, 5n)
     return reply
   }
@@ -242,7 +242,7 @@ test('repair target inventories readable DB2 independently of unreadable DB1', a
     for (const role of ['procA', 'procB', 'procC']) { fs.writeFileSync(paths[role], 'broken DB1') }
     const inventory = await target.inventory()
     t.ok(inventory.pageCount > 0)
-    t.equal(inventory.hashes.length, Math.ceil(inventory.pageCount / 8))
+    t.equal(inventory.hashes.byteLength, Math.ceil(inventory.pageCount / 8) * 16)
     fs.writeFileSync(paths.apply, 'broken DB2')
     t.equal(await target.inventory(), null, 'unreadable DB2 requests full replacement')
   } finally { target.close(); fs.rmSync(directory, { recursive: true, force: true }) }
@@ -533,7 +533,7 @@ test('Gate consumes inventory acceptance and orders only the explicit inventory 
     t.equal(gate._requests.size, 0, 'acceptance clears the short local timeout')
     t.deepEqual(errors, [])
     const outcome = { type: 'repair_db2_inventory_result', reply: {
-      cid: request.cid, session: request.session, result: { pageCount: 1, hashes: [Buffer.alloc(16)] },
+      cid: request.cid, session: request.session, result: { pageCount: 1, hashes: Buffer.alloc(16) },
     } }
     gate.onReceive(wire.encodeFrame(outcome), 'apply')
     t.deepEqual(inputs, [outcome], 'asynchronous completion becomes the ordered input unchanged')
@@ -597,15 +597,15 @@ test('repair target validates status, discovery terms, deduplication, and page e
         seq: 9n, entry_hash: Buffer.alloc(16, 1), local_digest: Buffer.alloc(16, 2),
       } },
       db1: { pageSize: 4096, pageCount: 2, autoVacuum: 0 },
-      db2: { pageSize: 4096, pageCount: 8, autoVacuum: 0, repairPages: 8, hashes: [Buffer.alloc(16, 3)] },
-      groups: [0],
+      db2: { pageSize: 4096, pageCount: 8, autoVacuum: 0, repairPages: 8, hashes: Buffer.alloc(16, 3) },
     }
   }
   const mutations = [
     ['missing db1', (s) => { delete s.db1 }],
-    ['zero db2 pageCount', (s) => { s.db2.pageCount = 0; s.db2.hashes = [] }],
+    ['zero db2 pageCount', (s) => { s.db2.pageCount = 0; s.db2.hashes = Buffer.alloc(0) }],
     ['missing boundary receipt', (s) => { delete s.boundary.receipt }],
-    ['group out of bounds', (s) => { s.groups = [1] }],
+    ['mismatched hash count', (s) => { s.db2.hashes = Buffer.alloc(32, 3) }],
+    ['unaligned hashes length', (s) => { s.db2.hashes = Buffer.alloc(15, 3) }],
     ['missing session seq/hash', (s) => { delete s.session.seq; delete s.boundary.seq; delete s.session.hash; delete s.boundary.hash }],
   ]
   for (const [name, mutate] of mutations) {
@@ -642,7 +642,7 @@ test('repair target validates status, discovery terms, deduplication, and page e
     gate.nodes = ['a', 'b', 'c', 'd']
     target = new RepairTarget(gate, settings())
     try {
-      const admitted = await target.admit(null)
+      const admitted = await target.admit()
       t.equal(admitted.leader, 'b', 'negative term discovery reply is ignored and valid leader succeeds')
       t.equal(reqCount, 2, 'duplicate leader discovery replies are deduplicated per round')
     } finally { target.close() }

@@ -15,7 +15,6 @@ const MAX_RELEASE_ATTEMPTS = 8
 const MAX_FOLLOWER_RELEASES = 4
 
 const failed = (message, code=Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
-const equal = (a, b) => Buffer.from(a).equals(Buffer.from(b))
 const contextKey = (report) => pack([
   report.receipt.seq, report.receipt.entry_hash, report.pageCount, report.pageSize, report.autoVacuum,
 ]).toString('hex')
@@ -349,7 +348,7 @@ class RepairEngine extends MonsterEngine {
     const donor = this.donor
     if (!donor || !utilr.sameSession(donor.session, session) || from === session.target) { return }
     if (donor.reports.has(from)) { return }
-    if (report && report.hashes.length !== Math.ceil(report.pageCount / donor.pages)) {
+    if (report && utilr.hashCount(report.hashes) !== Math.ceil(report.pageCount / donor.pages)) {
       error = failed('repair report has an incomplete group vector', Err.RPC_ILLEGAL)
       report = null
     }
@@ -371,26 +370,22 @@ class RepairEngine extends MonsterEngine {
       return
     }
     const reference = matching[0][1]
-    const hashes = []
-    for (let index = 0; index < reference.hashes.length; index++) {
-      const groups = groupBy(matching, (report) => Buffer.from(report.hashes[index]).toString('hex'))
+    const count = utilr.hashCount(reference.hashes)
+    const hashes = Buffer.allocUnsafe(count * 16)
+    for (let index = 0; index < count; index++) {
+      const groups = groupBy(matching, (report) => utilr.hashHexAt(report.hashes, index))
       const winner = groups.find((group) => group.length >= this.quorum)
       if (!winner) {
         if ((groups[0]?.length ?? 0) + missing < this.quorum) { this.endRepair(false, failed(`repair group ${index} has no quorum`)) }
         return
       }
-      hashes.push(Buffer.from(winner[0][1].hashes[index]))
+      utilr.copyHash(winner[0][1].hashes, hashes, index)
     }
     if (!this.localRepair?.db1) { return }
     donor.hashes = hashes
     donor.context = contextKey(reference)
     donor.db2 = { pageSize: reference.pageSize, pageCount: reference.pageCount,
       autoVacuum: reference.autoVacuum, repairPages: donor.pages, hashes }
-    donor.groups = hashes.flatMap((hash, index) => {
-      const old = donor.inventory?.hashes[index]
-      return old && equal(old, hash) ? [] : [index]
-    })
-    donor.inventory = null
     donor.phase = PHASE_READY
     this.updateDb2SourcesAndNominee()
     this.pumpLeader()
@@ -399,13 +394,13 @@ class RepairEngine extends MonsterEngine {
   updateDb2SourcesAndNominee() {
     const donor = this.donor
     const matching = [...donor.reports].filter(([, report]) => report && contextKey(report) === donor.context)
-    donor.sources = donor.hashes.map((hash, index) => matching
-      .filter(([, report]) => equal(report.hashes[index], hash))
+    const count = utilr.hashCount(donor.hashes)
+    donor.sources = Array.from({ length: count }, (_, index) => matching
+      .filter(([, report]) => utilr.hashEqualsAt(report.hashes, donor.hashes, index))
       .map(([id]) => id).sort((a, b) => a === this.id ? -1 : b === this.id ? 1 : a.localeCompare(b)))
     donor.nominee = this.nodes.find((id) => {
       const report = donor.reports.get(id)
-      return report && (contextKey(report) !== donor.context ||
-        report.hashes.some((hash, index) => !equal(hash, donor.hashes[index])))
+      return report && (contextKey(report) !== donor.context || !utilr.hashesEqual(report.hashes, donor.hashes))
     }) ?? null
   }
 
@@ -467,11 +462,8 @@ class RepairEngine extends MonsterEngine {
     if (message.repairPages > this.repair.repairPages) {
       throw failed('repair group size exceeds local limit', Err.RPC_ILLEGAL)
     }
-    if (message.inventory && message.inventory.hashes.length !== Math.ceil(message.inventory.pageCount / message.repairPages)) {
-      throw failed('repair inventory has an incomplete group vector', Err.RPC_ILLEGAL)
-    }
     this.nextRepair = null
-    const donor = { session, phase: PHASE_DRAINING, pages: message.repairPages, inventory: message.inventory,
+    const donor = { session, phase: PHASE_DRAINING, pages: message.repairPages,
       reports: new Map(), pinned: new Set(), unavailable: new Set(), timer: null }
     this.donor = donor
     this.holdReplication(from)
@@ -636,7 +628,7 @@ class RepairEngine extends MonsterEngine {
         }
         if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }
         this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
-          db1: this.localRepair.db1, db2: donor.db2, groups: donor.groups }); return
+          db1: this.localRepair.db1, db2: donor.db2 }); return
       }
       if (message.type === 'repair_release') {
         if (session.leader !== from || session.term !== this.term || this.leader !== from) {

@@ -102,7 +102,7 @@ test('Apply repair rejects unknown requests without accepting inventory work', a
     })
     const identity = session()
     if (pinned) { repair.snapshot = { key: utilr.attemptKey(identity), session: identity } }
-    repair.inventory = async () => { inventories++; return { pageCount: 1, hashes: [Buffer.alloc(16)] } }
+    repair.inventory = async () => { inventories++; return { pageCount: 1, hashes: Buffer.alloc(16) } }
     const request = { type: 'repair_db2_unknown', cid: rpcId('unknown'),
       ...(pinned ? { session: identity } : {}),
     }
@@ -142,7 +142,7 @@ test('Apply repair pins DB2 before newer writes and hashes without blocking comm
     const read = await f.send({ type: 'repair_db2_read', session: session(), group: 0 })
     t.equal(read.type, 'ack')
     const pages = read.pages
-    t.deepEqual(repairGroupDigest(1, pages), result.result.hashes[0], 'donated bytes match the voted group')
+    t.deepEqual(repairGroupDigest(1, pages), result.result.hashes.subarray(0, 16), 'donated bytes match the voted group')
     t.equal(f.errors.length, 0)
   } finally { control?.close(); await f.close() }
   t.end()

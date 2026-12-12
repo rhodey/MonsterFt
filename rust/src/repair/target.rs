@@ -1,6 +1,9 @@
 //! Offline installation and the separate notification after normal activation.
 use super::{
-    pages::{self, Db1Manifest, Db2Manifest, PageFormat, RepairImage, RepairPage, RepairWriter},
+    pages::{
+        self, Db1Manifest, Db2Manifest, ImageInfo, PageFormat, RepairImage, RepairPage,
+        RepairWriter,
+    },
     types::*,
 };
 use crate::{
@@ -274,7 +277,7 @@ impl RepairTarget {
             }
         }
     }
-    async fn inventory(&self) -> Result<Option<TargetInventory>> {
+    async fn inventory(&self) -> Result<Option<LocalInventory>> {
         self.check()?;
         let settings = self.0.borrow().prepared.settings.clone();
         let image = RepairImage::pin(
@@ -286,7 +289,7 @@ impl RepairTarget {
             let inventory = image
                 .inventory(settings.repair_pages, &|| self.check())
                 .await?;
-            Ok::<_, Error>(TargetInventory {
+            Ok::<_, Error>(LocalInventory {
                 info: image.info(),
                 hashes: inventory.hashes,
             })
@@ -295,7 +298,7 @@ impl RepairTarget {
         self.check()?;
         Ok(result.ok())
     }
-    async fn admit(&self, inventory: &Option<TargetInventory>) -> Result<RepairSession> {
+    async fn admit(&self) -> Result<RepairSession> {
         loop {
             self.check()?;
             let nodes = {
@@ -355,7 +358,6 @@ impl RepairTarget {
                             ("term", term.into()),
                             ("attempt", attempt.clone().into()),
                             ("repairPages", pages.into()),
-                            ("inventory", value(inventory)?),
                         ],
                         true,
                     )
@@ -437,10 +439,6 @@ impl RepairTarget {
                 || !status.db2.info.page_size.is_power_of_two()
                 || status.db2.repair_pages != repair_pages
                 || status.db2.hashes.len() as u64 != group_count
-                || status
-                    .groups
-                    .iter()
-                    .any(|&group| group as usize >= status.db2.hashes.len())
             {
                 return Err(failure(Code::RpcIllegal, "repair status is illegal"));
             }
@@ -472,7 +470,7 @@ impl RepairTarget {
     }
     async fn install(
         &self,
-        inventory: Option<TargetInventory>,
+        inventory: Option<LocalInventory>,
         status: &RepairStatus,
     ) -> Result<()> {
         self.check()?;
@@ -493,7 +491,7 @@ impl RepairTarget {
         for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c] {
             writers.push(RepairWriter::open(path, db1format, true)?);
         }
-        let full = inventory.is_none_or(|old| {
+        let full = inventory.as_ref().is_none_or(|old| {
             old.info.page_size != status.db2.info.page_size
                 || old.info.auto_vacuum != status.db2.info.auto_vacuum
         });
@@ -539,15 +537,19 @@ impl RepairTarget {
             self.check()?;
             writer.finish(complete.page_count)?;
         }
-        let groups = if full {
+        let groups: Vec<u32> = if full {
             (0..status.db2.hashes.len() as u32).collect()
         } else {
-            status.groups.clone()
+            let old = inventory.as_ref().unwrap();
+            status
+                .db2
+                .hashes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, hash)| (old.hashes.get(i) != Some(hash)).then_some(i as u32))
+                .collect()
         };
         for group in groups {
-            if group as usize >= status.db2.hashes.len() {
-                return Err(failure(Code::RpcIllegal, "DB2 repair group is illegal"));
-            }
             let start = u64::from(group) * u64::from(settings.repair_pages) + 1;
             let count = settings
                 .repair_pages
@@ -609,9 +611,8 @@ impl RepairTarget {
     }
     pub(crate) async fn run(&self) -> Result<RepairSession> {
         let result: Result<RepairSession> = async {
-            let inventory = self.inventory().await?;
-            let admission = self.admit(&inventory).await?;
-            let status = self.status(&admission).await?;
+            let admission = self.admit().await?;
+            let (inventory, status) = tokio::try_join!(self.inventory(), self.status(&admission))?;
             self.install(inventory, &status).await?;
             Ok(status.session)
         }
@@ -623,6 +624,11 @@ impl RepairTarget {
         }
         result
     }
+}
+
+struct LocalInventory {
+    info: ImageInfo,
+    hashes: Vec<[u8; 16]>,
 }
 
 #[derive(Deserialize)]

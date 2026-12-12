@@ -90,10 +90,10 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     const historyStart = c.history.length
     await target.gate.repair(context)
     const traffic = c.history.slice(historyStart)
-    const request = traffic.find(({ from, message }) => from === targetId && message.type === 'repair_request').message
     const status = traffic.find(({ to, message }) => to === targetId && message.db2)?.message
-    t.equal(request.inventory, null, 'unclassifiable target metadata requests full DB2 replacement')
-    t.equal(status.groups.length, status.db2.hashes.length, 'the leader replaces every DB2 group')
+    const reads = traffic.filter(({ from, message }) => from === targetId && message.type === 'repair_read_db2')
+    t.equal(reads.length, status.db2.hashes.byteLength / 16,
+      'unclassifiable target metadata triggers full DB2 replacement')
     t.equal(readRepairMarker(context.databasePath), null, 'validated repair clears the durable marker')
     await target.gate.open()
     await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'repair completion')

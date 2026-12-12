@@ -114,13 +114,6 @@ pub struct RepairBoundary {
     pub receipt: Receipt,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TargetInventory {
-    #[serde(flatten)]
-    pub info: ImageInfo,
-    #[serde(with = "super::pages::hashes")]
-    pub hashes: Vec<Hash>,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairReport {
     #[serde(flatten)]
     pub info: ImageInfo,
@@ -149,7 +142,6 @@ pub struct RepairStatus {
     pub boundary: RepairBoundary,
     pub db1: ImageInfo,
     pub db2: Db2Info,
-    pub groups: Vec<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairResult {
@@ -310,7 +302,6 @@ pub enum RepairMessage {
         attempt: String,
         #[serde(rename = "repairPages")]
         repair_pages: u32,
-        inventory: Option<TargetInventory>,
     },
     RepairStatus {
         cid: String,
@@ -389,14 +380,10 @@ impl RepairMessage {
                 term,
                 attempt,
                 repair_pages,
-                inventory,
                 ..
             } => {
                 if *term < 0 || !is_cid(attempt) || !page(*repair_pages) {
                     return Err(bad());
-                }
-                if let Some(i) = inventory {
-                    validate_info(&i.info)?;
                 }
             }
             Self::RepairStatus { term, attempt, .. } => {

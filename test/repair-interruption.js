@@ -49,14 +49,13 @@ for (const damaged of ['procB', 'apply']) {
       const historyStart = c.history.length
       await target.gate.repair(context)
       const traffic = c.history.slice(historyStart)
-      const request = traffic.find(({ from, message }) => from === id && message.type === 'repair_request').message
       const status = traffic.find(({ to, message }) => to === id && message.db2)?.message
+      const groupCount = status.db2.hashes.byteLength / 16
+      const reads = traffic.filter(({ from, message }) => from === id && message.type === 'repair_read_db2')
       if (damaged === 'apply') {
-        t.equal(request.inventory, null, 'unreadable DB2 asks for a full image')
-        t.equal(status.groups.length, status.db2.hashes.length, 'every DB2 group is replaced')
+        t.equal(reads.length, groupCount, 'unreadable DB2 replaces every DB2 group')
       } else {
-        t.ok(request.inventory?.hashes.length > 0, 'DB1 failure preserves the readable DB2 inventory')
-        t.ok(status.groups.length < status.db2.hashes.length, 'DB2 remains eligible for partial repair')
+        t.ok(reads.length < groupCount, 'DB1 failure preserves readable DB2 for partial repair')
       }
       t.ok(traffic.some(({ from, message }) => from === id && message.type === 'repair_read_db1'),
         'DB1 is fully donated even when only DB2 was unreadable')

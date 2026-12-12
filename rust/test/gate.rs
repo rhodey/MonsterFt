@@ -1774,10 +1774,7 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
                     session: identity.session,
                     result: Some(Value::Map(vec![
                         ("pageCount".into(), 1.into()),
-                        (
-                            "hashes".into(),
-                            Value::Array(vec![Value::Binary(vec![1; 16])]),
-                        ),
+                        ("hashes".into(), Value::Binary(vec![1; 16])),
                     ])),
                     error: None,
                 },

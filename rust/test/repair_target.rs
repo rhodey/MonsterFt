@@ -97,7 +97,7 @@ async fn retries_keep_one_deadline_and_retire_pending_requests() {
 #[tokio::test(flavor = "current_thread")]
 async fn delayed_admission_cannot_override_a_newer_observed_term() {
     let (target, mut outgoing) = target(500);
-    let admission = target.admit(&None);
+    let admission = target.admit();
     let peer = async {
         for _ in 0..2 {
             let message = outgoing.recv().await.unwrap();
@@ -264,7 +264,6 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
                     repair_pages: 8,
                     hashes: vec![[3; 16]],
                 },
-                groups: vec![0],
             };
             match case {
                 0 => {
@@ -272,7 +271,7 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
                     status.db2.hashes.clear();
                 }
                 1 => status.boundary.receipt = storage::Receipt::empty(),
-                _ => status.groups = vec![1],
+                _ => status.db2.hashes.push([4; 16]),
             }
             let Value::Map(entries) = value(&status).unwrap() else {
                 unreachable!()
@@ -304,7 +303,7 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
 #[tokio::test(flavor = "current_thread")]
 async fn admit_ignores_negative_discovery_terms_and_deduplicates_leaders() {
     let (target, mut outgoing) = target(500);
-    let admission = target.admit(&None);
+    let admission = target.admit();
     let peer = async {
         // Round 1: b reports negative term for c; c reports valid term 4 for b.
         for _ in 0..2 {

@@ -74,7 +74,6 @@ fn request(f: &mut Protocol, target: &str, attempt: &str) -> Outputs {
             term: f.status.as_ref().unwrap().term,
             attempt: cid(attempt),
             repair_pages: 256,
-            inventory: None,
         },
     )
 }
@@ -164,7 +163,6 @@ fn malformed_stale_and_inactive_repair_requests_remain_peer_errors() {
             term: term - 1,
             attempt: cid("stale-attempt"),
             repair_pages: 256,
-            inventory: None,
         },
     );
     assert_eq!(error(&out, "b").code, Some(Code::TermDiff));
@@ -1054,7 +1052,6 @@ fn repair_request_rejects_group_size_exceeding_local_limit() {
             term,
             attempt: cid("attempt-large"),
             repair_pages: 257,
-            inventory: None,
         },
     );
     assert_eq!(error(&out, "c").code, Some(Code::RpcIllegal));
@@ -1168,7 +1165,6 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
                 term: term3,
                 attempt: attempt.clone(),
                 repair_pages: 4,
-                inventory: None,
             },
         );
         assert_eq!(named(&req_out, "c", "ack").len(), 1);

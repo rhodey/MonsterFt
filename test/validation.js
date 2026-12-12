@@ -144,7 +144,7 @@ test('repair local requests and typed results have separate validation from clus
       `${request.type} is local, not a cluster request`)
   }
   const inventory = { type: 'repair_db2_inventory_result', reply: {
-    ...identity, result: { pageCount: 1, hashes: [Buffer.alloc(16)] },
+    ...identity, result: { pageCount: 1, hashes: Buffer.alloc(16) },
   } }
   t.equal(utilr.validateRepairInventoryResult(inventory), inventory)
   const results = [

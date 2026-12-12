@@ -481,8 +481,15 @@ async fn partial_db2_full_db1_repair(change_term: bool) {
                 .status
                 .clone()
                 .unwrap();
-            assert!(!status.groups.is_empty());
-            assert!(status.groups.len() < status.db2.hashes.len());
+            let reads = cluster
+                .network
+                .borrow()
+                .history
+                .iter()
+                .filter(|message| message.from == target && message.kind == "repair_read_db2")
+                .count();
+            assert!(reads > 0);
+            assert!(reads < status.db2.hashes.len());
             let installed = RepairImage::pin(&paths.apply, true).unwrap();
             assert_eq!(
                 installed.inventory(2, &|| Ok(())).await.unwrap().hashes,
@@ -758,8 +765,15 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
                 .status
                 .clone()
                 .unwrap();
+            let reads = cluster
+                .network
+                .borrow()
+                .history
+                .iter()
+                .filter(|traffic| traffic.from == target && traffic.kind == "repair_read_db2")
+                .count();
             assert!(
-                status.groups.len() < status.db2.hashes.len(),
+                reads < status.db2.hashes.len(),
                 "an unreadable DB1 must not force full DB2 copying"
             );
             assert_eq!(cluster.rows(&target), cluster.rows(leader.id()));

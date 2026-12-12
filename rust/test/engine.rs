@@ -2228,7 +2228,7 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     let bad_inv = RepairInput::RepairDb2InventoryResult {
         reply: make(Value::Map(vec![
             ("pageCount".into(), 0.into()),
-            ("hashes".into(), Value::Array(vec![])),
+            ("hashes".into(), Value::Binary(vec![])),
         ])),
     };
     assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
@@ -2347,7 +2347,6 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
             term,
             attempt: rpc_id("fetch-failover"),
             repair_pages: 2,
-            inventory: None,
         }),
     })?;
     let mut committed = Vec::new();
@@ -2468,10 +2467,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                 session: session.clone(),
                 result: Some(Value::Map(vec![
                     ("pageCount".into(), 2.into()),
-                    (
-                        "hashes".into(),
-                        Value::Array(vec![Value::Binary(vec![9; 16])]),
-                    ),
+                    ("hashes".into(), Value::Binary(vec![9; 16])),
                 ])),
                 error: None,
             },

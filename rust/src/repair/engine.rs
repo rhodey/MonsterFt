@@ -62,14 +62,12 @@ pub(crate) struct Donor {
     pub session: RepairSession,
     phase: Phase,
     pages: u32,
-    inventory: Option<TargetInventory>,
     reports: BTreeMap<String, Option<RepairReport>>,
     pinned: BTreeSet<String>,
     unavailable: BTreeSet<String>,
     timer: TimerId,
     boundary: Option<RepairBoundary>,
     db2: Option<Db2Info>,
-    groups: Vec<u32>,
     sources: Vec<Vec<String>>,
     context: Option<(i64, Option<Hash>, u32, u32, u8)>,
     nominee: Option<String>,
@@ -752,15 +750,6 @@ impl Engine {
         let context = context_key(reference);
         let info = reference.info;
         let donor = self.repair.donor.as_mut().unwrap();
-        donor.groups = hashes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, hash)| {
-                (donor.inventory.as_ref().and_then(|old| old.hashes.get(i)) != Some(hash))
-                    .then_some(i as u32)
-            })
-            .collect();
-        donor.inventory = None;
         donor.db2 = Some(Db2Info {
             info,
             repair_pages: donor.pages,
@@ -901,7 +890,6 @@ impl Engine {
         term: i64,
         attempt: String,
         pages: u32,
-        inventory: Option<TargetInventory>,
     ) -> Result<()> {
         if self.state != State::Leader {
             return Err(Error::new(Code::NotLeader, "node not leader"));
@@ -938,15 +926,6 @@ impl Engine {
                 "repair group size exceeds local limit",
             ));
         }
-        if inventory
-            .as_ref()
-            .is_some_and(|i| i.hashes.len() != i.info.page_count.div_ceil(pages) as usize)
-        {
-            return Err(Error::new(
-                Code::RpcIllegal,
-                "repair inventory has an incomplete group vector",
-            ));
-        }
         self.repair.next = None;
         self.hold_replication(ctx, from);
         let timer = ctx.executor.after(
@@ -958,14 +937,12 @@ impl Engine {
             session,
             phase: Phase::Draining,
             pages,
-            inventory,
             reports: BTreeMap::new(),
             pinned: BTreeSet::new(),
             unavailable: BTreeSet::new(),
             timer,
             boundary: None,
             db2: None,
-            groups: Vec::new(),
             sources: Vec::new(),
             context: None,
             nominee: None,
@@ -1446,9 +1423,8 @@ impl Engine {
                 term,
                 attempt,
                 repair_pages,
-                inventory,
             } => {
-                self.admit_repair(ctx, from, term, attempt.clone(), repair_pages, inventory)?;
+                self.admit_repair(ctx, from, term, attempt.clone(), repair_pages)?;
                 self.repair_ack(
                     ctx,
                     from,
@@ -1495,7 +1471,6 @@ impl Engine {
                     boundary: donor.boundary.clone().unwrap(),
                     db1: self.repair.local.as_ref().and_then(|l| l.db1).unwrap(),
                     db2: donor.db2.clone().unwrap(),
-                    groups: donor.groups.clone(),
                 };
                 self.repair_ack(ctx, from, &cid, value(&status)?)
             }

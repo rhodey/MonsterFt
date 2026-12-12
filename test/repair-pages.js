@@ -171,8 +171,12 @@ test('partial page repair handles growth and shrinking while rejecting incompati
     const writer = openRepairWriter(f.filename('target'), grown)
     let writes = 0
     try {
-      for (let index = 0; index < expected.hashes.length; index++) {
-        if (inventory.hashes[index]?.equals(expected.hashes[index])) { continue }
+      const expectedCount = expected.hashes.byteLength / 16
+      const priorCount = inventory.hashes.byteLength / 16
+      for (let index = 0; index < expectedCount; index++) {
+        if (index < priorCount &&
+            inventory.hashes.subarray(index * 16, (index + 1) * 16)
+              .equals(expected.hashes.subarray(index * 16, (index + 1) * 16))) { continue }
         const start = index * 4 + 1
         const count = Math.min(4, grown.pageCount - start + 1)
         writer.write(grown.pages(start, count))

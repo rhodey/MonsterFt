@@ -57,7 +57,9 @@ test('online repair replaces DB1, repairs only changed DB2 groups, and rejoins n
     const copies = c.history.filter(({ from, message }) => from === targetId && message.type === 'repair_read_db1')
     t.ok(copies.length > 0, 'DB1 is streamed from the leader')
     const status = c.history.find(({ to, message }) => to === targetId && message.db2)?.message
-    t.ok(status.groups.length > 0 && status.groups.length < status.db2.hashes.length,
+    const db2Reads = c.history.filter(({ from, message }) => from === targetId && message.type === 'repair_read_db2')
+    const uniqueGroups = new Set(db2Reads.map(({ message }) => message.group))
+    t.ok(uniqueGroups.size > 0 && uniqueGroups.size < status.db2.hashes.byteLength / 16,
       'only changed DB2 groups need copying')
     await target.gate.open()
     await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'ready releases donor')
@@ -247,9 +249,10 @@ test('a five-member repair relays the winning follower pages when its leader dis
     const target = c.makeNode(targetId)
     await target.gate.repair(context)
     const status = c.history.find(({ to, message }) => to === targetId && message.db2).message
+    const groupCount = status.db2.hashes.byteLength / 16
     const reads = c.history.filter(({ from, message }) => from === targetId && message.type === 'repair_read_db2')
-    t.equal(reads.length, status.groups.length, 'one target RPC transfers each whole DB2 replacement group')
-    t.deepEqual(reads.map(({ message }) => message.group), status.groups)
+    t.equal(reads.length, groupCount, 'one target RPC transfers each whole DB2 replacement group')
+    t.deepEqual(reads.map(({ message }) => message.group), Array.from({ length: groupCount }, (_, i) => i))
     t.ok(reads.every(({ message }) => !('start' in message) && !('count' in message)),
       'DB2 requests identify a group without subranges')
     const first = c.history.find(({ message }) => message.cid === reads[0].message.cid && message.pages).message
@@ -329,7 +332,7 @@ test('a 32-page group with 64 KiB SQLite pages is transferred in one RPC', async
     const status = c.history.find(({ to, message }) => to === id && message.db2).message
     t.equal(status.db2.pageSize, 65536)
     const reads = c.history.filter(({ from, message }) => from === id && message.type === 'repair_read_db2')
-    t.equal(reads.length, status.groups.length, 'each configured group is one request at this page size too')
+    t.equal(reads.length, status.db2.hashes.byteLength / 16, 'each configured group is one request at this page size too')
     const first = c.history.find(({ message }) => message.cid === reads[0].message.cid && message.pages)
     t.equal(first.message.pages.length, 32)
     t.equal(first.message.pages.reduce((sum, page) => sum + page.canonical.byteLength, 0), 2 * 1024 * 1024,

@@ -83,21 +83,26 @@ pub struct RepairPage {
 }
 
 pub mod hashes {
-    use crate::protocol::Hash;
-    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeSeq};
+    use crate::{protocol::Hash, wire::HASH_BYTES};
+    use serde::{Deserializer, Serializer, de::Error as _};
     pub fn serialize<S: Serializer>(hashes: &[Hash], serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(hashes.len()))?;
+        let mut packed = Vec::with_capacity(hashes.len() * HASH_BYTES);
         for hash in hashes {
-            seq.serialize_element(serde_bytes::Bytes::new(hash))?;
+            packed.extend_from_slice(hash);
         }
-        seq.end()
+        serializer.serialize_bytes(&packed)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Hash>, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(transparent)]
-        struct Digest(#[serde(deserialize_with = "crate::binary::hash")] Hash);
-        Vec::<Digest>::deserialize(deserializer)
-            .map(|hashes| hashes.into_iter().map(|hash| hash.0).collect())
+        let bytes = crate::binary::bytes(deserializer)?;
+        if !bytes.len().is_multiple_of(HASH_BYTES) {
+            return Err(D::Error::custom(
+                "packed hashes length must be a multiple of 16",
+            ));
+        }
+        Ok(bytes
+            .chunks_exact(HASH_BYTES)
+            .map(|chunk| chunk.try_into().unwrap())
+            .collect())
     }
 }
 

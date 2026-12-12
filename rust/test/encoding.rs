@@ -374,8 +374,8 @@ fn rpc_id(value: impl AsRef<str>) -> String {
 #[test]
 fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() {
     use monsterft::repair::{
-        pages::{ImageInfo, Inventory},
-        types::{RepairMessage, RepairOptions, TargetInventory},
+        pages::Inventory,
+        types::{RepairMessage, RepairOptions},
     };
     let inventory = Inventory {
         page_count: 3,
@@ -387,18 +387,24 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         inventory
     );
     let message: Value = wire::decode_payload(&encoded).unwrap();
+    let packed = message
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("hashes"))
+        .map(|(_, v)| v.as_slice().unwrap())
+        .unwrap();
+    assert_eq!(packed.len(), 32);
     assert_eq!(
         rmpv::ext::from_value::<Inventory>(message).unwrap(),
         inventory
     );
     for bad in [
+        Value::Array(vec![Value::Binary(vec![17; 16])]),
         Value::Array(vec![17.into(); 16]),
         Value::Binary(vec![17; 15]),
     ] {
-        let message = Value::Map(vec![
-            ("pageCount".into(), 3.into()),
-            ("hashes".into(), Value::Array(vec![bad])),
-        ]);
+        let message = Value::Map(vec![("pageCount".into(), 3.into()), ("hashes".into(), bad)]);
         assert!(
             wire::decode_payload::<Inventory>(&wire::encode_payload(&message).unwrap()).is_err()
         );
@@ -409,14 +415,6 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         term: 2,
         attempt: rpc_id("attempt"),
         repair_pages: 2,
-        inventory: Some(TargetInventory {
-            info: ImageInfo {
-                page_size: 4096,
-                page_count: 3,
-                auto_vacuum: 0,
-            },
-            hashes: inventory.hashes,
-        }),
     };
     let decoded: RepairMessage =
         wire::decode_frame(&wire::encode_frame(&request).unwrap()).unwrap();

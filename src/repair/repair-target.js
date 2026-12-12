@@ -143,7 +143,7 @@ class RepairTarget {
     } finally { image?.close() }
   }
 
-  async admit(inventory) {
+  async admit() {
     while (true) {
       this.checkActive()
       const responses = await Promise.allSettled(this.gate.nodes.filter((id) => id !== this.gate.id)
@@ -163,7 +163,7 @@ class RepairTarget {
         if (term < this.observedTerm) { continue }
         try {
           const reply = await this.request(leader, 'repair_request', {
-            term, attempt: this.attempt, repairPages: this.settings.repairPages, inventory,
+            term, attempt: this.attempt, repairPages: this.settings.repairPages,
           })
           this.checkActive()
           if (reply.accepted !== true || reply.attempt !== this.attempt ||
@@ -189,18 +189,17 @@ class RepairTarget {
       if (reply.pending === true) { await this.wait(); continue }
       const parsed = utilr.repairStatusSchema.safeParse(reply)
       if (!parsed.success) { throw error('repair status is illegal', Err.RPC_ILLEGAL) }
-      const { session, boundary, db1, db2, groups } = reply
+      const { session, boundary, db1, db2 } = reply
       if (session.target !== this.gate.id || session.attempt !== this.attempt ||
           session.leader !== admission.leader || session.term !== admission.term ||
           boundary.seq !== session.seq || !same(boundary.hash, session.hash) ||
           (db1.pageSize & (db1.pageSize - 1)) !== 0 || (db2.pageSize & (db2.pageSize - 1)) !== 0 ||
           db2.repairPages !== this.settings.repairPages ||
-          db2.hashes.length !== Math.ceil(db2.pageCount / db2.repairPages) ||
-          groups.some((group) => group >= db2.hashes.length)) {
+          utilr.hashCount(db2.hashes) !== Math.ceil(db2.pageCount / db2.repairPages)) {
         throw error('repair status is illegal', Err.RPC_ILLEGAL)
       }
       this.session = session
-      return { session, boundary, db1, db2, groups }
+      return { session, boundary, db1, db2 }
     }
   }
 
@@ -242,11 +241,15 @@ class RepairTarget {
       throw error('DB1 repair completion is illegal', Err.RPC_ILLEGAL)
     }
     for (const writer of db1Writers) { writer.finish(db1Complete.pageCount) }
-    const groups = full ? db2.hashes.map((_, index) => index) : status.groups
-    for (const group of groups) {
-      if (!Number.isInteger(group) || group < 0 || group >= db2.hashes.length) {
-        throw error('DB2 repair group is illegal', Err.RPC_ILLEGAL)
+    const groupCount = utilr.hashCount(db2.hashes)
+    const oldCount = full ? 0 : utilr.hashCount(inventory.hashes)
+    const groups = []
+    for (let index = 0; index < groupCount; index++) {
+      if (full || index >= oldCount || !utilr.hashEqualsAt(inventory.hashes, db2.hashes, index)) {
+        groups.push(index)
       }
+    }
+    for (const group of groups) {
       const start = group * db2.repairPages + 1
       const count = Math.min(db2.repairPages, db2.pageCount - start + 1)
       const reply = await this.read('repair_read_db2', { group }, start, count)
@@ -263,10 +266,11 @@ class RepairTarget {
   }
 
   async run() {
+    let inventoryPromise = null
     try {
-      const inventory = await this.inventory()
-      const admission = await this.admit(inventory)
-      const status = await this.status(admission)
+      const admission = await this.admit()
+      inventoryPromise = this.inventory()
+      const [inventory, status] = await Promise.all([inventoryPromise, this.status(admission)])
       await this.install(inventory, status)
       return this.session
     } catch (err) {
@@ -281,6 +285,7 @@ class RepairTarget {
         } catch { }
       }
       this.close(err)
+      if (inventoryPromise !== null) { await inventoryPromise.catch(noop) }
       throw err
     }
   }
