@@ -278,6 +278,7 @@ pub(crate) struct PendingCommand {
     pub digest: Hash,
     pub scrub: Option<ScrubRange>,
     pub repair_complete: Option<String>,
+    pub outcomes: Option<Vec<Outcome>>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -395,6 +396,7 @@ impl Engine {
                     digest: meta.applied_local_digest.expect("validated metadata"),
                     scrub,
                     repair_complete,
+                    outcomes: None,
                 })
             })
             .transpose()?;

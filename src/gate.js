@@ -176,6 +176,11 @@ class Gate extends EventEmitter {
       this._emitSafe('change', status)
     } else if (message.type === 'commit') {
       this._emitSafe('commit', message.seq)
+    } else if (message.type === 'sync') {
+      this._emitSafe('sync', {
+        ...message,
+        outcomes: message.outcomes === null ? null : utilm.outcomesPublic(message.outcomes),
+      })
     } else {
       this._emitSafe(message.type, message)
     }

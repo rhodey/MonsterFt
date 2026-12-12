@@ -1591,7 +1591,7 @@ test('Gate preserves supported protocol events', async (t) => {
     { type: 'change' },
     { type: 'commit', seq: 3n },
     { type: 'cmd', cmdSeq: 3n, cmdCount: 1 },
-    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [] },
+    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [], outcomes: [[0, 'work']] },
   ]
   const h = harness({
     outputs: (input) => input.type === 'append'
@@ -1610,7 +1610,7 @@ test('Gate preserves supported protocol events', async (t) => {
     t.deepEqual(events[0][1], status, 'change contains only the seven status fields')
     t.equal(events[1][1], 3n)
     t.deepEqual(events[2][1], messages[2])
-    t.deepEqual(events[3][1], messages[3])
+    t.deepEqual(events[3][1], { ...messages[3], outcomes: [{ status: 'fulfilled', value: 'work' }] })
     t.equal(h.errors.length, 0, 'duplicate and unrelated client results remain ignored')
     t.ok(h.requests.every(({ to }) => [...procs, 'apply'].includes(to)),
       'Gate handles its outputs without an additional localSend')
@@ -1845,8 +1845,9 @@ test('Gate validates event-specific fields before delivery', async (t) => {
   const messages = [
     { type: 'commit' }, { type: 'commit', seq: -1n },
     { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: -1 },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [] },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [] },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [], outcomes: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [], outcomes: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: false, agree: [], disagree: ['a', 'b'], outcomes: [[0, 'work']] },
   ]
   for (const message of messages) {
     const h = harness({ outputs: (input) => input.type === 'append' ? [wire.encodePayload({

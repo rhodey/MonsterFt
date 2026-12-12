@@ -107,6 +107,7 @@ const eventSchemas = {
   sync: eventSchema.extend({
     cmdSeq: schemas.nonnegativeSeq, syncSeq: schemas.nonnegativeSeq,
     quorum: z.boolean(), agree: nodeIdsSchema, disagree: nodeIdsSchema,
+    outcomes: outcomesSchema.nullable(),
   }),
 }
 const monsterSchemas = {
@@ -409,6 +410,9 @@ function validateEvent(message, nodes, id) {
     if ((!message.quorum && message.agree.length > 0) ||
         message.agree.some((peer) => message.disagree.includes(peer))) {
       fail('sync event decision is illegal')
+    }
+    if (!message.quorum && message.outcomes !== null) {
+      fail('sync event outcomes require quorum')
     }
   }
   return message

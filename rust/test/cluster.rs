@@ -27,6 +27,7 @@ use tokio::{
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+type SyncLog = Rc<RefCell<Vec<(i64, Option<Vec<monsterft::protocol::Outcome>>)>>>;
 type Routes = Rc<RefCell<BTreeMap<String, Gate>>>;
 struct Cluster {
     gates: Vec<Gate>,
@@ -34,6 +35,7 @@ struct Cluster {
     drivers: Vec<JoinHandle<()>>,
     errors: Rc<RefCell<Vec<Error>>>,
     synced: Vec<watch::Receiver<i64>>,
+    sync_log: Vec<SyncLog>,
 }
 fn enqueue(tx: &mpsc::Sender<Received>, from: &str, frame: Bytes) -> Result<()> {
     tx.try_send(Received {
@@ -69,6 +71,7 @@ impl Cluster {
         let mut owners = Vec::new();
         let mut drivers = Vec::new();
         let mut synced = Vec::new();
+        let mut sync_log = Vec::new();
         for id in &ids {
             let base = path.join(id);
             let mut locals = BTreeMap::new();
@@ -122,13 +125,22 @@ impl Cluster {
             )
             .unwrap();
             let (sync_tx, sync_rx) = watch::channel(-1);
+            let sync_events = Rc::new(RefCell::new(Vec::new()));
+            let captured_syncs = sync_events.clone();
             gate.on(EventKind::Sync, move |event| {
-                if let GateEvent::Sync { cmd_seq, .. } = event {
+                if let GateEvent::Sync {
+                    cmd_seq, outcomes, ..
+                } = event
+                {
+                    captured_syncs
+                        .borrow_mut()
+                        .push((*cmd_seq, outcomes.clone()));
                     sync_tx.send_replace(*cmd_seq);
                 }
             })
             .unwrap();
             synced.push(sync_rx);
+            sync_log.push(sync_events);
             let capture = errors.clone();
             gate.on_error(move |e| capture.borrow_mut().push(e.clone()));
             routes.borrow_mut().insert(id.clone(), gate.clone());
@@ -203,6 +215,7 @@ impl Cluster {
             drivers,
             errors,
             synced,
+            sync_log,
         }
     }
     async fn open(&self) {
@@ -288,6 +301,31 @@ async fn default_scrub_runs_through_gate_and_apply_without_calling_the_applicati
         let (seq, value) = cluster.gates[0].append(Bytes::from_static(b"ordinary")).await.unwrap();
         assert_eq!(value, 1.into());
         cluster.wait_synced(seq).await;
+        let expected_outcomes = vec![
+            (1, None),
+            (seq, Some(vec![monsterft::protocol::Outcome::Fulfilled(1.into())])),
+        ];
+        for log in &cluster.sync_log {
+            assert_eq!(*log.borrow(), expected_outcomes);
+        }
+        let batch = cluster.gates[1]
+            .append_batch(vec![Bytes::from_static(b"ok"), Bytes::from_static(b"reject")])
+            .await
+            .unwrap();
+        assert!(matches!(
+            batch.results.as_slice(),
+            [
+                monsterft::protocol::Outcome::Fulfilled(_),
+                monsterft::protocol::Outcome::Rejected(_)
+            ]
+        ));
+        cluster.wait_synced(batch.cmd_seq).await;
+        for log in &cluster.sync_log {
+            let borrowed = log.borrow();
+            let last = borrowed.last().unwrap();
+            assert_eq!(last.0, batch.cmd_seq);
+            assert_eq!(last.1.as_ref(), Some(&batch.results));
+        }
         cluster.close().await;
     }).await;
 }

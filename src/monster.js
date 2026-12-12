@@ -31,6 +31,7 @@ class MonsterEngine extends RaftEngine {
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
       scrub: pendingEntry.scrub ?? null, repairComplete: pendingEntry.repairComplete ?? null,
+      outcomes: null,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
     this.pendingApply = null
@@ -194,7 +195,10 @@ class MonsterEngine extends RaftEngine {
     this.appliedSeq = seq
     this.repairState = repair
     this.reports.clear()
-    this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree })
+    const outcomes = repair === Err.REPAIR_NONE ? (command.outcomes ?? null) : null
+    this.event('sync', {
+      cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree, outcomes,
+    })
     if (repair !== Err.REPAIR_NONE) {
       this.notifyCommit(this.commitSeq)
       this.fatal(this.repairError())
@@ -418,9 +422,11 @@ class MonsterEngine extends RaftEngine {
     this.appliedSeq = receipt.seq
     this.pendingApply = null
     if (receipt.seq > 0n) {
+      const isInternal = pending.scrub !== null || pending.repairComplete !== null
       this.pendingCommand = {
         cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
         repairComplete: pending.repairComplete,
+        outcomes: isInternal ? null : reply.outcomes,
       }
       if (this.leaderCommand?.cmdSeq === receipt.seq) { this.leaderCommand.outcomes = reply.outcomes }
       this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub || pending.repairComplete ? 0 : pending.count })

@@ -81,6 +81,7 @@ pub enum Event {
         quorum: bool,
         agree: Vec<String>,
         disagree: Vec<String>,
+        outcomes: Option<Vec<Outcome>>,
     },
 }
 impl Event {
@@ -113,6 +114,7 @@ impl Event {
                 quorum,
                 agree,
                 disagree,
+                outcomes,
                 ..
             } if *cmd_seq >= 0 && *sync_seq >= 0 => {
                 validate_members(agree, nodes, None, Code::RpcIllegal)?;
@@ -121,6 +123,12 @@ impl Event {
                     return Err(Error::new(
                         Code::RpcIllegal,
                         "sync event decision is illegal",
+                    ));
+                }
+                if !*quorum && outcomes.is_some() {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "sync event outcomes require quorum",
                     ));
                 }
             }

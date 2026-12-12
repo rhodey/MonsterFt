@@ -426,11 +426,15 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   }
   t.throws(() => utilm.validateEvent({
     type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: true,
-    agree: ['a', 'b'], disagree: ['b'],
+    agree: ['a', 'b'], disagree: ['b'], outcomes: null,
   }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
   t.throws(() => utilm.validateEvent({
     type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: false,
-    agree: ['a'], disagree: ['b', 'c'],
+    agree: ['a'], disagree: ['b', 'c'], outcomes: null,
+  }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
+  t.throws(() => utilm.validateEvent({
+    type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: false,
+    agree: [], disagree: ['a', 'b', 'c'], outcomes: [[0, 'ok']],
   }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
   t.end()
 })

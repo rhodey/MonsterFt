@@ -271,6 +271,11 @@ impl Engine {
         } else {
             REPAIR_OUTSIDE
         };
+        let outcomes = if repair == REPAIR_NONE {
+            command.outcomes.clone()
+        } else {
+            None
+        };
         self.write_command_decision(ctx, command.clone(), seq, hash, repair)?;
         self.pending_command = None;
         self.applied_seq = seq;
@@ -285,6 +290,7 @@ impl Engine {
                 quorum,
                 agree: agree.clone(),
                 disagree: disagree.clone(),
+                outcomes,
             },
         );
         if repair != REPAIR_NONE {
@@ -760,19 +766,21 @@ impl Engine {
         self.pending_apply = None;
         if reply.receipt.seq > 0 {
             let digest = reply.receipt.local_digest.expect("receipt validated");
-            self.pending_command = Some(PendingCommand {
-                seq: reply.receipt.seq,
-                digest,
-                scrub: pending.scrub,
-                repair_complete: pending.repair_complete.clone(),
-            });
+            let is_internal = pending.scrub.is_some() || pending.repair_complete.is_some();
             if let Some(command) = self
                 .leader_command
                 .as_mut()
                 .filter(|c| c.cmd_seq == reply.receipt.seq)
             {
-                command.outcomes = Some(reply.outcomes);
+                command.outcomes = Some(reply.outcomes.clone());
             }
+            self.pending_command = Some(PendingCommand {
+                seq: reply.receipt.seq,
+                digest,
+                scrub: pending.scrub,
+                repair_complete: pending.repair_complete.clone(),
+                outcomes: (!is_internal).then_some(reply.outcomes),
+            });
             self.event(
                 ctx,
                 Event::Cmd {

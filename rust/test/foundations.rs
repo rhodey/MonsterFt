@@ -394,21 +394,36 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         quorum: true,
         agree: vec!["a".into(), "b".into()],
         disagree: vec!["b".into()],
+        outcomes: None,
     };
     assert_eq!(
         overlap.validate(&nodes, "a").unwrap_err().code,
         Some(Code::RpcIllegal)
     );
     let bogus_no_quorum = Event::Sync {
-        status,
+        status: status.clone(),
         cmd_seq: 1,
         sync_seq: 2,
         quorum: false,
         agree: vec!["a".into()],
         disagree: vec!["b".into(), "c".into()],
+        outcomes: None,
     };
     assert_eq!(
         bogus_no_quorum.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    let bogus_outcomes = Event::Sync {
+        status,
+        cmd_seq: 1,
+        sync_seq: 2,
+        quorum: false,
+        agree: vec![],
+        disagree: vec!["a".into(), "b".into(), "c".into()],
+        outcomes: Some(vec![monsterft::protocol::Outcome::Fulfilled(1.into())]),
+    };
+    assert_eq!(
+        bogus_outcomes.validate(&nodes, "a").unwrap_err().code,
         Some(Code::RpcIllegal)
     );
 }
