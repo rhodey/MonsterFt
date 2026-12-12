@@ -752,8 +752,12 @@ async fn warning_listener_failure_stops_before_later_listeners_and_rolls_back() 
     assert_eq!(monsterft::storage::read_apply(&db).unwrap().seq, 0);
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -882,7 +886,7 @@ async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_wi
         });
         let (tx, rx) = mpsc::channel(4);
         let exec_req = request(1, &[b"first", b"second"]);
-        let exec_cid = exec_req.cid.clone();
+        let exec_cid = exec_req.cid;
         tx.send(Received {
             from: "gate".into(),
             frame: wire::encode_frame(&ApplyRequest::Execute { execute: exec_req }).unwrap(),

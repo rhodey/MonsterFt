@@ -112,14 +112,14 @@ fn local_append_failure_during_repair_pinned_stops_all_three_procs() {
     };
     f.input(Input::Repair(RepairInput::RepairDb2PinResult {
         reply: RepairResult {
-            cid: rpc::field(&pin, "cid").unwrap().as_str().unwrap().into(),
+            cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
             session: session.clone(),
             result: Some(wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap()),
             error: None,
         },
     }));
     let queued = f.input(Input::Append {
-        client_id: cid("queued-command"),
+        client_id: rcid("queued-command"),
         items: vec![bytes::Bytes::from_static(b"one")],
     });
     assert!(named(&queued, "b", "append").is_empty());
@@ -330,7 +330,7 @@ fn committed_boundary_pins_both_databases_and_pin_failure_makes_quorum_impossibl
     assert!(session.hash.is_some());
     let out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
         reply: RepairResult {
-            cid: rpc::field(&pin, "cid").unwrap().as_str().unwrap().into(),
+            cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
             session: session.clone(),
             result: None,
             error: Some(Error::new(Code::SqliteError, "unreadable donor snapshot")),
@@ -422,7 +422,7 @@ fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
     };
     let out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
         reply: RepairResult {
-            cid: rpc::field(&pin, "cid").unwrap().as_str().unwrap().into(),
+            cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
             session: session.clone(),
             result: Some(wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap()),
             error: None,
@@ -618,7 +618,7 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
         };
         let out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
             reply: RepairResult {
-                cid: rpc::field(&pin, "cid").unwrap().as_str().unwrap().into(),
+                cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
                 session: session.clone(),
                 result: Some(
                     wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap(),
@@ -633,11 +633,7 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
         };
         f.input(Input::Repair(RepairInput::RepairDb2InventoryResult {
             reply: RepairResult {
-                cid: rpc::field(&inventory, "cid")
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .into(),
+                cid: rpc::field(&inventory, "cid").unwrap().as_u64().unwrap(),
                 session: session.clone(),
                 result: Some(
                     wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap(),
@@ -756,7 +752,7 @@ fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repe
         };
         donor.input(Input::Repair(RepairInput::RepairDb2PinResult {
             reply: RepairResult {
-                cid: rpc::field(&pin, "cid").unwrap().as_str().unwrap().into(),
+                cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
                 session: session.clone(),
                 result: Some(
                     wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap(),
@@ -1180,11 +1176,7 @@ fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
     // 1. Non-corruption SqliteError (no corruption sql_code) aborts only the target's repair; donor stays healthy.
     let mut f = leader();
     let (session, pin_msg) = boundary(&mut f);
-    let pin_cid = rpc::field(&pin_msg, "cid")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let pin_cid = rpc::field(&pin_msg, "cid").unwrap().as_u64().unwrap();
     let abort_out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
         reply: RepairResult {
             cid: pin_cid,
@@ -1207,11 +1199,7 @@ fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
     // 2. Corruption-class SqliteError (SQLITE_CORRUPT=11) promotes donor itself to RepairCorrupt.
     let mut f2 = leader();
     let (session2, pin_msg2) = boundary(&mut f2);
-    let pin_cid2 = rpc::field(&pin_msg2, "cid")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let pin_cid2 = rpc::field(&pin_msg2, "cid").unwrap().as_u64().unwrap();
     let mut corrupt = Error::new(Code::SqliteError, "database disk image is malformed");
     corrupt.sql_code = Some(11);
     assert!(

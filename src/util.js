@@ -14,8 +14,8 @@ const DEFAULT_RPL_MAX = 1024
 // Payload bytes per page (32 MiB); one oversized entry is allowed.
 const DEFAULT_RPL_MAX_BYTES = 32 * 1024 * 1024
 
-const isCid = (cid) => typeof cid === 'string' && cid.length >= 32
-const isRpcCid = (cid) => typeof cid === 'bigint' && cid >= 1n && cid <= MAX_UINT64
+const isCid = (cid) => typeof cid === 'bigint' && cid >= 1n && cid <= MAX_UINT64
+const isAttempt = (attempt) => typeof attempt === 'string' && attempt.length >= 32
 const isTerm = (term) => typeof term === 'bigint' && term >= 0n && term <= MAX_INT
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
 const isSeed = (seed) => Buffer.isBuffer(seed) && seed.length === 16 &&
@@ -27,8 +27,8 @@ const isRpc = (msg) => msg !== null && typeof msg === 'object' &&
 
 const schemas = {
   id: z.string().min(1),
-  cid: z.string().min(32),
-  rpcCid: z.custom(isRpcCid),
+  cid: z.custom(isCid),
+  attempt: z.custom(isAttempt),
   term: z.bigint().min(0n).max(MAX_INT),
   seq: z.bigint().min(-1n).max(MAX_INT),
   nonnegativeSeq: z.bigint().min(0n).max(MAX_INT),
@@ -50,7 +50,7 @@ const logSchemas = {
 }
 
 const ack_err = z.looseObject({
-  type: z.enum(['ack', 'err']), cid: schemas.rpcCid, term: schemas.term,
+  type: z.enum(['ack', 'err']), cid: schemas.cid, term: schemas.term,
 })
 const raftSchemas = {
   ack_err,
@@ -66,7 +66,7 @@ const raftSchemas = {
     type: z.literal('commit'), term: schemas.term, seq: schemas.nonnegativeSeq,
   }),
   append: z.looseObject({
-    type: z.literal('append'), cid: schemas.rpcCid, term: schemas.term,
+    type: z.literal('append'), cid: schemas.cid, term: schemas.term,
     termP: schemas.seq, seqP: schemas.seq, commitSeq: schemas.seq,
     data: z.array(z.looseObject({ term: schemas.term, entry: schemas.buffer })).min(1).optional(),
     replCancelled: z.boolean().optional(),
@@ -199,7 +199,7 @@ function envPositiveInt(name, fallback) {
 
 export {
   MAX_UINT64,
-  isCid, isRpcCid, isTerm, isSeq, isSeed,
+  isCid, isAttempt, isTerm, isSeq, isSeed,
   isRpc,
   schemas, logSchemas, raftSchemas, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,

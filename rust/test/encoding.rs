@@ -158,7 +158,7 @@ fn binary_fields_remain_strict_about_types_and_lengths() {
 
 #[test]
 fn reconciled_state_is_encoded_as_a_binary_hash() {
-    let mut reply = LocalReply::ack("reconcile");
+    let mut reply = LocalReply::ack(1);
     if let LocalReply::Ack { state, .. } = &mut reply {
         *state = Some([7; 16]);
     }
@@ -367,8 +367,12 @@ fn ordered_start_requires_a_supported_page_count() {
     assert!(wire::decode_frame::<OrderedInput>(&wire::encode_frame(&missing).unwrap()).is_err());
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 #[test]
@@ -413,7 +417,7 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
     let request = RepairMessage::RepairRequest {
         cid: 1,
         term: 2,
-        attempt: rpc_id("attempt"),
+        attempt: format!("{:0<32}", "attempt"),
         repair_pages: 2,
     };
     let decoded: RepairMessage =

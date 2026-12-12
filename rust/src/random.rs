@@ -24,18 +24,6 @@ impl Random {
         })
     }
 
-    pub fn cid(&mut self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut cid = String::with_capacity(32);
-        for word in [self.generator.next_u64(), self.generator.next_u64()] {
-            for byte in word.to_le_bytes() {
-                cid.push(HEX[(byte >> 4) as usize] as char);
-                cid.push(HEX[(byte & 15) as usize] as char);
-            }
-        }
-        cid
-    }
-
     pub fn rpc_cid(&mut self) -> u64 {
         let value = self.generator.next_u64();
         if value == 0 { 1 } else { value }

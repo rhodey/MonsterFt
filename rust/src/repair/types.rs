@@ -87,7 +87,7 @@ impl RepairSession {
     pub fn validate(&self, full: bool) -> Result<()> {
         if self.target.is_empty()
             || self.leader.is_empty()
-            || !is_cid(&self.attempt)
+            || !is_attempt(&self.attempt)
             || self.term < 0
             || self.seq.is_some() != self.hash.is_some()
             || self.seq.is_some_and(|seq| seq < 0)
@@ -99,8 +99,8 @@ impl RepairSession {
     }
 }
 pub type AttemptKey = (String, String, String, i64);
-pub fn is_cid(cid: &str) -> bool {
-    cid.len() >= 32
+pub fn is_attempt(attempt: &str) -> bool {
+    attempt.len() >= 32
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,7 +145,7 @@ pub struct RepairStatus {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairResult {
-    pub cid: String,
+    pub cid: u64,
     pub session: RepairSession,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -154,7 +154,7 @@ pub struct RepairResult {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairIdentity {
-    pub cid: String,
+    pub cid: u64,
     pub session: RepairSession,
 }
 
@@ -177,7 +177,7 @@ pub enum RepairInput {
 impl RepairInput {
     pub fn validate(&self) -> Result<()> {
         if let Self::RepairDb1PrepareFinish { reply } = self {
-            if !is_cid(&reply.cid) {
+            if reply.cid < 1 {
                 return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
             }
             return reply.session.validate(true);
@@ -189,7 +189,7 @@ impl RepairInput {
             Self::RepairDb2ReleaseResult { reply } => (reply, false),
             _ => unreachable!(),
         };
-        if !is_cid(&reply.cid) || reply.result.is_some() == reply.error.is_some() {
+        if reply.cid < 1 || reply.result.is_some() == reply.error.is_some() {
             return Err(Error::new(Code::RpcIllegal, "repair completion is illegal"));
         }
         reply.session.validate(full)?;
@@ -238,22 +238,22 @@ impl RepairInput {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairApplyRequest {
     RepairDb2Pin {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         receipt: Receipt,
         pages: u32,
     },
     RepairDb2Inventory {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairDb2Read {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         group: u32,
     },
     RepairDb2Release {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
 }
@@ -263,16 +263,16 @@ impl RepairApplyRequest {
             Self::RepairDb2Pin { cid, session, .. }
             | Self::RepairDb2Inventory { cid, session }
             | Self::RepairDb2Read { cid, session, .. }
-            | Self::RepairDb2Release { cid, session } => (cid, session),
+            | Self::RepairDb2Release { cid, session } => (*cid, session),
         };
         RepairIdentity {
-            cid: cid.clone(),
+            cid,
             session: session.clone(),
         }
     }
     pub fn validate(&self) -> Result<()> {
         let id = self.identity();
-        if !is_cid(&id.cid) {
+        if id.cid < 1 {
             return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
         }
         if let Self::RepairDb2Pin { pages, receipt, .. } = self {
@@ -380,12 +380,12 @@ impl RepairMessage {
                 repair_pages,
                 ..
             } => {
-                if *term < 0 || !is_cid(attempt) || !page(*repair_pages) {
+                if *term < 0 || !is_attempt(attempt) || !page(*repair_pages) {
                     return Err(bad());
                 }
             }
             Self::RepairStatus { term, attempt, .. } => {
-                if *term < 0 || !is_cid(attempt) {
+                if *term < 0 || !is_attempt(attempt) {
                     return Err(bad());
                 }
             }

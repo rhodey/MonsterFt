@@ -147,7 +147,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   execute(record, seq, hash, entry) {
-    const cid = this.random.cid()
+    const cid = this.nextLocalCid()
     // Reports belong to this execution, including any received before Apply finishes.
     this.reports.clear()
     this.pendingApply = {
@@ -479,7 +479,7 @@ class MonsterEngine extends RaftEngine {
   receive(from, msg) {
     if (super.receive(from, msg)) { return }
     if (msg.type === 'fwd_cmd') {
-      if (!util.isRpcCid(msg.cid)) {
+      if (!util.isCid(msg.cid)) {
         this.warn(failure(`fwd_cmd from ${from} cid is illegal`, Err.RPC_ILLEGAL))
         return
       }

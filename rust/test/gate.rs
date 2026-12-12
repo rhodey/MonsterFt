@@ -83,7 +83,7 @@ impl Harness {
                     .unwrap()
             };
             let kind = field("type").as_str().unwrap();
-            let cid = field("cid").as_str().unwrap();
+            let cid = field("cid").as_u64().unwrap();
             if kind == "start" {
                 starts.push((to, wire::decode_frame::<OrderedInput>(&frame).unwrap()));
                 continue;
@@ -102,7 +102,7 @@ impl Harness {
     }
     fn complete(&self, to: &str, input: &OrderedInput, outputs: Vec<Bytes>) {
         let reply = LocalReply::Ack {
-            cid: input.cid.clone(),
+            cid: input.cid,
             tick_count: Some(input.tick_count),
             outputs: Some(outputs),
             selection: None,
@@ -148,13 +148,13 @@ impl Harness {
         }
         closing.await.unwrap();
     }
-    async fn reconcile_requests(&mut self) -> Vec<(String, String)> {
+    async fn reconcile_requests(&mut self) -> Vec<(String, u64)> {
         let mut requests = Vec::new();
         while requests.len() < 3 {
             let (to, frame) = self.local.recv().await.unwrap();
             let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
             if matches!(request, monsterft::local::StartupRequest::Reconcile { .. }) {
-                requests.push((to, request.cid().to_owned()));
+                requests.push((to, request.cid()));
                 continue;
             }
             let kind = if matches!(request, monsterft::local::StartupRequest::Hello { .. }) {
@@ -174,7 +174,7 @@ impl Harness {
         requests
     }
 }
-fn startup_reply(kind: &str, cid: &str) -> LocalReply {
+fn startup_reply(kind: &str, cid: u64) -> LocalReply {
     let mut reply = LocalReply::ack(cid);
     if let LocalReply::Ack {
         selection,
@@ -258,7 +258,7 @@ async fn reconciled_page_disagreement_blocks_apply_ready_and_protocol_start() {
                 let opening = h.gate.open();
                 let requests = h.reconcile_requests().await;
                 for (index, (to, cid)) in requests.iter().enumerate() {
-                    let mut reply = startup_reply("reconcile", cid);
+                    let mut reply = startup_reply("reconcile", *cid);
                     if to == outlier
                         && let LocalReply::Ack { state, .. } = &mut reply
                     {
@@ -309,10 +309,7 @@ async fn reconcile_completion_requires_a_binary_sixteen_byte_state() {
                 } else {
                     Code::FrameCorrupt
                 };
-                let mut reply = vec![
-                    ("type".into(), "ack".into()),
-                    ("cid".into(), cid.clone().into()),
-                ];
+                let mut reply = vec![("type".into(), "ack".into()), ("cid".into(), (*cid).into())];
                 if let Some(bad) = bad {
                     reply.push(("state".into(), bad));
                 }
@@ -511,7 +508,7 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
                         wire::encode_payload(&Output {
                             to: "gate".into(),
                             message: OutputMessage::Client(ClientReply::Err {
-                                client_id: client_id.clone(),
+                                client_id: *client_id,
                                 error: expected.clone(),
                             }),
                         })
@@ -524,7 +521,7 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
                     }
                     let (to, input) = &requests[0];
                     let mut stale = input.clone();
-                    stale.cid = "old-input-000000000000000000000000".into();
+                    stale.cid = 999_999;
                     h.complete(to, &stale, outputs(&payloads, to));
                     for (to, input) in &requests[..2] {
                         h.complete(to, input, outputs(&payloads, to));
@@ -888,7 +885,7 @@ async fn explicit_close_failure_preserves_details_and_is_not_retried() {
                 let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
                 let reply = if index == 0 {
                     LocalReply::Err {
-                        cid: request.cid().into(),
+                        cid: request.cid(),
                         tick_count: None,
                         error: expected.clone(),
                     }
@@ -931,7 +928,7 @@ async fn dropped_drain_waiter_does_not_cancel_shutdown_or_skip_final_outputs() {
                     "message".into(),
                     Value::Map(vec![
                         ("type".into(), "ack".into()),
-                        ("clientId".into(), client_id.as_str().into()),
+                        ("clientId".into(), (*client_id).into()),
                     ]),
                 ),
             ]);
@@ -1449,16 +1446,14 @@ async fn apply_ready_rejects_missing_or_unsupported_page_counts_before_start() {
                     let value: Value = wire::decode_frame(&frame).unwrap();
                     let fields = value.as_map().unwrap();
                     let field = |name: &str| {
-                        fields
+                        &fields
                             .iter()
                             .find(|(key, _)| key.as_str() == Some(name))
                             .unwrap()
                             .1
-                            .as_str()
-                            .unwrap()
                     };
-                    let kind = field("type");
-                    let mut reply = startup_reply(kind, field("cid"));
+                    let kind = field("type").as_str().unwrap();
+                    let mut reply = startup_reply(kind, field("cid").as_u64().unwrap());
                     if kind == "ready" {
                         assert_eq!(to, "apply");
                         if let LocalReply::Ack {
@@ -1515,7 +1510,7 @@ async fn append_deadline_does_not_cancel_queued_work_or_return_buffer_ownership(
             let payload = wire::encode_payload(&Output {
                 to: "gate".into(),
                 message: OutputMessage::Client(ClientReply::Ack {
-                    client_id: client_id.clone(),
+                    client_id: *client_id,
                     result: Some(CommandResult {
                         cmd_seq: 1,
                         results: vec![Outcome::Fulfilled(1.into())],
@@ -1552,7 +1547,7 @@ async fn apply_watchdog_defaults_to_twice_append_timeout_and_allows_an_override(
                 h.trigger();
                 let requests = h.next_input().await;
                 let execute = Execute {
-                    cid: "execute-0000000000000000000000000".into(),
+                    cid: 200,
                     term: 1,
                     seq: 1,
                     tick_count: requests[0].1.tick_count,
@@ -1684,7 +1679,7 @@ async fn db1_prepare_uses_three_notices_then_an_ordinary_ordered_completion() {
             let driver = h.start();
             h.open().await;
             let identity = RepairIdentity {
-                cid: "prepare-0000000000000000000000000".into(),
+                cid: 202,
                 session: repair_session(),
             };
             let message = typed_value("repair_db1_prepare", &identity);
@@ -1704,7 +1699,7 @@ async fn db1_prepare_uses_three_notices_then_an_ordinary_ordered_completion() {
                 assert_eq!(request.cid, identity.cid);
                 h.gate
                     .on_receive(
-                        wire::encode_frame(&LocalReply::ack(&request.cid)).unwrap(),
+                        wire::encode_frame(&LocalReply::ack(request.cid)).unwrap(),
                         Some(&to),
                     )
                     .unwrap();
@@ -1741,7 +1736,7 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
             let driver = h.start();
             h.open().await;
             let request = RepairApplyRequest::RepairDb2Inventory {
-                cid: "inventory-00000000000000000000000".into(),
+                cid: 204,
                 session: repair_session(),
             };
             let payload: Bytes = wire::encode_payload(&Output {
@@ -1762,7 +1757,7 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
             let identity = sent.message.identity();
             h.gate
                 .on_receive(
-                    wire::encode_frame(&LocalReply::ack(&identity.cid)).unwrap(),
+                    wire::encode_frame(&LocalReply::ack(identity.cid)).unwrap(),
                     Some("apply"),
                 )
                 .unwrap();
@@ -1810,7 +1805,7 @@ async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_s
             assert!(!h.gate.is_stopped());
 
             h.open().await;
-            let cid = "1".repeat(32);
+            let cid = 210u64;
             let session = repair_session();
             let wrong_session = RepairSession {
                 term: session.term + 1,
@@ -1820,7 +1815,7 @@ async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_s
                 to: "gate".into(),
                 message: OutputMessage::Repair(Value::Map(vec![
                     ("type".into(), "repair_db1_prepare".into()),
-                    ("cid".into(), cid.clone().into()),
+                    ("cid".into(), cid.into()),
                     (
                         "session".into(),
                         wire::decode_payload(&wire::encode_payload(&session).unwrap()).unwrap(),
@@ -1900,7 +1895,7 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
             for _ in 0..4 {
                 let (to, frame) = h2.local.recv().await.unwrap();
                 let req: StartupRequest = wire::decode_frame(&frame).unwrap();
-                hello_cids.push((to, req.cid().to_owned()));
+                hello_cids.push((to, req.cid()));
             }
             // Queue 4 valid cluster frames while Stage::Hello is active (filling self.queue to 4).
             let payload =
@@ -1977,7 +1972,7 @@ async fn gate_handles_runtime_repair_corrupt_and_immediate_apply_execute_err() {
             h.gate
                 .on_receive(
                     wire::encode_frame(&LocalReply::Err {
-                        cid: input.cid.clone(),
+                        cid: input.cid,
                         tick_count: None,
                         error: proc_err,
                     })
@@ -1999,9 +1994,9 @@ async fn gate_handles_runtime_repair_corrupt_and_immediate_apply_execute_err() {
             h2.trigger();
             let requests2 = h2.next_input().await;
             let exec_tick = requests2[0].1.tick_count;
-            let exec_cid = "exec-corrupt-0000000000000000000".to_owned();
+            let exec_cid = 206u64;
             let execute = Execute {
-                cid: exec_cid.clone(),
+                cid: exec_cid,
                 tick_count: exec_tick,
                 term: 1,
                 seq: 0,
@@ -2049,9 +2044,9 @@ async fn gate_handles_runtime_repair_corrupt_and_immediate_apply_execute_err() {
             h3.trigger();
             let requests3 = h3.next_input().await;
             let exec_tick3 = requests3[0].1.tick_count;
-            let exec_cid3 = "exec-fatal-000000000000000000000".to_owned();
+            let exec_cid3 = 208u64;
             let execute3 = Execute {
-                cid: exec_cid3.clone(),
+                cid: exec_cid3,
                 tick_count: exec_tick3,
                 term: 1,
                 seq: 0,

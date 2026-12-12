@@ -123,13 +123,14 @@ fn library_error_codes_keep_numeric_wire_values() -> Result<()> {
 fn random_reference_vector_and_full_state() -> Result<()> {
     let seed = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
     let mut random = Random::new(seed)?;
-    assert_eq!(random.cid(), "03000000000000000300030160000000");
+    assert_eq!(random.rpc_cid(), 3);
+    assert_eq!(random.rpc_cid(), 0x0000_0060_0103_0003);
     assert_eq!(random.int(0, u64::MAX)?, 2_360_170_716_294_286_339);
     assert_eq!(random.int(10, 20)?, 15);
     let mut a = Random::new(seed)?;
     let mut b = Random::new(seed)?;
     for _ in 0..1000 {
-        assert_eq!(a.cid(), b.cid());
+        assert_eq!(a.rpc_cid(), b.rpc_cid());
         assert_eq!(a.int(0, 101)?, b.int(0, 101)?);
     }
     assert!(Random::new([0; 16]).is_err());
@@ -137,7 +138,10 @@ fn random_reference_vector_and_full_state() -> Result<()> {
     assert_eq!(a.int(7, 7)?, 7);
     let mut changed = seed;
     changed[15] = 1;
-    assert_ne!(Random::new(seed)?.cid(), Random::new(changed)?.cid());
+    assert_ne!(
+        Random::new(seed)?.rpc_cid(),
+        Random::new(changed)?.rpc_cid()
+    );
     Ok(())
 }
 
@@ -341,7 +345,7 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         local_digest: None,
     };
     let pin = RepairApplyRequest::RepairDb2Pin {
-        cid: cid.clone(),
+        cid: 1,
         session: full_session.clone(),
         receipt: bad_receipt.clone(),
         pages: 4,
@@ -357,13 +361,13 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
 
     // OrderedInput round-trips ApplyResult raw frames without altering bytes.
     let raw = wire::encode_frame(&monsterft::local::LocalReply::Err {
-        cid: cid.clone(),
+        cid: 2,
         tick_count: Some(1),
         error: Error::new(Code::ApplyError, "fail"),
     })
     .unwrap();
     let apply_input = OrderedInput {
-        cid: cid.clone(),
+        cid: 1,
         tick_count: 1,
         timems: 10,
         input: Input::ApplyResult { frame: raw.clone() },

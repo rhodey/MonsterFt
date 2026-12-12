@@ -217,11 +217,9 @@ Processes incoming log replication and heartbeat requests.
 
 ### findings
 
-- **Accepted limitation: a delayed same-term `replCancelled: true` heartbeat
-  can fence an already-repaired node again.** Requiring an ordered cluster
-  transport (`send`) prevents in-connection reordering, though repair does not
-  introduce a separate transport epoch to reject stale pre-repair notifications
-  across overlapping connections.
+- **Accepted limitation: a same-term `replCancelled: true` heartbeat sent
+  before `repair_installed` arrives (or across overlapping connections) can
+  fence a repaired node again.**
 
 ## `receive`
 

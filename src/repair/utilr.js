@@ -29,16 +29,13 @@ const hashEqualsAt = (left, right, index) => hashSlice(left, index).equals(hashS
 const hashesEqual = (left, right) => toBuffer(left).equals(toBuffer(right))
 const copyHash = (src, dst, index) => toBuffer(src).copy(dst, index * 16, index * 16, (index + 1) * 16)
 const attemptSchema = z.object({
-  target: schemas.id, attempt: schemas.cid, leader: schemas.id, term: schemas.term,
+  target: schemas.id, attempt: schemas.attempt, leader: schemas.id, term: schemas.term,
 })
 const sessionSchema = attemptSchema.extend({ seq: schemas.nonnegativeSeq, hash: schemas.digest })
 const request = z.looseObject({ cid: schemas.cid })
 const sessionRequest = request.extend({ session: sessionSchema })
+const readRequest = sessionRequest.extend({ start: page, count: page })
 const groupRequest = sessionRequest.extend({ group: z.number().int().min(0) })
-const clusterRequest = z.looseObject({ cid: schemas.rpcCid })
-const clusterSessionRequest = clusterRequest.extend({ session: sessionSchema })
-const clusterReadRequest = clusterSessionRequest.extend({ start: page, count: page })
-const clusterGroupRequest = clusterSessionRequest.extend({ group: z.number().int().min(0) })
 const receiptSchema = z.object({
   seq: schemas.nonnegativeSeq, entry_hash: schemas.digest, local_digest: schemas.digest,
 })
@@ -47,7 +44,6 @@ const errorSchema = z.looseObject({
   sqlCode: z.number().int().nullable().optional(),
 })
 const releaseRequest = request.extend({ session: z.union([sessionSchema, attemptSchema]) })
-const clusterReleaseRequest = clusterRequest.extend({ session: z.union([sessionSchema, attemptSchema]) })
 const repairBeginSchema = z.object({
   type: z.literal('repair_begin'), session: attemptSchema, repairPages: page,
 })
@@ -56,21 +52,21 @@ const reportSchema = format.extend({
   hashes: hashesSchema,
 })
 const clusterRequests = {
-  repair_discover: clusterRequest,
-  repair_request: clusterRequest.extend({ term: schemas.term, attempt: schemas.cid, repairPages: page }),
-  repair_status: clusterRequest.extend({ attempt: schemas.cid, term: schemas.term }),
-  repair_read_db1: clusterReadRequest,
-  repair_read_db2: clusterGroupRequest,
-  repair_installed: clusterSessionRequest,
-  repair_cancel: clusterReleaseRequest,
-  repair_release: clusterReleaseRequest,
-  repair_pinned: clusterSessionRequest.extend({
+  repair_discover: request,
+  repair_request: request.extend({ term: schemas.term, attempt: schemas.attempt, repairPages: page }),
+  repair_status: request.extend({ attempt: schemas.attempt, term: schemas.term }),
+  repair_read_db1: readRequest,
+  repair_read_db2: groupRequest,
+  repair_installed: sessionRequest,
+  repair_cancel: releaseRequest,
+  repair_release: releaseRequest,
+  repair_pinned: sessionRequest.extend({
     receipt: receiptSchema,
     pageCount: page,
   }),
-  repair_report: clusterSessionRequest.extend({ report: reportSchema.optional(), error: z.looseObject({ message: z.string() }).optional() })
+  repair_report: sessionRequest.extend({ report: reportSchema.optional(), error: z.looseObject({ message: z.string() }).optional() })
     .refine((message) => (message.report !== undefined) !== (message.error !== undefined)),
-  repair_fetch: clusterGroupRequest,
+  repair_fetch: groupRequest,
 }
 
 const localApplyRequests = {

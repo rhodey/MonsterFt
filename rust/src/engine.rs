@@ -140,15 +140,15 @@ pub enum Task {
         message: Value,
     },
     Submit {
-        client_id: String,
+        client_id: u64,
         items: Vec<Bytes>,
     },
     Drain {
-        client_id: String,
+        client_id: u64,
     },
     Apply(ApplyCompletion),
     ApplyError {
-        cid: String,
+        cid: u64,
         tick_count: i64,
         error: Error,
     },
@@ -227,7 +227,8 @@ pub enum AppendKind {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum CallTarget {
-    Local(String),
+    Internal,
+    Local(u64),
     Remote { to: String, cid: u64 },
 }
 #[derive(Clone, Debug)]
@@ -280,7 +281,7 @@ pub(crate) struct PendingCommand {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
-    pub cid: String,
+    pub cid: u64,
     pub term: i64,
     pub seq: i64,
     pub hash: Hash,
@@ -303,6 +304,7 @@ pub struct Engine {
     pub(crate) opts: Options,
     pub(crate) random: Random,
     pub(crate) next_cid: u64,
+    pub(crate) next_local_cid: u64,
     pub(crate) voted_for: Option<String>,
     pub(crate) requests: BTreeMap<u64, PendingRequest>,
     pub(crate) replication: BTreeMap<String, Replication>,
@@ -328,7 +330,7 @@ pub struct Engine {
     pub(crate) scrub_timer: Option<TimerId>,
     pub(crate) scrub_due: bool,
     pub(crate) draining: bool,
-    pub(crate) drain_requests: Vec<String>,
+    pub(crate) drain_requests: Vec<u64>,
     pub(crate) fatal_error: Option<Error>,
     pub(crate) max_commands: usize,
     pub(crate) max_requests: usize,
@@ -412,6 +414,7 @@ impl Engine {
             opts,
             random,
             next_cid,
+            next_local_cid: 2,
             requests: BTreeMap::new(),
             replication: BTreeMap::new(),
             append_waiters: BTreeMap::new(),
@@ -461,6 +464,11 @@ impl Engine {
     pub(crate) fn next_rpc_cid(&mut self) -> u64 {
         let cid = self.next_cid;
         self.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
+        cid
+    }
+    pub(crate) fn next_local_cid(&mut self) -> u64 {
+        let cid = self.next_local_cid;
+        self.next_local_cid = if cid >= u64::MAX - 1 { 2 } else { cid + 2 };
         cid
     }
     pub(crate) fn operation(&mut self) -> Result<u64> {
@@ -573,18 +581,19 @@ impl Engine {
         }
         request.replied = true;
         let (to, message) = match &request.target {
+            CallTarget::Internal => return,
             CallTarget::Local(client_id) => (
                 "gate".to_owned(),
                 OutputMessage::Client(match error {
                     Some(mut error) => {
                         error.stack = None;
                         ClientReply::Err {
-                            client_id: client_id.clone(),
+                            client_id: *client_id,
                             error,
                         }
                     }
                     None => ClientReply::Ack {
-                        client_id: client_id.clone(),
+                        client_id: *client_id,
                         result: Some(CommandResult {
                             cmd_seq: seq,
                             results: outcomes.unwrap_or_default(),

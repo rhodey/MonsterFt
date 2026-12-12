@@ -387,7 +387,7 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Execute {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     pub term: Term,
     pub seq: Seq,
@@ -406,10 +406,7 @@ pub struct Execute {
 }
 impl Execute {
     pub fn validate(&self) -> Result<()> {
-        let valid = crate::repair::types::is_cid(&self.cid)
-            && self.tick_count >= 0
-            && self.term >= 0
-            && self.seq >= 0;
+        let valid = self.cid >= 1 && self.tick_count >= 0 && self.term >= 0 && self.seq >= 0;
         let fields = if self.seq == 0 {
             self.items.is_none() && self.match_index.is_none()
         } else {
@@ -440,7 +437,7 @@ impl Execute {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyCompletion {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     pub receipt: crate::storage::Receipt,
     pub outcomes: Vec<Outcome>,
@@ -449,7 +446,7 @@ pub struct ApplyCompletion {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyFailure {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     #[serde(flatten)]
     pub error: Error,

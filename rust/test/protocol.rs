@@ -907,13 +907,13 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
         let first_id = rpc_id("first");
         let next_id = rpc_id("next");
         let mut out = f.input(Input::Append {
-            client_id: first_id.clone(),
+            client_id: first_id,
             items: vec![Bytes::from_static(b"first")],
         });
         let client_id = if paired {
             let committed = f.rpc("b", ack(&page(&out, "b", true)));
             f.input(Input::Append {
-                client_id: next_id.clone(),
+                client_id: next_id,
                 items: vec![Bytes::from_static(b"next")],
             });
             f.complete(executes(&committed).remove(0));
@@ -1050,7 +1050,7 @@ fn drain_between_paired_entries_leaves_applied_sync_and_resumable_command() {
         .filter_map(|o| rmpv::ext::from_value(o.message.clone()).ok())
         .collect();
     assert!(
-        matches!(&replies[..], [ClientReply::Ack { client_id, result: None }] if client_id == &rpc_id("drain"))
+        matches!(&replies[..], [ClientReply::Ack { client_id, result: None }] if *client_id == rpc_id("drain"))
     );
     assert!(
         f.snapshot()
@@ -1180,6 +1180,10 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
     );
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }

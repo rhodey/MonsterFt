@@ -194,7 +194,7 @@ fn three_independent_startups_commit_matching_halves() {
                 .borrow()
                 .iter()
                 .find_map(|reply| match reply {
-                    LocalReply::Ack { cid, state, .. } if cid == &rpc_id("reconcile") => *state,
+                    LocalReply::Ack { cid, state, .. } if *cid == rpc_id("reconcile") => *state,
                     _ => None,
                 })
                 .expect("reconcile returns its canonical DB1 page digest")
@@ -1035,7 +1035,7 @@ fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_clean
             assert!(proc.store.db().is_err());
             assert!(proc.fatal_error().is_none());
             assert!(
-                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if cid == &rpc_id("cleanup"))
+                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if *cid == rpc_id("cleanup"))
             );
         }
         assert_eq!(*observed.borrow(), vec!["error", "close"]);
@@ -1161,7 +1161,7 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     let cid = rpc_id("corrupt-gen");
     locals.procs[0].on_receive(
         wire::encode_frame(&OrderedInput {
-            cid: cid.clone(),
+            cid,
             tick_count: 2,
             timems: 2,
             input: Input::Tick,
@@ -1185,10 +1185,14 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
                 ..
             },
             ..
-        } if got_cid == &cid
+        } if *got_cid == cid
     ));
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }

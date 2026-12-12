@@ -1,5 +1,5 @@
 import test from 'tape'
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import { pack } from 'msgpackr'
 import * as utilm from '../src/utilm.js'
 import * as wire from '../src/wire.js'
@@ -85,15 +85,13 @@ test('repair commands and sessions separate member IDs from request identifiers'
   t.throws(() => utilm.validateCmdEntry({ nodes, quorum: 2 }, { ...command, repairComplete: 'z' }, 1n),
     isError(Err.MONSTER_CORRUPT), 'the nomination must still name a cluster member')
 
-  const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
+  const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
   const request = { type: 'repair_read_db2', cid: 1n, session, group: 0 }
   const apply = { ...request, cid: rpcId('read'), type: 'repair_db2_read' }
   t.equal(utilr.validateRepairMessage(request), request, 'repair RPCs accept short target and leader IDs')
   t.equal(utilm.validateApplyRequest(apply), apply, 'Apply repair work accepts the same member IDs')
   for (const cid of [0n, 1, '', 'a', 'a'.repeat(32)]) {
     t.throws(() => utilr.validateRepairMessage({ ...request, cid }), isError(Err.RPC_ILLEGAL))
-  }
-  for (const cid of ['', 'a', 'a'.repeat(31), 1n]) {
     t.throws(() => utilm.validateApplyRequest({ ...apply, cid }), isError(Err.RPC_ILLEGAL))
   }
   for (const changed of [{ target: '' }, { leader: '' }, { attempt: 'a' }]) {
@@ -130,7 +128,7 @@ test('local request types are validated independently of lifecycle state', (t) =
 })
 
 test('repair local requests and typed results have separate validation from cluster requests', (t) => {
-  const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
+  const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
   const identity = { cid: rpcId('repair-work'), session }
   const receipt = { seq: 1n, entry_hash: Buffer.alloc(16), local_digest: Buffer.alloc(16) }
   const prepare = { type: 'repair_db1_prepare', ...identity }

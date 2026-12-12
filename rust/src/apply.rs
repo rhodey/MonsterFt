@@ -390,7 +390,7 @@ impl<C: ApplyCallback> Apply<C> {
         check_transaction(db, &self.stop)?;
         db.prepare_cached("COMMIT")?.execute([])?;
         Ok(ApplyCompletion {
-            cid: request.cid.clone(),
+            cid: request.cid,
             tick_count: request.tick_count,
             receipt,
             outcomes,
@@ -499,7 +499,7 @@ impl<C: ApplyCallback> Apply<C> {
                     }
                 }
                 Request::Startup(request) => {
-                    let cid = request.cid().to_owned();
+                    let cid = request.cid();
                     let close = matches!(request, StartupRequest::Close { .. });
                     let result = match request {
                         StartupRequest::Hello { seed, .. } => self.hello(seed).map(|()| None),
@@ -544,7 +544,7 @@ impl<C: ApplyCallback> Apply<C> {
                     let mut readers_closed = false;
                     let repair = self.repair.clone();
                     let seed = self.seed.unwrap_or_default();
-                    let cid = request.cid.clone();
+                    let cid = request.cid;
                     let tick_count = request.tick_count;
                     // Only these owner-local handles remain accessible while the
                     // callback borrows DB2. Control never touches that connection.
@@ -672,7 +672,7 @@ fn parse_request(frame: &[u8]) -> Result<Request> {
         return Ok(Request::Repair(request));
     }
     let request: StartupRequest = local::decode_value(value)?;
-    if !crate::repair::types::is_cid(request.cid()) {
+    if request.cid() < 1 {
         return Err(Error::new(Code::RpcIllegal, "Apply request cid is illegal"));
     }
     Ok(Request::Startup(request))

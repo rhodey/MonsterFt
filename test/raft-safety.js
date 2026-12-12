@@ -1,4 +1,4 @@
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
@@ -161,7 +161,7 @@ test('successive donor DB1 replacements cannot revive a delayed grant when a num
     }
     const boundary = (target) => {
       const entry = pack({ type: 'repair_begin', repairPages: 256,
-        session: { target, attempt: rpcId(`copy-${target}`), leader: 'c', term: 1n } })
+        session: { target, attempt: attemptId(`copy-${target}`), leader: 'c', term: 1n } })
       for (const proc of c.procs) { proc.executor.enqueue(() => proc.engine.appendEntry(entry, () => {})) }
       const proposed = c.tick(c.proc.executor.timems)
       let committed

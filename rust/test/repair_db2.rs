@@ -49,7 +49,7 @@ fn pin(helper: &RepairDb2, s: &RepairSession, receipt: Receipt, busy: bool) -> V
     helper
         .receive(
             RepairApplyRequest::RepairDb2Pin {
-                cid: "p".repeat(32),
+                cid: 1,
                 session: s.clone(),
                 receipt,
                 pages: 8,
@@ -62,7 +62,7 @@ fn pin(helper: &RepairDb2, s: &RepairSession, receipt: Receipt, busy: bool) -> V
 async fn inventory(helper: &RepairDb2, s: &RepairSession) -> Inventory {
     let dispatch = helper.receive(
         RepairApplyRequest::RepairDb2Inventory {
-            cid: "i".repeat(32),
+            cid: 2,
             session: s.clone(),
         },
         &[1; 16],
@@ -99,7 +99,7 @@ async fn pin_precedes_new_writes_and_inventory_and_reads_share_snapshot() {
     for (group, hash) in old.hashes.iter().enumerate() {
         let dispatch = helper.receive(
             RepairApplyRequest::RepairDb2Read {
-                cid: "r".repeat(32),
+                cid: 3,
                 session: s.clone(),
                 group: group as u32,
             },
@@ -149,7 +149,7 @@ async fn release_retires_pending_inventory_and_cannot_close_newer_snapshot() {
     pin(&helper, &old, receipt.clone(), false);
     let dispatch = helper.receive(
         RepairApplyRequest::RepairDb2Inventory {
-            cid: "i".repeat(32),
+            cid: 2,
             session: old.clone(),
         },
         &[1; 16],
@@ -248,7 +248,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
     };
     let execute = |seq: i64, command: Option<&'static [u8]>| ApplyRequest::Execute {
         execute: Execute {
-            cid: format!("execute-{seq:024}"),
+            cid: (seq + 10) as u64,
             tick_count: seq + 1,
             term: 1,
             seq,
@@ -262,15 +262,11 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
     let controller = async {
         for request in [
             StartupRequest::Hello {
-                cid: "h".repeat(32),
+                cid: 11,
                 seed: [1; 16],
             },
-            StartupRequest::Open {
-                cid: "o".repeat(32),
-            },
-            StartupRequest::Ready {
-                cid: "y".repeat(32),
-            },
+            StartupRequest::Open { cid: 12 },
+            StartupRequest::Ready { cid: 13 },
         ] {
             send(wire::encode_frame(&request).unwrap().to_vec()).await;
             assert_eq!(
@@ -286,7 +282,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
         let s = session(8);
         send(
             wire::encode_frame(&RepairApplyRequest::RepairDb2Pin {
-                cid: "p".repeat(32),
+                cid: 1,
                 session: s.clone(),
                 receipt,
                 pages: 8,
@@ -323,11 +319,9 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
         assert!(done < total, "old snapshot must hold back checkpoint");
         if close_reader {
             send(
-                wire::encode_frame(&StartupRequest::Close {
-                    cid: "c".repeat(32),
-                })
-                .unwrap()
-                .to_vec(),
+                wire::encode_frame(&StartupRequest::Close { cid: 14 })
+                    .unwrap()
+                    .to_vec(),
             )
             .await;
             while !stop.is_stopped() {
@@ -339,12 +333,9 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             );
         } else {
             send(
-                wire::encode_frame(&RepairApplyRequest::RepairDb2Release {
-                    cid: "r".repeat(32),
-                    session: s,
-                })
-                .unwrap()
-                .to_vec(),
+                wire::encode_frame(&RepairApplyRequest::RepairDb2Release { cid: 3, session: s })
+                    .unwrap()
+                    .to_vec(),
             )
             .await;
             assert_eq!(
@@ -356,11 +347,9 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
         assert_eq!(done, total, "reader released while callback still waits");
         if !close_reader {
             send(
-                wire::encode_frame(&StartupRequest::Close {
-                    cid: "c".repeat(32),
-                })
-                .unwrap()
-                .to_vec(),
+                wire::encode_frame(&StartupRequest::Close { cid: 14 })
+                    .unwrap()
+                    .to_vec(),
             )
             .await;
             while !stop.is_stopped() {
@@ -369,8 +358,8 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
         }
         resumed.notify_one();
         assert_eq!(
-            field(&replies.recv().await.unwrap(), "cid").as_str(),
-            Some("cccccccccccccccccccccccccccccccc")
+            field(&replies.recv().await.unwrap(), "cid").as_u64(),
+            Some(14)
         );
         assert!(replies.recv().await.is_none());
         assert_eq!(storage::read_apply(&db).unwrap().seq, 1);
@@ -414,7 +403,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
     apply.open().unwrap();
     apply.ready().unwrap();
     let setup = Execute {
-        cid: "s".repeat(32),
+        cid: 15,
         tick_count: 1,
         term: 1,
         seq: 0,
@@ -452,7 +441,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
         .query_row("PRAGMA page_count", [], |row| row.get(0))
         .unwrap();
     let scrub = Execute {
-        cid: "x".repeat(32),
+        cid: 16,
         tick_count: 2,
         term: 1,
         seq: 1,

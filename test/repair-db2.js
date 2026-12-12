@@ -1,4 +1,4 @@
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -17,7 +17,7 @@ import * as Err from '../src/error.js'
 const seed = Buffer.alloc(16, 7)
 const turn = () => new Promise((resolve) => setImmediate(resolve))
 const session = (attempt='first') => ({
-  target: 'target', attempt: rpcId(attempt), leader: 'node', term: 3n, seq: 2n,
+  target: 'target', attempt: attemptId(attempt), leader: 'node', term: 3n, seq: 2n,
   hash: digestEntry(3n, Buffer.from(attempt)),
 })
 
@@ -274,7 +274,7 @@ test('Apply retires release-before-pin and cancels accepted work without reopeni
     const third = session('third')
     await f.pin(third)
     await f.send({ type: 'repair_db2_release', session: next })
-    t.equal(f.apply._repair.snapshot.session.attempt, rpcId('third'), 'old release cannot close a newer reader')
+    t.equal(f.apply._repair.snapshot.session.attempt, attemptId('third'), 'old release cannot close a newer reader')
     const wrongBoundary = await f.send({ type: 'repair_db2_inventory', session: { ...third, seq: 9n } })
     t.equal(wrongBoundary.code, Err.MONSTER_ILLEGAL)
     t.equal(f.errors.length, 0)

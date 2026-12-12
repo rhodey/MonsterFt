@@ -246,7 +246,7 @@ impl Cluster {
         self.input(
             id,
             Task::Submit {
-                client_id: client.into(),
+                client_id: client_key(client),
                 items: values.iter().map(|x| Bytes::copy_from_slice(x)).collect(),
             },
         )
@@ -445,7 +445,7 @@ fn forwarded_commands_and_replication_limits_preserve_pair_semantics() -> Result
     c.submit("2", "forwarded", &[b"a"])?;
     c.pump()?;
     assert!(
-        matches!(&c.nodes["2"].results[0],ClientReply::Ack{client_id,result:Some(result)} if client_id=="forwarded"&&result.cmd_seq==1)
+        matches!(&c.nodes["2"].results[0], ClientReply::Ack { client_id, result: Some(result) } if *client_id == client_key("forwarded") && result.cmd_seq == 1)
     );
     c.submit("1", "b", &[b"b"])?;
     c.submit("1", "c", &[b"c"])?;
@@ -483,17 +483,17 @@ fn drain_rejects_backlog_and_finishes_standalone_sync() -> Result<()> {
     c.input(
         "1",
         Task::Drain {
-            client_id: "drain".into(),
+            client_id: client_key("drain"),
         },
     )?;
     c.pump()?;
     assert_eq!(c.nodes["1"].executed, [0, 1]);
-    assert!(c.nodes["1"].results.iter().any(|r|matches!(r,ClientReply::Err{client_id,error} if client_id=="b"&&error.code==Some(Code::Draining))));
+    assert!(c.nodes["1"].results.iter().any(|r| matches!(r, ClientReply::Err { client_id, error } if *client_id == client_key("b") && error.code == Some(Code::Draining))));
     assert!(
         c.nodes["1"]
             .results
             .iter()
-            .any(|r| matches!(r,ClientReply::Ack{client_id,result:None} if client_id=="drain"))
+            .any(|r| matches!(r, ClientReply::Ack { client_id, result: None } if *client_id == client_key("drain")))
     );
     assert_eq!(c.nodes["1"].engine.applied_seq, 2);
     assert_eq!(c.entries("1")?.len(), 2);
@@ -576,9 +576,11 @@ fn early_no_quorum_result_does_not_close_before_sync_commits() -> Result<()> {
         }
     }
     assert_eq!(withheld.len(), 2);
-    assert!(c.nodes["1"].results.iter().any(|reply| matches!(reply,
+    assert!(
+        c.nodes["1"].results.iter().any(|reply| matches!(reply,
         ClientReply::Err { client_id, error }
-            if client_id == "impossible" && error.code == Some(Code::RepairNoQuorum))));
+            if *client_id == client_key("impossible") && error.code == Some(Code::RepairNoQuorum)))
+    );
     assert!(c.nodes["1"].engine.fatal_error().is_none());
     assert_eq!(c.nodes["1"].engine.commit_seq, 1);
     assert_eq!(c.nodes["1"].store.log.seq, 2);
@@ -1355,7 +1357,7 @@ fn fixed_network_latency_measures_the_replication_round_saved_by_pairing() -> Re
         assert_eq!(network.cluster.nodes["1"].results.len(), COMMANDS);
         for (index, reply) in network.cluster.nodes["1"].results.iter().enumerate() {
             assert!(
-                matches!(reply,ClientReply::Ack{client_id,result:Some(result)} if client_id==&format!("latency-{index}") && result.cmd_seq==(index*2+1) as i64 && result.results==vec![Outcome::Fulfilled(Value::Binary(b"value".to_vec()))])
+                matches!(reply, ClientReply::Ack { client_id, result: Some(result) } if *client_id == client_key(&format!("latency-{index}")) && result.cmd_seq == (index * 2 + 1) as i64 && result.results == vec![Outcome::Fulfilled(Value::Binary(b"value".to_vec()))])
             );
         }
     }
@@ -1440,6 +1442,13 @@ fn network_floor_uses_fast_quorum_path_and_excludes_final_sync_from_first_reply(
 
 fn rpc_id(value: impl AsRef<str>) -> String {
     format!("{:0<32}", value.as_ref())
+}
+fn client_key(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 #[test]
@@ -1695,7 +1704,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
     let mut cancelled_c = false;
     for index in 0..5 {
         let submitted = node.input(Task::Submit {
-            client_id: format!("c{index}"),
+            client_id: (index + 1) as u64,
             items: vec![Bytes::from_static(b"one")],
         })?;
         let cmd_cid = submitted
@@ -2192,7 +2201,7 @@ fn repair_input_validates_result_payloads() -> Result<()> {
         hash: Some([9; 16]),
     };
     let make = |result| RepairResult {
-        cid: rpc_id("reply"),
+        cid: 10,
         session: session.clone(),
         result: Some(result),
         error: None,
@@ -2396,9 +2405,8 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                         == Some("repair_db2_pin") =>
             {
                 let cid = monsterft::rpc::field(val, "cid")
-                    .and_then(Value::as_str)
-                    .unwrap()
-                    .to_owned();
+                    .and_then(Value::as_u64)
+                    .unwrap();
                 let session: RepairSession =
                     rmpv::ext::from_value(monsterft::rpc::field(val, "session").unwrap().clone())
                         .unwrap();
@@ -2415,12 +2423,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                     && monsterft::rpc::field(val, "type").and_then(Value::as_str)
                         == Some("repair_db1_prepare") =>
             {
-                Some(
-                    monsterft::rpc::field(val, "cid")
-                        .and_then(Value::as_str)
-                        .unwrap()
-                        .to_owned(),
-                )
+                monsterft::rpc::field(val, "cid").and_then(Value::as_u64)
             }
             _ => None,
         })
@@ -2463,12 +2466,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                     && monsterft::rpc::field(val, "type").and_then(Value::as_str)
                         == Some("repair_db2_inventory") =>
             {
-                Some(
-                    monsterft::rpc::field(val, "cid")
-                        .and_then(Value::as_str)
-                        .unwrap()
-                        .to_owned(),
-                )
+                monsterft::rpc::field(val, "cid").and_then(Value::as_u64)
             }
             _ => None,
         })

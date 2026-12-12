@@ -88,9 +88,9 @@ pub(crate) struct LocalRepair {
     db1: Option<ImageInfo>,
     report: Option<RepairReport>,
     failed: bool,
-    pin_cid: Option<String>,
-    inventory_cid: Option<String>,
-    prepare_cid: Option<String>,
+    pin_cid: Option<u64>,
+    inventory_cid: Option<u64>,
+    prepare_cid: Option<u64>,
 }
 #[derive(Clone, Debug)]
 struct Ready {
@@ -172,8 +172,8 @@ pub(crate) struct RepairState {
     pub donor: Option<Donor>,
     pub local: Option<LocalRepair>,
     pub requests: BTreeMap<u64, Pending>,
-    pub reads: BTreeMap<String, Read>,
-    pub releases: BTreeMap<String, Release>,
+    pub reads: BTreeMap<u64, Read>,
+    pub releases: BTreeMap<u64, Release>,
     retired: BTreeSet<AttemptKey>,
     followers: BTreeMap<(AttemptKey, String), FollowerRelease>,
     follower_release_order: u64,
@@ -308,8 +308,8 @@ impl Engine {
             self.release_local(ctx, &old, None)?;
         }
         let receipt = self.repair.last_receipt.clone();
-        let pin_cid = self.random.cid();
-        let prepare_cid = (session.leader == self.id).then(|| self.random.cid());
+        let pin_cid = self.next_local_cid();
+        let prepare_cid = (session.leader == self.id).then(|| self.next_local_cid());
         self.repair.local = Some(LocalRepair {
             session: session.clone(),
             blocked: true,
@@ -317,9 +317,9 @@ impl Engine {
             db1: None,
             report: None,
             failed: false,
-            pin_cid: Some(pin_cid.clone()),
+            pin_cid: Some(pin_cid),
             inventory_cid: None,
-            prepare_cid: prepare_cid.clone(),
+            prepare_cid,
         });
         self.repair.pin_after_commit = Some(session.clone());
         if let Some(donor) = self
@@ -398,8 +398,7 @@ impl Engine {
         match input {
             RepairInput::RepairDb2PinResult { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
-                    l.pin_cid.as_deref() == Some(&reply.cid)
-                        && l.session.same_session(&reply.session)
+                    l.pin_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
                     return Ok(());
                 };
@@ -426,14 +425,14 @@ impl Engine {
                     })?;
                     self.report_to_leader(ctx, &session, message)?;
                 }
-                let cid = self.random.cid();
+                let cid = self.next_local_cid();
                 if let Some(local) = self
                     .repair
                     .local
                     .as_mut()
                     .filter(|l| l.session.same_session(&session))
                 {
-                    local.inventory_cid = Some(cid.clone());
+                    local.inventory_cid = Some(cid);
                     self.repair_output(
                         ctx,
                         "apply",
@@ -444,8 +443,7 @@ impl Engine {
             }
             RepairInput::RepairDb2InventoryResult { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
-                    l.inventory_cid.as_deref() == Some(&reply.cid)
-                        && l.session.same_session(&reply.session)
+                    l.inventory_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
                     return Ok(());
                 };
@@ -483,8 +481,7 @@ impl Engine {
             }
             RepairInput::RepairDb1PrepareFinish { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
-                    l.prepare_cid.as_deref() == Some(&reply.cid)
-                        && l.session.same_session(&reply.session)
+                    l.prepare_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
                     return Ok(());
                 };
@@ -974,9 +971,9 @@ impl Engine {
         self.repair
             .releases
             .retain(|_, r| !r.session.same_attempt(session));
-        let cid = self.random.cid();
+        let cid = self.next_local_cid();
         self.repair.releases.insert(
-            cid.clone(),
+            cid,
             Release {
                 session: session.clone(),
                 remote,
@@ -1143,9 +1140,9 @@ impl Engine {
         group: u32,
         action: ReadAction,
     ) -> Result<()> {
-        let cid = self.random.cid();
+        let cid = self.next_local_cid();
         self.repair.reads.insert(
-            cid.clone(),
+            cid,
             Read {
                 session: session.clone(),
                 action,

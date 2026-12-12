@@ -50,7 +50,7 @@ fn persist(f: &Protocol, execute: &Execute, outcomes: Vec<Outcome>) -> ApplyComp
     storage::write_receipt(&db, &receipt).unwrap();
     db.execute_batch("COMMIT").unwrap();
     ApplyCompletion {
-        cid: execute.cid.clone(),
+        cid: execute.cid,
         tick_count: execute.tick_count,
         receipt,
         outcomes,
@@ -707,8 +707,7 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
         output.to == "gate"
             && output.message.as_map().is_some_and(|fields| {
                 fields.iter().any(|(key, value)| {
-                    key.as_str() == Some("clientId")
-                        && value.as_str() == Some(rpc_id("drain").as_str())
+                    key.as_str() == Some("clientId") && value.as_u64() == Some(rpc_id("drain"))
                 })
             })
     }));
@@ -737,8 +736,7 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
         output.to == "gate"
             && output.message.as_map().is_some_and(|fields| {
                 fields.iter().any(|(key, value)| {
-                    key.as_str() == Some("clientId")
-                        && value.as_str() == Some(rpc_id("drain").as_str())
+                    key.as_str() == Some("clientId") && value.as_u64() == Some(rpc_id("drain"))
                 })
             })
     }));
@@ -813,6 +811,10 @@ fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
     }
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }

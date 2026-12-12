@@ -157,7 +157,7 @@ impl Engine {
         }
         true
     }
-    pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: String) -> Result<()> {
+    pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: u64) -> Result<()> {
         self.draining = true;
         self.cancel_scrub_timer(ctx);
         self.drain_requests.push(client_id);
@@ -181,7 +181,7 @@ impl Engine {
         hash: Hash,
         entry: Option<Entry>,
     ) -> Result<()> {
-        let cid = self.random.cid();
+        let cid = self.next_local_cid();
         let (items, match_index, scrub, repair_complete) = match entry {
             Some(Entry::Cmd {
                 items,
@@ -195,7 +195,7 @@ impl Engine {
         // Reports belong to this execution, including any received before Apply finishes.
         self.reports.clear();
         self.pending_apply = Some(PendingApply {
-            cid: cid.clone(),
+            cid,
             term,
             seq,
             hash,
@@ -681,7 +681,7 @@ impl Engine {
     pub(crate) fn receive_apply_error(
         &mut self,
         ctx: &mut Context<'_>,
-        cid: String,
+        cid: u64,
         tick_count: i64,
         error: Error,
     ) -> Result<()> {
@@ -793,7 +793,7 @@ impl Engine {
     pub(crate) fn submit(
         &mut self,
         ctx: &mut Context<'_>,
-        client_id: String,
+        client_id: u64,
         items: Vec<Bytes>,
     ) -> Result<()> {
         let mut request = CommandRequest {

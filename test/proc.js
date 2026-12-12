@@ -87,7 +87,7 @@ test('Proc hello retains one seed and initializes randomness only on leaving hel
     t.equal(f.request(0, { type: 'hello', seed }).type, 'ack', 'repeated hello acknowledged')
     t.equal(f.procs[0].random, null, 'hello does not initialize or advance RNG')
     t.equal(f.request(0, { type: 'open' }).type, 'ack')
-    t.equal(f.procs[0].random.cid(), new Random(seed).cid(), 'first draw uses complete shared state')
+    t.equal(f.procs[0].random.rpcCid(), new Random(seed).rpcCid(), 'first draw uses complete shared state')
     const badHello = f.request(0, { type: 'hello', seed })
     t.equal(badHello?.type, 'err', 'post-hello startup returns ERR instead of ACK')
     t.equal(badHello?.code, Err.MONSTER_ILLEGAL)

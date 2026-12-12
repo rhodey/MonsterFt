@@ -469,12 +469,12 @@ test('Gate duplicate client IDs reject the new call without replacing or queuing
     await h.gate.open()
     let first
     let duplicate
-    const randomUUID = crypto.randomUUID
+    const nextClientId = h.gate._nextClientId
     try {
-      crypto.randomUUID = () => rpcId('same-client-id')
+      h.gate._nextClientId = () => rpcId('same-client-id')
       first = h.gate.append(Buffer.from('first'))
       duplicate = h.gate.appendBatch([Buffer.from('duplicate')])
-    } finally { crypto.randomUUID = randomUUID }
+    } finally { h.gate._nextClientId = nextClientId }
     first.catch(() => {})
     await assert.rejects(duplicate, { code: Err.MONSTER_ILLEGAL, message: 'duplicate client id' })
     await immediate()

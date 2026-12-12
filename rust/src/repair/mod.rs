@@ -71,7 +71,7 @@ impl Engine {
         if self.repair.next.as_ref().is_some_and(|next| next.due) {
             let next = self.repair.next.take().unwrap();
             return Ok(Some(CommandRequest {
-                target: CallTarget::Local(String::new()),
+                target: CallTarget::Internal,
                 items: Vec::new(),
                 replied: false,
                 scrub: None,
@@ -103,7 +103,7 @@ impl Engine {
                 ));
             }
             return Ok(Some(CommandRequest {
-                target: CallTarget::Local(String::new()),
+                target: CallTarget::Internal,
                 items: Vec::new(),
                 replied: false,
                 repair_complete: None,

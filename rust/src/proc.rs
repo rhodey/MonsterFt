@@ -7,11 +7,7 @@ use crate::{
     executor::Executor,
     local::{self, Input, LocalReply, OrderedInput, Received, SendFrame, StartupRequest},
     protocol,
-    repair::{
-        RepairTask,
-        db1::RepairDb1,
-        types::{RepairIdentity, is_cid},
-    },
+    repair::{RepairTask, db1::RepairDb1, types::RepairIdentity},
     rpc::{Diagnostic, GateNotice, Output, OutputMessage},
     startup::{Startup, StartupAction},
     storage::{ProcRole, ProtocolStore},
@@ -201,11 +197,11 @@ impl Proc {
     }
 
     fn startup_request(&mut self, request: StartupRequest) -> Result<()> {
-        if !is_cid(request.cid()) {
+        if request.cid() < 1 {
             return Err(Error::new(Code::RpcIllegal, "Proc request cid is illegal"));
         }
         if matches!(request, StartupRequest::Close { .. }) {
-            let cid = request.cid().to_owned();
+            let cid = request.cid();
             let reply = match self.close() {
                 Ok(()) => LocalReply::ack(cid),
                 Err(error) => LocalReply::Err {
@@ -279,11 +275,11 @@ impl Proc {
             },
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
-                client_id: client_id.clone(),
+                client_id: *client_id,
                 items: items.clone(),
             },
             Input::Drain { client_id } => Task::Drain {
-                client_id: client_id.clone(),
+                client_id: *client_id,
             },
             Input::ApplyResult { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.
@@ -301,7 +297,7 @@ impl Proc {
                         let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
                             Error::new(Code::RpcIllegal, "Proc apply_result reply is illegal")
                         })?;
-                        if !crate::repair::types::is_cid(&cid) {
+                        if cid < 1 {
                             return Err(Error::new(
                                 Code::RpcIllegal,
                                 "Proc apply_result reply is illegal",
@@ -326,7 +322,7 @@ impl Proc {
                         let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
                             Error::new(Code::RpcIllegal, "Proc apply_result reply is illegal")
                         })?;
-                        if !crate::repair::types::is_cid(&cid) {
+                        if cid < 1 {
                             return Err(Error::new(
                                 Code::RpcIllegal,
                                 "Proc apply_result reply is illegal",
@@ -496,7 +492,7 @@ impl Proc {
                     error
                 };
                 self.fatal(error.clone());
-                if is_cid(&input.cid) {
+                if input.cid >= 1 {
                     self.send_best_effort(LocalReply::Err {
                         cid: input.cid,
                         error: error.without_stack(),
@@ -554,13 +550,12 @@ impl Proc {
             }
             return;
         }
-        let mut reply_cid: Option<String> = None;
+        let mut reply_cid: Option<u64> = None;
         let processed = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let value: Value = wire::decode_frame(&frame)?;
             reply_cid = local::field(&value, "cid")
-                .and_then(Value::as_str)
-                .filter(|cid| is_cid(cid))
-                .map(ToOwned::to_owned);
+                .and_then(Value::as_u64)
+                .filter(|cid| *cid >= 1);
             let kind = local::kind(&value)?;
             if matches!(
                 kind,
@@ -599,12 +594,12 @@ impl Proc {
             }
             if kind == "repair_db1_prepare" && self.is_open() {
                 let identity: RepairIdentity = local::decode_value(value)?;
-                if !is_cid(&identity.cid) {
+                if identity.cid < 1 {
                     return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
                 }
                 identity.session.validate(true)?;
                 let work = self.repair1.prepare(&identity.session);
-                let cid = identity.cid.clone();
+                let cid = identity.cid;
                 self.preparation = Some((identity, work));
                 self.send_reply(LocalReply::ack(cid));
                 return Ok(());

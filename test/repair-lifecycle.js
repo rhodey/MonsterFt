@@ -1,4 +1,4 @@
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -14,7 +14,7 @@ import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
 import { pause, until } from './helper.js'
 
-const session = () => ({ target: 'a', attempt: rpcId('attempt'), leader: 'b', term: 4n,
+const session = () => ({ target: 'a', attempt: attemptId('attempt'), leader: 'b', term: 4n,
   seq: 10n, hash: Buffer.alloc(16, 9) })
 const settings = (fields = {}) => ({ repairPages: 8, repairTimeout: 1_000,
   rpcTimeout: 20, retryms: 5, deadline: Date.now() + 1_000, ...fields })
@@ -442,7 +442,7 @@ test('Gate retires DB1 preparation when an accepted asynchronous completion was 
   gate._open = true
   gate._enqueue = (input) => inputs.push(input)
   const earlier = session()
-  const current = { ...session(), attempt: rpcId('new-attempt') }
+  const current = { ...session(), attempt: attemptId('new-attempt') }
   const sessions = new Map([[rpcId('old-work'), earlier], [rpcId('new-work'), current]])
   const complete = (role, cid) => gate.onReceive(wire.encodeFrame({
     type: 'repair_db1_prepare_result', cid, session: sessions.get(cid),

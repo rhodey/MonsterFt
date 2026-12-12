@@ -209,7 +209,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   requestRepairDb2Pin(local) {
-    local.db2PinCid = this.random.cid()
+    local.db2PinCid = this.nextLocalCid()
     this.output('apply', { type: 'repair_db2_pin', cid: local.db2PinCid,
       session: local.session, receipt: local.receipt, pages: local.pages })
   }
@@ -235,7 +235,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   requestRepairDb2Inventory(local) {
-    local.db2InventoryCid = this.random.cid()
+    local.db2InventoryCid = this.nextLocalCid()
     this.output('apply', { type: 'repair_db2_inventory', cid: local.db2InventoryCid, session: local.session })
   }
 
@@ -255,7 +255,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   requestRepairDb1Prepare(local) {
-    local.db1PrepareCid = this.random.cid()
+    local.db1PrepareCid = this.nextLocalCid()
     this.output('gate', { type: 'repair_db1_prepare', cid: local.db1PrepareCid, session: local.session })
   }
 
@@ -278,7 +278,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   requestRepairDb2Read(session, group, callback) {
-    const cid = this.random.cid()
+    const cid = this.nextLocalCid()
     this.db2Reads.set(cid, { session, callback })
     this.output('apply', { type: 'repair_db2_read', cid, session, group })
   }
@@ -293,7 +293,7 @@ class RepairEngine extends MonsterEngine {
   }
 
   requestRepairDb2Release(session, callback) {
-    const cid = this.random.cid()
+    const cid = this.nextLocalCid()
     this.db2Releases.set(cid, { session, callback })
     this.output('apply', { type: 'repair_db2_release', cid, session })
   }
@@ -681,7 +681,7 @@ class RepairEngine extends MonsterEngine {
       if (![Err.RPC_ILLEGAL, Err.NOT_LEADER, Err.TERM_DIFF, Err.REPAIR_BUSY, Err.REPAIR_FAILED].includes(error.code)) {
         throw error
       }
-      if (util.isRpcCid(message.cid)) { this.rpcError(from, message.cid, error) }
+      if (util.isCid(message.cid)) { this.rpcError(from, message.cid, error) }
       else { this.warn(error) }
     }
   }
