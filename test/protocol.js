@@ -191,7 +191,7 @@ test('delayed Proc receipt import holds the next Apply request until all three c
     local({ id, from, to, frame, deliver }) {
       if (id !== slow || from !== 'gate' || to !== 'procC' || firstSeq === null) { return }
       const message = decodeFrame(frame)
-      if (message.type === 'apply_result' && message.reply?.receipt?.seq === firstSeq) {
+      if (message.type === 'apply_result' && decodeFrame(message.frame)?.receipt?.seq === firstSeq) {
         resumeProcC = deliver
         return false
       }

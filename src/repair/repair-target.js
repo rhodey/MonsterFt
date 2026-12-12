@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import * as Err from '../error.js'
 import * as wire from '../wire.js'
-import { raftSchemas } from '../util.js'
+import { raftSchemas, MAX_UINT64 } from '../util.js'
 import * as utilr from './utilr.js'
 import { databasePaths } from '../storage.js'
 import {
@@ -12,6 +12,10 @@ import {
 const error = (message, code) => new Err.ErrorWithCode(message, code)
 const same = (a, b) => wire.encodePayload(a).equals(wire.encodePayload(b))
 const noop = () => {}
+const randomRpcCid = () => {
+  const value = crypto.randomBytes(8).readBigUInt64LE(0)
+  return value === 0n ? 1n : value
+}
 
 function envelope(gate, frame) {
   const value = wire.decodeFrame(frame)
@@ -37,9 +41,16 @@ class RepairTarget {
     this.waiters = new Set()
     this.writers = []
     this.failure = null
+    this.nextCid = randomRpcCid()
     this.timer = setTimeout(() => this.close(
       error('online repair deadline expired', Err.REPAIR_TIMEOUT),
     ), Math.max(0, settings.deadline - Date.now()))
+  }
+
+  nextRpcCid() {
+    const cid = this.nextCid
+    this.nextCid = cid === MAX_UINT64 ? 1n : cid + 1n
+    return cid
   }
 
   checkActive = () => {
@@ -83,7 +94,8 @@ class RepairTarget {
     catch (err) { this.gate._emitSafe('warn', Err.wrapError(err)); return }
     const session = this.session ?? this.admission
     const schema = message.type === 'append' ? raftSchemas.append
-      : message.type === 'vote_request' ? raftSchemas.voteRequest : null
+      : message.type === 'vote_request' ? raftSchemas.voteRequest
+      : message.type === 'commit' ? raftSchemas.commit : null
     if (schema?.safeParse(message).success) {
       if (message.term > this.observedTerm) { this.observedTerm = message.term }
       if (session && message.term > session.term) {
@@ -107,7 +119,7 @@ class RepairTarget {
       this.checkActive()
       try {
         return await new Promise((resolve, reject) => {
-          const cid = crypto.randomUUID()
+          const cid = this.nextRpcCid()
           const finish = (err, reply) => {
             const pending = this.requests.get(cid)
             if (!pending) { return }
@@ -143,7 +155,7 @@ class RepairTarget {
     } finally { image?.close() }
   }
 
-  async admit(inventory) {
+  async admit() {
     while (true) {
       this.checkActive()
       const responses = await Promise.allSettled(this.gate.nodes.filter((id) => id !== this.gate.id)
@@ -163,7 +175,7 @@ class RepairTarget {
         if (term < this.observedTerm) { continue }
         try {
           const reply = await this.request(leader, 'repair_request', {
-            term, attempt: this.attempt, repairPages: this.settings.repairPages, inventory,
+            term, attempt: this.attempt, repairPages: this.settings.repairPages,
           })
           this.checkActive()
           if (reply.accepted !== true || reply.attempt !== this.attempt ||
@@ -189,18 +201,17 @@ class RepairTarget {
       if (reply.pending === true) { await this.wait(); continue }
       const parsed = utilr.repairStatusSchema.safeParse(reply)
       if (!parsed.success) { throw error('repair status is illegal', Err.RPC_ILLEGAL) }
-      const { session, boundary, db1, db2, groups } = reply
+      const { session, boundary, db1, db2 } = reply
       if (session.target !== this.gate.id || session.attempt !== this.attempt ||
           session.leader !== admission.leader || session.term !== admission.term ||
           boundary.seq !== session.seq || !same(boundary.hash, session.hash) ||
           (db1.pageSize & (db1.pageSize - 1)) !== 0 || (db2.pageSize & (db2.pageSize - 1)) !== 0 ||
           db2.repairPages !== this.settings.repairPages ||
-          db2.hashes.length !== Math.ceil(db2.pageCount / db2.repairPages) ||
-          groups.some((group) => group >= db2.hashes.length)) {
+          utilr.hashCount(db2.hashes) !== Math.ceil(db2.pageCount / db2.repairPages)) {
         throw error('repair status is illegal', Err.RPC_ILLEGAL)
       }
       this.session = session
-      return { session, boundary, db1, db2, groups }
+      return { session, boundary, db1, db2 }
     }
   }
 
@@ -242,11 +253,15 @@ class RepairTarget {
       throw error('DB1 repair completion is illegal', Err.RPC_ILLEGAL)
     }
     for (const writer of db1Writers) { writer.finish(db1Complete.pageCount) }
-    const groups = full ? db2.hashes.map((_, index) => index) : status.groups
-    for (const group of groups) {
-      if (!Number.isInteger(group) || group < 0 || group >= db2.hashes.length) {
-        throw error('DB2 repair group is illegal', Err.RPC_ILLEGAL)
+    const groupCount = utilr.hashCount(db2.hashes)
+    const oldCount = full ? 0 : utilr.hashCount(inventory.hashes)
+    const groups = []
+    for (let index = 0; index < groupCount; index++) {
+      if (full || index >= oldCount || !utilr.hashEqualsAt(inventory.hashes, db2.hashes, index)) {
+        groups.push(index)
       }
+    }
+    for (const group of groups) {
       const start = group * db2.repairPages + 1
       const count = Math.min(db2.repairPages, db2.pageCount - start + 1)
       const reply = await this.read('repair_read_db2', { group }, start, count)
@@ -263,10 +278,11 @@ class RepairTarget {
   }
 
   async run() {
+    let inventoryPromise = null
     try {
-      const inventory = await this.inventory()
-      const admission = await this.admit(inventory)
-      const status = await this.status(admission)
+      const admission = await this.admit()
+      inventoryPromise = this.inventory()
+      const [inventory, status] = await Promise.all([inventoryPromise, this.status(admission)])
       await this.install(inventory, status)
       return this.session
     } catch (err) {
@@ -275,12 +291,13 @@ class RepairTarget {
         try {
           Promise.resolve(this.gate._send(session.leader, wire.encodeFrame({
             to: session.leader, message: {
-              from: this.gate.id, type: 'repair_cancel', cid: crypto.randomUUID(), session,
+              from: this.gate.id, type: 'repair_cancel', cid: this.nextRpcCid(), session,
             },
           }))).catch(noop)
         } catch { }
       }
       this.close(err)
+      if (inventoryPromise !== null) { await inventoryPromise.catch(noop) }
       throw err
     }
   }
@@ -294,6 +311,7 @@ class RepairInstalled {
     this.session = session
     this.settings = settings
     this.cid = null
+    this.nextCid = randomRpcCid()
     this.timer = null
     this.active = true
     this.change = (status) => {
@@ -308,9 +326,15 @@ class RepairInstalled {
     this.send()
   }
 
+  nextRpcCid() {
+    const cid = this.nextCid
+    this.nextCid = cid === MAX_UINT64 ? 1n : cid + 1n
+    return cid
+  }
+
   send() {
     if (!this.active || !this.gate.isOpen) { return }
-    const cid = this.cid = crypto.randomUUID()
+    const cid = this.cid = this.nextRpcCid()
     const retry = () => { if (this.cid === cid) { this.retry() } }
     this.timer = setTimeout(retry, this.settings.rpcTimeout)
     try {

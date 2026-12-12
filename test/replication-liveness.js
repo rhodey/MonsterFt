@@ -67,8 +67,8 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
       const receipt = { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) }
       db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
         .run(receipt.seq, receipt.entry_hash, receipt.local_digest)
-      return input('apply_result', { reply: { type: 'ack', cid: execute.cid,
-        tickCount: execute.tickCount, receipt, outcomes: [] } })
+      return input('apply_result', { frame: wire.encodeFrame({ type: 'ack', cid: execute.cid,
+        tickCount: execute.tickCount, receipt, outcomes: [] }) })
     },
     close() {
       for (const member of procs) { member.close() }
@@ -121,7 +121,7 @@ test('backtracking handles equal, longer divergent and empty follower logs', (t)
       // These are legal uncommitted histories received from an earlier leader.
       for (const [f, term, length] of [[a, 2n, 100], [b, 1n, followerLength]]) {
         if (length === 0) { continue }
-        f.rpc({ type: 'append', cid: rpcId('old-history'), term: 3n, termP: -1n, seqP: -1n,
+        f.rpc({ type: 'append', cid: 1n, term: 3n, termP: -1n, seqP: -1n,
           commitSeq: -1n, data: Array.from({ length }, () => ({ term, entry: Buffer.alloc(0) })),
         }, 'c')
       }
@@ -169,7 +169,7 @@ test('backtracking handles equal, longer divergent and empty follower logs', (t)
 test('stale-term backtracking replies cannot keep a follower live', (t) => {
   const f = fixture()
   try {
-    f.rpc({ type: 'append', cid: rpcId('old-history'), term: 1n, termP: -1n, seqP: -1n,
+    f.rpc({ type: 'append', cid: 1n, term: 1n, termP: -1n, seqP: -1n,
       commitSeq: -1n, data: Array.from({ length: 9 }, () => ({ term: 1n, entry: Buffer.alloc(0) })),
     })
     let page = f.page(f.elect())

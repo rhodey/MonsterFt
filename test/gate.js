@@ -373,7 +373,7 @@ test('Gate sends each ordered operation directly in its type field', async (t) =
     t.deepEqual(inputs.find(({ message }) => message.type === 'cluster_message').message.frame,
       remote, 'cluster message retains the original remote frame')
     const apply = inputs.find(({ message }) => message.type === 'apply_result').message
-    t.equal(apply.reply.type, 'ack', 'Apply completion keeps its own ACK type')
+    t.equal(wire.decodeFrame(apply.frame).type, 'ack', 'Apply completion keeps its own checksummed ACK frame')
     t.deepEqual(h.errors, [])
   } finally { await h.gate.close() }
   t.end()
@@ -469,12 +469,12 @@ test('Gate duplicate client IDs reject the new call without replacing or queuing
     await h.gate.open()
     let first
     let duplicate
-    const randomUUID = crypto.randomUUID
+    const nextClientId = h.gate._nextClientId
     try {
-      crypto.randomUUID = () => rpcId('same-client-id')
+      h.gate._nextClientId = () => rpcId('same-client-id')
       first = h.gate.append(Buffer.from('first'))
       duplicate = h.gate.appendBatch([Buffer.from('duplicate')])
-    } finally { crypto.randomUUID = randomUUID }
+    } finally { h.gate._nextClientId = nextClientId }
     first.catch(() => {})
     await assert.rejects(duplicate, { code: Err.MONSTER_ILLEGAL, message: 'duplicate client id' })
     await immediate()
@@ -512,7 +512,7 @@ test('Gate duplicate local CIDs reject the new request without replacing or send
     t.deepEqual(h.errors, [])
     const completion = executionReply(message)
     h.reply('apply', completion)
-    t.deepEqual(await first, completion, 'the original request still receives its reply')
+    t.deepEqual(wire.decodeFrame(await first), completion, 'the original request still receives its reply frame')
     t.equal(h.gate._requests.size, 0)
   } finally { await h.gate.close() }
   t.end()
@@ -1591,7 +1591,7 @@ test('Gate preserves supported protocol events', async (t) => {
     { type: 'change' },
     { type: 'commit', seq: 3n },
     { type: 'cmd', cmdSeq: 3n, cmdCount: 1 },
-    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [] },
+    { type: 'sync', cmdSeq: 3n, syncSeq: 4n, quorum: true, agree: ['a', 'b'], disagree: [], outcomes: [[0, 'work']] },
   ]
   const h = harness({
     outputs: (input) => input.type === 'append'
@@ -1610,7 +1610,7 @@ test('Gate preserves supported protocol events', async (t) => {
     t.deepEqual(events[0][1], status, 'change contains only the seven status fields')
     t.equal(events[1][1], 3n)
     t.deepEqual(events[2][1], messages[2])
-    t.deepEqual(events[3][1], messages[3])
+    t.deepEqual(events[3][1], { ...messages[3], outcomes: [{ status: 'fulfilled', value: 'work' }] })
     t.equal(h.errors.length, 0, 'duplicate and unrelated client results remain ignored')
     t.ok(h.requests.every(({ to }) => [...procs, 'apply'].includes(to)),
       'Gate handles its outputs without an additional localSend')
@@ -1845,8 +1845,9 @@ test('Gate validates event-specific fields before delivery', async (t) => {
   const messages = [
     { type: 'commit' }, { type: 'commit', seq: -1n },
     { type: 'cmd', cmdSeq: 1n }, { type: 'cmd', cmdSeq: 1n, cmdCount: -1 },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [] },
-    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [] },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: 'yes', agree: ['a', 'b'], disagree: [], outcomes: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: true, agree: [4], disagree: [], outcomes: null },
+    { type: 'sync', cmdSeq: 1n, syncSeq: 2n, quorum: false, agree: [], disagree: ['a', 'b'], outcomes: [[0, 'work']] },
   ]
   for (const message of messages) {
     const h = harness({ outputs: (input) => input.type === 'append' ? [wire.encodePayload({

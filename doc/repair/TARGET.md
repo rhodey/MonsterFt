@@ -60,7 +60,8 @@ Sends a repair request with a bounded response wait and optional retry for
 
 ### findings
 
-no findings
+- **Deferred: repair RPCs share the derived Raft `rpcTimeout` (`30%` of `electionTimeout`, default 450 ms).**
+  Large single-frame repair RPCs (`repair_report`, `repair_status`, `repair_read_db1`, `repair_read_db2`, `repair_fetch`) can time out and trigger full-frame retries on slower links or very large databases. Future work is to support overriding `rpcTimeout` or configuring a repair-specific RPC timeout.
 
 ## `RepairTarget.inventory`
 
@@ -101,8 +102,10 @@ no findings
 
 ## `RepairTarget.install`
 
-Installs the donated DB1 and required DB2 groups, validates the committed result,
-and clears the incomplete-installation marker.
+Diffs the target's local DB2 inventory against the donor's packed group hashes
+(or selects all groups for full replacement), installs the donated DB1 and
+required DB2 groups, validates the committed result, and clears the
+incomplete-installation marker.
 
 ### findings
 
@@ -110,8 +113,9 @@ no findings
 
 ## `RepairTarget.run`
 
-Runs inventory, admission, and installation, cancelling an admitted attempt
-when target repair fails.
+Admits the attempt, runs local DB2 inventory concurrently with donor status
+polling, installs the result, and cancels an admitted attempt when target
+repair fails.
 
 ### findings
 

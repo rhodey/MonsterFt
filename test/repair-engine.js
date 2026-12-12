@@ -1,4 +1,4 @@
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { protocol, messages, append, record, cmd } from './fixtures/protocol.js'
 import { pack } from 'msgpackr'
@@ -8,18 +8,19 @@ import * as wire from '../src/wire.js'
 import * as utilr from '../src/repair/utilr.js'
 
 const hash = (value) => Buffer.alloc(16, value)
+const packHashes = (...values) => Buffer.concat(values.map((value) => hash(value)))
 const page = (reply, to) => messages(reply, 'append', to).find((message) => message.data)
 const envelope = (reply, type, to) => messages(reply, type, to)[0]
 
 function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   const f = protocol({ repairPages: 2, ...options }, nodes).leader()
-  let nextCid = 0
-  const rpc = (type, fields, from=nodes.at(-1)) => f.rpc({ type, cid: rpcId(`repair-${++nextCid}`), ...fields }, from)
+  let nextCid = 0n
+  const rpc = (type, fields, from=nodes.at(-1)) => f.rpc({ type, cid: ++nextCid, ...fields }, from)
   const ack = (message, from) => f.rpc({ type: 'ack', term: message.term,
     cid: message.cid, seq: message.seqP + 1n }, from)
   const receipt = f.proc.engine.lastReceipt
   const report = (fields={}) => ({ receipt, pageSize: 4096, pageCount: 4, autoVacuum: 0,
-    hashes: [hash(1), hash(2)], ...fields })
+    hashes: packHashes(1, 2), ...fields })
   const local = (request, result) => f.input(`${request.type}_result`, { reply: {
     cid: request.cid, session: request.session, result,
   } })
@@ -35,14 +36,14 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   return Object.assign(f, {
     rpcRepair: rpc, report, local, pin, finishDb1,
     getSession() { return f.proc.engine.donor.session },
-    begin({ inventory=report(), localReport=report(), attempt=rpcId('first'), finishLocal=true, finishDb1=true }={}) {
+    begin({ localReport=report(), attempt=attemptId('first'), finishLocal=true, finishDb1=true }={}) {
       // All healthy followers have the setup entry. Their repair readers may
       // become available in any order after the boundary commits.
       for (const from of nodes.slice(1, -1)) {
         const state = f.proc.engine.replication.get(from)
         if (state.cid !== null) { f.rpc({ type: 'ack', term: 1n, cid: state.cid, seq: 0n }, from) }
       }
-      const proposed = rpc('repair_request', { term: f.proc.engine.term, attempt, repairPages: 2, inventory })
+      const proposed = rpc('repair_request', { term: f.proc.engine.term, attempt, repairPages: 2 })
       let committed
       for (const from of nodes.slice(1, f.proc.engine.quorum)) { committed = ack(page(proposed, from), from) }
       const pinRequest = envelope(committed, 'repair_db2_pin', 'apply')
@@ -109,13 +110,13 @@ test('repair request rejections leave protocol processing available', (t) => {
     const session = f.getSession()
     const checks = [
       [f.rpcRepair('repair_read_db2', { session, group: -1 }), Err.RPC_ILLEGAL],
-      [f.rpcRepair('repair_request', { term: session.term + 1n, attempt: rpcId('stale-term'),
-        repairPages: 2, inventory: null }), Err.TERM_DIFF],
-      [f.rpcRepair('repair_request', { term: session.term, attempt: rpcId('busy'),
-        repairPages: 2, inventory: null }), Err.REPAIR_BUSY],
+      [f.rpcRepair('repair_request', { term: session.term + 1n, attempt: attemptId('stale-term'),
+        repairPages: 2 }), Err.TERM_DIFF],
+      [f.rpcRepair('repair_request', { term: session.term, attempt: attemptId('busy'),
+        repairPages: 2 }), Err.REPAIR_BUSY],
       [f.rpcRepair('repair_report', { session, report: f.report() }), Err.REPAIR_FAILED],
-      [follower.rpc({ type: 'repair_request', cid: rpcId('not-leader'), term: session.term,
-        attempt: rpcId('follower-attempt'), repairPages: 2, inventory: null }, 'e'), Err.NOT_LEADER],
+      [follower.rpc({ type: 'repair_request', cid: 101n, term: session.term,
+        attempt: attemptId('follower-attempt'), repairPages: 2 }, 'e'), Err.NOT_LEADER],
     ]
     for (const [reply, code] of checks) { t.equal(envelope(reply, 'err', 'e').code, code) }
     t.ok([...f.procs, ...follower.procs].every((proc) => proc.isOpen), 'bad peer requests do not stop Procs')
@@ -142,8 +143,8 @@ for (const expire of [false, true]) {
   test(`repair marker commit timeout preserves leadership (${expire ? 'repair expires' : 'late commitment'})`, t => {
     const f = fixture(['a', 'b', 'c'], { appendTimeout: 60, electionTimeout: 1000, repairTimeout: 300 })
     try {
-      f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('slow-marker'),
-        repairPages: 2, inventory: f.report() })
+      f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: attemptId('slow-marker'),
+        repairPages: 2 })
       const engine = f.proc.engine
       const donor = engine.donor
       const deadline = f.proc.executor.timers.get(donor.timer).due
@@ -208,7 +209,7 @@ test('DB1 preparation keeps each Proc outcome until ordinary output agreement', 
       const work = gate._runInput({ type: 'cluster_message', cid: rpcId('prepare-status-input'),
         tickCount: f.proc.tickCount + 1n, timems: f.proc.executor.timems,
         frame: wire.encodeFrame({ to: 'a', message: {
-          from: 'e', type: 'repair_status', cid: rpcId('prepare-status'),
+          from: 'e', type: 'repair_status', cid: 102n,
           term: session.term, attempt: session.attempt,
         } }),
       })
@@ -268,7 +269,7 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
       const work = gate._runInput({ type: 'cluster_message', cid: rpcId('read-input'),
         tickCount: f.proc.tickCount + 1n, timems: f.proc.executor.timems,
         frame: wire.encodeFrame({ to: 'a', message: {
-          from: 'e', type: 'repair_read_db1', cid: rpcId('read-db1'), session, start: 1, count: 1,
+          from: 'e', type: 'repair_read_db1', cid: 103n, session, start: 1, count: 1,
         } }),
       })
       t.equal(reads.length, 3, 'each Proc reads before its ordinary input returns')
@@ -283,7 +284,7 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
         t.deepEqual(errors.map((error) => error.code), [Err.LOCAL_DISAGREE])
         t.equal(sent.length, 0, 'disagreeing page bytes never leave Gate')
       } else {
-        const reply = sent.find(({ to, message }) => to === 'e' && message.cid === rpcId('read-db1')).message
+        const reply = sent.find(({ to, message }) => to === 'e' && message.cid === 103n).message
         t.equal(reply.type, 'ack')
         t.deepEqual(reply.pages[0].canonical, Buffer.alloc(4096, 1))
         t.deepEqual(errors, [])
@@ -312,7 +313,7 @@ test('repair votes require distinct healthy members and quorum on both context a
     t.equal(f.proc.engine.donor.phase, 'ready', 'A, B and D agree on context and all groups')
     t.deepEqual(f.proc.engine.donor.sources, [['a', 'b', 'd'], ['a', 'b', 'd']])
     t.equal(f.proc.engine.donor.nominee, 'c', 'the mismatched context nominates the first disagreeing member')
-    t.deepEqual(f.proc.engine.donor.groups, [], 'unchanged target groups require no replacements')
+    t.deepEqual(f.proc.engine.donor.hashes, packHashes(1, 2), 'packed quorum hashes are recorded')
   } finally { f.close() }
   t.end()
 })
@@ -320,9 +321,9 @@ test('repair votes require distinct healthy members and quorum on both context a
 test('three-member repair needs both normal members on every page group', (t) => {
   const f = fixture(['a', 'b', 'c'])
   try {
-    f.begin({ inventory: null })
+    f.begin()
     f.pinned('b')
-    f.vote('b', f.report({ hashes: [hash(1), hash(8)] }))
+    f.vote('b', f.report({ hashes: packHashes(1, 8) }))
     t.equal(f.proc.engine.donor, null, 'one disagreement makes the remaining two-member vote impossible')
     t.equal(f.proc.engine.readyRepair.success, false)
     t.equal(f.proc.engine.readyRepair.error.code, Err.REPAIR_FAILED)
@@ -335,8 +336,7 @@ test('three-member repair needs both normal members on every page group', (t) =>
 test('a losing leader can select follower-approved bytes and nominate itself for later repair', (t) => {
   const f = fixture()
   try {
-    f.begin({ localReport: f.report({ hashes: [hash(9), hash(2)] }),
-      inventory: f.report({ hashes: [hash(8), hash(2)] }) })
+    f.begin({ localReport: f.report({ hashes: packHashes(9, 2) }) })
     f.pinned('b')
     f.pinned('c')
     for (const from of ['b', 'c', 'd']) { f.vote(from) }
@@ -344,7 +344,6 @@ test('a losing leader can select follower-approved bytes and nominate itself for
     t.equal(donor.phase, 'ready')
     t.deepEqual(donor.sources[0], ['b', 'c', 'd'], 'the leader cannot supply its losing page group')
     t.deepEqual(donor.sources[1], ['a', 'b', 'c', 'd'], 'matching leader pages remain preferred')
-    t.deepEqual(donor.groups, [0], 'only the mismatching target group needs pages')
     t.equal(donor.nominee, 'a', 'the leader is nominated only for a later repair')
     const reply = f.rpcRepair('repair_read_db2', { session: donor.session, group: 0 })
     const request = envelope(reply, 'repair_fetch', 'b')
@@ -399,13 +398,13 @@ test('late reports during copying still nominate disagreements and extend agreei
       t.equal(donor.phase, 'ready', 'the first full vote may precede the leader hash result')
       t.equal(donor.nominee, null)
       t.deepEqual(donor.sources, [['b', 'c', 'd'], ['b', 'c', 'd']])
-      f.local(f.inventoryRequest, { pageCount: 4, hashes: [hash(agrees ? 1 : 9), hash(2)] })
+      f.local(f.inventoryRequest, { pageCount: 4, hashes: packHashes(agrees ? 1 : 9, 2) })
       t.equal(f.proc.engine.donor, donor, 'the current repair continues using its established image')
       t.equal(donor.nominee, agrees ? null : 'a', 'late leader disagreement is retained for follow-up repair')
       t.deepEqual(donor.sources[0], agrees ? ['a', 'b', 'c', 'd'] : ['b', 'c', 'd'],
         'a late agreeing leader becomes a preferred page source')
       t.deepEqual(donor.sources[1], ['a', 'b', 'c', 'd'], 'late agreement can extend sources group by group')
-      t.deepEqual(donor.hashes, [hash(1), hash(2)], 'later reports cannot change the quorum-approved hashes')
+      t.deepEqual(donor.hashes, packHashes(1, 2), 'later reports cannot change the quorum-approved hashes')
     } finally { f.close() }
   }
   t.end()
@@ -417,11 +416,11 @@ test('release before delayed repair_begin application retires reader creation', 
   try {
     const proposed = f.begin()
     const session = f.getSession()
-    const release = d.rpc({ type: 'repair_release', cid: rpcId('early-release'), session }, 'a')
+    const release = d.rpc({ type: 'repair_release', cid: 104n, session }, 'a')
     const local = envelope(release, 'repair_db2_release', 'apply')
     t.notOk(envelope(release, 'ack', 'a'), 'release waits for Apply reader cleanup')
     const released = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
-    t.equal(envelope(released, 'ack', 'a').cid, rpcId('early-release'))
+    t.equal(envelope(released, 'ack', 'a').cid, 104n)
     const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
     t.notOk(envelope(committed, 'repair_db2_pin', 'apply'), 'the late boundary cannot ask Apply to pin')
     t.equal(d.proc.engine.localRepair, null)
@@ -435,8 +434,8 @@ test('release before a snapshot is assigned completes using the attempt identity
   const f = fixture()
   const d = protocol({ repairPages: 2 }, f.nodes, 'd').setup()
   try {
-    const session = { leader: 'a', target: 'e', term: 1n, attempt: rpcId('uncommitted') }
-    const cid = rpcId('release-uncommitted')
+    const session = { leader: 'a', target: 'e', term: 1n, attempt: attemptId('uncommitted') }
+    const cid = 105n
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
     const reply = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
@@ -452,7 +451,7 @@ test('nested Apply repair errors preserve their details through Proc coordinatio
   try {
     f.begin()
     const session = f.getSession()
-    const cid = rpcId('failed-release')
+    const cid = 106n
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
     const error = { code: Err.SQLITE_ERROR, sqlCode: 10, message: 'reader close failed' }
@@ -544,18 +543,18 @@ test('duplicate repair admission preserves its deadline and old attempts remain 
     const first = f.getSession()
     const timer = f.proc.engine.donor.timer
     const deadline = f.proc.executor.timers.get(timer).due
-    const repeat = f.rpcRepair('repair_request', { term: first.term, attempt: first.attempt, repairPages: 2, inventory: null })
+    const repeat = f.rpcRepair('repair_request', { term: first.term, attempt: first.attempt, repairPages: 2 })
     t.ok(envelope(repeat, 'ack', 'e').accepted)
     t.equal(f.proc.engine.donor.timer, timer, 'a repeated request keeps the existing timeout')
     t.equal(f.proc.executor.timers.get(timer).due, deadline)
     f.rpcRepair('repair_cancel', { session: first })
     t.equal(f.proc.engine.donor, null)
 
-    f.rpcRepair('repair_request', { term: first.term, attempt: rpcId('second'), repairPages: 2, inventory: null })
+    f.rpcRepair('repair_request', { term: first.term, attempt: attemptId('second'), repairPages: 2 })
     const second = f.getSession()
     f.rpcRepair('repair_cancel', { session: second })
-    t.equal(f.proc.engine.readyRepair.session.attempt, rpcId('second'))
-    const stale = f.rpcRepair('repair_request', { term: first.term, attempt: first.attempt, repairPages: 2, inventory: null })
+    t.equal(f.proc.engine.readyRepair.session.attempt, attemptId('second'))
+    const stale = f.rpcRepair('repair_request', { term: first.term, attempt: first.attempt, repairPages: 2 })
     t.equal(envelope(stale, 'err', 'e').code, Err.REPAIR_FAILED, 'retirement outlives the latest completed attempt')
     t.equal(f.proc.engine.donor, null, 'a delayed old request cannot create a new pin hold')
   } finally { f.close() }
@@ -576,7 +575,7 @@ test('a restarted and reelected donor rejects admission from its previous term',
     t.ok(engine.term > first.term, 'reelection advances the term')
     const replication = engine.replication.get('e')
     const seq = engine.seq
-    const request = { term: first.term, attempt: first.attempt, repairPages: 2, inventory: null }
+    const request = { term: first.term, attempt: first.attempt, repairPages: 2 }
     for (const [term, code] of [[first.term, Err.TERM_DIFF], [engine.term + 1n, Err.TERM_DIFF],
       [undefined, Err.RPC_ILLEGAL]]) {
       const reply = f.rpcRepair('repair_request', { ...request, term })
@@ -608,7 +607,7 @@ test('repair defaults enable bounded attempts and both options must be disabled 
   }
   const f = fixture(undefined, { quorum: 5 })
   try {
-    const reply = f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('all-members'), repairPages: 2, inventory: null })
+    const reply = f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: attemptId('all-members'), repairPages: 2 })
     t.equal(envelope(reply, 'err', 'e').code, Err.REPAIR_FAILED, 'all-member quorum cannot exclude a repair target')
     t.equal(f.proc.engine.donor, null)
   } finally { f.close() }
@@ -666,7 +665,7 @@ test('repair expiry starts release retries and a new term ends them', (t) => {
     t.ok(repeat, 'release retries continue beyond the repair deadline')
     t.notEqual(repeat.cid, release.cid)
     t.deepEqual(repeat.session, session)
-    f.rpc({ type: 'append', cid: rpcId('higher-term'), term: session.term + 1n,
+    f.rpc({ type: 'append', cid: 107n, term: session.term + 1n,
       seqP: f.proc.engine.seq, termP: f.proc.engine.log.term,
       commitSeq: f.proc.engine.commitSeq, replCancelled: false }, 'b')
     t.equal(f.proc.engine.repairReleases.size, 0, 'leadership change retires release retries')
@@ -679,10 +678,10 @@ test('repair expiry starts release retries and a new term ends them', (t) => {
 test('winning groups may use different quorums and failed byte providers are skipped on later groups', (t) => {
   const f = fixture()
   try {
-    f.begin({ localReport: f.report({ hashes: [hash(9), hash(2)] }), inventory: null })
+    f.begin({ localReport: f.report({ hashes: packHashes(9, 2) }) })
     f.pinned('b'); f.pinned('c')
     f.vote('b')
-    f.vote('c', f.report({ hashes: [hash(1), hash(8)] })); f.vote('d')
+    f.vote('c', f.report({ hashes: packHashes(1, 8) })); f.vote('d')
     const donor = f.proc.engine.donor
     t.deepEqual(donor.sources, [['b', 'c', 'd'], ['a', 'b', 'd']], 'each group has its own agreeing member set')
     const initial = f.rpcRepair('repair_read_db2', { session: donor.session, group: 0 })
@@ -709,7 +708,7 @@ for (const [name, code] of [['timeout', Err.RPC_TIMEOUT], ['send failure', Err.S
   test(`repair fetch ${name} preserves providers and the repair deadline`, (t) => {
     const f = fixture(undefined, { electionTimeout: 10_000, appendTimeout: 100 })
     try {
-      f.begin({ localReport: f.report({ hashes: [hash(9), hash(9)] }), inventory: null })
+      f.begin({ localReport: f.report({ hashes: packHashes(9, 9) }) })
       for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
       const engine = f.proc.engine
       const donor = engine.donor
@@ -766,7 +765,7 @@ test('whole-group reads retry independently and relay supplied bytes without ano
   try {
     const pages = Array.from({ length: 4 }, (_, index) => ({ pgno: index + 1,
       type: 0, canonical: Buffer.alloc(4096, index) }))
-    f.begin({ inventory: null })
+    f.begin()
     f.pinned('b'); f.pinned('c'); f.vote('b'); f.vote('c')
     const donor = f.proc.engine.donor
     const requests = []
@@ -820,7 +819,7 @@ test('leader DB2 read failures may use follower quorum but DB1 donation must rem
 test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t) => {
   const beginEntry = pack({
     type: 'repair_begin',
-    session: { target: 'c', attempt: rpcId('bad-boundary'), leader: 'b', term: 1n },
+    session: { target: 'c', attempt: attemptId('bad-boundary'), leader: 'b', term: 1n },
     repairPages: 2,
   })
   {
@@ -878,7 +877,7 @@ test('repair_status only returns readyRepair.error for the matching target, atte
     f.finishDb1(f.db1Request, f.procs.map(() => ({ error })))
     const same = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'e')
     t.equal(envelope(same, 'err', 'e').code, Err.SQLITE_ERROR, 'matching attempt receives its saved failure')
-    const otherAttempt = f.rpcRepair('repair_status', { term: session.term, attempt: rpcId('other-attempt') }, 'e')
+    const otherAttempt = f.rpcRepair('repair_status', { term: session.term, attempt: attemptId('other-attempt') }, 'e')
     t.equal(envelope(otherAttempt, 'err', 'e').code, Err.REPAIR_FAILED, 'different attempt does not inherit previous failure')
     const otherTarget = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'd')
     t.equal(envelope(otherTarget, 'err', 'd').code, Err.REPAIR_FAILED, 'different target does not inherit previous failure')
@@ -891,7 +890,7 @@ test('repair_status only returns readyRepair.error for the matching target, atte
 test('fetchGroup rejects malformed repair_fetch ACKs and fails over to the next provider', (t) => {
   const f = fixture()
   try {
-    f.begin({ localReport: f.report({ hashes: [hash(9), hash(2)] }), inventory: null })
+    f.begin({ localReport: f.report({ hashes: packHashes(9, 2) }) })
     for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
     const donor = f.proc.engine.donor
     const initial = f.rpcRepair('repair_read_db2', { session: donor.session, group: 0 })
@@ -910,8 +909,8 @@ test('fetchGroup rejects malformed repair_fetch ACKs and fails over to the next 
 test('pumpLeader does not append repair_begin when leader is fenced or fatal during draining', (t) => {
   const f = fixture()
   try {
-    f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: rpcId('draining-fenced'),
-      repairPages: 2, inventory: null })
+    f.rpcRepair('repair_request', { term: f.proc.engine.term, attempt: attemptId('draining-fenced'),
+      repairPages: 2 })
     const seqBefore = f.proc.engine.seq
     for (const proc of f.procs) {
       proc.engine.donor.phase = 'draining'
@@ -928,15 +927,14 @@ test('repair_request and repair_read_db1 reject group sizes exceeding local repa
   const f = fixture()
   try {
     const tooLarge = f.rpcRepair('repair_request', {
-      term: f.proc.engine.term, attempt: rpcId('too-large'), repairPages: 3, inventory: null,
+      term: f.proc.engine.term, attempt: attemptId('too-large'), repairPages: 3,
     })
     t.equal(envelope(tooLarge, 'err', 'e').code, Err.RPC_ILLEGAL,
       'repair_request exceeding local repairPages is rejected')
     t.equal(f.proc.engine.donor, null, 'rejected repair_request does not admit a donor')
-    f.begin({ localReport: f.report(), inventory: null })
+    f.begin({ localReport: f.report() })
     for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
     const donor = f.proc.engine.donor
-    t.equal(donor.inventory, null, 'donor releases target inventory after choosing DB2 groups')
     const oversizedRead = f.rpcRepair('repair_read_db1', {
       session: donor.session, start: 1, count: 3,
     })
@@ -987,8 +985,8 @@ test('follower release retries are bounded by deadline, attempt cap, and per-fol
     t.equal(attempts, 8, 'rapid SEND_ERROR retries stop at 8 attempts')
 
     for (let i = 0; i < 6; i++) {
-      const attempt = rpcId(`rapid-${i}`)
-      f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt, repairPages: 2, inventory: null })
+      const attempt = attemptId(`rapid-${i}`)
+      f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt, repairPages: 2 })
       f2.rpcRepair('repair_cancel', { session: { target: 'e', attempt, leader: 'a', term: f2.proc.engine.term } })
     }
     t.equal([...f2.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 4,

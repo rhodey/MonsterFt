@@ -207,6 +207,8 @@ Delivers a local pin or inventory report to the active repair leader, retrying
   temporarily recreate an old reader while replaying a same-term boundary.
   Rejection by the donor retires it again; leadership or term changes also
   invalidate the attempt.
+- **Deferred: DB2 group hashes are exchanged in a single RPC and share `rpcTimeout`.**
+  Packing hashes as a flat `16 × G` byte buffer and dropping `RepairRequest.inventory` / `RepairStatus.groups` keeps single-frame repair under the default 64 MiB frame limit up to ~4 TiB (at 4 KiB pages, `repairPages = 256`). Multi-message hash splitting (for multi-TiB databases) and a configurable or repair-specific `rpcTimeout` are deferred; see [RepairTarget.request](TARGET.md#repairtargetrequest).
 
 ## `recordPinned`
 

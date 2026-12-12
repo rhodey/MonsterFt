@@ -39,7 +39,7 @@ async fn run() -> Result<()> {
     let callback =
         apply_async(async move |_, command, _| http::execute(&client, &url, &node, command).await);
 
-    let mut apply = Apply::new(&args.id, &args.database_path, callback)?;
+    let apply = Apply::new(&args.id, &args.database_path, callback)?;
     let id = args.id.clone();
 
     apply.diagnostics().on_error(move |error| {

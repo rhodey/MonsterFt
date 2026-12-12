@@ -123,13 +123,14 @@ fn library_error_codes_keep_numeric_wire_values() -> Result<()> {
 fn random_reference_vector_and_full_state() -> Result<()> {
     let seed = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
     let mut random = Random::new(seed)?;
-    assert_eq!(random.cid(), "03000000000000000300030160000000");
+    assert_eq!(random.rpc_cid(), 3);
+    assert_eq!(random.rpc_cid(), 0x0000_0060_0103_0003);
     assert_eq!(random.int(0, u64::MAX)?, 2_360_170_716_294_286_339);
     assert_eq!(random.int(10, 20)?, 15);
     let mut a = Random::new(seed)?;
     let mut b = Random::new(seed)?;
     for _ in 0..1000 {
-        assert_eq!(a.cid(), b.cid());
+        assert_eq!(a.rpc_cid(), b.rpc_cid());
         assert_eq!(a.int(0, 101)?, b.int(0, 101)?);
     }
     assert!(Random::new([0; 16]).is_err());
@@ -137,7 +138,10 @@ fn random_reference_vector_and_full_state() -> Result<()> {
     assert_eq!(a.int(7, 7)?, 7);
     let mut changed = seed;
     changed[15] = 1;
-    assert_ne!(Random::new(seed)?.cid(), Random::new(changed)?.cid());
+    assert_ne!(
+        Random::new(seed)?.rpc_cid(),
+        Random::new(changed)?.rpc_cid()
+    );
     Ok(())
 }
 
@@ -281,7 +285,7 @@ fn executor_failed_input_skips_completion_and_clears_runnable_work() -> Result<(
 fn protocol_local_and_repair_validators_enforce_boundaries() {
     use monsterft::{
         local::{Input, OrderedInput},
-        protocol::{ApplyFailure, ApplyReply, Entry, Event, State, Status},
+        protocol::{Entry, Event, State, Status},
         repair::types::{RepairApplyRequest, RepairMessage, RepairSession},
         storage::Receipt,
     };
@@ -341,37 +345,37 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         local_digest: None,
     };
     let pin = RepairApplyRequest::RepairDb2Pin {
-        cid: cid.clone(),
+        cid: 1,
         session: full_session.clone(),
         receipt: bad_receipt.clone(),
         pages: 4,
     };
     assert_eq!(pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
     let pinned = RepairMessage::RepairPinned {
-        cid: cid.clone(),
+        cid: 1,
         session: full_session,
         receipt: bad_receipt,
         page_count: 4,
     };
     assert_eq!(pinned.validate().unwrap_err().code, Some(Code::RpcIllegal));
 
-    // OrderedInput::validate checks ApplyResult reply cid and tick_count.
-    let bad_apply = OrderedInput {
-        cid: cid.clone(),
+    // OrderedInput round-trips ApplyResult raw frames without altering bytes.
+    let raw = wire::encode_frame(&monsterft::local::LocalReply::Err {
+        cid: 2,
+        tick_count: Some(1),
+        error: Error::new(Code::ApplyError, "fail"),
+    })
+    .unwrap();
+    let apply_input = OrderedInput {
+        cid: 1,
         tick_count: 1,
         timems: 10,
-        input: Input::ApplyResult {
-            reply: ApplyReply::Failure(ApplyFailure {
-                cid: "short".into(),
-                tick_count: 1,
-                error: Error::new(Code::ApplyError, "fail"),
-            }),
-        },
+        input: Input::ApplyResult { frame: raw.clone() },
     };
-    assert_eq!(
-        bad_apply.validate().unwrap_err().code,
-        Some(Code::RpcIllegal)
-    );
+    apply_input.validate().unwrap();
+    let decoded: OrderedInput =
+        wire::decode_frame(&wire::encode_frame(&apply_input).unwrap()).unwrap();
+    assert!(matches!(decoded.input, Input::ApplyResult { frame } if frame == raw));
 
     // Event::validate rejects overlapping sync agree/disagree and !quorum with agree.
     let status = Status {
@@ -390,21 +394,36 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
         quorum: true,
         agree: vec!["a".into(), "b".into()],
         disagree: vec!["b".into()],
+        outcomes: None,
     };
     assert_eq!(
         overlap.validate(&nodes, "a").unwrap_err().code,
         Some(Code::RpcIllegal)
     );
     let bogus_no_quorum = Event::Sync {
-        status,
+        status: status.clone(),
         cmd_seq: 1,
         sync_seq: 2,
         quorum: false,
         agree: vec!["a".into()],
         disagree: vec!["b".into(), "c".into()],
+        outcomes: None,
     };
     assert_eq!(
         bogus_no_quorum.validate(&nodes, "a").unwrap_err().code,
+        Some(Code::RpcIllegal)
+    );
+    let bogus_outcomes = Event::Sync {
+        status,
+        cmd_seq: 1,
+        sync_seq: 2,
+        quorum: false,
+        agree: vec![],
+        disagree: vec!["a".into(), "b".into(), "c".into()],
+        outcomes: Some(vec![monsterft::protocol::Outcome::Fulfilled(1.into())]),
+    };
+    assert_eq!(
+        bogus_outcomes.validate(&nodes, "a").unwrap_err().code,
         Some(Code::RpcIllegal)
     );
 }

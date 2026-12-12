@@ -18,9 +18,18 @@ const format = z.looseObject({
   pageCount: page, pageSize: z.number().int().min(512).max(65536),
   autoVacuum: z.number().int().min(0).max(2),
 })
-const inventorySchema = format.extend({ hashes: z.array(schemas.digest) })
+const toBuffer = (bytes) => Buffer.isBuffer(bytes)
+  ? bytes
+  : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+const hashesSchema = schemas.bytes.refine((bytes) => bytes.byteLength % 16 === 0)
+const hashCount = (hashes) => hashes.byteLength / 16
+const hashSlice = (hashes, index) => toBuffer(hashes).subarray(index * 16, (index + 1) * 16)
+const hashHexAt = (hashes, index) => toBuffer(hashes).toString('hex', index * 16, (index + 1) * 16)
+const hashEqualsAt = (left, right, index) => hashSlice(left, index).equals(hashSlice(right, index))
+const hashesEqual = (left, right) => toBuffer(left).equals(toBuffer(right))
+const copyHash = (src, dst, index) => toBuffer(src).copy(dst, index * 16, index * 16, (index + 1) * 16)
 const attemptSchema = z.object({
-  target: schemas.id, attempt: schemas.cid, leader: schemas.id, term: schemas.term,
+  target: schemas.id, attempt: schemas.attempt, leader: schemas.id, term: schemas.term,
 })
 const sessionSchema = attemptSchema.extend({ seq: schemas.nonnegativeSeq, hash: schemas.digest })
 const request = z.looseObject({ cid: schemas.cid })
@@ -40,12 +49,12 @@ const repairBeginSchema = z.object({
 })
 const reportSchema = format.extend({
   receipt: receiptSchema,
-  hashes: z.array(schemas.digest),
+  hashes: hashesSchema,
 })
 const clusterRequests = {
   repair_discover: request,
-  repair_request: request.extend({ term: schemas.term, attempt: schemas.cid, repairPages: page, inventory: inventorySchema.nullable() }),
-  repair_status: request.extend({ attempt: schemas.cid, term: schemas.term }),
+  repair_request: request.extend({ term: schemas.term, attempt: schemas.attempt, repairPages: page }),
+  repair_status: request.extend({ attempt: schemas.attempt, term: schemas.term }),
   repair_read_db1: readRequest,
   repair_read_db2: groupRequest,
   repair_installed: sessionRequest,
@@ -74,7 +83,7 @@ const resultReply = (identity, result) => z.union([
   identity.extend({ result: z.undefined().optional(), error: errorSchema }),
 ])
 const inventoryResult = resultReply(sessionRequest, z.object({
-  pageCount: page, hashes: z.array(schemas.digest),
+  pageCount: page, hashes: hashesSchema,
 }))
 const repairPagesSchema = z.array(z.object({
   pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
@@ -89,9 +98,8 @@ const repairStatusSchema = z.looseObject({
   db1: format,
   db2: format.extend({
     repairPages: page,
-    hashes: z.array(schemas.digest),
+    hashes: hashesSchema,
   }),
-  groups: z.array(z.number().int().min(0)),
 })
 const repairInputSchemas = {
   repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
@@ -179,7 +187,8 @@ const validateRepairBegin = (entry, nodes, term) => {
 export {
   normalizeScrubOptions, normalizeRepairOptions, scrubSchema, scrubResultSchema, validateFence,
   attemptKey, sameAttempt, sameSession,
-  validateRepairMessage, validateRepairBegin, sessionSchema, inventorySchema, reportSchema,
+  hashesSchema, hashCount, hashSlice, hashHexAt, hashEqualsAt, hashesEqual, copyHash,
+  validateRepairMessage, validateRepairBegin, sessionSchema, reportSchema,
   validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
   validateRepairInventoryResult, repairInputSchemas, repairPagesSchema, repairStatusSchema,
 }

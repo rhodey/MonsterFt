@@ -29,7 +29,7 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     local({ id, from, to, frame, deliver }) {
       if (id !== targetId || from !== 'gate' || to !== 'procC' || !holdThird) { return }
       const message = decodeFrame(frame)
-      if (message.type === 'apply_result' && message.reply.type === 'err') {
+      if (message.type === 'apply_result' && decodeFrame(message.frame).type === 'err') {
         held = { message, deliver }
         return false
       }
@@ -55,8 +55,9 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     const [commandSeq] = await c.leader().append(Buffer.from('before damaged scrub'))
     await until(() => held && broken.procA._fenced && broken.procB._fenced,
       'the first two Procs durably fence on the failed scrub')
-    t.equal(held.message.reply.code, Err.REPAIR_OUTSIDE, 'Apply reports a repair-required execution result')
-    t.ok(held.message.reply.message.includes('freelist count does not match its graph'),
+    const reply = decodeFrame(held.message.frame)
+    t.equal(reply.code, Err.REPAIR_OUTSIDE, 'Apply reports a repair-required execution result')
+    t.ok(reply.message.includes('freelist count does not match its graph'),
       'the result preserves the classification diagnostic')
     for (const role of ['procA', 'procB']) {
       t.equal(meta(broken, role).repair_state, BigInt(Err.REPAIR_OUTSIDE), `${role} committed its fence`)
@@ -90,10 +91,10 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     const historyStart = c.history.length
     await target.gate.repair(context)
     const traffic = c.history.slice(historyStart)
-    const request = traffic.find(({ from, message }) => from === targetId && message.type === 'repair_request').message
     const status = traffic.find(({ to, message }) => to === targetId && message.db2)?.message
-    t.equal(request.inventory, null, 'unclassifiable target metadata requests full DB2 replacement')
-    t.equal(status.groups.length, status.db2.hashes.length, 'the leader replaces every DB2 group')
+    const reads = traffic.filter(({ from, message }) => from === targetId && message.type === 'repair_read_db2')
+    t.equal(reads.length, status.db2.hashes.byteLength / 16,
+      'unclassifiable target metadata triggers full DB2 replacement')
     t.equal(readRepairMarker(context.databasePath), null, 'validated repair clears the durable marker')
     await target.gate.open()
     await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'repair completion')

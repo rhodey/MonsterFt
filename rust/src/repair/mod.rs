@@ -6,7 +6,7 @@ pub mod pages;
 pub mod target;
 pub mod types;
 use crate::{
-    engine::{CommandRequest, Context, Engine, PendingCommand, Task},
+    engine::{CallTarget, CommandRequest, Context, Engine, PendingCommand, Task},
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Hash, Outcome, ScrubRange, ScrubResult, State},
     storage::{self, REPAIR_NONE},
@@ -57,7 +57,7 @@ impl Engine {
 
     pub(crate) fn next_command(
         &mut self,
-        completing: Option<PendingCommand>,
+        completing: Option<(bool, bool)>,
     ) -> Result<Option<CommandRequest>> {
         if self.draining
             || self
@@ -71,8 +71,7 @@ impl Engine {
         if self.repair.next.as_ref().is_some_and(|next| next.due) {
             let next = self.repair.next.take().unwrap();
             return Ok(Some(CommandRequest {
-                to: String::new(),
-                call_id: String::new(),
+                target: CallTarget::Internal,
                 items: Vec::new(),
                 replied: false,
                 scrub: None,
@@ -81,13 +80,11 @@ impl Engine {
         }
         // decide() can append the next CMD together with a not-yet-applied SYNC.
         let count = i128::from(self.scrub_cmd_count)
-            + i128::from(completing.as_ref().is_some_and(|command| {
-                command.scrub.is_none() && command.repair_complete.is_none()
-            }));
+            + i128::from(
+                completing.is_some_and(|(scrub, repair_complete)| !scrub && !repair_complete),
+            );
         if let Some(scrub) = self.opts.scrub
-            && completing
-                .as_ref()
-                .is_none_or(|command| command.scrub.is_none())
+            && completing.is_none_or(|(has_scrub, _)| !has_scrub)
             && (self.scrub_due
                 || (scrub.interval_cmd > 0 && count >= i128::from(scrub.interval_cmd)))
         {
@@ -104,8 +101,7 @@ impl Engine {
                 ));
             }
             return Ok(Some(CommandRequest {
-                to: String::new(),
-                call_id: String::new(),
+                target: CallTarget::Internal,
                 items: Vec::new(),
                 replied: false,
                 repair_complete: None,
@@ -122,7 +118,7 @@ impl Engine {
     pub(crate) fn write_command_decision(
         &mut self,
         ctx: &mut Context<'_>,
-        command: PendingCommand,
+        command: &PendingCommand,
         seq: i64,
         hash: Hash,
         repair: i64,

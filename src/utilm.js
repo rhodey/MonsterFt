@@ -79,7 +79,7 @@ const inputSchemas = {
     clientId: schemas.cid, items: z.array(schemas.buffer).min(1),
   }),
   drain: inputSchema.extend({ clientId: schemas.cid }),
-  apply_result: inputSchema.extend({ reply: applyReplySchema }),
+  apply_result: inputSchema.extend({ frame: schemas.buffer }),
   ...Object.fromEntries(Object.entries(utilr.repairInputSchemas).map(([type, schema]) =>
     [type, inputSchema.extend(schema.shape)])),
 }
@@ -107,6 +107,7 @@ const eventSchemas = {
   sync: eventSchema.extend({
     cmdSeq: schemas.nonnegativeSeq, syncSeq: schemas.nonnegativeSeq,
     quorum: z.boolean(), agree: nodeIdsSchema, disagree: nodeIdsSchema,
+    outcomes: outcomesSchema.nullable(),
   }),
 }
 const monsterSchemas = {
@@ -212,6 +213,11 @@ const digestEntry = (term, buffer) => {
 
 const digestCmd = (term, seq, patchset, outcomes) =>
   hash(wire.encodePayload([term, seq, patchset, outcomesWire(outcomes, false)]))
+
+const digestWireCmd = (term, seq, patchset, outcomes) => hash(wire.encodePayload([
+  term, seq, patchset,
+  outcomes.map((item) => item[0] === 0 ? item : item.slice(0, 4)),
+]))
 
 const normalizeKeepOptions = (opts) => {
   const { keepTarget = 100_000, keepTrigger = 102_000 } = opts
@@ -405,17 +411,26 @@ function validateEvent(message, nodes, id) {
         message.agree.some((peer) => message.disagree.includes(peer))) {
       fail('sync event decision is illegal')
     }
+    if (!message.quorum && message.outcomes !== null) {
+      fail('sync event outcomes require quorum')
+    }
   }
   return message
 }
 
 function parseProcRequest(message, id, nodes) {
-  const parsed = { message, clusterMessage: null, warning: null }
+  const parsed = { message, clusterMessage: null, applyReply: null, warning: null }
   if (!isInputType(message?.type)) {
     validateRequest(message, 'Proc')
     return parsed
   }
   validate(inputSchemas[message.type], message, 'Proc input')
+  if (message.type === 'apply_result') {
+    // Gate has checked this frame already; a later checksum failure is local.
+    const payload = wire.verifyFrame(message.frame)
+    parsed.applyReply = validate(applyReplySchema, wire.decodePayload(payload), 'Proc apply_result')
+    return parsed
+  }
   if (message.type !== 'cluster_message') { return parsed }
   // Gate has checked this frame already; a later checksum failure is local.
   const payload = wire.verifyFrame(message.frame)
@@ -436,7 +451,7 @@ export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
-  asBuffer, outcomesWire, outcomesPublic, digestCmd, assertEncodable,
+  asBuffer, outcomesWire, outcomesPublic, digestCmd, digestWireCmd, assertEncodable,
   digestEntry, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,

@@ -322,7 +322,7 @@ impl Protocol {
         storage::write_receipt(db, &receipt).unwrap();
         db.execute_batch("COMMIT").unwrap();
         self.input(Input::ApplyResult {
-            reply: ApplyCompletion {
+            frame: wire::encode_frame(&monsterft::local::LocalReply::completion(ApplyCompletion {
                 cid: execute.cid,
                 tick_count: execute.tick_count,
                 receipt,
@@ -332,8 +332,8 @@ impl Protocol {
                     .iter()
                     .map(|_| Outcome::Fulfilled("ok".into()))
                     .collect(),
-            }
-            .into(),
+            }))
+            .unwrap(),
         })
     }
     pub fn setup(&mut self) {
@@ -425,7 +425,7 @@ pub fn append(
     data: Option<Vec<LogEntry>>,
 ) -> Rpc {
     Rpc::Append {
-        cid: rpc_id("page"),
+        cid: 1,
         term,
         seq_p,
         term_p,
@@ -450,6 +450,12 @@ pub fn page(out: &Outputs, to: &str, data: bool) -> Rpc {
         .find(|r| matches!(r, Rpc::Append { data: entries, .. } if entries.is_some() == data))
         .unwrap_or_else(|| panic!("missing append for {to}: {out:?}"))
 }
+pub fn commit(out: &Outputs, to: &str) -> Rpc {
+    rpcs(out, to)
+        .into_iter()
+        .find(|r| matches!(r, Rpc::Commit { .. }))
+        .unwrap_or_else(|| panic!("missing commit for {to}: {out:?}"))
+}
 pub fn ack(request: &Rpc) -> Rpc {
     let Rpc::Append {
         cid, term, seq_p, ..
@@ -458,7 +464,7 @@ pub fn ack(request: &Rpc) -> Rpc {
         panic!("not append")
     };
     Rpc::Ack {
-        cid: cid.clone(),
+        cid: *cid,
         term: *term,
         seq: Some(seq_p + 1),
         cmd_seq: None,
@@ -476,6 +482,10 @@ pub fn executes(out: &Outputs) -> Vec<Execute> {
         .collect()
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }

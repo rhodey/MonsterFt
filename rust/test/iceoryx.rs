@@ -305,6 +305,19 @@ fn namespace_child() {
     });
 }
 
+fn shm_state_count(prefix: &str) -> usize {
+    std::fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".shm_state"))
+        })
+        .count()
+}
+
 #[test]
 fn only_owned_namespace_is_cleaned_after_child_exit() {
     run(async {
@@ -325,13 +338,67 @@ fn only_owned_namespace_is_cleaned_after_child_exit() {
             .await
             .unwrap()
             .unwrap();
+        assert!(shm_state_count(&ns.namespace.prefix) > 0);
         assert!(cleanup_namespace(&ns.namespace).is_err());
         let mut child = child.take();
         child.kill().unwrap();
         child.wait().unwrap();
         drop(endpoint);
         ns.cleanup();
+        assert_eq!(shm_state_count(&ns.namespace.prefix), 0);
         ns.cleanup();
+    });
+}
+
+#[test]
+fn cleanup_namespace_sweeps_orphan_shm_state_without_touching_live_namespace() {
+    run(async {
+        let dead_ns = TestNamespace::new();
+        let live_ns = TestNamespace::new();
+        let (an, bn) = names();
+        let live_endpoint = IpcEndpoint::open(&an, &bn, live_ns.options()).unwrap();
+        let live_before = shm_state_count(&live_ns.namespace.prefix);
+        assert!(live_before > 0);
+
+        let real_name = format!("mft_orph_{}\0", std::process::id());
+        let fd = unsafe {
+            libc::shm_open(
+                real_name.as_ptr().cast(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        assert!(
+            fd >= 0,
+            "shm_open failed: {}",
+            std::io::Error::last_os_error()
+        );
+        unsafe { libc::close(fd) };
+
+        let mut payload = [0u8; 37];
+        payload[..real_name.len()].copy_from_slice(real_name.as_bytes());
+        let state_path = format!("/tmp/{}orphan.shm_state", dead_ns.namespace.prefix);
+        std::fs::write(&state_path, payload).unwrap();
+        assert_eq!(shm_state_count(&dead_ns.namespace.prefix), 1);
+
+        dead_ns.cleanup();
+        assert_eq!(shm_state_count(&dead_ns.namespace.prefix), 0);
+        assert!(!std::path::Path::new(&state_path).exists());
+
+        let reopen = unsafe { libc::shm_open(real_name.as_ptr().cast(), libc::O_RDONLY, 0) };
+        assert_eq!(reopen, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+
+        let err = cleanup_namespace(&live_ns.namespace).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(shm_state_count(&live_ns.namespace.prefix), live_before);
+
+        drop(live_endpoint);
+        live_ns.cleanup();
+        assert_eq!(shm_state_count(&live_ns.namespace.prefix), 0);
     });
 }
 

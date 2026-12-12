@@ -158,7 +158,7 @@ fn binary_fields_remain_strict_about_types_and_lengths() {
 
 #[test]
 fn reconciled_state_is_encoded_as_a_binary_hash() {
-    let mut reply = LocalReply::ack("reconcile");
+    let mut reply = LocalReply::ack(1);
     if let LocalReply::Ack { state, .. } = &mut reply {
         *state = Some([7; 16]);
     }
@@ -367,15 +367,19 @@ fn ordered_start_requires_a_supported_page_count() {
     assert!(wire::decode_frame::<OrderedInput>(&wire::encode_frame(&missing).unwrap()).is_err());
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 #[test]
 fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() {
     use monsterft::repair::{
-        pages::{ImageInfo, Inventory},
-        types::{RepairMessage, RepairOptions, TargetInventory},
+        pages::Inventory,
+        types::{RepairMessage, RepairOptions},
     };
     let inventory = Inventory {
         page_count: 3,
@@ -387,36 +391,34 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         inventory
     );
     let message: Value = wire::decode_payload(&encoded).unwrap();
+    let packed = message
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("hashes"))
+        .map(|(_, v)| v.as_slice().unwrap())
+        .unwrap();
+    assert_eq!(packed.len(), 32);
     assert_eq!(
         rmpv::ext::from_value::<Inventory>(message).unwrap(),
         inventory
     );
     for bad in [
+        Value::Array(vec![Value::Binary(vec![17; 16])]),
         Value::Array(vec![17.into(); 16]),
         Value::Binary(vec![17; 15]),
     ] {
-        let message = Value::Map(vec![
-            ("pageCount".into(), 3.into()),
-            ("hashes".into(), Value::Array(vec![bad])),
-        ]);
+        let message = Value::Map(vec![("pageCount".into(), 3.into()), ("hashes".into(), bad)]);
         assert!(
             wire::decode_payload::<Inventory>(&wire::encode_payload(&message).unwrap()).is_err()
         );
         assert!(rmpv::ext::from_value::<Inventory>(message).is_err());
     }
     let request = RepairMessage::RepairRequest {
-        cid: rpc_id("request"),
+        cid: 1,
         term: 2,
-        attempt: rpc_id("attempt"),
+        attempt: format!("{:0<32}", "attempt"),
         repair_pages: 2,
-        inventory: Some(TargetInventory {
-            info: ImageInfo {
-                page_size: 4096,
-                page_count: 3,
-                auto_vacuum: 0,
-            },
-            hashes: inventory.hashes,
-        }),
     };
     let decoded: RepairMessage =
         wire::decode_frame(&wire::encode_frame(&request).unwrap()).unwrap();
@@ -470,7 +472,7 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
 fn append_rejects_max_int_seq_p() {
     use monsterft::rpc::Rpc;
     let hb = Rpc::Append {
-        cid: rpc_id("hb"),
+        cid: 1,
         term: 1,
         term_p: 0,
         seq_p: i64::MAX,

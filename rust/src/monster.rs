@@ -157,7 +157,7 @@ impl Engine {
         }
         true
     }
-    pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: String) -> Result<()> {
+    pub(crate) fn drain(&mut self, ctx: &mut Context<'_>, client_id: u64) -> Result<()> {
         self.draining = true;
         self.cancel_scrub_timer(ctx);
         self.drain_requests.push(client_id);
@@ -181,7 +181,7 @@ impl Engine {
         hash: Hash,
         entry: Option<Entry>,
     ) -> Result<()> {
-        let cid = self.random.cid();
+        let cid = self.next_local_cid();
         let (items, match_index, scrub, repair_complete) = match entry {
             Some(Entry::Cmd {
                 items,
@@ -195,7 +195,8 @@ impl Engine {
         // Reports belong to this execution, including any received before Apply finishes.
         self.reports.clear();
         self.pending_apply = Some(PendingApply {
-            cid: cid.clone(),
+            cid,
+            term,
             seq,
             hash,
             tick_count: ctx.tick_count,
@@ -258,20 +259,30 @@ impl Engine {
         else {
             return Err(Error::new(Code::MonsterCorrupt, "decision is not SYNC"));
         };
-        let command = self
-            .pending_command
-            .as_ref()
-            .filter(|c| c.seq == cmd_seq)
-            .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
-        let repair = if !quorum {
-            REPAIR_NO_QUORUM
-        } else if self.sync_agrees(&entry, &command.digest) {
-            REPAIR_NONE
-        } else {
-            REPAIR_OUTSIDE
+        let repair = {
+            let command = self
+                .pending_command
+                .as_ref()
+                .filter(|c| c.seq == cmd_seq)
+                .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
+            if !quorum {
+                REPAIR_NO_QUORUM
+            } else if self.sync_agrees(&entry, &command.digest) {
+                REPAIR_NONE
+            } else {
+                REPAIR_OUTSIDE
+            }
         };
-        self.write_command_decision(ctx, command.clone(), seq, hash, repair)?;
-        self.pending_command = None;
+        let mut command = self.pending_command.take().unwrap();
+        if let Err(err) = self.write_command_decision(ctx, &command, seq, hash, repair) {
+            self.pending_command = Some(command);
+            return Err(err);
+        }
+        let outcomes = if repair == REPAIR_NONE {
+            command.outcomes.take()
+        } else {
+            None
+        };
         self.applied_seq = seq;
         self.repair_state = repair;
         self.reports.clear();
@@ -284,9 +295,11 @@ impl Engine {
                 quorum,
                 agree: agree.clone(),
                 disagree: disagree.clone(),
+                outcomes,
             },
         );
         if repair != REPAIR_NONE {
+            self.notify_commit(ctx, self.commit_seq)?;
             self.fatal(ctx, self.repair_error(None));
         }
         Ok(())
@@ -302,18 +315,18 @@ impl Engine {
         }
     }
     fn announce_outcome(&mut self, ctx: &mut Context<'_>) {
-        let Some(command) = self.pending_command.clone() else {
+        let Some((seq, digest)) = self.pending_command.as_ref().map(|c| (c.seq, c.digest)) else {
             return;
         };
         if self.state == State::Leader {
-            self.remember_report(ctx, self.id.clone(), command.digest);
+            self.remember_report(ctx, self.id.clone(), digest);
         } else if let Some(leader) = &self.leader {
             self.send(
                 ctx,
                 leader.clone(),
                 Rpc::MonsterOutcome {
-                    cmd_seq: command.seq,
-                    digest: command.digest,
+                    cmd_seq: seq,
+                    digest,
                 },
             );
         }
@@ -436,14 +449,18 @@ impl Engine {
                     })))
                 },
                 command.cmd_seq,
-                command.outcomes.clone(),
+                command.outcomes.take(),
             );
         }
         self.leader_command = Some(command);
         if has_quorum && !agrees {
             return self.fence_leader(ctx);
         }
-        if agrees && let Some(command) = self.next_command(self.pending_command.clone())? {
+        let completing = self
+            .pending_command
+            .as_ref()
+            .map(|c| (c.scrub.is_some(), c.repair_complete.is_some()));
+        if agrees && let Some(command) = self.next_command(completing)? {
             return self.append_command(ctx, command, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();
@@ -679,7 +696,7 @@ impl Engine {
     pub(crate) fn receive_apply_error(
         &mut self,
         ctx: &mut Context<'_>,
-        cid: String,
+        cid: u64,
         tick_count: i64,
         error: Error,
     ) -> Result<()> {
@@ -742,25 +759,37 @@ impl Engine {
                 "Apply outcome count does not match execution",
             ));
         }
+        if pending.scrub.is_some() || pending.repair_complete.is_some() {
+            let expected =
+                crate::protocol::digest_cmd(pending.term, reply.receipt.seq, &[], &reply.outcomes)?;
+            if reply.receipt.local_digest != Some(expected) {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "Apply receipt digest does not match execution outcomes",
+                ));
+            }
+        }
         self.record_apply(ctx, &reply, pending.scrub)?;
         self.repair.last_receipt = reply.receipt.clone();
         self.applied_seq = reply.receipt.seq;
         self.pending_apply = None;
         if reply.receipt.seq > 0 {
             let digest = reply.receipt.local_digest.expect("receipt validated");
-            self.pending_command = Some(PendingCommand {
-                seq: reply.receipt.seq,
-                digest,
-                scrub: pending.scrub,
-                repair_complete: pending.repair_complete.clone(),
-            });
+            let is_internal = pending.scrub.is_some() || pending.repair_complete.is_some();
             if let Some(command) = self
                 .leader_command
                 .as_mut()
                 .filter(|c| c.cmd_seq == reply.receipt.seq)
             {
-                command.outcomes = Some(reply.outcomes);
+                command.outcomes = Some(reply.outcomes.clone());
             }
+            self.pending_command = Some(PendingCommand {
+                seq: reply.receipt.seq,
+                digest,
+                scrub: pending.scrub,
+                repair_complete: pending.repair_complete.clone(),
+                outcomes: (!is_internal).then_some(reply.outcomes),
+            });
             self.event(
                 ctx,
                 Event::Cmd {
@@ -781,12 +810,11 @@ impl Engine {
     pub(crate) fn submit(
         &mut self,
         ctx: &mut Context<'_>,
-        client_id: String,
+        client_id: u64,
         items: Vec<Bytes>,
     ) -> Result<()> {
         let mut request = CommandRequest {
-            to: "gate".into(),
-            call_id: client_id,
+            target: CallTarget::Local(client_id),
             items,
             replied: false,
             scrub: None,
@@ -839,7 +867,7 @@ impl Engine {
                 return Ok(());
             }
             let to = self.leader.clone().expect("leader checked");
-            let cid = self.random.cid();
+            let cid = self.next_rpc_cid();
             let message = Rpc::FwdCmd {
                 cid,
                 term: self.term,
@@ -865,8 +893,7 @@ impl Engine {
         match message {
             Rpc::FwdCmd { cid, term, items } => {
                 let mut request = CommandRequest {
-                    to: from,
-                    call_id: cid,
+                    target: CallTarget::Remote { to: from, cid },
                     items,
                     replied: false,
                     scrub: None,

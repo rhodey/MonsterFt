@@ -31,6 +31,7 @@ class MonsterEngine extends RaftEngine {
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
       cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
       scrub: pendingEntry.scrub ?? null, repairComplete: pendingEntry.repairComplete ?? null,
+      outcomes: null,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
     this.pendingApply = null
@@ -147,11 +148,11 @@ class MonsterEngine extends RaftEngine {
   }
 
   execute(record, seq, hash, entry) {
-    const cid = this.random.cid()
+    const cid = this.nextLocalCid()
     // Reports belong to this execution, including any received before Apply finishes.
     this.reports.clear()
     this.pendingApply = {
-      cid, seq, hash, tickCount: this.tickCount,
+      cid, term: record.term, seq, hash, tickCount: this.tickCount,
       count: entry?.scrub || entry?.repairComplete ? 1 : entry?.items.length ?? 0,
       scrub: entry?.scrub ?? null, repairComplete: entry?.repairComplete ?? null,
     }
@@ -194,8 +195,14 @@ class MonsterEngine extends RaftEngine {
     this.appliedSeq = seq
     this.repairState = repair
     this.reports.clear()
-    this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree })
-    if (repair !== Err.REPAIR_NONE) { this.fatal(this.repairError()) }
+    const outcomes = repair === Err.REPAIR_NONE ? (command.outcomes ?? null) : null
+    this.event('sync', {
+      cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree, outcomes,
+    })
+    if (repair !== Err.REPAIR_NONE) {
+      this.notifyCommit(this.commitSeq)
+      this.fatal(this.repairError())
+    }
   }
 
   rememberReport(from, digest) {
@@ -405,13 +412,21 @@ class MonsterEngine extends RaftEngine {
     if (reply.outcomes.length !== pending.count) {
       throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
     }
+    if (pending.scrub || pending.repairComplete !== null) {
+      const expected = utilm.digestWireCmd(pending.term, receipt.seq, Buffer.alloc(0), reply.outcomes)
+      if (!utilm.asBuffer(receipt.local_digest).equals(expected)) {
+        throw failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_ILLEGAL)
+      }
+    }
     this.recordApply(receipt, reply.outcomes)
     this.appliedSeq = receipt.seq
     this.pendingApply = null
     if (receipt.seq > 0n) {
+      const isInternal = pending.scrub !== null || pending.repairComplete !== null
       this.pendingCommand = {
         cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
         repairComplete: pending.repairComplete,
+        outcomes: isInternal ? null : reply.outcomes,
       }
       if (this.leaderCommand?.cmdSeq === receipt.seq) { this.leaderCommand.outcomes = reply.outcomes }
       this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub || pending.repairComplete ? 0 : pending.count })

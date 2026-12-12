@@ -87,7 +87,7 @@ test('Proc hello retains one seed and initializes randomness only on leaving hel
     t.equal(f.request(0, { type: 'hello', seed }).type, 'ack', 'repeated hello acknowledged')
     t.equal(f.procs[0].random, null, 'hello does not initialize or advance RNG')
     t.equal(f.request(0, { type: 'open' }).type, 'ack')
-    t.equal(f.procs[0].random.cid(), new Random(seed).cid(), 'first draw uses complete shared state')
+    t.equal(f.procs[0].random.rpcCid(), new Random(seed).rpcCid(), 'first draw uses complete shared state')
     const badHello = f.request(0, { type: 'hello', seed })
     t.equal(badHello?.type, 'err', 'post-hello startup returns ERR instead of ACK')
     t.equal(badHello?.code, Err.MONSTER_ILLEGAL)
@@ -443,18 +443,18 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
       const committed = receive({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
       const execute = committed.outputs.map(wire.decodePayload)
         .find(({ to }) => to === 'apply').message
-      f.input(0, 'apply_result', { reply: {
+      f.input(0, 'apply_result', { frame: wire.encodeFrame({
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
         outcomes: [],
-      } })
+      }) })
       t.equal(proc.engine.appliedSeq, 0n, 'real election no-op and setup completed')
       proc.db.exec(`
         CREATE TRIGGER reject_cmd BEFORE INSERT ON raft_log WHEN NEW.seq = 1
         BEGIN SELECT RAISE(ABORT, 'injected CMD insert'); END
       `)
       const response = forwarded ? receive({
-        type: 'fwd_cmd', cid: rpcId('forwarded'), term: 1n, items: [Buffer.from('cmd')],
+        type: 'fwd_cmd', cid: 1n, term: 1n, items: [Buffer.from('cmd')],
       }) : f.input(0, 'append', { clientId: rpcId('local'), items: [Buffer.from('cmd')] })
       t.equal(response?.type, 'err', `${forwarded ? 'forwarded' : 'local'} SQL failure returns best-effort ERR`)
       t.equal(response?.code, Err.SQLITE_ERROR)
@@ -469,12 +469,12 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
 })
 
 test('Proc independently matches Apply replies to the original execution identity', (t) => {
-  for (const kind of ['original', 'missing tick', 'delivery tick', 'number tick', 'wrong cid', 'missing cid']) {
+  for (const kind of ['original', 'corrupt frame', 'missing tick', 'delivery tick', 'number tick', 'wrong cid', 'missing cid']) {
     const f = fixture().startup()
     try {
       f.input(0, 'start')
       const committed = f.input(0, 'cluster_message', { frame: wire.encodeFrame({
-        to: 'a', message: { type: 'append', from: 'b', cid: rpcId('setup'), term: 1n,
+        to: 'a', message: { type: 'append', from: 'b', cid: 2n, term: 1n,
           termP: -1n, seqP: -1n, commitSeq: 0n,
           data: [{ term: 1n, entry: Buffer.alloc(0) }],
         },
@@ -492,7 +492,9 @@ test('Proc independently matches Apply replies to the original execution identit
       if (kind === 'number tick') { reply.tickCount = Number(execute.tickCount) }
       if (kind === 'wrong cid') { reply.cid = rpcId('unrelated-execution') }
       if (kind === 'missing cid') { delete reply.cid }
-      const completion = f.input(0, 'apply_result', { reply })
+      const frame = Buffer.from(wire.encodeFrame(reply))
+      if (kind === 'corrupt frame') { frame[frame.length - 1] ^= 0xff }
+      const completion = f.input(0, 'apply_result', { frame })
       const applied = readDatabase(f.paths.procA, (db) =>
         db.prepare('SELECT applied_seq FROM monsterft_meta').get().applied_seq)
       if (kind === 'original') {
@@ -500,8 +502,10 @@ test('Proc independently matches Apply replies to the original execution identit
         t.equal(applied, 0n, 'the completed setup receipt is copied')
         t.ok(proc.isOpen)
       } else {
-        const code = kind === 'delivery tick' || kind === 'wrong cid'
-          ? Err.MONSTER_ILLEGAL : Err.RPC_ILLEGAL
+        const code = kind === 'corrupt frame'
+          ? Err.FRAME_CORRUPT
+          : kind === 'delivery tick' || kind === 'wrong cid'
+            ? Err.MONSTER_ILLEGAL : Err.RPC_ILLEGAL
         t.equal(completion?.type, 'err', `${kind}: mismatched identity sends best-effort ERR`)
         t.equal(completion?.code, code)
         t.equal(f.events[0].find(({ type }) => type === 'error').value.code, code)
@@ -635,7 +639,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
   try {
     f.input(0, 'start')
     const frame = wire.encodeFrame({ to: 'a', message: {
-      type: 'append', from: 'b', cid: rpcId('replication'), term: 9n,
+      type: 'append', from: 'b', cid: 3n, term: 9n,
       seqP: -1n, termP: -1n, commitSeq: -1n,
       data: [{ term: 9n, entry: Buffer.from('must not write') }],
     } })
@@ -654,7 +658,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
 
 test('remote decode and envelope failures complete ordered inputs and still run due timers', (t) => {
   const envelope = { to: 'a', message: {
-    from: 'b', type: 'append', cid: rpcId('remote'), term: 9n,
+    from: 'b', type: 'append', cid: 4n, term: 9n,
     seqP: -1n, termP: -1n, commitSeq: -1n,
     data: [{ term: 9n, entry: Buffer.from('must not write') }],
   } }
@@ -697,7 +701,7 @@ test('remote decode and envelope failures complete ordered inputs and still run 
           ['vote_request', 'vote_request', 'change'], 'due election and final change still publish')
       }
       const heartbeat = wire.encodeFrame({ to: 'a', message: {
-        from: 'b', type: 'append', cid: rpcId('next-heartbeat'), term: 2n,
+        from: 'b', type: 'append', cid: 5n, term: 2n,
         seqP: -1n, termP: -1n, commitSeq: -1n, replCancelled: false,
       } })
       const continued = f.procs.map((proc, i) => {

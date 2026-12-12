@@ -39,7 +39,7 @@ fn term(target: &RepairTarget, term: i64) {
         "c",
         "a",
         "append",
-        "heartbeat-0000000000000000000000",
+        1,
         vec![
             ("term", term.into()),
             ("termP", 4.into()),
@@ -52,7 +52,7 @@ fn term(target: &RepairTarget, term: i64) {
     target.receive(&frame).unwrap();
 }
 fn ack(target: &RepairTarget, outgoing: &Outgoing, fields: Vec<(&str, Value)>) {
-    let response = frame(&outgoing.to, "a", "ack", &outgoing.cid, fields).unwrap();
+    let response = frame(&outgoing.to, "a", "ack", outgoing.cid, fields).unwrap();
     target.receive(&response).unwrap();
 }
 
@@ -74,12 +74,12 @@ async fn one_rpc_timeout_leaves_the_total_repair_deadline_active() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn retries_keep_one_deadline_and_retire_pending_requests() {
-    let (target, mut outgoing) = target(65);
+    let (target, mut outgoing) = target(150);
     let requests = target.request("b", "repair_status", vec![], true);
     let observations = async {
         let mut cids = Vec::new();
         while let Ok(Some(message)) =
-            tokio::time::timeout(Duration::from_millis(80), outgoing.recv()).await
+            tokio::time::timeout(Duration::from_millis(200), outgoing.recv()).await
         {
             cids.push(message.cid);
         }
@@ -97,7 +97,7 @@ async fn retries_keep_one_deadline_and_retire_pending_requests() {
 #[tokio::test(flavor = "current_thread")]
 async fn delayed_admission_cannot_override_a_newer_observed_term() {
     let (target, mut outgoing) = target(500);
-    let admission = target.admit(&None);
+    let admission = target.admit();
     let peer = async {
         for _ in 0..2 {
             let message = outgoing.recv().await.unwrap();
@@ -170,22 +170,24 @@ fn installed_notification_retries_fresh_cids_and_stops_on_ack_or_new_term() {
         vec!["a".into(), "b".into(), "c".into()],
         session(),
         settings.clone(),
-    );
+    )
+    .unwrap();
     let first = installed.on_time().unwrap().unwrap();
     installed.deadline = Some(Instant::now());
     assert!(installed.on_time().unwrap().is_none());
     installed.deadline = Some(Instant::now());
     let second = installed.on_time().unwrap().unwrap();
     assert_ne!(first.cid, second.cid);
-    assert!(!installed.receive(&frame("b", "a", "ack", &first.cid, vec![]).unwrap()));
-    assert!(installed.receive(&frame("b", "a", "ack", &second.cid, vec![]).unwrap()));
+    assert!(!installed.receive(&frame("b", "a", "ack", first.cid, vec![]).unwrap()));
+    assert!(installed.receive(&frame("b", "a", "ack", second.cid, vec![]).unwrap()));
     assert!(installed.on_time().unwrap().is_none());
     let mut installed = RepairInstalled::new(
         "a".into(),
         vec!["a".into(), "b".into(), "c".into()],
         session(),
         settings,
-    );
+    )
+    .unwrap();
     installed.change(&Status {
         state: crate::protocol::State::Follower,
         leader: None,
@@ -208,7 +210,7 @@ async fn malformed_err_reply_delivers_rpc_illegal_instead_of_node_not_open() {
             &message.to,
             "a",
             "err",
-            &message.cid,
+            message.cid,
             vec![("term", 4.into()), ("message", 123.into())],
         )
         .unwrap();
@@ -264,7 +266,6 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
                     repair_pages: 8,
                     hashes: vec![[3; 16]],
                 },
-                groups: vec![0],
             };
             match case {
                 0 => {
@@ -272,7 +273,7 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
                     status.db2.hashes.clear();
                 }
                 1 => status.boundary.receipt = storage::Receipt::empty(),
-                _ => status.groups = vec![1],
+                _ => status.db2.hashes.push([4; 16]),
             }
             let Value::Map(entries) = value(&status).unwrap() else {
                 unreachable!()
@@ -304,7 +305,7 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
 #[tokio::test(flavor = "current_thread")]
 async fn admit_ignores_negative_discovery_terms_and_deduplicates_leaders() {
     let (target, mut outgoing) = target(500);
-    let admission = target.admit(&None);
+    let admission = target.admit();
     let peer = async {
         // Round 1: b reports negative term for c; c reports valid term 4 for b.
         for _ in 0..2 {

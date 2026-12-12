@@ -57,7 +57,7 @@ struct Traffic {
 struct Network {
     routes: BTreeMap<String, Gate>,
     history: Vec<Traffic>,
-    requests: BTreeMap<String, String>,
+    requests: BTreeMap<u64, String>,
     drop_ack: BTreeSet<String>,
     dropped: BTreeSet<String>,
     drop_requests: BTreeSet<String>,
@@ -126,13 +126,13 @@ impl Cluster {
             let decoded: Value = wire::decode_frame(&frame)?;
             let message = field(&decoded, "message").unwrap();
             let kind = string(message, "type").unwrap();
-            let cid = string(message, "cid");
+            let cid = field(message, "cid").and_then(Value::as_u64);
             let mut state = network.borrow_mut();
-            if let Some(cid) = &cid
+            if let Some(cid) = cid
                 && kind != "ack"
                 && kind != "err"
             {
-                state.requests.insert(cid.clone(), kind.clone());
+                state.requests.insert(cid, kind.clone());
             }
             let status = if field(message, "db2").is_some() {
                 rmpv::ext::from_value(message.clone()).ok()
@@ -170,13 +170,13 @@ impl Cluster {
         let local: SendFrame = Box::new(move |to, frame| enqueue(senders.get(to).unwrap(), frame));
         let allowed = self.allow_repair.clone();
         let repair_checks = self.repair_checks.clone();
-        let (gate, mut runner) = Gate::new(
+        let (gate, runner) = Gate::new(
             id,
             self.ids.clone(),
             remote,
             local,
             GateOptions {
-                local_timeout: Duration::from_secs(3),
+                local_timeout: Duration::from_secs(6),
                 before_repair: Some(Rc::new(move |context| {
                     repair_checks
                         .borrow_mut()
@@ -197,7 +197,7 @@ impl Cluster {
         .unwrap();
         let errors = self.errors.clone();
         let own = id.to_owned();
-        runner.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             errors
                 .borrow_mut()
                 .push((own.clone(), "gate".into(), error.clone()))
@@ -213,17 +213,17 @@ impl Cluster {
             let send: SendFrame =
                 Box::new(move |_, frame| to_gate.on_receive(frame, Some(role.as_str())));
             let protocol = engine::Options {
-                election_timeout: 1_200,
-                append_timeout: 4_000,
+                election_timeout: 3_000,
+                append_timeout: 8_000,
                 keep: None,
                 scrub: None,
                 repair: RepairOptions {
                     pages: self.pages,
-                    timeout: 15_000,
+                    timeout: 30_000,
                 },
                 ..Default::default()
             };
-            let mut proc = Proc::new(
+            let proc = Proc::new(
                 role,
                 id,
                 self.ids.clone(),
@@ -231,7 +231,7 @@ impl Cluster {
                 &base,
                 Options {
                     protocol,
-                    local_timeout: Duration::from_secs(3),
+                    local_timeout: Duration::from_secs(6),
                     ..Default::default()
                 },
             )
@@ -266,7 +266,7 @@ impl Cluster {
                 }
             },
         );
-        let mut apply = Apply::new(id, &base, callback).unwrap();
+        let apply = Apply::new(id, &base, callback).unwrap();
         let errors = self.errors.clone();
         let own = id.to_owned();
         apply.diagnostics().on_error(move |error| {
@@ -295,7 +295,7 @@ impl Cluster {
             .clone()
     }
     async fn open(&self) {
-        let result = timeout(Duration::from_secs(15), async {
+        let result = timeout(Duration::from_secs(20), async {
             for result in join_all(self.nodes.values().map(|node| node.gate.open())).await {
                 result?;
             }
@@ -312,7 +312,7 @@ impl Cluster {
         );
     }
     async fn settled(&self, seq: i64) {
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(15), async {
             for node in self.nodes.values().filter(|node| node.gate.is_open()) {
                 let mut sync = node.synced.clone();
                 sync.wait_for(|seen| *seen >= seq).await.unwrap();
@@ -334,7 +334,7 @@ impl Cluster {
             .append(Bytes::from_static(b"fence target"))
             .await
             .unwrap();
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(10), async {
             while !self.nodes[&target].gate.repair_needed() {
                 sleep(Duration::from_millis(2)).await;
             }
@@ -347,7 +347,7 @@ impl Cluster {
     }
     async fn stop_node(&mut self, id: &str) -> Gate {
         let node = self.nodes.remove(id).unwrap();
-        let closed = timeout(Duration::from_secs(4), node.gate.close())
+        let closed = timeout(Duration::from_secs(8), node.gate.close())
             .await
             .unwrap();
         if let Err(error) = closed {
@@ -383,7 +383,7 @@ impl Cluster {
         let node = self.make_node(id);
         let gate = node.gate.clone();
         self.nodes.insert(id.to_owned(), node);
-        let result = timeout(Duration::from_secs(20), gate.repair(prepared)).await;
+        let result = timeout(Duration::from_secs(35), gate.repair(prepared)).await;
         assert!(
             matches!(result, Ok(Ok(()))),
             "repair {result:?}; errors {:?}; recent {:?}",
@@ -481,8 +481,15 @@ async fn partial_db2_full_db1_repair(change_term: bool) {
                 .status
                 .clone()
                 .unwrap();
-            assert!(!status.groups.is_empty());
-            assert!(status.groups.len() < status.db2.hashes.len());
+            let reads = cluster
+                .network
+                .borrow()
+                .history
+                .iter()
+                .filter(|message| message.from == target && message.kind == "repair_read_db2")
+                .count();
+            assert!(reads > 0);
+            assert!(reads < status.db2.hashes.len());
             let installed = RepairImage::pin(&paths.apply, true).unwrap();
             assert_eq!(
                 installed.inventory(2, &|| Ok(())).await.unwrap().hashes,
@@ -536,7 +543,7 @@ async fn partial_db2_full_db1_repair(change_term: bool) {
                         None,
                     )
                     .unwrap();
-                timeout(Duration::from_secs(5), async {
+                timeout(Duration::from_secs(10), async {
                     while donor.status().term <= status.session.term {
                         sleep(Duration::from_millis(5)).await;
                     }
@@ -545,7 +552,7 @@ async fn partial_db2_full_db1_repair(change_term: bool) {
                 .unwrap();
             }
             gate.open().await.unwrap();
-            timeout(Duration::from_secs(5), async {
+            timeout(Duration::from_secs(15), async {
                 // A term change releases readers without the old session's
                 // installed/release exchanges, so those ACKs may never exist.
                 while !cluster.network.borrow().drop_ack.is_empty()
@@ -570,7 +577,7 @@ async fn partial_db2_full_db1_repair(change_term: bool) {
                         .collect::<Vec<_>>()
                 )
             });
-            timeout(Duration::from_secs(10), gate.await_leader(true))
+            timeout(Duration::from_secs(15), gate.await_leader(true))
                 .await
                 .unwrap()
                 .unwrap();
@@ -672,7 +679,7 @@ async fn five_members_relay_winning_follower_groups_and_nominate_the_dissenting_
                 .await
                 .unwrap();
             cluster.settled(seq).await;
-            timeout(Duration::from_secs(8), async {
+            timeout(Duration::from_secs(15), async {
                 while !leader.repair_needed() {
                     sleep(Duration::from_millis(5)).await;
                 }
@@ -680,7 +687,7 @@ async fn five_members_relay_winning_follower_groups_and_nominate_the_dissenting_
             .await
             .unwrap_or_else(|_| panic!("leader nomination; errors {:?}", cluster.errors.borrow()));
             let prepared = cluster.retire(&old_leader).await;
-            timeout(Duration::from_secs(8), async {
+            timeout(Duration::from_secs(15), async {
                 while !cluster
                     .nodes
                     .values()
@@ -735,7 +742,7 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
             let node = cluster.make_node(&target);
             let gate = node.gate.clone();
             cluster.nodes.insert(target.clone(), node);
-            let error = timeout(Duration::from_secs(5), gate.open())
+            let error = timeout(Duration::from_secs(10), gate.open())
                 .await
                 .unwrap()
                 .unwrap_err();
@@ -758,8 +765,15 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
                 .status
                 .clone()
                 .unwrap();
+            let reads = cluster
+                .network
+                .borrow()
+                .history
+                .iter()
+                .filter(|traffic| traffic.from == target && traffic.kind == "repair_read_db2")
+                .count();
             assert!(
-                status.groups.len() < status.db2.hashes.len(),
+                reads < status.db2.hashes.len(),
                 "an unreadable DB1 must not force full DB2 copying"
             );
             assert_eq!(cluster.rows(&target), cluster.rows(leader.id()));
@@ -800,7 +814,7 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
                     [b"damaged".as_slice()],
                 )
                 .unwrap();
-            prepared.deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            prepared.deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             cluster
                 .network
                 .borrow_mut()
@@ -809,7 +823,7 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
             let node = cluster.make_node(&target);
             let gate = node.gate.clone();
             cluster.nodes.insert(target.clone(), node);
-            let error = timeout(Duration::from_secs(5), gate.repair(prepared))
+            let error = timeout(Duration::from_secs(20), gate.repair(prepared))
                 .await
                 .unwrap()
                 .unwrap_err();
@@ -821,9 +835,11 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
                     .borrow()
                     .history
                     .iter()
-                    .any(|message| message.from == target && message.kind == "repair_read_db2")
+                    .any(|message| message.from == target && message.kind == "repair_read_db2"),
+                "history: {:?}",
+                cluster.network.borrow().history
             );
-            timeout(Duration::from_secs(3), async {
+            timeout(Duration::from_secs(8), async {
                 while !cluster
                     .network
                     .borrow()

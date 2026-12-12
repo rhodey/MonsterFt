@@ -1,14 +1,12 @@
 //! Gate orders inputs and releases only outputs committed by all three Procs.
+pub use crate::diagnostics::ListenerId;
 pub use crate::repair::target::{PreparedRepair, RepairContext};
 use crate::{
     Value,
-    diagnostics::{Diagnostics, panic_error},
+    diagnostics::{ErrorListener, Listeners, emit_error, emit_warn, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
-    protocol::{
-        self, ApplyCompletion, ApplyFailure, ApplyReply, CommandResult, Envelope, Event, Execute,
-        Outcome, State, Status,
-    },
+    protocol::{self, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
     repair::{
         pages,
         target::{Outgoing, RepairInstalled, RepairTarget},
@@ -24,6 +22,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
+    ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     rc::Rc,
@@ -83,6 +82,7 @@ pub enum GateEvent {
         quorum: bool,
         agree: Vec<String>,
         disagree: Vec<String>,
+        outcomes: Option<Vec<Outcome>>,
     },
     Close,
 }
@@ -158,7 +158,9 @@ pub struct Gate {
     commands: mpsc::Sender<Command>,
     incoming: mpsc::Sender<GateMessage>,
     view: Rc<RefCell<View>>,
-    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    listeners: Listeners<(EventKind, Listener)>,
+    warnings: Listeners<ErrorListener>,
+    errors: Listeners<ErrorListener>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
 }
 impl Gate {
@@ -205,7 +207,9 @@ impl Gate {
             repair_reason: None,
             before_repair: options.before_repair.clone(),
         }));
-        let listeners = Rc::new(RefCell::new(Vec::new()));
+        let listeners = Listeners::default();
+        let warnings = Listeners::default();
+        let errors = Listeners::default();
         let waiters = Rc::new(RefCell::new(Vec::new()));
         let gate = Self {
             id: id.clone(),
@@ -214,6 +218,8 @@ impl Gate {
             incoming,
             view: view.clone(),
             listeners: listeners.clone(),
+            warnings: warnings.clone(),
+            errors: errors.clone(),
             waiters: waiters.clone(),
         };
         let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(options.mailbox_capacity);
@@ -226,7 +232,8 @@ impl Gate {
             view,
             commands: command_rx,
             incoming: incoming_rx,
-            diagnostics: Diagnostics::default(),
+            warnings,
+            errors,
             seed: [0; 16],
             append_timeout: Duration::ZERO,
             stage: Stage::Idle,
@@ -247,6 +254,8 @@ impl Gate {
             queue: VecDeque::new(),
             current: None,
             clients: BTreeMap::new(),
+            next_cid: 1,
+            next_client_id: 1,
             tick_count: 0,
             timems: 0,
             tick_queued: false,
@@ -454,12 +463,24 @@ impl Gate {
         });
         Operation(rx)
     }
-    pub fn on(&self, kind: EventKind, listener: impl FnMut(&GateEvent) + 'static) -> Result<()> {
+    pub fn on(
+        &self,
+        kind: EventKind,
+        listener: impl FnMut(&GateEvent) + 'static,
+    ) -> Result<ListenerId> {
         if self.commands.is_closed() {
             return Err(closed());
         }
-        self.listeners.borrow_mut().push((kind, Box::new(listener)));
-        Ok(())
+        Ok(self.listeners.add((kind, Box::new(listener))))
+    }
+    pub fn on_warn(&self, listener: impl FnMut(&Error) + 'static) -> ListenerId {
+        self.warnings.add(Box::new(listener))
+    }
+    pub fn on_error(&self, listener: impl FnMut(&Error) + 'static) -> ListenerId {
+        self.errors.add(Box::new(listener))
+    }
+    pub fn off(&self, id: ListenerId) -> bool {
+        self.listeners.remove(id) || self.warnings.remove(id) || self.errors.remove(id)
     }
 }
 
@@ -476,6 +497,36 @@ enum Stage {
     Running,
     Stopped,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Component {
+    ProcA,
+    ProcB,
+    ProcC,
+    Apply,
+}
+impl Component {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "procA" => Some(Self::ProcA),
+            "procB" => Some(Self::ProcB),
+            "procC" => Some(Self::ProcC),
+            "apply" => Some(Self::Apply),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProcA => "procA",
+            Self::ProcB => "procB",
+            Self::ProcC => "procC",
+            Self::Apply => "apply",
+        }
+    }
+    fn is_proc(self) -> bool {
+        !matches!(self, Self::Apply)
+    }
+}
+
 #[derive(Clone)]
 enum Purpose {
     Hello,
@@ -515,7 +566,8 @@ pub struct GateRunner {
     view: Rc<RefCell<View>>,
     commands: mpsc::Receiver<Command>,
     incoming: mpsc::Receiver<GateMessage>,
-    diagnostics: Diagnostics,
+    warnings: Listeners<ErrorListener>,
+    errors: Listeners<ErrorListener>,
     seed: [u8; 16],
     append_timeout: Duration,
     stage: Stage,
@@ -528,14 +580,16 @@ pub struct GateRunner {
     repair_reply: Option<Reply<()>>,
     repair_session: Option<RepairSession>,
     repair_installed: Option<RepairInstalled>,
-    db1_prepare: BTreeMap<String, (RepairIdentity, BTreeSet<String>)>,
+    db1_prepare: BTreeMap<u64, (RepairIdentity, BTreeSet<Component>)>,
     phase_wait: BTreeSet<String>,
     captures: Vec<Capture>,
     reconciled: Vec<Digest>,
-    requests: BTreeMap<(String, String), Pending>,
+    requests: BTreeMap<(Component, u64), Pending>,
     queue: VecDeque<Input>,
     current: Option<Flight>,
-    clients: BTreeMap<String, Client>,
+    clients: BTreeMap<u64, Client>,
+    next_cid: u64,
+    next_client_id: u64,
     tick_count: i64,
     timems: u64,
     tick_queued: bool,
@@ -550,15 +604,12 @@ pub struct GateRunner {
     draining: bool,
     drain_ready: bool,
     shutdown_error: Option<Error>,
-    listeners: Rc<RefCell<Vec<(EventKind, Listener)>>>,
+    listeners: Listeners<(EventKind, Listener)>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
     leader_waiters: Vec<(bool, Reply<()>)>,
     max_waiters: usize,
 }
 impl GateRunner {
-    pub fn diagnostics(&mut self) -> &mut Diagnostics {
-        &mut self.diagnostics
-    }
     pub async fn run(mut self) {
         loop {
             self.observe_stop();
@@ -595,9 +646,9 @@ impl GateRunner {
     fn send_repair(&mut self, outgoing: Outgoing) -> Result<()> {
         if let Err(error) = guarded(|| (self.send)(&outgoing.to, outgoing.frame)) {
             if let Some(target) = &self.repair_target {
-                target.send_failed(&outgoing.cid, error);
+                target.send_failed(outgoing.cid, error);
             } else if let Some(installed) = self.repair_installed.as_mut() {
-                installed.send_failed(&outgoing.cid);
+                installed.send_failed(outgoing.cid);
             }
         }
         Ok(())
@@ -696,19 +747,18 @@ impl GateRunner {
             self.view.borrow_mut().repair_reason = Some(error.clone());
         }
         self.stop_with(error.clone());
-        self.diagnostics.error(&error);
+        emit_error(&self.errors, &error);
     }
     fn warning(&mut self, error: Error) -> Result<()> {
-        let mut listeners = self.diagnostics.take_warnings();
-        let failure = crate::diagnostics::warn(&mut listeners, &error, |failure| {
+        let listeners = self.warnings.clone();
+        let failure = emit_warn(&listeners, &error, |failure| {
             self.observe_stop();
             if self.stopped() {
-                self.diagnostics.error(&failure);
+                emit_error(&self.errors, &failure);
             } else {
                 self.fatal(failure);
             }
         });
-        self.diagnostics.restore_warnings(listeners);
         self.observe_stop();
         failure.map_or(Ok(()), Err)
     }
@@ -828,9 +878,9 @@ impl GateRunner {
                 }
                 self.draining = true;
                 self.drain_waiters.push(reply);
-                let client_id = random_id()?;
+                let client_id = self.next_client_id();
                 self.clients.insert(
-                    client_id.clone(),
+                    client_id,
                     Client {
                         items: 0,
                         reply: None,
@@ -858,14 +908,14 @@ impl GateRunner {
                     )));
                     return Ok(());
                 }
-                let client_id = random_id()?;
+                let client_id = self.next_client_id();
                 if self.clients.contains_key(&client_id) {
                     let _ =
                         reply.send(Err(Error::new(Code::MonsterIllegal, "duplicate client id")));
                     return Ok(());
                 }
                 self.clients.insert(
-                    client_id.clone(),
+                    client_id,
                     Client {
                         items: items.len(),
                         reply: Some(reply),
@@ -943,11 +993,21 @@ impl GateRunner {
         self.queue.push_back(input);
         Ok(())
     }
-    fn request(&mut self, to: &str, cid: String, purpose: Purpose, frame: Bytes) -> Result<()> {
+    fn next_local_cid(&mut self) -> u64 {
+        let cid = self.next_cid;
+        self.next_cid = if cid == u64::MAX { 1 } else { cid + 2 };
+        cid
+    }
+    fn next_client_id(&mut self) -> u64 {
+        let id = self.next_client_id;
+        self.next_client_id = if id == u64::MAX { 1 } else { id + 1 };
+        id
+    }
+    fn request(&mut self, to: Component, cid: u64, purpose: Purpose, frame: Bytes) -> Result<()> {
         if self.stopped() && !matches!(purpose, Purpose::Close) {
             return Err(self.error());
         }
-        let key = (to.to_owned(), cid);
+        let key = (to, cid);
         if self.requests.contains_key(&key) {
             return Err(Error::new(
                 Code::MonsterIllegal,
@@ -962,40 +1022,49 @@ impl GateRunner {
             self.options.local_timeout
         };
         self.requests.insert(
-            key.clone(),
+            key,
             Pending {
                 purpose,
                 deadline: Instant::now() + timeout,
             },
         );
-        if let Err(error) = guarded(|| (self.local_send)(to, frame)) {
+        if let Err(error) = guarded(|| (self.local_send)(to.as_str(), frame)) {
             self.requests.remove(&key);
             return Err(error.with_code(Code::SendError).context("localSend "));
         }
         Ok(())
     }
     fn hello(&mut self, to: &str) -> Result<()> {
-        let cid = random_id()?;
+        let component = Component::from_name(to)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
+        let cid = self.next_local_cid();
         let frame = wire::encode_frame(&StartupRequest::Hello {
-            cid: cid.clone(),
+            cid,
             seed: self.seed,
         })?;
-        self.request(to, cid, Purpose::Hello, frame)
+        self.request(component, cid, Purpose::Hello, frame)
     }
     fn startup(&mut self, stage: Stage, targets: &[&str]) -> Result<()> {
         self.stage = stage;
         self.phase_wait = targets.iter().map(|s| (*s).to_owned()).collect();
         for to in targets {
-            let cid = random_id()?;
+            let component = Component::from_name(to)
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
+            let cid = self.next_local_cid();
             let message = match stage {
-                Stage::Open(_) => StartupRequest::Open { cid: cid.clone() },
-                Stage::Capture(_) => StartupRequest::Capture { cid: cid.clone() },
-                Stage::Adopt => StartupRequest::Adopt { cid: cid.clone() },
-                Stage::Reconcile => StartupRequest::Reconcile { cid: cid.clone() },
-                Stage::Ready => StartupRequest::Ready { cid: cid.clone() },
+                Stage::Open(_) => StartupRequest::Open { cid },
+                Stage::Capture(_) => StartupRequest::Capture { cid },
+                Stage::Adopt => StartupRequest::Adopt { cid },
+                Stage::Reconcile => StartupRequest::Reconcile { cid },
+                Stage::Ready => StartupRequest::Ready { cid },
                 _ => return Err(Error::new(Code::MonsterIllegal, "startup stage is illegal")),
             };
-            self.request(to, cid, Purpose::Startup, wire::encode_frame(&message)?)?;
+            self.request(
+                component,
+                cid,
+                Purpose::Startup,
+                wire::encode_frame(&message)?,
+            )?;
         }
         Ok(())
     }
@@ -1095,9 +1164,11 @@ impl GateRunner {
         }
         let owners: Vec<_> = self.hello_done.iter().cloned().collect();
         for to in owners {
-            let cid = random_id()?;
-            let frame = wire::encode_frame(&StartupRequest::Close { cid: cid.clone() })?;
-            if let Err(error) = self.request(&to, cid, Purpose::Close, frame) {
+            let component = Component::from_name(&to)
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
+            let cid = self.next_local_cid();
+            let frame = wire::encode_frame(&StartupRequest::Close { cid })?;
+            if let Err(error) = self.request(component, cid, Purpose::Close, frame) {
                 self.close_error.get_or_insert(error);
             }
         }
@@ -1160,7 +1231,7 @@ impl GateRunner {
             .clients
             .iter()
             .filter(|(_, client)| client.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| *id)
             .collect();
         for id in expired_clients {
             if let Some(client) = self.clients.remove(&id)
@@ -1173,7 +1244,7 @@ impl GateRunner {
             .requests
             .iter()
             .filter(|(_, p)| p.deadline <= now)
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| *k)
             .collect();
         for key in expired {
             let Some(request) = self.requests.remove(&key) else {
@@ -1185,10 +1256,10 @@ impl GateRunner {
                 } else {
                     Code::LocalTimeout
                 },
-                format!("{} request timeout", key.0),
+                format!("{} request timeout", key.0.as_str()),
             );
             match request.purpose {
-                Purpose::Hello if !self.stopped() => self.hello(&key.0)?,
+                Purpose::Hello if !self.stopped() => self.hello(key.0.as_str())?,
                 Purpose::Close => {
                     self.close_error.get_or_insert(error);
                     self.finish_close();
@@ -1229,7 +1300,7 @@ impl GateRunner {
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
         self.timems = self.timems.max(now);
         let input = OrderedInput {
-            cid: random_id()?,
+            cid: self.next_local_cid(),
             tick_count: self.tick_count,
             timems: self.timems,
             input,
@@ -1239,10 +1310,10 @@ impl GateRunner {
             input: input.clone(),
             outputs: [None, None, None],
         });
-        for to in PROCS {
+        for to in [Component::ProcA, Component::ProcB, Component::ProcC] {
             self.request(
                 to,
-                input.cid.clone(),
+                input.cid,
                 Purpose::Input(input.tick_count),
                 frame.clone(),
             )?;
@@ -1276,25 +1347,30 @@ impl GateRunner {
         Ok(())
     }
     fn receive_local(&mut self, frame: Bytes, from: String) -> Result<()> {
-        if !COMPONENTS.contains(&from.as_str()) {
+        let Some(component) = Component::from_name(&from) else {
             return self.warning(Error::new(
                 Code::RpcIllegal,
                 "local reply has invalid sender",
             ));
-        }
+        };
         if (self.stage == Stage::Idle && !self.stopped())
             || (self.stopped() && self.requests.is_empty())
         {
             return Ok(());
         }
-        let message: Value = wire::decode_frame(&frame)?;
-        if local::kind(&message)? == "repair_db1_prepare_result" {
+        let payload = wire::verify_frame(&frame)?;
+        let envelope: local::LocalEnvelope<'_> = wire::decode_payload(payload)?;
+        let kind = envelope
+            .kind
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "message type is illegal"))?;
+        if kind == "repair_db1_prepare_result" {
             if self.stopped() {
                 return Ok(());
             }
-            let reply: RepairIdentity = local::decode_value(message)?;
+            let reply: RepairIdentity =
+                wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
             reply.session.validate(true)?;
-            if !is_cid(&reply.cid) || !PROCS.contains(&from.as_str()) {
+            if reply.cid < 1 || !component.is_proc() {
                 return Err(Error::new(
                     Code::RpcIllegal,
                     "DB1 preparation result is illegal",
@@ -1307,7 +1383,7 @@ impl GateRunner {
                         "DB1 preparation session disagrees",
                     ));
                 }
-                ready.insert(from);
+                ready.insert(component);
                 if ready.len() == 3 {
                     let reply = original.clone();
                     self.db1_prepare.remove(&reply.cid);
@@ -1316,24 +1392,26 @@ impl GateRunner {
             }
             return Ok(());
         }
-        if local::kind(&message)? == "repair_db2_inventory_result" {
+        if kind == "repair_db2_inventory_result" {
             if self.stopped() {
                 return Ok(());
             }
-            if from != "apply" {
+            if component != Component::Apply {
                 return Err(Error::new(
                     Code::RpcIllegal,
                     "DB2 inventory sender is illegal",
                 ));
             }
-            let input: RepairInput = local::decode_value(message)?;
+            let input: RepairInput =
+                wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
             input.validate()?;
             return self.enqueue(Input::Repair(input));
         }
-        let cid = local::field(&message, "cid")
-            .and_then(Value::as_str)
+        let cid = envelope
+            .cid
+            .filter(|cid| *cid >= 1)
             .ok_or_else(|| Error::new(Code::RpcIllegal, "local reply cid is illegal"))?;
-        let key = (from.clone(), cid.to_owned());
+        let key = (component, cid);
         if let Some(Pending {
             purpose: Purpose::RepairApply(request),
             ..
@@ -1341,7 +1419,7 @@ impl GateRunner {
         {
             let request = request.clone();
             let identity = request.identity();
-            let kind = local::kind(&message)?;
+            let message: Value = wire::decode_payload(payload)?;
             let outcome = match kind {
                 "ack" => {
                     self.requests.remove(&key);
@@ -1398,72 +1476,62 @@ impl GateRunner {
             };
             return self.enqueue(Input::Repair(input));
         }
-        let reply: LocalReply = wire::decode_frame(&frame)?;
-        if !is_cid(reply.cid()) {
-            return Err(Error::new(Code::RpcIllegal, "local ack_err cid is illegal"));
-        }
-        let key = (from.clone(), reply.cid().to_owned());
         let Some(pending) = self.requests.get(&key) else {
+            let _: LocalReply = wire::decode_payload(payload)?;
             return Ok(());
         };
+        if let Purpose::Apply(request) = &pending.purpose {
+            let expected = request.tick_count;
+            let header: local::ApplyHeader = wire::decode_payload(payload)?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(expected) {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyResult { frame });
+                }
+                local::ApplyHeader::Err { tick_count, error } => {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != expected {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    if error.code != Some(Code::RepairOutside) {
+                        return Err(error);
+                    }
+                    return self.enqueue(Input::ApplyResult { frame });
+                }
+            }
+        }
         let purpose = pending.purpose.clone();
+        let reply: LocalReply = wire::decode_payload(payload)?;
         if let LocalReply::Ack {
             tick_count,
             outputs,
             ..
         } = &reply
+            && let Purpose::Input(expected) = &purpose
+            && (*tick_count != Some(*expected)
+                || outputs.is_none()
+                || from != "procA" && outputs.as_ref().unwrap().iter().any(|p| p.len() != 8))
         {
-            match &purpose {
-                Purpose::Input(expected) => {
-                    if *tick_count != Some(*expected)
-                        || outputs.is_none()
-                        || from != "procA" && outputs.as_ref().unwrap().iter().any(|p| p.len() != 8)
-                    {
-                        return Err(Error::new(
-                            Code::MonsterIllegal,
-                            "Proc completion is illegal",
-                        ));
-                    }
-                }
-                Purpose::Apply(request) => {
-                    if *tick_count != Some(request.tick_count) {
-                        return Err(Error::new(
-                            Code::MonsterIllegal,
-                            "Apply completion tickCount is illegal",
-                        ));
-                    }
-                }
-                _ => {}
-            }
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Proc completion is illegal",
+            ));
         }
         self.requests.remove(&key);
         match reply {
-            LocalReply::Err {
-                cid,
-                tick_count,
-                error,
-            } => {
-                if let Purpose::Apply(request) = purpose {
-                    let tick_count = tick_count.ok_or_else(|| {
-                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
-                    })?;
-                    if tick_count != request.tick_count {
-                        return Err(Error::new(
-                            Code::MonsterIllegal,
-                            "Apply completion tickCount is illegal",
-                        ));
-                    }
-                    if error.code != Some(Code::RepairOutside) {
-                        return Err(error);
-                    }
-                    return self.enqueue(Input::ApplyResult {
-                        reply: ApplyReply::Failure(ApplyFailure {
-                            cid,
-                            tick_count,
-                            error,
-                        }),
-                    });
-                }
+            LocalReply::Err { error, .. } => {
                 if matches!(purpose, Purpose::Close) {
                     self.close_error.get_or_insert(error);
                     self.finish_close();
@@ -1473,16 +1541,13 @@ impl GateRunner {
                 }
             }
             LocalReply::Ack {
-                cid,
-                tick_count,
                 outputs,
                 selection,
                 state,
-                receipt,
-                outcomes,
                 page_count,
                 append_timeout,
                 repair,
+                ..
             } => match purpose {
                 Purpose::Hello => {
                     if PROCS.contains(&from.as_str()) {
@@ -1528,22 +1593,8 @@ impl GateRunner {
                 }
                 Purpose::Startup => self.startup_reply(&from, selection, state, page_count),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
-                Purpose::Apply(_) => {
-                    let reply = ApplyCompletion {
-                        cid,
-                        tick_count: tick_count.unwrap(),
-                        receipt: receipt
-                            .ok_or_else(|| Error::new(Code::RpcIllegal, "Apply receipt missing"))?,
-                        outcomes: outcomes.ok_or_else(|| {
-                            Error::new(Code::RpcIllegal, "Apply outcomes missing")
-                        })?,
-                    };
-                    self.enqueue(Input::ApplyResult {
-                        reply: reply.into(),
-                    })
-                }
+                Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::RepairPrepare => Ok(()),
-                Purpose::RepairApply(_) => unreachable!(),
                 Purpose::Close => {
                     self.finish_close();
                     Ok(())
@@ -1590,7 +1641,7 @@ impl GateRunner {
                 && let Some(settings) = self.view.borrow().repair_settings.clone()
             {
                 let mut installed =
-                    RepairInstalled::new(self.id.clone(), self.nodes.clone(), session, settings);
+                    RepairInstalled::new(self.id.clone(), self.nodes.clone(), session, settings)?;
                 installed.change(&self.view.borrow().status);
                 self.repair_installed = Some(installed);
             }
@@ -1616,7 +1667,7 @@ impl GateRunner {
                 }
                 let cid = request.identity().cid;
                 return self.request(
-                    "apply",
+                    Component::Apply,
                     cid,
                     Purpose::RepairApply(request),
                     wire::frame_payload(&payload, &hash)?,
@@ -1634,8 +1685,8 @@ impl GateRunner {
                 ));
             }
             self.request(
-                "apply",
-                request.cid.clone(),
+                Component::Apply,
+                request.cid,
                 Purpose::Apply(request),
                 wire::frame_payload(&payload, &hash)?,
             )
@@ -1644,15 +1695,10 @@ impl GateRunner {
                 let identity: RepairIdentity = local::decode_value(envelope.message.clone())?;
                 identity.session.validate(true)?;
                 self.db1_prepare
-                    .insert(identity.cid.clone(), (identity.clone(), BTreeSet::new()));
+                    .insert(identity.cid, (identity.clone(), BTreeSet::new()));
                 let frame = wire::encode_frame(&envelope.message)?;
-                for role in PROCS {
-                    self.request(
-                        role,
-                        identity.cid.clone(),
-                        Purpose::RepairPrepare,
-                        frame.clone(),
-                    )?;
+                for role in [Component::ProcA, Component::ProcB, Component::ProcC] {
+                    self.request(role, identity.cid, Purpose::RepairPrepare, frame.clone())?;
                 }
                 Ok(())
             } else if kind == "fence" {
@@ -1685,6 +1731,7 @@ impl GateRunner {
                         quorum,
                         agree,
                         disagree,
+                        outcomes,
                         ..
                     } => GateEvent::Sync {
                         cmd_seq,
@@ -1692,6 +1739,7 @@ impl GateRunner {
                         quorum,
                         agree,
                         disagree,
+                        outcomes,
                     },
                 };
                 let is_change = matches!(event, GateEvent::Change(_));
@@ -1729,10 +1777,9 @@ impl GateRunner {
     }
     fn client_result(&mut self, value: Value) -> Result<()> {
         let client_id = local::field(&value, "clientId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::new(Code::RpcIllegal, "client ack_err clientId is illegal"))?
-            .to_owned();
+            .and_then(Value::as_u64)
+            .filter(|id| *id >= 1)
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "client ack_err clientId is illegal"))?;
         let Some(mut client) = self.clients.remove(&client_id) else {
             return Ok(());
         };
@@ -1807,26 +1854,22 @@ impl GateRunner {
         }
     }
     fn emit(&mut self, event: GateEvent) -> Result<()> {
-        let mut listeners = std::mem::take(&mut *self.listeners.borrow_mut());
-        for (kind, listener) in &mut listeners {
+        self.listeners.clone().emit(|(kind, listener)| {
             if *kind != event.kind() {
-                continue;
+                return ControlFlow::Continue(());
             }
             let result = catch_unwind(AssertUnwindSafe(|| listener(&event)));
             self.observe_stop();
             if let Err(panic) = result {
                 let error = panic_error(panic);
                 if self.stopped() {
-                    self.diagnostics.error(&error);
+                    emit_error(&self.errors, &error);
                 } else {
                     self.fatal(error);
                 }
             }
-        }
-        let mut current = self.listeners.borrow_mut();
-        listeners.append(&mut current);
-        *current = listeners;
-        drop(current);
+            ControlFlow::Continue(())
+        });
         self.resolve_waiters(&event);
         Ok(())
     }
@@ -1850,6 +1893,12 @@ pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| Error::new(Code::FsError, e.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+pub(crate) fn random_u64() -> Result<u64> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|e| Error::new(Code::FsError, e.to_string()))?;
+    let value = u64::from_le_bytes(bytes);
+    Ok(if value == 0 { 1 } else { value })
 }
 
 impl Drop for GateRunner {

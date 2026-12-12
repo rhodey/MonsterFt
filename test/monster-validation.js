@@ -7,6 +7,7 @@ import { Random } from '../src/random.js'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase, readState } from '../src/storage.js'
 import { isFwdCmdAck } from '../src/utilm.js'
+import { encodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
 const digest = Buffer.alloc(16, 7)
@@ -75,7 +76,7 @@ test('Apply completions distinguish malformed ticks from pending execution misma
         receipt: { seq: execute.seq, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
         outcomes: [], ...fields,
       }
-      t.equal(f.input('apply_result', { reply }), undefined, `${name}: input has no successful completion`)
+      t.equal(f.input('apply_result', { frame: encodeFrame(reply) }), undefined, `${name}: input has no successful completion`)
       for (const proc of f.procs) {
         t.equal(proc._fatalError?.code, code, `${name}: ${proc.role} preserves fatal handling`)
       }
@@ -125,7 +126,7 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
           local_digest: setup ? Buffer.alloc(16) : digest, ...fields },
         outcomes,
       }
-      f.input('apply_result', { reply })
+      f.input('apply_result', { frame: encodeFrame(reply) })
       t.equal(published.length, f.procs.length, `${name}: each Proc reports best-effort ERR`)
       t.ok(published.every(({ reply: out }) => out.type === 'err' && out.code === code),
         `${name}: best-effort ERR carries expected code`)
@@ -312,7 +313,7 @@ test('forwarding preserves state rejections and shared remote error stacks', (t)
     t.equal(rejected.code, Err.NO_LEADER)
     t.equal(rejected.clientId, rpcId('no-leader'))
     t.notOk(Object.hasOwn(rejected, 'cid'))
-    const request = { type: 'fwd_cmd', cid: rpcId('forward'), term: 0n, items: [Buffer.from('x')] }
+    const request = { type: 'fwd_cmd', cid: 1n, term: 0n, items: [Buffer.from('x')] }
     t.equal(response(f.rpc(request), request.cid).code, Err.NOT_LEADER)
     f.leader()
     t.equal(response(f.rpc(request), request.cid).code, Err.TERM_DIFF)
@@ -455,14 +456,14 @@ test('leader scrub REPAIR_OUTSIDE steps down and rejects queued forwarded comman
       type: 'ack', cid: replication.cid, term: engine.term, seq: engine.leaderCommand.cmdSeq,
     }, 'b')
     const execute = messages(committed, 'execute', 'apply')[0]
-    const fwdCid = rpcId('queued-fwd')
+    const fwdCid = 2n
     f.rpc({ type: 'fwd_cmd', cid: fwdCid, term: engine.term, items: [Buffer.from('queued')] }, 'b')
     t.equal(engine.commands.length, 1, 'forwarded command queued behind active scrub')
     const fenced = f.input('apply_result', {
-      reply: {
+      frame: encodeFrame({
         type: 'err', cid: execute.cid, tickCount: execute.tickCount,
         code: Err.REPAIR_OUTSIDE, message: 'freelist count does not match its graph', sqlCode: null,
-      },
+      }),
     })
     const fwdErr = outputs(fenced).find(({ to, message }) => to === 'b' && message.cid === fwdCid)?.message
     t.equal(fwdErr?.code, Err.NOT_LEADER, 'queued forwarded command immediately receives NOT_LEADER')

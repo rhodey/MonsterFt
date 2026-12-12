@@ -1,5 +1,7 @@
 //! Fixed-membership TCP routing with one listener per node and one outgoing stream per peer.
 use super::tcp::{self, FrameOptions, FrameReader};
+pub use crate::diagnostics::ListenerId;
+use crate::diagnostics::Listeners;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use std::{
@@ -8,6 +10,7 @@ use std::{
     future::Future,
     io,
     net::IpAddr,
+    ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     time::Duration,
@@ -63,7 +66,7 @@ impl Failure {
         io::Error::new(self.kind, self.message.clone())
     }
 }
-type Listener = Rc<RefCell<Box<dyn FnMut(&io::Error)>>>;
+type IoListener = Box<dyn FnMut(&io::Error)>;
 
 struct Budget {
     bytes: Cell<usize>,
@@ -110,8 +113,8 @@ struct Shared {
     stopped_signal: watch::Sender<bool>,
     outgoing: RefCell<BTreeMap<String, Outgoing>>,
     tasks: RefCell<Vec<JoinHandle<()>>>,
-    warnings: RefCell<Vec<Listener>>,
-    errors: RefCell<Vec<Listener>>,
+    warnings: Listeners<IoListener>,
+    errors: Listeners<IoListener>,
     mailbox: mpsc::Sender<QueuedFrame>,
     inbound: Rc<Budget>,
     inbound_connections: Cell<usize>,
@@ -146,34 +149,26 @@ impl Shared {
         }
         self.failure.send_replace(Some(Failure::from(&error)));
         self.stop();
-        let listeners = self.errors.borrow().clone();
-        for listener in listeners {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                if let Ok(mut listener) = listener.try_borrow_mut() {
-                    listener(&error);
-                }
-            }));
-        }
+        self.errors.emit(|listener| {
+            let _ = catch_unwind(AssertUnwindSafe(|| listener(&error)));
+            ControlFlow::Continue(())
+        });
     }
     fn warn(&self, error: io::Error) {
         if self.stopped.get() {
             return;
         }
-        let listeners = self.warnings.borrow().clone();
-        for listener in listeners {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                if let Ok(mut listener) = listener.try_borrow_mut() {
-                    listener(&error);
-                }
-            }));
+        self.warnings.emit(|listener| {
+            let result = catch_unwind(AssertUnwindSafe(|| listener(&error)));
             if result.is_err() {
                 self.fatal(io::Error::other("TCP warning listener panicked"));
-                return;
+                return ControlFlow::Break(());
             }
             if self.stopped.get() {
-                return;
+                return ControlFlow::Break(());
             }
-        }
+            ControlFlow::Continue(())
+        });
     }
     fn spawn(self: &Rc<Self>, future: impl Future<Output = ()> + 'static) {
         let state = self.clone();
@@ -245,17 +240,14 @@ impl TcpSender {
     pub fn stop(&self) {
         self.0.stop();
     }
-    pub fn on_warn(&self, listener: impl FnMut(&io::Error) + 'static) {
-        self.0
-            .warnings
-            .borrow_mut()
-            .push(Rc::new(RefCell::new(Box::new(listener))));
+    pub fn on_warn(&self, listener: impl FnMut(&io::Error) + 'static) -> ListenerId {
+        self.0.warnings.add(Box::new(listener))
     }
-    pub fn on_error(&self, listener: impl FnMut(&io::Error) + 'static) {
-        self.0
-            .errors
-            .borrow_mut()
-            .push(Rc::new(RefCell::new(Box::new(listener))));
+    pub fn on_error(&self, listener: impl FnMut(&io::Error) + 'static) -> ListenerId {
+        self.0.errors.add(Box::new(listener))
+    }
+    pub fn off(&self, id: ListenerId) -> bool {
+        self.0.warnings.remove(id) || self.0.errors.remove(id)
     }
     pub fn connected(&self, peer: &str) -> bool {
         self.0
@@ -325,8 +317,8 @@ impl TcpCluster {
             stopped_signal,
             outgoing: RefCell::new(BTreeMap::new()),
             tasks: RefCell::new(Vec::new()),
-            warnings: RefCell::new(Vec::new()),
-            errors: RefCell::new(Vec::new()),
+            warnings: Listeners::default(),
+            errors: Listeners::default(),
             mailbox,
             inbound_connections: Cell::new(0),
             max_connections,
@@ -354,11 +346,14 @@ impl TcpCluster {
     pub fn send(&self, to: &str, frame: Bytes) -> io::Result<bool> {
         self.sender.send(to, frame)
     }
-    pub fn on_warn(&self, listener: impl FnMut(&io::Error) + 'static) {
-        self.sender.on_warn(listener);
+    pub fn on_warn(&self, listener: impl FnMut(&io::Error) + 'static) -> ListenerId {
+        self.sender.on_warn(listener)
     }
-    pub fn on_error(&self, listener: impl FnMut(&io::Error) + 'static) {
-        self.sender.on_error(listener);
+    pub fn on_error(&self, listener: impl FnMut(&io::Error) + 'static) -> ListenerId {
+        self.sender.on_error(listener)
+    }
+    pub fn off(&self, id: ListenerId) -> bool {
+        self.sender.off(id)
     }
     pub fn is_open(&self) -> bool {
         self.sender.is_open()
@@ -439,8 +434,8 @@ impl TcpCluster {
             self.close_task = None;
             self.receiver.close();
             while self.receiver.try_recv().is_ok() {}
-            self.sender.0.warnings.borrow_mut().clear();
-            self.sender.0.errors.borrow_mut().clear();
+            self.sender.0.warnings.clear();
+            self.sender.0.errors.clear();
             self.close_result = Some(error.clone());
             match error {
                 Some(error) => Err(error.error()),
@@ -452,8 +447,8 @@ impl TcpCluster {
 impl Drop for TcpCluster {
     fn drop(&mut self) {
         self.stop();
-        self.sender.0.warnings.borrow_mut().clear();
-        self.sender.0.errors.borrow_mut().clear();
+        self.sender.0.warnings.clear();
+        self.sender.0.errors.clear();
     }
 }
 

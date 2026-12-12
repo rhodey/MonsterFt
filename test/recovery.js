@@ -14,7 +14,7 @@ for (const imports of [0, 1, 2, 3]) {
       local({ id, from, to, frame }) {
         if (!armed || id !== target) { return }
         const msg = decodeFrame(frame)
-        if (from === 'gate' && msg.type === 'apply_result' && msg.reply.receipt.seq > 0n) {
+        if (from === 'gate' && msg.type === 'apply_result' && decodeFrame(msg.frame).receipt.seq > 0n) {
           inputCid = msg.cid
           captured = true
           if (roles.indexOf(to) >= imports) { return false }
@@ -78,7 +78,7 @@ test('delayed third Proc receipt import prevents Apply from starting the next co
     local({ id, from, to, frame, deliver }) {
       if (!holdReply || id !== target || from !== 'gate' || to !== 'procC') { return }
       const msg = decodeFrame(frame)
-      if (msg.type === 'apply_result' && msg.reply.receipt.seq === slowSeq) {
+      if (msg.type === 'apply_result' && decodeFrame(msg.frame).receipt.seq === slowSeq) {
         held = deliver
         return false
       }

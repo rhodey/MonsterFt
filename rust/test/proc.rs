@@ -194,7 +194,7 @@ fn three_independent_startups_commit_matching_halves() {
                 .borrow()
                 .iter()
                 .find_map(|reply| match reply {
-                    LocalReply::Ack { cid, state, .. } if cid == &rpc_id("reconcile") => *state,
+                    LocalReply::Ack { cid, state, .. } if *cid == rpc_id("reconcile") => *state,
                     _ => None,
                 })
                 .expect("reconcile returns its canonical DB1 page digest")
@@ -308,33 +308,19 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
         let setup = latest_execute(&locals);
         finish_execute(&mut locals, 3, setup);
         let command = latest_execute(&locals);
-        let input = OrderedInput {
-            cid: rpc_id("malformed-apply-outcomes"),
-            tick_count: 4,
-            timems: 4,
-            input: Input::ApplyResult {
-                reply: ApplyCompletion {
-                    cid: command.cid,
-                    tick_count: command.tick_count,
-                    receipt: storage::Receipt {
-                        seq: command.seq,
-                        entry_hash: Some(command.entry_hash),
-                        local_digest: Some([1; 16]),
-                    },
-                    outcomes: vec![Outcome::Fulfilled("ok".into())],
-                }
-                .into(),
+        let reply = LocalReply::completion(ApplyCompletion {
+            cid: command.cid,
+            tick_count: command.tick_count,
+            receipt: storage::Receipt {
+                seq: command.seq,
+                entry_hash: Some(command.entry_hash),
+                local_digest: Some([1; 16]),
             },
-        };
-        let mut value: Value = wire::decode_frame(&wire::encode_frame(&input).unwrap()).unwrap();
-        let Value::Map(fields) = &mut value else {
-            unreachable!()
-        };
-        let reply = fields
-            .iter_mut()
-            .find(|(key, _)| key.as_str() == Some("reply"))
-            .unwrap();
-        let Value::Map(fields) = &mut reply.1 else {
+            outcomes: vec![Outcome::Fulfilled("ok".into())],
+        });
+        let mut reply_value: Value =
+            wire::decode_frame(&wire::encode_frame(&reply).unwrap()).unwrap();
+        let Value::Map(fields) = &mut reply_value else {
             unreachable!()
         };
         let field = fields
@@ -342,7 +328,15 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
             .find(|(key, _)| key.as_str() == Some("outcomes"))
             .unwrap();
         field.1 = outcomes;
-        let frame = wire::encode_frame(&value).unwrap();
+        let input = OrderedInput {
+            cid: rpc_id("malformed-apply-outcomes"),
+            tick_count: 4,
+            timems: 4,
+            input: Input::ApplyResult {
+                frame: wire::encode_frame(&reply_value).unwrap(),
+            },
+        };
+        let frame = wire::encode_frame(&input).unwrap();
         for (index, proc) in locals.procs.iter_mut().enumerate() {
             let before = storage::read_state(proc.store.db().unwrap()).unwrap();
             let count = locals.replies[index].borrow().len();
@@ -360,6 +354,73 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
                 before
             );
         }
+    }
+}
+
+#[test]
+fn corrupted_apply_result_frame_fails_all_procs_with_frame_corrupt() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{ApplyCompletion, Outcome},
+    };
+    let mut locals = LocalProcs::new();
+    deliver(
+        &mut locals,
+        2,
+        append_input(
+            -1,
+            1,
+            vec![
+                LogEntry {
+                    term: 1,
+                    entry: Vec::new(),
+                },
+                command_entry(),
+            ],
+        ),
+    );
+    let setup = latest_execute(&locals);
+    finish_execute(&mut locals, 3, setup);
+    let command = latest_execute(&locals);
+    let mut apply_frame = wire::encode_frame(&LocalReply::completion(ApplyCompletion {
+        cid: command.cid,
+        tick_count: command.tick_count,
+        receipt: storage::Receipt {
+            seq: command.seq,
+            entry_hash: Some(command.entry_hash),
+            local_digest: Some([1; 16]),
+        },
+        outcomes: vec![Outcome::Fulfilled("ok".into())],
+    }))
+    .unwrap()
+    .to_vec();
+    let last = apply_frame.len() - 1;
+    apply_frame[last] ^= 0xff;
+    let frame = wire::encode_frame(&OrderedInput {
+        cid: rpc_id("corrupt-apply-frame"),
+        tick_count: 4,
+        timems: 4,
+        input: Input::ApplyResult {
+            frame: apply_frame.into(),
+        },
+    })
+    .unwrap();
+    for (index, proc) in locals.procs.iter_mut().enumerate() {
+        let before = storage::read_state(proc.store.db().unwrap()).unwrap();
+        let count = locals.replies[index].borrow().len();
+        proc.on_receive(frame.clone(), "gate");
+        assert!(proc.is_stopped());
+        assert_eq!(proc.fatal_error().unwrap().code, Some(Code::FrameCorrupt));
+        assert_eq!(locals.replies[index].borrow().len(), count + 1);
+        assert!(matches!(
+            locals.replies[index].borrow().last(),
+            Some(LocalReply::Err { error, .. }) if error.code == Some(Code::FrameCorrupt)
+        ));
+        assert_eq!(proc.tick_count, 3);
+        assert_eq!(
+            storage::read_database(&proc.store.log.path, storage::read_state).unwrap(),
+            before
+        );
     }
 }
 
@@ -527,7 +588,7 @@ fn append_input(previous: i64, commit: i64, entries: Vec<monsterft::log::LogEntr
             message: RpcEnvelope {
                 from: "b".into(),
                 rpc: Rpc::Append {
-                    cid: rpc_id(format!("append-{previous}")),
+                    cid: (previous + 2) as u64,
                     term: 1,
                     term_p: if previous < 0 { -1 } else { 1 },
                     seq_p: previous,
@@ -552,7 +613,7 @@ fn cancellation_input(term: i64) -> Input {
             message: RpcEnvelope {
                 from: "b".into(),
                 rpc: Rpc::Append {
-                    cid: rpc_id("cancel"),
+                    cid: 99,
                     term,
                     term_p: -1,
                     seq_p: -1,
@@ -775,15 +836,15 @@ fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protoc
         locals,
         tick,
         Input::ApplyResult {
-            reply: ApplyCompletion {
+            frame: wire::encode_frame(&LocalReply::completion(ApplyCompletion {
                 cid: request.cid,
                 tick_count: request.tick_count,
                 receipt,
                 outcomes: request.items.map_or_else(Vec::new, |items| {
                     items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
                 }),
-            }
-            .into(),
+            }))
+            .unwrap(),
         },
     );
 }
@@ -974,7 +1035,7 @@ fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_clean
             assert!(proc.store.db().is_err());
             assert!(proc.fatal_error().is_none());
             assert!(
-                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if cid == &rpc_id("cleanup"))
+                matches!(locals.replies[index].borrow().last().unwrap(), LocalReply::Ack { cid, .. } if *cid == rpc_id("cleanup"))
             );
         }
         assert_eq!(*observed.borrow(), vec!["error", "close"]);
@@ -1100,7 +1161,7 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     let cid = rpc_id("corrupt-gen");
     locals.procs[0].on_receive(
         wire::encode_frame(&OrderedInput {
-            cid: cid.clone(),
+            cid,
             tick_count: 2,
             timems: 2,
             input: Input::Tick,
@@ -1124,10 +1185,14 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
                 ..
             },
             ..
-        } if got_cid == &cid
+        } if *got_cid == cid
     ));
 }
 
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
+fn rpc_id(value: impl AsRef<str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_ref().bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }

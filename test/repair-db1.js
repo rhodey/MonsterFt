@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { RepairDb1 } from '../src/repair/repair-db1.js'
 import { readDb1Image } from '../src/dbpage.js'
 import * as Err from '../src/error.js'
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import { until } from './helper.js'
 
 const turn = () => new Promise((resolve) => setImmediate(resolve))
@@ -16,7 +16,7 @@ const prepareFixture = (prepare) => {
     _ack(message, fields) { replies.push({ type: 'ack', cid: message.cid, ...fields }) },
     _send(message) { replies.push(message) },
   })
-  const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n,
+  const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n,
     seq: 4n, hash: Buffer.alloc(16, 1) }
   const image = { pageSize: 4096, pageCount: 2, autoVacuum: 0, prepare,
     closed: false, close() { this.closed = true },
@@ -80,7 +80,7 @@ test('old DB1 preparation requests and completions cannot overwrite a newer sess
     t.equal(calls, 1)
     f.repair.close()
     const outcome = { result: { pageSize: 4096, pageCount: 3, autoVacuum: 0 } }
-    const current = { ...f.state, session: { ...f.request.session, attempt: rpcId('next-attempt') },
+    const current = { ...f.state, session: { ...f.request.session, attempt: attemptId('next-attempt') },
       image: { ...f.state.image, closed: false }, abort: new AbortController(), preparation: outcome,
     }
     f.repair.active = current
@@ -105,7 +105,7 @@ test('DB1 preparation is asynchronous while synchronous batches retain the snaps
     _send(message) { replies.push(message) },
   }
   const repair = new RepairDb1(owner)
-  const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n,
+  const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n,
     seq: 4n, hash: Buffer.alloc(16, 1) }
   try {
     db.exec(`PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;

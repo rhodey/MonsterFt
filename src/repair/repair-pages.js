@@ -167,7 +167,9 @@ function readRepairImage(db, kind='db2', schema='main') {
         throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
       }
       await image.prepare(options)
-      const hashes = []
+      const groupCount = Math.ceil(pageCount / groupPages)
+      const hashes = Buffer.allocUnsafe(groupCount * 16)
+      let groupIndex = 0
       for (let start = 1; start <= pageCount; start += groupPages) {
         const count = Math.min(groupPages, pageCount - start + 1)
         const digest = createRepairGroupDigest(start, count)
@@ -175,7 +177,8 @@ function readRepairImage(db, kind='db2', schema='main') {
           active(options)
           digest.update(image.page(start + offset))
         }
-        hashes.push(digest.digest())
+        digest.digest().copy(hashes, groupIndex * 16)
+        groupIndex++
         if (start + count <= pageCount) { await yieldWork(options) }
       }
       active(options)
@@ -392,8 +395,7 @@ async function validateRepair(base, { db1, db2, generation=randomBytes(16), boun
   try {
     if (image.pageCount !== db2.pageCount) { repairFailed('DB2 donation page count differs') }
     const result = await image.inventory(db2.groupPages, options)
-    if (result.hashes.length !== db2.hashes.length ||
-        result.hashes.some((digest, index) => !same(digest, db2.hashes[index]))) {
+    if (!same(result.hashes, db2.hashes)) {
       repairFailed('DB2 donation group digest differs')
     }
     active(options)

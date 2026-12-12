@@ -2,25 +2,37 @@ import test from 'tape'
 import { rpcId } from './fixtures/rpc-id.js'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { schemas, logSchemas, raftSchemas, isCid, validate, normalizeRaftOptions } from '../src/util.js'
+import { schemas, logSchemas, raftSchemas, isCid, isAttempt, MAX_UINT64, validate, normalizeRaftOptions } from '../src/util.js'
 import { SQLiteLog } from '../src/log.js'
 import { Random } from '../src/random.js'
 import * as Err from '../src/error.js'
 
 const max = 9_223_372_036_854_775_807n
 const append = (fields = {}) => ({
-  type: 'append', cid: rpcId('page'), term: 1n, termP: -1n, seqP: -1n,
+  type: 'append', cid: 1n, term: 1n, termP: -1n, seqP: -1n,
   commitSeq: -1n, ...(fields.data === undefined ? { replCancelled: false } : {}), ...fields,
 })
 
-test('RPC identifiers require generated lengths while member IDs can be one character', (t) => {
+test('RPC identifiers require positive u64 BigInts while attempts and member IDs keep their string rules', (t) => {
   for (const value of [undefined, null, '', 'a', 'a'.repeat(31), 32]) {
-    t.notOk(schemas.cid.validate(value), 'CID schema rejects an invalid or short identifier')
-    t.notOk(isCid(value), 'CID predicate rejects the same identifier')
+    t.notOk(schemas.attempt.validate(value), 'attempt schema rejects an invalid or short identifier')
+    t.notOk(isAttempt(value), 'attempt predicate rejects the same identifier')
   }
-  for (const value of ['a'.repeat(32), new Random(Buffer.alloc(16, 1)).cid(), randomUUID()]) {
-    t.ok(schemas.cid.validate(value), 'CID schema accepts generated request formats and the minimum length')
-    t.ok(isCid(value), 'CID predicate accepts the same identifier')
+  for (const value of ['a'.repeat(32), randomUUID()]) {
+    t.ok(schemas.attempt.validate(value), 'attempt schema accepts UUID and minimum length')
+    t.ok(isAttempt(value), 'attempt predicate accepts the same identifier')
+  }
+  for (const value of [undefined, null, 0n, -1n, MAX_UINT64 + 1n, 1, 'a'.repeat(32)]) {
+    t.notOk(schemas.cid.validate(value), 'CID schema rejects zero, overflow, numbers, and strings')
+    t.notOk(isCid(value), 'CID predicate rejects the same value')
+  }
+  for (const value of [1n, MAX_UINT64, new Random(Buffer.alloc(16, 1)).rpcCid()]) {
+    t.ok(schemas.cid.validate(value), 'CID schema accepts positive u64 BigInts')
+    t.ok(isCid(value), 'CID predicate accepts the same value')
+  }
+  t.ok(raftSchemas.commit.validate({ type: 'commit', term: 1n, seq: 0n }), 'commit schema accepts valid one-way hint')
+  for (const bad of [{ type: 'commit', term: -1n, seq: 0n }, { type: 'commit', term: 1n, seq: -1n }, { type: 'commit', term: 1, seq: 0n }]) {
+    t.notOk(raftSchemas.commit.validate(bad), 'commit schema rejects invalid term/seq')
   }
   t.ok(schemas.id.validate('a'), 'a one-character member ID remains valid')
   for (const value of ['', null, 1]) t.notOk(schemas.id.validate(value))
@@ -109,14 +121,15 @@ test('vote replies require both uncoerced candidate log coordinates', (t) => {
 })
 
 test('Raft ack_err headers leave success fields and error normalization to their owners', (t) => {
-  const error = { type: 'err', cid: rpcId('request'), term: 9n }
+  const error = { type: 'err', cid: 1n, term: 9n }
   t.ok(raftSchemas.ack_err.validate(error), 'error body fields may be absent')
   t.ok(raftSchemas.ack_err.validate({ ...error, code: 'native', message: 17, logSeq: 'bad' }),
     'normalization and optional hint fallback remain owner decisions')
-  t.ok(raftSchemas.ack_err.validate({ type: 'ack', cid: rpcId('request'), term: 9n }),
+  t.ok(raftSchemas.ack_err.validate({ type: 'ack', cid: 1n, term: 9n }),
     'ACK body requirements depend on the outstanding request')
   t.notOk(raftSchemas.ack_err.validate({ ...error, term: max + 1n }))
-  t.notOk(raftSchemas.ack_err.validate({ ...error, cid: '' }))
+  t.notOk(raftSchemas.ack_err.validate({ ...error, cid: 0n }))
+  t.notOk(raftSchemas.ack_err.validate({ ...error, cid: 'a'.repeat(32) }))
   t.notOk(raftSchemas.ack_err.validate({ ...error, type: 'vote' }))
   t.end()
 })

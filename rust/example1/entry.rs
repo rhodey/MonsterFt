@@ -75,11 +75,11 @@ async fn run() -> Result<()> {
             )
         });
 
-        let (gate, mut driver) =
+        let (gate, driver) =
             Gate::new(id, ids.clone(), send, local_send, timeouts::gate_options())?;
 
         let name = id.clone();
-        driver.diagnostics().on_error(move |error| {
+        gate.on_error(move |error| {
             eprintln!("{name}/gate: {error}");
         });
 
@@ -103,7 +103,7 @@ async fn run() -> Result<()> {
                         deliver(&to_gate, (frame, Some(role.as_str().into())))
                     });
 
-                    let mut proc = Proc::new(
+                    let proc = Proc::new(
                         role,
                         &node,
                         nodes,
@@ -152,7 +152,7 @@ async fn run() -> Result<()> {
                     Ok(count.into())
                 });
 
-                let mut apply = Apply::new(&node, database_path, callback)?;
+                let apply = Apply::new(&node, database_path, callback)?;
                 apply.diagnostics().on_error(move |error| {
                     eprintln!("{node}/apply: {error}");
                 });

@@ -1,7 +1,7 @@
 use crate::error::{Code, Error, Result};
 use bytes::Bytes;
-use serde::{Serialize, de::DeserializeOwned};
-use std::io::{self, Cursor, Write};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::io::{self, Write};
 
 pub const HASH_BYTES: usize = 16;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -96,21 +96,25 @@ pub fn verify_frame(frame: &[u8]) -> Result<&[u8]> {
     Ok(payload)
 }
 
-pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
+pub fn decode_payload<'de, T: Deserialize<'de>>(payload: &'de [u8]) -> Result<T> {
     if payload.is_empty() || payload.len() > max_frame_bytes()? - HASH_BYTES {
         return Err(Error::new(Code::FrameCorrupt, "payload length is illegal"));
     }
-    let mut decoder = rmp_serde::Deserializer::new(Cursor::new(payload));
+    let mut decoder = rmp_serde::Deserializer::from_read_ref(payload);
     decoder.set_max_depth(MAX_DEPTH);
     let value = T::deserialize(&mut decoder)
         .map_err(|error| Error::new(Code::FrameCorrupt, format!("message decode {error}")))?;
-    if decoder.position() != payload.len() as u64 {
-        return Err(Error::new(
+    match serde::de::IgnoredAny::deserialize(&mut decoder) {
+        Err(rmp_serde::decode::Error::InvalidMarkerRead(error))
+            if error.kind() == io::ErrorKind::UnexpectedEof =>
+        {
+            Ok(value)
+        }
+        _ => Err(Error::new(
             Code::FrameCorrupt,
             "message decode trailing bytes",
-        ));
+        )),
     }
-    Ok(value)
 }
 
 pub fn decode_frame<T: DeserializeOwned>(frame: &[u8]) -> Result<T> {

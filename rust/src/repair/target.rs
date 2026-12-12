@@ -1,12 +1,15 @@
 //! Offline installation and the separate notification after normal activation.
 use super::{
-    pages::{self, Db1Manifest, Db2Manifest, PageFormat, RepairImage, RepairPage, RepairWriter},
+    pages::{
+        self, Db1Manifest, Db2Manifest, ImageInfo, PageFormat, RepairImage, RepairPage,
+        RepairWriter,
+    },
     types::*,
 };
 use crate::{
     Value,
     error::{Code, Error, Result},
-    gate::random_id,
+    gate::{random_id, random_u64},
     local,
     protocol::{Envelope, Status},
     rpc::Rpc,
@@ -34,7 +37,7 @@ pub struct PreparedRepair {
 
 pub(crate) struct Outgoing {
     pub to: String,
-    pub cid: String,
+    pub cid: u64,
     pub frame: bytes::Bytes,
 }
 struct Pending {
@@ -46,12 +49,13 @@ struct TargetState {
     nodes: Vec<String>,
     prepared: PreparedRepair,
     attempt: String,
+    next_cid: u64,
     session: Option<RepairSession>,
     admission: Option<RepairSession>,
     observed_term: i64,
     active: bool,
     failure: Option<Error>,
-    requests: BTreeMap<String, Pending>,
+    requests: BTreeMap<u64, Pending>,
     outgoing: mpsc::Sender<Outgoing>,
     changed: Rc<Notify>,
 }
@@ -87,7 +91,7 @@ fn frame(
     id: &str,
     to: &str,
     kind: &str,
-    cid: &str,
+    cid: u64,
     fields: Vec<(&str, Value)>,
 ) -> Result<bytes::Bytes> {
     let mut message = vec![
@@ -120,6 +124,7 @@ impl RepairTarget {
             nodes,
             prepared,
             attempt: random_id()?,
+            next_cid: random_u64()?,
             session: None,
             admission: None,
             observed_term: -1,
@@ -149,6 +154,11 @@ impl RepairTarget {
         }
         Ok(())
     }
+    async fn yield_work(&self) -> Result<()> {
+        self.check()?;
+        tokio::task::yield_now().await;
+        self.check()
+    }
     pub(crate) fn close(&self, error: Error) {
         let mut state = self.0.borrow_mut();
         if !state.active {
@@ -161,8 +171,8 @@ impl RepairTarget {
         }
         state.changed.notify_waiters();
     }
-    pub(crate) fn send_failed(&self, cid: &str, error: Error) {
-        if let Some(pending) = self.0.borrow_mut().requests.remove(cid) {
+    pub(crate) fn send_failed(&self, cid: u64, error: Error) {
+        if let Some(pending) = self.0.borrow_mut().requests.remove(&cid) {
             let _ = pending.reply.send(Err(error.with_code(Code::SendError)));
         }
     }
@@ -173,7 +183,7 @@ impl RepairTarget {
         }
         let message = envelope(&state.id, &state.nodes, frame)?;
         let kind = local::kind(&message)?;
-        if matches!(kind, "append" | "vote_request")
+        if matches!(kind, "append" | "vote_request" | "commit")
             && let Ok(rpc) = Rpc::parse(message.clone())
             && let Some(term) = rpc.term()
         {
@@ -189,18 +199,21 @@ impl RepairTarget {
                 return Ok(());
             }
         }
-        let Some(cid) = field(&message, "cid").and_then(Value::as_str) else {
+        let Some(cid) = field(&message, "cid")
+            .and_then(Value::as_u64)
+            .filter(|cid| *cid >= 1)
+        else {
             return Ok(());
         };
         let from = field(&message, "from").and_then(Value::as_str).unwrap();
         if state
             .requests
-            .get(cid)
+            .get(&cid)
             .is_none_or(|request| request.to != from)
         {
             return Ok(());
         }
-        let pending = state.requests.remove(cid).unwrap();
+        let pending = state.requests.remove(&cid).unwrap();
         let result = match kind {
             "ack" => Ok(message),
             "err" => Err(response_error(&message).unwrap_or_else(|err| err)),
@@ -227,9 +240,10 @@ impl RepairTarget {
     ) -> Result<Value> {
         loop {
             self.check()?;
-            let cid = random_id()?;
-            let (rx, deadline) = {
+            let (cid, rx, deadline) = {
                 let mut state = self.0.borrow_mut();
+                let cid = state.next_cid;
+                state.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
                 let pages = matches!(kind, "repair_read_db1" | "repair_read_db2");
                 let timeout = state
                     .prepared
@@ -239,9 +253,9 @@ impl RepairTarget {
                 let deadline =
                     (Instant::now() + Duration::from_millis(timeout)).min(state.prepared.deadline);
                 let (reply, rx) = oneshot::channel();
-                let frame = frame(&state.id, to, kind, &cid, fields.clone())?;
+                let frame = frame(&state.id, to, kind, cid, fields.clone())?;
                 state.requests.insert(
-                    cid.clone(),
+                    cid,
                     Pending {
                         to: to.to_owned(),
                         reply,
@@ -251,7 +265,7 @@ impl RepairTarget {
                     .outgoing
                     .try_send(Outgoing {
                         to: to.to_owned(),
-                        cid: cid.clone(),
+                        cid,
                         frame,
                     })
                     .is_err()
@@ -259,7 +273,7 @@ impl RepairTarget {
                     state.requests.remove(&cid);
                     return Err(failure(Code::SendError, "repair transport stopped"));
                 }
-                (rx, deadline)
+                (cid, rx, deadline)
             };
             let result = match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(result)) => result,
@@ -274,7 +288,7 @@ impl RepairTarget {
             }
         }
     }
-    async fn inventory(&self) -> Result<Option<TargetInventory>> {
+    async fn inventory(&self) -> Result<Option<LocalInventory>> {
         self.check()?;
         let settings = self.0.borrow().prepared.settings.clone();
         let image = RepairImage::pin(
@@ -286,7 +300,7 @@ impl RepairTarget {
             let inventory = image
                 .inventory(settings.repair_pages, &|| self.check())
                 .await?;
-            Ok::<_, Error>(TargetInventory {
+            Ok::<_, Error>(LocalInventory {
                 info: image.info(),
                 hashes: inventory.hashes,
             })
@@ -295,7 +309,7 @@ impl RepairTarget {
         self.check()?;
         Ok(result.ok())
     }
-    async fn admit(&self, inventory: &Option<TargetInventory>) -> Result<RepairSession> {
+    async fn admit(&self) -> Result<RepairSession> {
         loop {
             self.check()?;
             let nodes = {
@@ -355,7 +369,6 @@ impl RepairTarget {
                             ("term", term.into()),
                             ("attempt", attempt.clone().into()),
                             ("repairPages", pages.into()),
-                            ("inventory", value(inventory)?),
                         ],
                         true,
                     )
@@ -437,10 +450,6 @@ impl RepairTarget {
                 || !status.db2.info.page_size.is_power_of_two()
                 || status.db2.repair_pages != repair_pages
                 || status.db2.hashes.len() as u64 != group_count
-                || status
-                    .groups
-                    .iter()
-                    .any(|&group| group as usize >= status.db2.hashes.len())
             {
                 return Err(failure(Code::RpcIllegal, "repair status is illegal"));
             }
@@ -472,7 +481,7 @@ impl RepairTarget {
     }
     async fn install(
         &self,
-        inventory: Option<TargetInventory>,
+        inventory: Option<LocalInventory>,
         status: &RepairStatus,
     ) -> Result<()> {
         self.check()?;
@@ -484,6 +493,7 @@ impl RepairTarget {
                 ("boundary", value(&status.boundary)?),
             ]),
         )?;
+        self.yield_work().await?;
         let paths = storage::database_paths(&settings.database_path)?;
         let db1format = PageFormat {
             page_size: status.db1.page_size,
@@ -492,8 +502,9 @@ impl RepairTarget {
         let mut writers = Vec::new();
         for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c] {
             writers.push(RepairWriter::open(path, db1format, true)?);
+            self.yield_work().await?;
         }
-        let full = inventory.is_none_or(|old| {
+        let full = inventory.as_ref().is_none_or(|old| {
             old.info.page_size != status.db2.info.page_size
                 || old.info.auto_vacuum != status.db2.info.auto_vacuum
         });
@@ -505,6 +516,7 @@ impl RepairTarget {
             },
             full,
         )?;
+        self.yield_work().await?;
         let mut complete = None;
         let mut start = 1u64;
         while start <= u64::from(status.db1.page_count) {
@@ -538,16 +550,21 @@ impl RepairTarget {
         for writer in &mut writers {
             self.check()?;
             writer.finish(complete.page_count)?;
+            self.yield_work().await?;
         }
-        let groups = if full {
+        let groups: Vec<u32> = if full {
             (0..status.db2.hashes.len() as u32).collect()
         } else {
-            status.groups.clone()
+            let old = inventory.as_ref().unwrap();
+            status
+                .db2
+                .hashes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, hash)| (old.hashes.get(i) != Some(hash)).then_some(i as u32))
+                .collect()
         };
         for group in groups {
-            if group as usize >= status.db2.hashes.len() {
-                return Err(failure(Code::RpcIllegal, "DB2 repair group is illegal"));
-            }
             let start = u64::from(group) * u64::from(settings.repair_pages) + 1;
             let count = settings
                 .repair_pages
@@ -568,6 +585,7 @@ impl RepairTarget {
         }
         self.check()?;
         db2.finish(status.db2.info.page_count)?;
+        self.yield_work().await?;
         pages::validate_repair(
             &settings.database_path,
             &Db1Manifest {
@@ -590,28 +608,28 @@ impl RepairTarget {
     }
     pub(crate) fn cancel(&self, error: Error) -> Option<Outgoing> {
         self.close(error);
-        let state = self.0.borrow();
-        let session = state.session.as_ref().or(state.admission.as_ref())?;
-        let cid = random_id().ok()?;
+        let mut state = self.0.borrow_mut();
+        let session = state.session.as_ref().or(state.admission.as_ref())?.clone();
+        let cid = state.next_cid;
+        state.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
         let frame = frame(
             &state.id,
             &session.leader,
             "repair_cancel",
-            &cid,
-            vec![("session", value(session).ok()?)],
+            cid,
+            vec![("session", value(&session).ok()?)],
         )
         .ok()?;
         Some(Outgoing {
-            to: session.leader.clone(),
+            to: session.leader,
             cid,
             frame,
         })
     }
     pub(crate) async fn run(&self) -> Result<RepairSession> {
         let result: Result<RepairSession> = async {
-            let inventory = self.inventory().await?;
-            let admission = self.admit(&inventory).await?;
-            let status = self.status(&admission).await?;
+            let admission = self.admit().await?;
+            let (inventory, status) = tokio::try_join!(self.inventory(), self.status(&admission))?;
             self.install(inventory, &status).await?;
             Ok(status.session)
         }
@@ -623,6 +641,11 @@ impl RepairTarget {
         }
         result
     }
+}
+
+struct LocalInventory {
+    info: ImageInfo,
+    hashes: Vec<[u8; 16]>,
 }
 
 #[derive(Deserialize)]
@@ -645,7 +668,8 @@ pub(crate) struct RepairInstalled {
     nodes: Vec<String>,
     session: RepairSession,
     settings: RepairSettings,
-    cid: Option<String>,
+    cid: Option<u64>,
+    next_cid: u64,
     pub(crate) deadline: Option<Instant>,
     active: bool,
 }
@@ -655,16 +679,17 @@ impl RepairInstalled {
         nodes: Vec<String>,
         session: RepairSession,
         settings: RepairSettings,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             id,
             nodes,
             session,
             settings,
             cid: None,
+            next_cid: random_u64()?,
             deadline: Some(Instant::now()),
             active: true,
-        }
+        })
     }
     pub(crate) fn change(&mut self, status: &Status) {
         if status.term > self.session.term
@@ -688,8 +713,8 @@ impl RepairInstalled {
             self.deadline = Some(Instant::now() + Duration::from_millis(self.settings.retryms));
         }
     }
-    pub(crate) fn send_failed(&mut self, cid: &str) {
-        if self.cid.as_deref() == Some(cid) {
+    pub(crate) fn send_failed(&mut self, cid: u64) {
+        if self.cid == Some(cid) {
             self.retry();
         }
     }
@@ -705,17 +730,18 @@ impl RepairInstalled {
             self.retry();
             return Ok(None);
         }
-        let cid = random_id()?;
+        let cid = self.next_cid;
+        self.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
         let outgoing = Outgoing {
             to: self.session.leader.clone(),
             frame: frame(
                 &self.id,
                 &self.session.leader,
                 "repair_installed",
-                &cid,
+                cid,
                 vec![("session", value(&self.session)?)],
             )?,
-            cid: cid.clone(),
+            cid,
         };
         self.cid = Some(cid);
         self.deadline = Some(Instant::now() + Duration::from_millis(self.settings.rpc_timeout));
@@ -728,7 +754,7 @@ impl RepairInstalled {
         let Ok(message) = envelope(&self.id, &self.nodes, frame) else {
             return false;
         };
-        if field(&message, "cid").and_then(Value::as_str) != self.cid.as_deref()
+        if field(&message, "cid").and_then(Value::as_u64) != self.cid
             || field(&message, "from").and_then(Value::as_str) != Some(self.session.leader.as_str())
         {
             return false;

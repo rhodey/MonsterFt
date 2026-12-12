@@ -105,16 +105,16 @@ test('random consumes the same full seed for identical jitter and CIDs', (t) => 
   const seed = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
   const randoms = [new Random(seed), new Random(seed), new Random(seed)]
   const sequences = randoms.map((random) => Array.from({ length: 100 }, () =>
-    [random.int(0, 49), random.cid(), random.int(-9, 9)]))
+    [random.int(0, 49), random.rpcCid(), random.int(-9, 9)]))
   t.deepEqual(sequences[0], sequences[1])
   t.deepEqual(sequences[0], sequences[2])
   t.ok(sequences[0].every(([jitter, cid, signed]) =>
-    jitter >= 0 && jitter <= 49 && /^[a-f0-9]{32}$/.test(cid) && signed >= -9 && signed <= 9))
+    jitter >= 0 && jitter <= 49 && typeof cid === 'bigint' && cid >= 1n && signed >= -9 && signed <= 9))
   t.equal(new Set(sequences[0].map((item) => item[1])).size, 100)
   for (const offset of [0, 4, 8, 12]) {
     const changed = Buffer.from(seed)
     changed[offset] ^= 1
-    t.notEqual(new Random(changed).cid(), new Random(seed).cid(),
+    t.notEqual(new Random(changed).rpcCid(), new Random(seed).rpcCid(),
       `the seed word at byte ${offset} contributes to the generator state`)
   }
   t.throws(() => new Random(Buffer.alloc(16)), (err) => err.code === Err.MONSTER_ILLEGAL)

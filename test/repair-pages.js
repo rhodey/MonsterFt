@@ -1,4 +1,4 @@
-import { rpcId } from './fixtures/rpc-id.js'
+import { attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -138,7 +138,7 @@ for (const autoVacuum of [0, 1, 2]) {
       const image = f.pin()
       const expected = await image.inventory(7)
       fs.writeFileSync(f.filename('target'), 'unreadable old DB2')
-      writeRepairMarker(f.filename('node'), { attempt: rpcId('a'), seq: 1n })
+      writeRepairMarker(f.filename('node'), { attempt: attemptId('a'), seq: 1n })
       await copy(image, f.filename('target'), true, true)
       claim(f.filename('target'))
       const installed = f.pin('target')
@@ -171,8 +171,12 @@ test('partial page repair handles growth and shrinking while rejecting incompati
     const writer = openRepairWriter(f.filename('target'), grown)
     let writes = 0
     try {
-      for (let index = 0; index < expected.hashes.length; index++) {
-        if (inventory.hashes[index]?.equals(expected.hashes[index])) { continue }
+      const expectedCount = expected.hashes.byteLength / 16
+      const priorCount = inventory.hashes.byteLength / 16
+      for (let index = 0; index < expectedCount; index++) {
+        if (index < priorCount &&
+            inventory.hashes.subarray(index * 16, (index + 1) * 16)
+              .equals(expected.hashes.subarray(index * 16, (index + 1) * 16))) { continue }
         const start = index * 4 + 1
         const count = Math.min(4, grown.pageCount - start + 1)
         writer.write(grown.pages(start, count))
@@ -278,7 +282,7 @@ test('repair marker is durable outside database files and detects damaged conten
   const base = f.filename('node')
   try {
     t.equal(readRepairMarker(base), null)
-    const marker = { target: 'a', attempt: rpcId('try'), seq: 45n, hash: Buffer.alloc(16, 7) }
+    const marker = { target: 'a', attempt: attemptId('try'), seq: 45n, hash: Buffer.alloc(16, 7) }
     writeRepairMarker(base, marker)
     t.deepEqual(readRepairMarker(base), marker)
     const bytes = fs.readFileSync(repairMarkerPath(base))
@@ -298,7 +302,7 @@ test('final repair validation checks all DB1 copies, DB2 groups and pairing befo
   const paths = databasePaths(base)
   try {
     const db2 = f.seed('donor')
-    const entry = pack({ type: 'repair_begin', target: 'target', attempt: rpcId('a') })
+    const entry = pack({ type: 'repair_begin', target: 'target', attempt: attemptId('a') })
     const boundary = { seq: 1n, hash: digestEntry(1n, entry) }
     db2.prepare('UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?')
       .run(digestEntry(1n, Buffer.alloc(0)), Buffer.alloc(16))
@@ -315,7 +319,7 @@ test('final repair validation checks all DB1 copies, DB2 groups and pairing befo
     const donated = { pageSize: db1.pageSize, pageCount: db1.pageCount, digest: readDb1Image(db1.db).digest }
     const data = f.pin()
     const manifest = { ...await data.inventory(8), groupPages: 8 }
-    writeRepairMarker(base, { attempt: rpcId('a'), boundary })
+    writeRepairMarker(base, { attempt: attemptId('a'), boundary })
     for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
     await copy(data, paths.apply)
     const generation = Buffer.alloc(16, 42)

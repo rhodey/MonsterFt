@@ -1,5 +1,5 @@
 //! Repair messages and configuration shared by the existing owners.
-use super::pages::{ImageInfo, RepairPage};
+use super::pages::ImageInfo;
 use crate::{
     Value,
     error::{Code, Error, Result},
@@ -87,7 +87,7 @@ impl RepairSession {
     pub fn validate(&self, full: bool) -> Result<()> {
         if self.target.is_empty()
             || self.leader.is_empty()
-            || !is_cid(&self.attempt)
+            || !is_attempt(&self.attempt)
             || self.term < 0
             || self.seq.is_some() != self.hash.is_some()
             || self.seq.is_some_and(|seq| seq < 0)
@@ -99,8 +99,8 @@ impl RepairSession {
     }
 }
 pub type AttemptKey = (String, String, String, i64);
-pub fn is_cid(cid: &str) -> bool {
-    cid.len() >= 32
+pub fn is_attempt(attempt: &str) -> bool {
+    attempt.len() >= 32
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,13 +112,6 @@ pub struct RepairBoundary {
     )]
     pub hash: Hash,
     pub receipt: Receipt,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TargetInventory {
-    #[serde(flatten)]
-    pub info: ImageInfo,
-    #[serde(with = "super::pages::hashes")]
-    pub hashes: Vec<Hash>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairReport {
@@ -149,11 +142,10 @@ pub struct RepairStatus {
     pub boundary: RepairBoundary,
     pub db1: ImageInfo,
     pub db2: Db2Info,
-    pub groups: Vec<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairResult {
-    pub cid: String,
+    pub cid: u64,
     pub session: RepairSession,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -162,7 +154,7 @@ pub struct RepairResult {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairIdentity {
-    pub cid: String,
+    pub cid: u64,
     pub session: RepairSession,
 }
 
@@ -172,10 +164,6 @@ pub(crate) struct InventoryResult {
     pub page_count: u32,
     #[serde(with = "super::pages::hashes")]
     pub hashes: Vec<Hash>,
-}
-#[derive(Deserialize)]
-struct ReadResult {
-    pages: Vec<RepairPage>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -189,7 +177,7 @@ pub enum RepairInput {
 impl RepairInput {
     pub fn validate(&self) -> Result<()> {
         if let Self::RepairDb1PrepareFinish { reply } = self {
-            if !is_cid(&reply.cid) {
+            if reply.cid < 1 {
                 return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
             }
             return reply.session.validate(true);
@@ -201,7 +189,7 @@ impl RepairInput {
             Self::RepairDb2ReleaseResult { reply } => (reply, false),
             _ => unreachable!(),
         };
-        if !is_cid(&reply.cid) || reply.result.is_some() == reply.error.is_some() {
+        if reply.cid < 1 || reply.result.is_some() == reply.error.is_some() {
             return Err(Error::new(Code::RpcIllegal, "repair completion is illegal"));
         }
         reply.session.validate(full)?;
@@ -233,8 +221,10 @@ impl RepairInput {
                     }
                 }
                 Self::RepairDb2ReadResult { .. } => {
-                    let result: ReadResult = crate::local::decode_value(value.clone())?;
-                    validate_pages(&result.pages)?;
+                    let pages = crate::local::field(value, "pages").ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "repair read pages are illegal")
+                    })?;
+                    validate_repair_pages(pages)?;
                 }
                 Self::RepairDb2ReleaseResult { .. } => {}
                 Self::RepairDb1PrepareFinish { .. } => unreachable!(),
@@ -248,22 +238,22 @@ impl RepairInput {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairApplyRequest {
     RepairDb2Pin {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         receipt: Receipt,
         pages: u32,
     },
     RepairDb2Inventory {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairDb2Read {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         group: u32,
     },
     RepairDb2Release {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
 }
@@ -273,16 +263,16 @@ impl RepairApplyRequest {
             Self::RepairDb2Pin { cid, session, .. }
             | Self::RepairDb2Inventory { cid, session }
             | Self::RepairDb2Read { cid, session, .. }
-            | Self::RepairDb2Release { cid, session } => (cid, session),
+            | Self::RepairDb2Release { cid, session } => (*cid, session),
         };
         RepairIdentity {
-            cid: cid.clone(),
+            cid,
             session: session.clone(),
         }
     }
     pub fn validate(&self) -> Result<()> {
         let id = self.identity();
-        if !is_cid(&id.cid) {
+        if id.cid < 1 {
             return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
         }
         if let Self::RepairDb2Pin { pages, receipt, .. } = self {
@@ -302,53 +292,52 @@ impl RepairApplyRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairMessage {
     RepairDiscover {
-        cid: String,
+        cid: u64,
     },
     RepairRequest {
-        cid: String,
+        cid: u64,
         term: i64,
         attempt: String,
         #[serde(rename = "repairPages")]
         repair_pages: u32,
-        inventory: Option<TargetInventory>,
     },
     RepairStatus {
-        cid: String,
+        cid: u64,
         attempt: String,
         term: i64,
     },
     RepairReadDb1 {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         start: u32,
         count: u32,
     },
     RepairReadDb2 {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         group: u32,
     },
     RepairInstalled {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairCancel {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairRelease {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairPinned {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         receipt: Receipt,
         #[serde(rename = "pageCount")]
         page_count: u32,
     },
     RepairReport {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<RepairReport>,
@@ -356,13 +345,13 @@ pub enum RepairMessage {
         error: Option<Error>,
     },
     RepairFetch {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         group: u32,
     },
 }
 impl RepairMessage {
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         match self {
             Self::RepairDiscover { cid }
             | Self::RepairRequest { cid, .. }
@@ -374,12 +363,12 @@ impl RepairMessage {
             | Self::RepairRelease { cid, .. }
             | Self::RepairPinned { cid, .. }
             | Self::RepairReport { cid, .. }
-            | Self::RepairFetch { cid, .. } => cid,
+            | Self::RepairFetch { cid, .. } => *cid,
         }
     }
     pub fn validate(&self) -> Result<()> {
         let bad = || Error::new(Code::RpcIllegal, "repair request is illegal");
-        if !is_cid(self.cid()) {
+        if self.cid() < 1 {
             return Err(bad());
         }
         let page = |p: u32| p > 0 && p <= 0xffff_fffe;
@@ -389,18 +378,14 @@ impl RepairMessage {
                 term,
                 attempt,
                 repair_pages,
-                inventory,
                 ..
             } => {
-                if *term < 0 || !is_cid(attempt) || !page(*repair_pages) {
+                if *term < 0 || !is_attempt(attempt) || !page(*repair_pages) {
                     return Err(bad());
-                }
-                if let Some(i) = inventory {
-                    validate_info(&i.info)?;
                 }
             }
             Self::RepairStatus { term, attempt, .. } => {
-                if *term < 0 || !is_cid(attempt) {
+                if *term < 0 || !is_attempt(attempt) {
                     return Err(bad());
                 }
             }
@@ -459,21 +444,25 @@ impl RepairMessage {
         Ok(())
     }
 }
-fn validate_pages(pages: &[RepairPage]) -> Result<()> {
-    if pages
-        .iter()
-        .any(|p| !(1..=0xffff_fffe).contains(&p.pgno) || p.kind > 3)
-    {
-        return Err(Error::new(
-            Code::RpcIllegal,
-            "repair read pages are illegal",
-        ));
+pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
+    let bad = || Error::new(Code::RpcIllegal, "repair read pages are illegal");
+    let pages = value.as_array().ok_or_else(bad)?;
+    for page in pages {
+        let Some(pgno) = crate::local::field(page, "pgno").and_then(Value::as_u64) else {
+            return Err(bad());
+        };
+        let Some(kind) = crate::local::field(page, "type").and_then(Value::as_u64) else {
+            return Err(bad());
+        };
+        let Some(canonical) = crate::local::field(page, "canonical") else {
+            return Err(bad());
+        };
+        if !(1..=0xffff_fffe).contains(&pgno) || kind > 3 || !matches!(canonical, Value::Binary(_))
+        {
+            return Err(bad());
+        }
     }
     Ok(())
-}
-pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
-    let pages: Vec<RepairPage> = crate::local::decode_value(value.clone())?;
-    validate_pages(&pages)
 }
 pub(crate) fn validate_info(info: &ImageInfo) -> Result<()> {
     if info.page_count == 0

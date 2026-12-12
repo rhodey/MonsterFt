@@ -1,4 +1,4 @@
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
@@ -8,7 +8,7 @@ import { readDb1Image, writeDb1Image } from '../src/dbpage.js'
 import * as Err from '../src/error.js'
 
 const max = 9_223_372_036_854_775_807n
-const reply = (r, cid=rpcId('page')) => outputs(r).find(({ message }) => message.cid === cid)?.message
+const reply = (r, cid=1n) => outputs(r).find(({ message }) => message.cid === cid)?.message
 const page = (r, to='b') => messages(r, 'append', to).find((msg) => msg.data)
 const ack = (f, msg, from='b') => f.rpc({ type: 'ack', term: msg.term, cid: msg.cid, seq: msg.seqP + 1n }, from)
 
@@ -161,7 +161,7 @@ test('successive donor DB1 replacements cannot revive a delayed grant when a num
     }
     const boundary = (target) => {
       const entry = pack({ type: 'repair_begin', repairPages: 256,
-        session: { target, attempt: rpcId(`copy-${target}`), leader: 'c', term: 1n } })
+        session: { target, attempt: attemptId(`copy-${target}`), leader: 'c', term: 1n } })
       for (const proc of c.procs) { proc.executor.enqueue(() => proc.engine.appendEntry(entry, () => {})) }
       const proposed = c.tick(c.proc.executor.timems)
       let committed
@@ -418,8 +418,8 @@ test('replication validation covers overflow, later bad records, and unrelated t
       } finally { other.close() }
     }
     for (const message of [
-      { type: 'ack', cid: rpcId('expired'), term: 50n, seq: 1n },
-      { type: 'err', cid: rpcId('unrelated'), term: 50n, message: 'error' },
+      { type: 'ack', cid: 91n, term: 50n, seq: 1n },
+      { type: 'err', cid: 92n, term: 50n, message: 'error' },
       { type: 'vote', term: 50n, voteGranted: 'yes' },
       { type: 'vote_request', term: '50', termP: 0n, seqP: 0n },
     ]) {

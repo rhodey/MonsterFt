@@ -1,7 +1,7 @@
 //! Local RPCs carry the same frames in process and through shared memory.
 use crate::{
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, ApplyReply, Seed},
+    protocol::{ApplyCompletion, Seed},
     repair::types::{RepairInput, RepairSettings},
     storage::{Capture, Receipt},
 };
@@ -22,7 +22,7 @@ pub struct Received {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StartupRequest {
     Hello {
-        cid: String,
+        cid: u64,
         #[serde(
             serialize_with = "serde_bytes::serialize",
             deserialize_with = "crate::binary::hash"
@@ -30,26 +30,26 @@ pub enum StartupRequest {
         seed: Seed,
     },
     Open {
-        cid: String,
+        cid: u64,
     },
     Capture {
-        cid: String,
+        cid: u64,
     },
     Adopt {
-        cid: String,
+        cid: u64,
     },
     Reconcile {
-        cid: String,
+        cid: u64,
     },
     Ready {
-        cid: String,
+        cid: u64,
     },
     Close {
-        cid: String,
+        cid: u64,
     },
 }
 impl StartupRequest {
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         match self {
             Self::Hello { cid, .. }
             | Self::Open { cid }
@@ -57,13 +57,14 @@ impl StartupRequest {
             | Self::Adopt { cid }
             | Self::Reconcile { cid }
             | Self::Ready { cid }
-            | Self::Close { cid } => cid,
+            | Self::Close { cid } => *cid,
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Input {
     Start {
         #[serde(rename = "pageCount")]
@@ -76,16 +77,17 @@ pub enum Input {
     },
     Append {
         #[serde(rename = "clientId")]
-        client_id: String,
+        client_id: u64,
         #[serde(deserialize_with = "crate::binary::many")]
         items: Vec<Bytes>,
     },
     Drain {
         #[serde(rename = "clientId")]
-        client_id: String,
+        client_id: u64,
     },
     ApplyResult {
-        reply: ApplyReply,
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
     },
     #[serde(untagged)]
     Repair(RepairInput),
@@ -93,7 +95,7 @@ pub enum Input {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderedInput {
-    pub cid: String,
+    pub cid: u64,
     pub tick_count: i64,
     pub timems: u64,
     #[serde(flatten)]
@@ -101,10 +103,7 @@ pub struct OrderedInput {
 }
 impl OrderedInput {
     pub fn validate(&self) -> Result<()> {
-        if !crate::repair::types::is_cid(&self.cid)
-            || self.tick_count < 0
-            || self.timems > i64::MAX as u64
-        {
+        if self.cid < 1 || self.tick_count < 0 || self.timems > i64::MAX as u64 {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "Proc input fields are illegal",
@@ -115,31 +114,13 @@ impl OrderedInput {
             Input::Start { page_count } if !(1..=0xffff_fffe).contains(page_count) => Err(
                 Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"),
             ),
-            Input::Append { client_id, items }
-                if !crate::repair::types::is_cid(client_id) || items.is_empty() =>
-            {
-                Err(Error::new(
-                    Code::RpcIllegal,
-                    "Proc append fields are illegal",
-                ))
-            }
-            Input::Drain { client_id } if !crate::repair::types::is_cid(client_id) => Err(
-                Error::new(Code::RpcIllegal, "Proc drain clientId is illegal"),
+            Input::Append { client_id, items } if *client_id < 1 || items.is_empty() => Err(
+                Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
             ),
-            Input::ApplyResult { reply } => {
-                let (cid, tick_count) = match reply {
-                    ApplyReply::Completion(completion) => (&completion.cid, completion.tick_count),
-                    ApplyReply::Failure(failure) => (&failure.cid, failure.tick_count),
-                };
-                if !crate::repair::types::is_cid(cid) || tick_count < 0 {
-                    Err(Error::new(
-                        Code::RpcIllegal,
-                        "Proc apply_result reply is illegal",
-                    ))
-                } else {
-                    Ok(())
-                }
-            }
+            Input::Drain { client_id } if *client_id < 1 => Err(Error::new(
+                Code::RpcIllegal,
+                "Proc drain clientId is illegal",
+            )),
             _ => Ok(()),
         }
     }
@@ -149,7 +130,7 @@ impl OrderedInput {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LocalReply {
     Ack {
-        cid: String,
+        cid: u64,
         #[serde(rename = "tickCount", default, skip_serializing_if = "Option::is_none")]
         tick_count: Option<i64>,
         #[serde(
@@ -182,7 +163,7 @@ pub enum LocalReply {
         repair: Option<RepairSettings>,
     },
     Err {
-        cid: String,
+        cid: u64,
         #[serde(rename = "tickCount", default, skip_serializing_if = "Option::is_none")]
         tick_count: Option<i64>,
         #[serde(flatten)]
@@ -190,9 +171,9 @@ pub enum LocalReply {
     },
 }
 impl LocalReply {
-    pub fn ack(cid: impl Into<String>) -> Self {
+    pub fn ack(cid: u64) -> Self {
         Self::Ack {
-            cid: cid.into(),
+            cid,
             tick_count: None,
             outputs: None,
             selection: None,
@@ -204,9 +185,9 @@ impl LocalReply {
             repair: None,
         }
     }
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         match self {
-            Self::Ack { cid, .. } | Self::Err { cid, .. } => cid,
+            Self::Ack { cid, .. } | Self::Err { cid, .. } => *cid,
         }
     }
     pub fn completion(completion: ApplyCompletion) -> Self {
@@ -223,6 +204,84 @@ impl LocalReply {
             repair: None,
         }
     }
+}
+
+fn optional_cid<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional u64 cid")
+        }
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bytes<E>(self, _: &[u8]) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LocalEnvelope<'a> {
+    #[serde(rename = "type", default)]
+    pub kind: Option<&'a str>,
+    #[serde(default, deserialize_with = "optional_cid")]
+    pub cid: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ApplyHeader {
+    Ack {
+        #[serde(rename = "tickCount", default)]
+        tick_count: Option<i64>,
+    },
+    Err {
+        #[serde(rename = "tickCount", default)]
+        tick_count: Option<i64>,
+        #[serde(flatten)]
+        error: Error,
+    },
 }
 
 pub(crate) fn field<'a>(value: &'a rmpv::Value, name: &str) -> Option<&'a rmpv::Value> {

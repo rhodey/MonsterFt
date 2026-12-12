@@ -10,7 +10,7 @@ import * as Err from '../src/error.js'
 
 const keys = (value) => Object.keys(value).sort()
 const cmdKeys = ['type', 'cmdSeq', 'cmdCount'].sort()
-const syncKeys = ['type', 'cmdSeq', 'syncSeq', 'quorum', 'agree', 'disagree'].sort()
+const syncKeys = ['type', 'cmdSeq', 'syncSeq', 'quorum', 'agree', 'disagree', 'outcomes'].sort()
 const changeKeys = [
   'state', 'leader', 'term', 'seq', 'commitSeq', 'commitTerm', 'followers',
 ].sort()
@@ -347,6 +347,11 @@ for (const delay of [0, 2]) {
         `${id} exposes committed state before CMD/SYNC listeners run`)
         t.deepEqual(progress.filter(({ type }) => type === 'cmd').map(({ event }) => event.cmdCount),
           [1, 2], `${id} retains command counts`)
+        const syncEvents = progress.filter(({ type }) => type === 'sync').map(({ event }) => event)
+        t.deepEqual(syncEvents.map((event) => event.outcomes), [
+          [{ status: 'fulfilled', value: 'local' }],
+          results,
+        ], `${id} receives verified SYNC outcomes on both leader and followers`)
       }
       t.ok(samples.filter(({ type }) => type === 'cmd').every(({ event }) =>
         JSON.stringify(keys(event)) === JSON.stringify(cmdKeys)), 'CMD payload shape is unchanged')
@@ -398,6 +403,7 @@ test('dissenting follower publishes its committed SYNC before coordinated shutdo
     await until(() => !gate.isOpen, 'Gate receives all three fence completions')
     t.equal(syncs.length, 1, 'the committed repair SYNC is published')
     t.ok(syncs[0].disagree.includes(dissenter), 'the published SYNC identifies the dissenter')
+    t.equal(syncs[0].outcomes, null, 'a dissenting SYNC event omits unverified outcomes')
     t.notOk('appliedSeq' in gate)
     t.equal(await waiting, null, 'the progress wait resolves before Gate closes')
     t.ok(c.errors.some(({ id, role, error }) => id === dissenter && role === 'gate' &&
@@ -437,6 +443,44 @@ test('a committed repair decision publishes its outputs and remains inert until 
       'all three owners remain alive and inert after committing the decision')
     t.equal(f.diagnostics.filter(({ type, error }) =>
       type === 'error' && error.code === Err.REPAIR_OUTSIDE).length, 3)
+  } finally { f.close() }
+  t.end()
+})
+
+test('SYNC events preserve mixed fulfilled and rejected outcomes and omit internal or reloaded outcomes', async (t) => {
+  const f = protocol().setup()
+  try {
+    const command = f.rpc(append({
+      seqP: 0n, termP: 1n, data: [record(1n, cmd([Buffer.from('ok'), Buffer.from('fail')]))],
+      commitSeq: 1n,
+    }))
+    const mixedOutcomes = [[0, 'ok'], [1, 'rejected item', Err.APPLY_ERROR, null]]
+    const digest = Buffer.alloc(16, 7)
+    f.complete(messages(command, 'execute', 'apply')[0], mixedOutcomes, digest)
+    const decision = pack({
+      type: 'sync', cmdSeq: 1n, quorum: true, digest, agree: ['a', 'b'], disagree: [],
+    })
+    const synced = f.rpc(append({
+      seqP: 1n, termP: 1n, data: [record(1n, decision)], commitSeq: 2n,
+    }))
+    t.deepEqual(messages(synced, 'sync', 'gate')[0].outcomes, mixedOutcomes,
+      'SYNC retains wire outcomes including soft rejections when quorum agrees')
+
+    // Reloading between CMD and SYNC drops outcomes cleanly without corrupting recovery.
+    const nextCmd = f.rpc(append({
+      seqP: 2n, termP: 1n, data: [record(1n, cmd([Buffer.from('two')]))], commitSeq: 3n,
+    }))
+    const digest2 = Buffer.alloc(16, 8)
+    f.complete(messages(nextCmd, 'execute', 'apply')[0], [[0, 'two']], digest2)
+    f.reopen()
+    const sync2 = pack({
+      type: 'sync', cmdSeq: 3n, quorum: true, digest: digest2, agree: ['a', 'b'], disagree: [],
+    })
+    const synced2 = f.rpc(append({
+      seqP: 3n, termP: 1n, data: [record(1n, sync2)], commitSeq: 4n,
+    }))
+    t.equal(messages(synced2, 'sync', 'gate')[0].outcomes, null,
+      'restarted node between CMD and SYNC emits null outcomes')
   } finally { f.close() }
   t.end()
 })

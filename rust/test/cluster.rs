@@ -24,9 +24,10 @@ use tokio::{
 
 // These tests exercise real SQLite owners together, not election timing. Allow
 // slow CI storage and scheduling without turning them into failover tests.
-const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
-const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+type SyncLog = Rc<RefCell<Vec<(i64, Option<Vec<monsterft::protocol::Outcome>>)>>>;
 type Routes = Rc<RefCell<BTreeMap<String, Gate>>>;
 struct Cluster {
     gates: Vec<Gate>,
@@ -34,6 +35,7 @@ struct Cluster {
     drivers: Vec<JoinHandle<()>>,
     errors: Rc<RefCell<Vec<Error>>>,
     synced: Vec<watch::Receiver<i64>>,
+    sync_log: Vec<SyncLog>,
 }
 fn enqueue(tx: &mpsc::Sender<Received>, from: &str, frame: Bytes) -> Result<()> {
     tx.try_send(Received {
@@ -69,6 +71,7 @@ impl Cluster {
         let mut owners = Vec::new();
         let mut drivers = Vec::new();
         let mut synced = Vec::new();
+        let mut sync_log = Vec::new();
         for id in &ids {
             let base = path.join(id);
             let mut locals = BTreeMap::new();
@@ -90,13 +93,14 @@ impl Cluster {
                 if inject.get() == 2
                     && to != "procA"
                     && let Ok(monsterft::local::OrderedInput {
-                        input:
-                            monsterft::local::Input::ApplyResult {
-                                reply: monsterft::protocol::ApplyReply::Completion(reply),
-                            },
+                        input: monsterft::local::Input::ApplyResult { frame: reply_frame },
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
-                    && reply.receipt.seq > 0
+                    && let Ok(monsterft::local::LocalReply::Ack {
+                        receipt: Some(receipt),
+                        ..
+                    }) = monsterft::wire::decode_frame(&reply_frame)
+                    && receipt.seq > 0
                 {
                     return Ok(());
                 }
@@ -108,7 +112,7 @@ impl Cluster {
                     frame,
                 )
             });
-            let (gate, mut driver) = Gate::new(
+            let (gate, driver) = Gate::new(
                 id,
                 ids.clone(),
                 remote,
@@ -121,17 +125,24 @@ impl Cluster {
             )
             .unwrap();
             let (sync_tx, sync_rx) = watch::channel(-1);
+            let sync_events = Rc::new(RefCell::new(Vec::new()));
+            let captured_syncs = sync_events.clone();
             gate.on(EventKind::Sync, move |event| {
-                if let GateEvent::Sync { cmd_seq, .. } = event {
+                if let GateEvent::Sync {
+                    cmd_seq, outcomes, ..
+                } = event
+                {
+                    captured_syncs
+                        .borrow_mut()
+                        .push((*cmd_seq, outcomes.clone()));
                     sync_tx.send_replace(*cmd_seq);
                 }
             })
             .unwrap();
             synced.push(sync_rx);
+            sync_log.push(sync_events);
             let capture = errors.clone();
-            driver
-                .diagnostics()
-                .on_error(move |e| capture.borrow_mut().push(e.clone()));
+            gate.on_error(move |e| capture.borrow_mut().push(e.clone()));
             routes.borrow_mut().insert(id.clone(), gate.clone());
             for role in ProcRole::ALL {
                 let tx = gate.clone();
@@ -142,8 +153,9 @@ impl Cluster {
                     protocol: protocol.clone(),
                     ..Default::default()
                 };
+                opts.protocol.election_timeout = 3_000;
                 opts.protocol.append_timeout = 10_000;
-                let mut proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
+                let proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
                 let capture = errors.clone();
                 proc.diagnostics
                     .on_error(move |e| capture.borrow_mut().push(e.clone()));
@@ -187,7 +199,7 @@ impl Cluster {
                     }
                 },
             );
-            let mut apply = Apply::new(id, &base, callback).unwrap();
+            let apply = Apply::new(id, &base, callback).unwrap();
             let capture = errors.clone();
             apply
                 .diagnostics()
@@ -204,10 +216,11 @@ impl Cluster {
             drivers,
             errors,
             synced,
+            sync_log,
         }
     }
     async fn open(&self) {
-        let result = timeout(Duration::from_secs(15), async {
+        let result = timeout(Duration::from_secs(20), async {
             let (a, b, c) = tokio::join!(
                 self.gates[0].open(),
                 self.gates[1].open(),
@@ -289,6 +302,31 @@ async fn default_scrub_runs_through_gate_and_apply_without_calling_the_applicati
         let (seq, value) = cluster.gates[0].append(Bytes::from_static(b"ordinary")).await.unwrap();
         assert_eq!(value, 1.into());
         cluster.wait_synced(seq).await;
+        let expected_outcomes = vec![
+            (1, None),
+            (seq, Some(vec![monsterft::protocol::Outcome::Fulfilled(1.into())])),
+        ];
+        for log in &cluster.sync_log {
+            assert_eq!(*log.borrow(), expected_outcomes);
+        }
+        let batch = cluster.gates[1]
+            .append_batch(vec![Bytes::from_static(b"ok"), Bytes::from_static(b"reject")])
+            .await
+            .unwrap();
+        assert!(matches!(
+            batch.results.as_slice(),
+            [
+                monsterft::protocol::Outcome::Fulfilled(_),
+                monsterft::protocol::Outcome::Rejected(_)
+            ]
+        ));
+        cluster.wait_synced(batch.cmd_seq).await;
+        for log in &cluster.sync_log {
+            let borrowed = log.borrow();
+            let last = borrowed.last().unwrap();
+            assert_eq!(last.0, batch.cmd_seq);
+            assert_eq!(last.1.as_ref(), Some(&batch.results));
+        }
         cluster.close().await;
     }).await;
 }
@@ -457,7 +495,7 @@ async fn cluster_fifo_pairing_rejections_and_retained_restart() {
             for i in 0..12 {
                 pending.push(cluster.gates[0].append(Bytes::from(i.to_string())));
             }
-            let results = timeout(Duration::from_secs(12), async {
+            let results = timeout(Duration::from_secs(20), async {
                 let mut values = Vec::new();
                 for request in pending {
                     values.push(request.await?);

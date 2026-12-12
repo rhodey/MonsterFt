@@ -32,6 +32,10 @@ const RING_SLOTS: usize = 32;
 // checks against Linux's 108-byte limit, so bound `<dir>/<prefix><u128>.event`
 // here (1 '/' + 39 max u128 decimal digits + 6 ".event" = 46 bytes).
 const MAX_NAMESPACE_PATH_AND_PREFIX_BYTES: usize = 57;
+// Layout of iceoryx2-pal-posix's macOS shm trampoline files under `/tmp/`.
+const SHM_STATE_DIR: &str = "/tmp";
+const SHM_STATE_SUFFIX: &str = ".shm_state";
+const SHM_MAX_NAME_LEN: usize = 33;
 
 type DataService = publish_subscribe::PortFactory<ipc::Service, [u8], ()>;
 type EventService = event::PortFactory<ipc::Service>;
@@ -193,6 +197,85 @@ pub fn cleanup_namespace(namespace: &IpcNamespace) -> io::Result<()> {
     .map_err(other)?;
     match error {
         Some(error) => Err(error),
+        None => cleanup_stale_shm_state(&namespace.prefix),
+    }
+}
+
+/// Sweep macOS iceoryx2 `/tmp/<prefix>*.shm_state` trampolines and unlink their
+/// underlying POSIX shared-memory objects once no live owners remain.
+fn cleanup_stale_shm_state(prefix: &str) -> io::Result<()> {
+    let entries = match std::fs::read_dir(SHM_STATE_DIR) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut first_error = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(prefix) || !name.ends_with(SHM_STATE_SUFFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        let mut buf = [0u8; SHM_MAX_NAME_LEN];
+        let mut n = 0;
+        let mut read_err = None;
+        while n < buf.len() {
+            match io::Read::read(&mut file, &mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = read_err {
+            first_error.get_or_insert(e);
+            continue;
+        }
+        let len = buf[..n]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(n.min(SHM_MAX_NAME_LEN - 1));
+        if len > 0 {
+            buf[len] = 0;
+            // SAFETY: `buf` is NUL-terminated at `len < SHM_MAX_NAME_LEN`.
+            let rc = unsafe { libc::shm_unlink(buf.as_ptr().cast()) };
+            if rc == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+            }
+        }
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            first_error.get_or_insert(e);
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
         None => Ok(()),
     }
 }

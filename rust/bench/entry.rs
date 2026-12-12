@@ -16,6 +16,15 @@ use tokio::{
     task::LocalSet,
 };
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(target_os = "linux")]
+#[unsafe(export_name = "malloc_conf")]
+pub static MALLOC_CONF: &[u8] =
+    b"narenas:1,background_thread:false,dirty_decay_ms:30000,muzzy_decay_ms:30000,tcache_max:262144\0";
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Start {
     leader: String,
@@ -47,7 +56,7 @@ async fn node(id: String, config: Config) -> Result<()> {
     let factory_id = id.clone();
     let factory_config = config.clone();
     let factory_shared = shared.clone();
-    let (supervisor, mut driver) = Supervisor::new(
+    let (supervisor, driver) = Supervisor::new(
         move || {
             runtime::setup(
                 factory_id.clone(),
@@ -60,7 +69,7 @@ async fn node(id: String, config: Config) -> Result<()> {
     )?;
     let diagnostic_id = id.clone();
     let diagnostics = shared.clone();
-    driver.diagnostics().on_error(move |e| {
+    supervisor.on_error(move |e| {
         eprintln!("{diagnostic_id}/supervisor: {e}");
         diagnostics.fail(format!("Supervisor: {e}"));
     });

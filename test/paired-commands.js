@@ -49,7 +49,7 @@ test('backlogged local and forwarded commands pair in FIFO order with separate r
   try {
     pending(f)
     submit(f, 'second', ['second-0', 'second-1'])
-    f.rpc({ type: 'fwd_cmd', cid: rpcId('third'), term: f.proc.engine.term, items: [buf('third')] }, 'c')
+    f.rpc({ type: 'fwd_cmd', cid: 3n, term: f.proc.engine.term, items: [buf('third')] }, 'c')
     const decided = decision(f, 1n)
     const pair = page(decided)
     t.deepEqual(types(pair), ['sync', 'cmd'], 'both records leave in the first replication page')
@@ -77,7 +77,7 @@ test('backlogged local and forwarded commands pair in FIFO order with separate r
     f.complete(third, [[0, 'third']])
     const final = decision(f, 5n)
     t.deepEqual(types(page(final)), ['sync'])
-    t.deepEqual(messages(final, 'ack', 'c').filter(({ cid }) => cid === rpcId('third'))
+    t.deepEqual(messages(final, 'ack', 'c').filter(({ cid }) => cid === 3n)
       .map(({ cmdSeq, results }) => [cmdSeq, results]), [[5n, [[0, 'third']]]])
     ack(f, page(final))
     t.deepEqual(f.rows().slice(1).map(({ entry }) => unpack(entry).type),

@@ -1,6 +1,6 @@
 [package]
 name = "monsterft"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -37,6 +37,9 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["json", "
 sha2 = "=0.11.1"
 serde_json = "=1.0.154"
 tempfile = "=3.27.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tikv-jemallocator = { version = "=0.8.0", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [[test]]
 name = "foundations"

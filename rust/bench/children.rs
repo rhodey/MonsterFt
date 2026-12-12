@@ -73,7 +73,7 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
                 .query_row([], |row| row.get::<_, i64>(0))?
                 .into())
         });
-        let mut apply = Apply::new(&id, database_path, callback)?;
+        let apply = Apply::new(&id, database_path, callback)?;
         apply.diagnostics().on_error(move |e| {
             eprintln!("{id}/apply: {e}");
             std::process::exit(1);
@@ -93,7 +93,7 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
         options.protocol.append_timeout = args[5]
             .parse()
             .map_err(|_| error("invalid append timeout"))?;
-        let mut proc = Proc::new(
+        let proc = Proc::new(
             proc_role,
             &id,
             NODES.iter().map(|n| (*n).into()).collect(),

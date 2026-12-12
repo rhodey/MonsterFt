@@ -72,7 +72,7 @@ for (const imports of [0, 1, 2, 3]) {
       local({ id, from, to, frame }) {
         if (id !== target || secondSeq === null) { return }
         const message = decodeFrame(frame)
-        if (from === 'gate' && message.type === 'apply_result' && message.reply.receipt.seq === secondSeq) {
+        if (from === 'gate' && message.type === 'apply_result' && decodeFrame(message.frame).receipt.seq === secondSeq) {
           inputCid = message.cid
           captured = true
           if (roles.indexOf(to) >= imports) { return false }

@@ -291,6 +291,25 @@ impl Engine {
         }
         Ok(())
     }
+    fn advance_commit(&mut self, ctx: &mut Context<'_>, seq: i64) -> Result<()> {
+        if seq <= self.commit_seq {
+            return Ok(());
+        }
+        let term = ctx.store.log.term_at(seq)?.ok_or_else(|| {
+            Error::new(Code::LogCorrupt, format!("advance commit {seq} not found"))
+        })?;
+        self.commit_seq = seq;
+        self.commit_term = term;
+        self.event(
+            ctx,
+            Event::Commit {
+                status: self.status(ctx),
+                seq,
+            },
+        );
+        ctx.executor.enqueue(Task::ApplyReady);
+        Ok(())
+    }
     fn check_commit(&mut self, ctx: &mut Context<'_>) -> Result<()> {
         if self.state != State::Leader {
             return Ok(());
@@ -314,16 +333,7 @@ impl Engine {
         if term != self.term {
             return Ok(());
         }
-        self.commit_seq = seq;
-        self.commit_term = term;
-        self.event(
-            ctx,
-            Event::Commit {
-                status: self.status(ctx),
-                seq,
-            },
-        );
-        ctx.executor.enqueue(Task::ApplyReady);
+        self.advance_commit(ctx, seq)?;
         let ids: Vec<_> = self
             .append_waiters
             .iter()
@@ -333,17 +343,46 @@ impl Engine {
         for id in ids {
             self.finish_append(ctx, id, None);
         }
-        let states: Vec<_> = followers
-            .into_iter()
-            .filter_map(|to| {
-                self.replication
-                    .get(&to)
-                    .filter(|s| s.heartbeat_cids.len() < 4)
-                    .map(|s| (to, s.id))
-            })
+        ctx.executor.enqueue(Task::NotifyCommit { seq });
+        Ok(())
+    }
+    pub(crate) fn notify_commit(&mut self, ctx: &mut Context<'_>, seq: i64) -> Result<()> {
+        if self.state != State::Leader || self.commit_seq != seq {
+            return Ok(());
+        }
+        let followers: BTreeSet<_> = self.followers(ctx.executor.timems()).into_iter().collect();
+        let states: Vec<_> = self
+            .replication
+            .iter()
+            .map(|(to, s)| (to.clone(), s.id))
             .collect();
         for (to, id) in states {
-            self.heartbeat_follower(ctx, &to, id)?;
+            let state = &self.replication[&to];
+            if state.cancelled {
+                if followers.contains(&to) && state.heartbeat_cids.len() < 4 {
+                    self.heartbeat_follower(ctx, &to, id)?;
+                }
+                continue;
+            }
+            let append = state.cid.and_then(|cid| self.requests.get(&cid));
+            if state.match_index >= seq
+                && append.is_some_and(|r| {
+                    matches!(
+                        r.kind,
+                        RequestKind::Replication { commit_seq, .. } if commit_seq == seq
+                    )
+                })
+            {
+                continue;
+            }
+            self.send(
+                ctx,
+                to,
+                Rpc::Commit {
+                    term: self.term,
+                    seq,
+                },
+            );
         }
         Ok(())
     }
@@ -355,11 +394,10 @@ impl Engine {
         timeout: u64,
         kind: RequestKind,
         timeout_error: Error,
-    ) -> Result<String> {
+    ) -> Result<u64> {
         let cid = message
             .cid()
-            .ok_or_else(|| Error::new(Code::RaftIllegal, "request has no CID"))?
-            .to_owned();
+            .ok_or_else(|| Error::new(Code::RaftIllegal, "request has no CID"))?;
         if self.requests.contains_key(&cid) {
             return Err(Error::new(
                 Code::RaftIllegal,
@@ -368,9 +406,9 @@ impl Engine {
         }
         let timer = ctx
             .executor
-            .after(timeout, Task::RequestTimeout { cid: cid.clone() }, 0)?;
+            .after(timeout, Task::RequestTimeout { cid }, 0)?;
         self.requests.insert(
-            cid.clone(),
+            cid,
             PendingRequest {
                 to: to.clone(),
                 timer,
@@ -395,9 +433,9 @@ impl Engine {
         {
             return Ok(());
         }
-        let cid = self.random.cid();
+        let cid = self.next_rpc_cid();
         let message = Rpc::Append {
-            cid: cid.clone(),
+            cid,
             term: self.term,
             seq_p: ctx.store.log.seq,
             term_p: ctx.store.log.term,
@@ -409,7 +447,7 @@ impl Engine {
             to: to.into(),
             id,
             term: self.term,
-            cid: cid.clone(),
+            cid,
         };
         self.request(
             ctx,
@@ -519,13 +557,14 @@ impl Engine {
         let matched = seq_p
             .checked_add(data.len() as i64)
             .ok_or_else(|| Error::new(Code::RaftIllegal, "replication sequence overflow"))?;
-        let cid = self.random.cid();
+        let cid = self.next_rpc_cid();
+        let commit_seq = self.commit_seq;
         let message = Rpc::Append {
-            cid: cid.clone(),
+            cid,
             term: self.term,
             seq_p,
             term_p,
-            commit_seq: self.commit_seq,
+            commit_seq,
             data: Some(data),
             repl_cancelled: None,
         };
@@ -536,6 +575,7 @@ impl Engine {
             begin,
             seq_p,
             matched,
+            commit_seq,
         };
         self.request(
             ctx,
@@ -585,6 +625,7 @@ impl Engine {
                 begin,
                 seq_p,
                 matched,
+                ..
             } => {
                 let Some(state) = self.replication.get_mut(&to).filter(|s| s.id == id) else {
                     return Ok(());
@@ -658,13 +699,13 @@ impl Engine {
                     }
                     if !request.replied {
                         request.replied = true;
+                        let CallTarget::Local(client_id) = request.target else {
+                            unreachable!("forwarded requests originate locally");
+                        };
                         ctx.outputs.push(crate::rpc::Output {
                             to: "gate".into(),
                             message: crate::rpc::OutputMessage::Client(
-                                crate::rpc::ClientReply::Err {
-                                    client_id: request.call_id,
-                                    error,
-                                },
+                                crate::rpc::ClientReply::Err { client_id, error },
                             ),
                         });
                     }
@@ -732,7 +773,7 @@ impl Engine {
         &mut self,
         ctx: &mut Context<'_>,
         from: String,
-        cid: String,
+        cid: u64,
         term: i64,
         term_p: i64,
         seq_p: i64,
@@ -819,22 +860,7 @@ impl Engine {
         if matched {
             let next = commit_seq.min(seq_p + count);
             if next > self.commit_seq {
-                let term = ctx.store.log.term_at(next)?.ok_or_else(|| {
-                    Error::new(
-                        Code::LogCorrupt,
-                        format!("rx append commit {next} not found"),
-                    )
-                })?;
-                self.commit_seq = next;
-                self.commit_term = term;
-                self.event(
-                    ctx,
-                    Event::Commit {
-                        status: self.status(ctx),
-                        seq: next,
-                    },
-                );
-                ctx.executor.enqueue(Task::ApplyReady);
+                self.advance_commit(ctx, next)?;
             }
         }
         let seq = seq_p
@@ -870,9 +896,8 @@ impl Engine {
             .unwrap_or("")
             .to_owned();
         let cid = rpc::field(&value, "cid")
-            .and_then(Value::as_str)
-            .filter(|s| crate::repair::types::is_cid(s))
-            .map(str::to_owned);
+            .and_then(Value::as_u64)
+            .filter(|cid| *cid >= 1);
         let message = match Rpc::parse(value) {
             Ok(message) => message,
             Err(error) => {
@@ -907,7 +932,7 @@ impl Engine {
         };
         match message {
             message @ (Rpc::Ack { .. } | Rpc::Err { .. }) => {
-                let cid = message.cid().unwrap().to_owned();
+                let cid = message.cid().unwrap();
                 let Some(waiting) = self.requests.get(&cid).filter(|w| w.to == from) else {
                     return Ok(());
                 };
@@ -927,6 +952,20 @@ impl Engine {
                         error: message.error().cloned(),
                         reply: Some(message),
                     });
+                }
+            }
+            Rpc::Commit { term, seq } => {
+                if self.state == State::Follower
+                    && self.leader.as_ref() == Some(&from)
+                    && term == self.term
+                    && seq <= ctx.store.log.seq
+                    && (if seq == ctx.store.log.seq {
+                        ctx.store.log.term == term
+                    } else {
+                        ctx.store.log.term_at(seq)? == Some(term)
+                    })
+                {
+                    self.advance_commit(ctx, seq)?;
                 }
             }
             Rpc::VoteRequest {

@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import * as Err from './error.js'
 import * as wire from './wire.js'
 import * as utilm from './utilm.js'
-import { oneShot, envPositiveInt } from './util.js'
+import { oneShot, envPositiveInt, MAX_UINT64 } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
 import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
 import { readRepairMarker } from './repair/repair-pages.js'
@@ -96,6 +96,20 @@ class Gate extends EventEmitter {
     this._repairInstalled = null
     this._repairSession = null
     this._db1PrepareWork = new Map()
+    this._nextCid = 1n
+    this._nextClient = 1n
+  }
+
+  _nextLocalCid() {
+    const cid = this._nextCid
+    this._nextCid = cid === MAX_UINT64 ? 1n : cid + 2n
+    return cid
+  }
+
+  _nextClientId() {
+    const id = this._nextClient
+    this._nextClient = id === MAX_UINT64 ? 1n : id + 1n
+    return id
   }
 
   get isOpen() { return this._open && !this._stopped }
@@ -162,6 +176,11 @@ class Gate extends EventEmitter {
       this._emitSafe('change', status)
     } else if (message.type === 'commit') {
       this._emitSafe('commit', message.seq)
+    } else if (message.type === 'sync') {
+      this._emitSafe('sync', {
+        ...message,
+        outcomes: message.outcomes === null ? null : utilm.outcomesPublic(message.outcomes),
+      })
     } else {
       this._emitSafe(message.type, message)
     }
@@ -201,7 +220,7 @@ class Gate extends EventEmitter {
     if (this._queue.length >= this.mailboxCapacity || this._clients.size >= this.mailboxCapacity) {
       return Promise.reject(new Err.ErrorWithCode('Gate command capacity is exhausted', Err.SEND_ERROR))
     }
-    const clientId = crypto.randomUUID()
+    const clientId = this._nextClientId()
     return new Promise((resolve, reject) => {
       if (this._clients.has(clientId)) {
         reject(monsterIllegal('duplicate client id'))
@@ -331,7 +350,7 @@ class Gate extends EventEmitter {
     if (this._stopped && message.type !== 'close') {
       return Promise.reject(this._shutdownError ?? nodeClosed())
     }
-    const cid = message.cid ?? crypto.randomUUID()
+    const cid = message.cid ?? this._nextLocalCid()
     message = { ...message, cid }
     const key = `${to}:${cid}`
     return new Promise((resolve, reject) => {
@@ -457,9 +476,9 @@ class Gate extends EventEmitter {
       }
       // The pending request exists before sending, including synchronous transports.
       this._request('apply', message, this.applyTimeout,
-        wire.framePayload(payload, hash)).then((reply) => {
+        wire.framePayload(payload, hash)).then((replyFrame) => {
         if (this._stopped) { return }
-        this._enqueue({ type: 'apply_result', reply })
+        this._enqueue({ type: 'apply_result', frame: replyFrame })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_db1_prepare') {
@@ -542,7 +561,7 @@ class Gate extends EventEmitter {
       this.tickCount += 1n
       this.timems = Math.max(this.timems, Date.now())
       const input = {
-        cid: crypto.randomUUID(), tickCount: this.tickCount,
+        cid: this._nextLocalCid(), tickCount: this.tickCount,
         timems: this.timems, ...work.input,
       }
       this._runInput(input).then(() => {
@@ -606,7 +625,12 @@ class Gate extends EventEmitter {
             return
           }
         }
-        // Execution ACK, scrub REPAIR_OUTSIDE, and repair ACK/ERR are replies for the ordered Proc input.
+        // Execution ACK and scrub REPAIR_OUTSIDE forward Apply's raw checksummed frame so Procs verify it directly.
+        if (request.message.type === 'execute') {
+          request.finish(null, utilm.asBuffer(frame))
+          return
+        }
+        // Repair ACK/ERR are replies for the ordered Proc input.
         request.finish(null, message)
         return
       }

@@ -70,7 +70,7 @@ impl Node {
                 })
                 .map_err(|e| Error::new(Code::SendError, e.to_string()))
         });
-        let (gate, mut driver) = Gate::new(
+        let (gate, driver) = Gate::new(
             "a",
             ids.clone(),
             send,
@@ -85,9 +85,7 @@ impl Node {
         .unwrap();
         let errors = Rc::new(RefCell::new(Vec::new()));
         let capture = errors.clone();
-        driver
-            .diagnostics()
-            .on_error(move |error| capture.borrow_mut().push(("gate".into(), error.clone())));
+        gate.on_error(move |error| capture.borrow_mut().push(("gate".into(), error.clone())));
         let hold_fence = Rc::new(Cell::new(false));
         let fences = Rc::new(RefCell::new(BTreeMap::new()));
         let mut owners = Vec::new();
@@ -120,7 +118,7 @@ impl Node {
                 ..Default::default()
             };
             opts.protocol.election_timeout = 60_000;
-            let mut proc = Proc::new(role, "a", ids.clone(), send, base, opts).unwrap();
+            let proc = Proc::new(role, "a", ids.clone(), send, base, opts).unwrap();
             let capture = errors.clone();
             proc.diagnostics.on_error(move |error| {
                 capture
@@ -173,7 +171,7 @@ impl Node {
                 Ok(Value::Nil)
             },
         );
-        let mut apply = Apply::new("a", base, callback).unwrap();
+        let apply = Apply::new("a", base, callback).unwrap();
         let apply_stop = apply.stop_handle();
         let capture = errors.clone();
         apply
@@ -236,7 +234,7 @@ async fn until(mut predicate: impl FnMut() -> bool) {
 
 fn append(seq_p: i64, commit_seq: i64, data: Option<Vec<LogEntry>>, cancelled: bool) -> Rpc {
     Rpc::Append {
-        cid: rpc_id(if cancelled { "cancel" } else { "append" }),
+        cid: if cancelled { 2 } else { 1 },
         term: 1,
         term_p: if seq_p < 0 { -1 } else { 1 },
         seq_p,
@@ -357,7 +355,7 @@ async fn race(seq: i64, boundary: Boundary) {
             .remote
             .borrow()
             .iter()
-            .any(|rpc| matches!(rpc, Rpc::Ack { cid, .. } if cid == &rpc_id("cancel")))
+            .any(|rpc| matches!(rpc, Rpc::Ack { cid, .. } if *cid == 2))
     );
 
     let committed = !matches!(boundary, Boundary::RollbackOnClose);
@@ -416,8 +414,4 @@ async fn race(seq: i64, boundary: Boundary) {
         assert_eq!(meta.pending_cmd_seq, (committed && seq > 0).then_some(seq));
     }
     reopened.finish().await;
-}
-
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
 }

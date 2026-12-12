@@ -46,24 +46,26 @@ export interface CmdEvent {
   cmdCount: number
 }
 
-export interface SyncEvent {
+export interface SyncEvent<Result = unknown> {
   type: 'sync'
   cmdSeq: bigint
   syncSeq: bigint
   quorum: boolean
   agree: string[]
   disagree: string[]
+  /** Verified command outcomes when quorum agrees with this node; null when unavailable. */
+  outcomes: CommandOutcome<Result>[] | null
 }
 
-export interface GateEvents extends DiagnosticEvents {
+export interface GateEvents<Result = unknown> extends DiagnosticEvents {
   change: [status: ChangeEvent]
   commit: [seq: bigint]
   cmd: [event: CmdEvent]
-  sync: [event: SyncEvent]
+  sync: [event: SyncEvent<Result>]
 }
 
 /** Result describes decoded application results; it does not validate them at runtime. */
-export class Gate<Result = unknown> extends EventEmitter<GateEvents> {
+export class Gate<Result = unknown> extends EventEmitter<GateEvents<Result>> {
   constructor(
     id: string,
     nodes: readonly string[],
@@ -104,8 +106,8 @@ export class Gate<Result = unknown> extends EventEmitter<GateEvents> {
   /** Keep the array and its Buffers unchanged until the operation settles. */
   appendBatch(items: readonly Buffer[]): Promise<[cmdSeq: bigint, outcomes: CommandOutcome<Result>[]]>
   awaitLeader(commit?: boolean): Promise<void>
-  awaitEvent<K extends keyof GateEvents>(
+  awaitEvent<K extends keyof GateEvents<Result>>(
     type: K,
-    matches?: (value: GateEvents[K][0]) => unknown,
-  ): Promise<GateEvents[K][0]>
+    matches?: (value: GateEvents<Result>[K][0]) => unknown,
+  ): Promise<GateEvents<Result>[K][0]>
 }

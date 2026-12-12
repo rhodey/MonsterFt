@@ -246,7 +246,7 @@ impl Cluster {
         self.input(
             id,
             Task::Submit {
-                client_id: client.into(),
+                client_id: client_key(client),
                 items: values.iter().map(|x| Bytes::copy_from_slice(x)).collect(),
             },
         )
@@ -286,8 +286,24 @@ impl Cluster {
     fn deliver(&mut self, from: String, output: Output) -> Result<()> {
         self.history.push((from.clone(), output.clone()));
         if self.drop_final_commits
-            && matches!(&output.message,
-                OutputMessage::Cluster(RpcEnvelope { rpc: Rpc::Append { commit_seq, .. }, .. }) if *commit_seq >= 2)
+            && matches!(
+                &output.message,
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Append { commit_seq, .. },
+                    ..
+                }) if *commit_seq >= 2
+            )
+        {
+            return Ok(());
+        }
+        if self.drop_final_commits
+            && matches!(
+                &output.message,
+                OutputMessage::Cluster(RpcEnvelope {
+                    rpc: Rpc::Commit { seq, .. },
+                    ..
+                }) if *seq >= 2
+            )
         {
             return Ok(());
         }
@@ -429,7 +445,7 @@ fn forwarded_commands_and_replication_limits_preserve_pair_semantics() -> Result
     c.submit("2", "forwarded", &[b"a"])?;
     c.pump()?;
     assert!(
-        matches!(&c.nodes["2"].results[0],ClientReply::Ack{client_id,result:Some(result)} if client_id=="forwarded"&&result.cmd_seq==1)
+        matches!(&c.nodes["2"].results[0], ClientReply::Ack { client_id, result: Some(result) } if *client_id == client_key("forwarded") && result.cmd_seq == 1)
     );
     c.submit("1", "b", &[b"b"])?;
     c.submit("1", "c", &[b"c"])?;
@@ -467,17 +483,17 @@ fn drain_rejects_backlog_and_finishes_standalone_sync() -> Result<()> {
     c.input(
         "1",
         Task::Drain {
-            client_id: "drain".into(),
+            client_id: client_key("drain"),
         },
     )?;
     c.pump()?;
     assert_eq!(c.nodes["1"].executed, [0, 1]);
-    assert!(c.nodes["1"].results.iter().any(|r|matches!(r,ClientReply::Err{client_id,error} if client_id=="b"&&error.code==Some(Code::Draining))));
+    assert!(c.nodes["1"].results.iter().any(|r| matches!(r, ClientReply::Err { client_id, error } if *client_id == client_key("b") && error.code == Some(Code::Draining))));
     assert!(
         c.nodes["1"]
             .results
             .iter()
-            .any(|r| matches!(r,ClientReply::Ack{client_id,result:None} if client_id=="drain"))
+            .any(|r| matches!(r, ClientReply::Ack { client_id, result: None } if *client_id == client_key("drain")))
     );
     assert_eq!(c.nodes["1"].engine.applied_seq, 2);
     assert_eq!(c.entries("1")?.len(), 2);
@@ -560,9 +576,11 @@ fn early_no_quorum_result_does_not_close_before_sync_commits() -> Result<()> {
         }
     }
     assert_eq!(withheld.len(), 2);
-    assert!(c.nodes["1"].results.iter().any(|reply| matches!(reply,
+    assert!(
+        c.nodes["1"].results.iter().any(|reply| matches!(reply,
         ClientReply::Err { client_id, error }
-            if client_id == "impossible" && error.code == Some(Code::RepairNoQuorum))));
+            if *client_id == client_key("impossible") && error.code == Some(Code::RepairNoQuorum)))
+    );
     assert!(c.nodes["1"].engine.fatal_error().is_none());
     assert_eq!(c.nodes["1"].engine.commit_seq, 1);
     assert_eq!(c.nodes["1"].store.log.seq, 2);
@@ -634,6 +652,9 @@ fn no_quorum_successor_elections_fence_majority_without_final_commit_notificatio
             assert!(c.history.iter().any(|(_, output)| matches!(
                 &output.message,
                 OutputMessage::Cluster(RpcEnvelope { rpc: Rpc::Append { commit_seq, .. }, .. }) if *commit_seq >= 2
+            ) || matches!(
+                &output.message,
+                OutputMessage::Cluster(RpcEnvelope { rpc: Rpc::Commit { seq, .. }, .. }) if *seq >= 2
             )), "final SYNC commit notifications are attempted but dropped by the transport");
         }
         for node in c
@@ -674,7 +695,7 @@ fn malformed_votes_appends_and_acks_do_not_advance_terms() -> Result<()> {
     let value = Value::Map(vec![
         ("type".into(), "append".into()),
         ("term".into(), 99.into()),
-        ("cid".into(), rpc_id("bad").into()),
+        ("cid".into(), 77u64.into()),
     ]);
     c.input(
         "1",
@@ -684,10 +705,10 @@ fn malformed_votes_appends_and_acks_do_not_advance_terms() -> Result<()> {
         },
     )?;
     assert_eq!(c.nodes["1"].engine.term, term);
-    assert!(c.queue.iter().any(|(_,o)|matches!(&o.message,OutputMessage::Cluster(RpcEnvelope{rpc:Rpc::Err{cid,error,..},..}) if cid==&rpc_id("bad")&&error.code==Some(Code::RpcIllegal))));
+    assert!(c.queue.iter().any(|(_,o)|matches!(&o.message,OutputMessage::Cluster(RpcEnvelope{rpc:Rpc::Err{cid,error,..},..}) if *cid==77&&error.code==Some(Code::RpcIllegal))));
     let value = Value::Map(vec![
         ("type".into(), "err".into()),
-        ("cid".into(), rpc_id("unused").into()),
+        ("cid".into(), 78u64.into()),
         ("term".into(), 1.into()),
         ("message".into(), "backtrack".into()),
         ("code".into(), Code::ReplBacktrack.number().into()),
@@ -1041,7 +1062,7 @@ fn malformed_correlated_ack_does_not_settle_request_or_advance_term() -> Result<
                     cid, data: Some(_), ..
                 },
                 ..
-            }) if from == "1" && o.to == "2" => Some(cid.clone()),
+            }) if from == "1" && o.to == "2" => Some(*cid),
             _ => None,
         })
         .unwrap();
@@ -1080,7 +1101,7 @@ fn follower_cannot_replace_a_committed_entry() -> Result<()> {
     let rpc = RpcEnvelope {
         from: "1".into(),
         rpc: Rpc::Append {
-            cid: rpc_id("bad-replacement"),
+            cid: 79,
             term: 1,
             term_p: 1,
             seq_p: 0,
@@ -1173,7 +1194,7 @@ fn fractional_derived_deadlines_round_up_instead_of_firing_early() -> Result<()>
                     cid, data: Some(_), ..
                 },
                 ..
-            }) if from == "1" && o.to == "2" => Some(cid.clone()),
+            }) if from == "1" && o.to == "2" => Some(*cid),
             _ => None,
         })
         .unwrap();
@@ -1336,7 +1357,7 @@ fn fixed_network_latency_measures_the_replication_round_saved_by_pairing() -> Re
         assert_eq!(network.cluster.nodes["1"].results.len(), COMMANDS);
         for (index, reply) in network.cluster.nodes["1"].results.iter().enumerate() {
             assert!(
-                matches!(reply,ClientReply::Ack{client_id,result:Some(result)} if client_id==&format!("latency-{index}") && result.cmd_seq==(index*2+1) as i64 && result.results==vec![Outcome::Fulfilled(Value::Binary(b"value".to_vec()))])
+                matches!(reply, ClientReply::Ack { client_id, result: Some(result) } if *client_id == client_key(&format!("latency-{index}")) && result.cmd_seq == (index * 2 + 1) as i64 && result.results == vec![Outcome::Fulfilled(Value::Binary(b"value".to_vec()))])
             );
         }
     }
@@ -1422,6 +1443,13 @@ fn network_floor_uses_fast_quorum_path_and_excludes_final_sync_from_first_reply(
 fn rpc_id(value: impl AsRef<str>) -> String {
     format!("{:0<32}", value.as_ref())
 }
+fn client_key(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
 
 #[test]
 fn raft_rejects_mismatched_vote_sentinels_future_entry_terms_and_preserves_vote_reply_deadline()
@@ -1467,10 +1495,10 @@ fn raft_rejects_mismatched_vote_sentinels_future_entry_terms_and_preserves_vote_
     }
 
     // #6: append data entries with term > message term are rejected with RPC_ILLEGAL.
-    let cid = rpc_id("future-entry-term");
+    let cid = 80u64;
     let bad_append = Value::Map(vec![
         ("type".into(), "append".into()),
-        ("cid".into(), cid.clone().into()),
+        ("cid".into(), cid.into()),
         ("term".into(), 2.into()),
         ("termP".into(), (-1).into()),
         ("seqP".into(), (-1).into()),
@@ -1581,7 +1609,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                     cid, data: Some(_), ..
                 },
                 ..
-            }) if out.to == "b" => Some(cid.clone()),
+            }) if out.to == "b" => Some(*cid),
             _ => None,
         })
         .unwrap();
@@ -1593,7 +1621,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                     cid, data: Some(_), ..
                 },
                 ..
-            }) if out.to == "c" => Some(cid.clone()),
+            }) if out.to == "c" => Some(*cid),
             _ => None,
         })
         .unwrap();
@@ -1612,7 +1640,22 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
             })
             .count()
     };
-    // Commit seq 0 via b: b gets commit heartbeat, offline c (not in followers) gets 0.
+    let count_commit = |outputs: &[Output], to: &str, expected: i64| {
+        outputs
+            .iter()
+            .filter(|out| {
+                out.to == to
+                    && matches!(
+                        &out.message,
+                        OutputMessage::Cluster(RpcEnvelope {
+                            rpc: Rpc::Commit { seq, .. },
+                            ..
+                        }) if *seq == expected
+                    )
+            })
+            .count()
+    };
+    // Commit seq 0 via b: non-cancelled followers receive one-way Commit (0 heartbeats).
     let commit0 = node.input(Task::Receive {
         from: "b".into(),
         message: Value::Map(vec![
@@ -1622,14 +1665,12 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
             ("seq".into(), 0.into()),
         ]),
     })?;
-    assert_eq!(count_hb(&commit0, "b"), 1);
-    assert_eq!(
-        count_hb(&commit0, "c"),
-        0,
-        "offline c receives no commit heartbeat"
-    );
+    assert_eq!(count_commit(&commit0, "b", 0), 1);
+    assert_eq!(count_commit(&commit0, "c", 0), 1);
+    assert_eq!(count_hb(&commit0, "b"), 0);
+    assert_eq!(count_hb(&commit0, "c"), 0);
 
-    // Complete setup Apply; leave b's initial commit heartbeat unacknowledged (1 lost ACK).
+    // Complete setup Apply.
     let exec0 = commit0
         .iter()
         .find_map(|out| match &out.message {
@@ -1648,8 +1689,8 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
         outcomes: vec![],
     }))?;
 
-    // Bring c into live followers via its seq-0 ACK, then commit 5 commands via b while
-    // c ignores all commit heartbeats and b keeps ACKing its new heartbeats.
+    // Cancel replication for c with REPL_FORGOT, then commit 5 commands via b:
+    // live cancelled c is capped at 4 in-flight commit heartbeats while b keeps getting Commit.
     node.input(Task::Receive {
         from: "c".into(),
         message: Value::Map(vec![
@@ -1660,9 +1701,10 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
         ]),
     })?;
     let mut c_heartbeats = 0;
+    let mut cancelled_c = false;
     for index in 0..5 {
         let submitted = node.input(Task::Submit {
-            client_id: format!("c{index}"),
+            client_id: (index + 1) as u64,
             items: vec![Bytes::from_static(b"one")],
         })?;
         let cmd_cid = submitted
@@ -1674,10 +1716,36 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                             cid, data: Some(_), ..
                         },
                     ..
-                }) if out.to == "b" => Some(cid.clone()),
+                }) if out.to == "b" => Some(*cid),
                 _ => None,
             })
             .unwrap();
+        if !cancelled_c {
+            let cmd_cid_c = submitted
+                .iter()
+                .find_map(|out| match &out.message {
+                    OutputMessage::Cluster(RpcEnvelope {
+                        rpc:
+                            Rpc::Append {
+                                cid, data: Some(_), ..
+                            },
+                        ..
+                    }) if out.to == "c" => Some(*cid),
+                    _ => None,
+                })
+                .unwrap();
+            node.input(Task::Receive {
+                from: "c".into(),
+                message: Value::Map(vec![
+                    ("type".into(), "err".into()),
+                    ("cid".into(), cmd_cid_c.into()),
+                    ("term".into(), term.into()),
+                    ("code".into(), Code::ReplForgot.number().into()),
+                    ("message".into(), "pruned".into()),
+                ]),
+            })?;
+            cancelled_c = true;
+        }
         let cmd_seq = (index * 2 + 1) as i64;
         let commit_cmd = node.input(Task::Receive {
             from: "b".into(),
@@ -1688,34 +1756,9 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                 ("seq".into(), cmd_seq.into()),
             ]),
         })?;
-        assert_eq!(
-            count_hb(&commit_cmd, "b"),
-            1,
-            "b keeps getting commit heartbeats"
-        );
+        assert_eq!(count_commit(&commit_cmd, "b", cmd_seq), 1);
+        assert_eq!(count_hb(&commit_cmd, "b"), 0);
         c_heartbeats += count_hb(&commit_cmd, "c");
-        let hb_b = commit_cmd
-            .iter()
-            .find_map(|out| match &out.message {
-                OutputMessage::Cluster(RpcEnvelope {
-                    rpc:
-                        Rpc::Append {
-                            cid, data: None, ..
-                        },
-                    ..
-                }) if out.to == "b" => Some(cid.clone()),
-                _ => None,
-            })
-            .unwrap();
-        node.input(Task::Receive {
-            from: "b".into(),
-            message: Value::Map(vec![
-                ("type".into(), "ack".into()),
-                ("cid".into(), hb_b.into()),
-                ("term".into(), term.into()),
-                ("seq".into(), (cmd_seq + 1).into()),
-            ]),
-        })?;
         let exec = commit_cmd
             .iter()
             .find_map(|out| match &out.message {
@@ -1750,7 +1793,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                             cid, data: Some(_), ..
                         },
                     ..
-                }) if out.to == "b" => Some(cid.clone()),
+                }) if out.to == "b" => Some(*cid),
                 _ => None,
             })
             .unwrap();
@@ -1764,34 +1807,13 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                 ("seq".into(), sync_seq.into()),
             ]),
         })?;
-        assert_eq!(count_hb(&commit_sync, "b"), 1);
+        assert_eq!(count_commit(&commit_sync, "b", sync_seq), 1);
+        assert_eq!(count_hb(&commit_sync, "b"), 0);
         c_heartbeats += count_hb(&commit_sync, "c");
-        let hb_b = commit_sync
-            .iter()
-            .find_map(|out| match &out.message {
-                OutputMessage::Cluster(RpcEnvelope {
-                    rpc:
-                        Rpc::Append {
-                            cid, data: None, ..
-                        },
-                    ..
-                }) if out.to == "b" => Some(cid.clone()),
-                _ => None,
-            })
-            .unwrap();
-        node.input(Task::Receive {
-            from: "b".into(),
-            message: Value::Map(vec![
-                ("type".into(), "ack".into()),
-                ("cid".into(), hb_b.into()),
-                ("term".into(), term.into()),
-                ("seq".into(), (sync_seq + 1).into()),
-            ]),
-        })?;
     }
     assert_eq!(
         c_heartbeats, 4,
-        "live but silent c is capped at 4 commit heartbeats across 10 commits"
+        "live cancelled silent c is capped at 4 commit heartbeats across 10 commits"
     );
     // Periodic heartbeat still probes c even at the commit-heartbeat cap.
     node.clock += 45;
@@ -1895,7 +1917,7 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
                     cid, data: Some(_), ..
                 },
                 ..
-            }) if out.to == "b" => Some(cid.clone()),
+            }) if out.to == "b" => Some(*cid),
             _ => None,
         })
         .unwrap();
@@ -1934,7 +1956,7 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
                     cid, data: Some(_), ..
                 },
                 ..
-            }) if out.to == "b" => Some(cid.clone()),
+            }) if out.to == "b" => Some(*cid),
             _ => None,
         })
         .unwrap();
@@ -1954,12 +1976,12 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
             _ => None,
         })
         .unwrap();
-    let fwd_cid = rpc_id("queued-fwd");
+    let fwd_cid = 81u64;
     node.input(Task::Receive {
         from: "b".into(),
         message: Value::Map(vec![
             ("type".into(), "fwd_cmd".into()),
-            ("cid".into(), fwd_cid.clone().into()),
+            ("cid".into(), fwd_cid.into()),
             ("term".into(), term.into()),
             (
                 "items".into(),
@@ -2044,7 +2066,7 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
                 from: "a".into(),
                 message: Value::Map(vec![
                     ("type".into(), "append".into()),
-                    ("cid".into(), rpc_id("append-seq0-begin").into()),
+                    ("cid".into(), 1u64.into()),
                     ("term".into(), 1.into()),
                     ("seqP".into(), (-1).into()),
                     ("termP".into(), (-1).into()),
@@ -2070,7 +2092,7 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
             from: "a".into(),
             message: Value::Map(vec![
                 ("type".into(), "append".into()),
-                ("cid".into(), rpc_id("append-setup").into()),
+                ("cid".into(), 2u64.into()),
                 ("term".into(), 1.into()),
                 ("seqP".into(), (-1).into()),
                 ("termP".into(), (-1).into()),
@@ -2111,7 +2133,7 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
             from: "a".into(),
             message: Value::Map(vec![
                 ("type".into(), "append".into()),
-                ("cid".into(), rpc_id("append-cmd").into()),
+                ("cid".into(), 3u64.into()),
                 ("term".into(), 1.into()),
                 ("seqP".into(), 0.into()),
                 ("termP".into(), 1.into()),
@@ -2147,7 +2169,7 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
                 from: "a".into(),
                 message: Value::Map(vec![
                     ("type".into(), "append".into()),
-                    ("cid".into(), rpc_id("append-pending-begin").into()),
+                    ("cid".into(), 4u64.into()),
                     ("term".into(), 1.into()),
                     ("seqP".into(), 1.into()),
                     ("termP".into(), 1.into()),
@@ -2179,7 +2201,7 @@ fn repair_input_validates_result_payloads() -> Result<()> {
         hash: Some([9; 16]),
     };
     let make = |result| RepairResult {
-        cid: rpc_id("reply"),
+        cid: 10,
         session: session.clone(),
         result: Some(result),
         error: None,
@@ -2228,7 +2250,7 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     let bad_inv = RepairInput::RepairDb2InventoryResult {
         reply: make(Value::Map(vec![
             ("pageCount".into(), 0.into()),
-            ("hashes".into(), Value::Array(vec![])),
+            ("hashes".into(), Value::Binary(vec![])),
         ])),
     };
     assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
@@ -2304,7 +2326,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                             cid, data: Some(_), ..
                         },
                     ..
-                }) if out.to == peer => Some(cid.clone()),
+                }) if out.to == peer => Some(*cid),
                 _ => None,
             })
             .unwrap();
@@ -2343,11 +2365,10 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
     let req_out = node.input(Task::Receive {
         from: "e".into(),
         message: encode_msg(&RepairMessage::RepairRequest {
-            cid: rpc_id("req"),
+            cid: 100,
             term,
             attempt: rpc_id("fetch-failover"),
             repair_pages: 2,
-            inventory: None,
         }),
     })?;
     let mut committed = Vec::new();
@@ -2361,7 +2382,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                             cid, data: Some(_), ..
                         },
                     ..
-                }) if out.to == peer => Some(cid.clone()),
+                }) if out.to == peer => Some(*cid),
                 _ => None,
             })
             .unwrap();
@@ -2384,9 +2405,8 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                         == Some("repair_db2_pin") =>
             {
                 let cid = monsterft::rpc::field(val, "cid")
-                    .and_then(Value::as_str)
-                    .unwrap()
-                    .to_owned();
+                    .and_then(Value::as_u64)
+                    .unwrap();
                 let session: RepairSession =
                     rmpv::ext::from_value(monsterft::rpc::field(val, "session").unwrap().clone())
                         .unwrap();
@@ -2403,12 +2423,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                     && monsterft::rpc::field(val, "type").and_then(Value::as_str)
                         == Some("repair_db1_prepare") =>
             {
-                Some(
-                    monsterft::rpc::field(val, "cid")
-                        .and_then(Value::as_str)
-                        .unwrap()
-                        .to_owned(),
-                )
+                monsterft::rpc::field(val, "cid").and_then(Value::as_u64)
             }
             _ => None,
         })
@@ -2451,12 +2466,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                     && monsterft::rpc::field(val, "type").and_then(Value::as_str)
                         == Some("repair_db2_inventory") =>
             {
-                Some(
-                    monsterft::rpc::field(val, "cid")
-                        .and_then(Value::as_str)
-                        .unwrap()
-                        .to_owned(),
-                )
+                monsterft::rpc::field(val, "cid").and_then(Value::as_u64)
             }
             _ => None,
         })
@@ -2468,10 +2478,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                 session: session.clone(),
                 result: Some(Value::Map(vec![
                     ("pageCount".into(), 2.into()),
-                    (
-                        "hashes".into(),
-                        Value::Array(vec![Value::Binary(vec![9; 16])]),
-                    ),
+                    ("hashes".into(), Value::Binary(vec![9; 16])),
                 ])),
                 error: None,
             },
@@ -2485,11 +2492,11 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
             },
         },
     )))?;
-    for peer in ["b", "c", "d"] {
+    for (idx, peer) in ["b", "c", "d"].into_iter().enumerate() {
         node.input(Task::Receive {
             from: peer.into(),
             message: encode_msg(&RepairMessage::RepairPinned {
-                cid: rpc_id(format!("pin-{peer}")),
+                cid: 200 + idx as u64,
                 session: session.clone(),
                 receipt: receipt.clone(),
                 page_count: 2,
@@ -2498,7 +2505,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         node.input(Task::Receive {
             from: peer.into(),
             message: encode_msg(&RepairMessage::RepairReport {
-                cid: rpc_id(format!("rep-{peer}")),
+                cid: 300 + idx as u64,
                 session: session.clone(),
                 report: Some(RepairReport {
                     info,
@@ -2512,7 +2519,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
     let read_out = node.input(Task::Receive {
         from: "e".into(),
         message: encode_msg(&RepairMessage::RepairReadDb2 {
-            cid: rpc_id("read0"),
+            cid: 400,
             session: session.clone(),
             group: 0,
         }),
@@ -2525,12 +2532,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                     && monsterft::rpc::field(val, "type").and_then(Value::as_str)
                         == Some("repair_fetch") =>
             {
-                Some(
-                    monsterft::rpc::field(val, "cid")
-                        .and_then(Value::as_str)
-                        .unwrap()
-                        .to_owned(),
-                )
+                monsterft::rpc::field(val, "cid").and_then(Value::as_u64)
             }
             _ => None,
         })
@@ -2555,7 +2557,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
     let db1_oversized = node.input(Task::Receive {
         from: "e".into(),
         message: encode_msg(&RepairMessage::RepairReadDb1 {
-            cid: format!("{:0<32}", "db1-too-large"),
+            cid: 500,
             session,
             start: 1,
             count: 3,
@@ -2566,6 +2568,111 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         OutputMessage::Cluster(env)
             if out.to == "e"
                 && matches!(&env.rpc, Rpc::Err { error, .. } if error.code == Some(Code::RpcIllegal))
+    )));
+    Ok(())
+}
+
+#[test]
+fn one_way_commit_advances_followers_without_ack_and_rejects_bad_cluster_cids() -> Result<()> {
+    let nodes = vec!["a".into(), "b".into(), "c".into()];
+    let dir = tempfile::tempdir()?;
+    let mut b = Node::new(&dir.path().join("b"), "b", &nodes, options())?;
+    b.input(Task::Start { page_count: 4 })?;
+
+    // Reject cid == 0 and string cid on cluster RPCs without replying or mutating term.
+    for bad_cid in [
+        Value::from(0u64),
+        Value::String(rpc_id("string-cid").into()),
+    ] {
+        let out = b.input(Task::Receive {
+            from: "a".into(),
+            message: Value::Map(vec![
+                ("type".into(), "append".into()),
+                ("cid".into(), bad_cid.clone()),
+                ("term".into(), 5.into()),
+                ("seqP".into(), (-1).into()),
+                ("termP".into(), (-1).into()),
+                ("commitSeq".into(), (-1).into()),
+                ("replCancelled".into(), false.into()),
+            ]),
+        })?;
+        assert!(out.is_empty(), "invalid cid must not reply");
+        assert_eq!(b.engine.term, 0);
+        let err = Rpc::parse(Value::Map(vec![
+            ("type".into(), "fwd_cmd".into()),
+            ("cid".into(), bad_cid),
+            ("term".into(), 1.into()),
+            ("items".into(), Value::Array(vec![Value::Binary(vec![1])])),
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, Some(Code::RpcIllegal));
+    }
+
+    // Invalid Commit (negative seq) is rejected by Rpc::parse.
+    let err = Rpc::parse(Value::Map(vec![
+        ("type".into(), "commit".into()),
+        ("term".into(), 1.into()),
+        ("seq".into(), (-1).into()),
+    ]))
+    .unwrap_err();
+    assert_eq!(err.code, Some(Code::RpcIllegal));
+
+    // Append uncommitted entry seq 0 from leader a in term 1.
+    let stored = b.input(Task::Receive {
+        from: "a".into(),
+        message: Value::Map(vec![
+            ("type".into(), "append".into()),
+            ("cid".into(), 1u64.into()),
+            ("term".into(), 1.into()),
+            ("seqP".into(), (-1).into()),
+            ("termP".into(), (-1).into()),
+            ("commitSeq".into(), (-1).into()),
+            (
+                "data".into(),
+                Value::Array(vec![Value::Map(vec![
+                    ("term".into(), 1.into()),
+                    ("entry".into(), Value::Binary(vec![])),
+                ])]),
+            ),
+        ]),
+    })?;
+    assert!(stored.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Cluster(RpcEnvelope {
+            rpc: Rpc::Ack { cid: 1, seq: Some(0), .. },
+            ..
+        }) if out.to == "a"
+    )));
+    assert_eq!(b.engine.commit_seq, -1);
+
+    // Wrong leader, wrong term, or future seq Commit is ignored silently.
+    for (from, term, seq) in [("c", 1, 0), ("a", 2, 0), ("a", 1, 1)] {
+        let ignored = b.input(Task::Receive {
+            from: from.into(),
+            message: Value::Map(vec![
+                ("type".into(), "commit".into()),
+                ("term".into(), term.into()),
+                ("seq".into(), seq.into()),
+            ]),
+        })?;
+        assert!(ignored.is_empty());
+        assert_eq!(b.engine.commit_seq, -1);
+    }
+
+    // Valid one-way Commit advances commit_seq and schedules Apply without sending any Ack.
+    let committed = b.input(Task::Receive {
+        from: "a".into(),
+        message: Value::Map(vec![
+            ("type".into(), "commit".into()),
+            ("term".into(), 1.into()),
+            ("seq".into(), 0.into()),
+        ]),
+    })?;
+    assert_eq!(b.engine.commit_seq, 0);
+    assert!(committed.iter().all(|out| out.to != "a"));
+    assert!(committed.iter().any(|out| matches!(
+        &out.message,
+        OutputMessage::Apply(ApplyRequest::Execute { execute }) if execute.seq == 0
     )));
     Ok(())
 }

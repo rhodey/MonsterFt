@@ -8,7 +8,7 @@ change and the return value.
 
 MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
 MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
-plus hard drive faults.
+plus hardware faults.
 
 ## Minimal example
 
@@ -93,8 +93,8 @@ turn "strong leader" Raft into "strong correct leader" in the presence of
 cosmic bit flips.
 
 `send(to, frame)` and `localSend(to, frame)` allow MonsterFt to be fully
-transport-agnostic. send is allowed to be lossy and unordered but localSend
-is required to be reliable and ordered. frame is `Buffer` for both. See
+transport-agnostic. send must be ordered but is allowed to be lossy. localSend
+must be ordered and reliable. frame is `Buffer` for both. See
 [example2/](example2/) for a demo using TCP between nodes and Unix Domain
 Sockets between local processes.
 
@@ -199,19 +199,19 @@ users in mind: space, aerospace, defense, fintech, ai (autonomy).
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.860ms | 1.449ms |
-| 256 | 1.886ms | 2.438ms |
-| 512 | 3.223ms | 3.407ms |
-| 1024 | 4.976ms | 5.665ms |
+| 1 | 0.800ms | 1.443ms |
+| 256 | 1.867ms | 2.570ms |
+| 512 | 2.895ms | 3.496ms |
+| 1024 | 5.060ms | 5.642ms |
 
 #### Throughput (rust)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,796/s | 1,110/s |
-| 256 | 156,299/s | 127,457/s |
-| 512 | 195,144/s | 167,798/s |
-| 1024 | 218,336/s | 202,917/s |
+| 1 | 1,839/s | 1,026/s |
+| 256 | 157,758/s | 123,155/s |
+| 512 | 192,602/s | 164,429/s |
+| 1024 | 213,638/s | 195,453/s |
 
 ### Collaborations
 
@@ -223,8 +223,9 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.2`. The primary purpose of this
-README is introductory, not exhaustive. `1.0.0` will aim for exhaustive doc.
+
+The software is on NPM with version `0.9.3`. You'd use [the rust/](rust/)
+pretty much in all prod cases but the JS is here for dev/prototype:
 
 ```sh
 npm install monsterft

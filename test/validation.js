@@ -1,5 +1,5 @@
 import test from 'tape'
-import { rpcId } from './fixtures/rpc-id.js'
+import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import { pack } from 'msgpackr'
 import * as utilm from '../src/utilm.js'
 import * as wire from '../src/wire.js'
@@ -24,7 +24,9 @@ const orderedRequests = () => [
   input('cluster_message', { frame: wire.encodeFrame({
     to: 'a', message: { from: 'b', type: 'vote', term: 2n, termP: 1n, seqP: 0n, voteGranted: true },
   }) }),
-  input('apply_result', { reply: { type: 'ack', cid: rpcId('executed'), tickCount: 0n } }),
+  input('apply_result', { frame: wire.encodeFrame({
+    type: 'ack', cid: rpcId('executed'), tickCount: 0n,
+  }) }),
 ]
 
 test('local message validators preserve originals and allow extra fields', (t) => {
@@ -83,12 +85,12 @@ test('repair commands and sessions separate member IDs from request identifiers'
   t.throws(() => utilm.validateCmdEntry({ nodes, quorum: 2 }, { ...command, repairComplete: 'z' }, 1n),
     isError(Err.MONSTER_CORRUPT), 'the nomination must still name a cluster member')
 
-  const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
-  const request = { type: 'repair_read_db2', cid: rpcId('read'), session, group: 0 }
-  const apply = { ...request, type: 'repair_db2_read' }
+  const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
+  const request = { type: 'repair_read_db2', cid: 1n, session, group: 0 }
+  const apply = { ...request, cid: rpcId('read'), type: 'repair_db2_read' }
   t.equal(utilr.validateRepairMessage(request), request, 'repair RPCs accept short target and leader IDs')
   t.equal(utilm.validateApplyRequest(apply), apply, 'Apply repair work accepts the same member IDs')
-  for (const cid of ['', 'a', 'a'.repeat(31)]) {
+  for (const cid of [0n, 1, '', 'a', 'a'.repeat(32)]) {
     t.throws(() => utilr.validateRepairMessage({ ...request, cid }), isError(Err.RPC_ILLEGAL))
     t.throws(() => utilm.validateApplyRequest({ ...apply, cid }), isError(Err.RPC_ILLEGAL))
   }
@@ -126,7 +128,7 @@ test('local request types are validated independently of lifecycle state', (t) =
 })
 
 test('repair local requests and typed results have separate validation from cluster requests', (t) => {
-  const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
+  const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
   const identity = { cid: rpcId('repair-work'), session }
   const receipt = { seq: 1n, entry_hash: Buffer.alloc(16), local_digest: Buffer.alloc(16) }
   const prepare = { type: 'repair_db1_prepare', ...identity }
@@ -144,7 +146,7 @@ test('repair local requests and typed results have separate validation from clus
       `${request.type} is local, not a cluster request`)
   }
   const inventory = { type: 'repair_db2_inventory_result', reply: {
-    ...identity, result: { pageCount: 1, hashes: [Buffer.alloc(16)] },
+    ...identity, result: { pageCount: 1, hashes: Buffer.alloc(16) },
   } }
   t.equal(utilr.validateRepairInventoryResult(inventory), inventory)
   const results = [
@@ -201,17 +203,21 @@ test('one type selects ordered input validation and ignores unrelated extension 
     input('append', { items: [Buffer.alloc(0)] }),
     input('append', { clientId: rpcId('public') }), input('drain'),
     input('cluster_message'), input('apply_result'),
-    input('apply_result', { reply: { type: 'ack', cid: rpcId('executed') } }),
-    input('apply_result', { reply: { type: 'err', cid: rpcId('executed') } }),
-    input('apply_result', { reply: { type: 'unknown', cid: rpcId('executed'), tickCount: 0n } }),
+    input('apply_result', { frame: wire.encodeFrame({ type: 'ack', cid: rpcId('executed') }) }),
+    input('apply_result', { frame: wire.encodeFrame({ type: 'err', cid: rpcId('executed') }) }),
+    input('apply_result', { frame: wire.encodeFrame({ type: 'unknown', cid: rpcId('executed'), tickCount: 0n }) }),
   ]) {
     t.throws(() => utilm.parseProcRequest(bad, 'a', nodes), isError(Err.RPC_ILLEGAL),
       `${bad.type}: operation-specific fields remain required`)
   }
-  const error = input('apply_result', { reply: {
+  const corrupt = Buffer.from(wire.encodeFrame({ type: 'ack', cid: rpcId('executed'), tickCount: 0n }))
+  corrupt[corrupt.length - 1] ^= 0xff
+  t.throws(() => utilm.parseProcRequest(input('apply_result', { frame: corrupt }), 'a', nodes),
+    isError(Err.FRAME_CORRUPT), 'corrupted apply_result frame throws FRAME_CORRUPT')
+  const error = input('apply_result', { frame: wire.encodeFrame({
     type: 'err', cid: rpcId('executed'), tickCount: 0n,
     code: Err.REPAIR_OUTSIDE, message: 'DB2 scrub failed',
-  } })
+  }) })
   t.equal(utilm.parseProcRequest(error, 'a', nodes).message, error,
     'a failed scrub carries its error through the ordered input without a receipt')
   t.end()
@@ -365,8 +371,8 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   t.doesNotThrow(() => utilm.validateCmdEntry(node, cmd, 2n))
   t.deepEqual(utilm.decodeEntry(pack(cmd)), { ...cmd, items: cmd.items.map((bytes) => Buffer.from(bytes)) },
     'decoding retains extension fields and payload bytes')
-  t.ok(utilm.isFwdCmdMsg({ type: 'fwd_cmd', cid: rpcId('forward'), term: 0n, items: cmd.items }))
-  t.notOk(utilm.isFwdCmdMsg({ cid: rpcId('forward'), term: 0n, items: [] }))
+  t.ok(utilm.isFwdCmdMsg({ type: 'fwd_cmd', cid: 1n, term: 0n, items: cmd.items }))
+  t.notOk(utilm.isFwdCmdMsg({ cid: 1n, term: 0n, items: [] }))
   t.doesNotThrow(() => utilm.validateOutcomeMsg({ cmdSeq: 1n, digest: new Uint8Array(16) }))
   t.throws(() => utilm.validateOutcomeMsg({ cmdSeq: 1n, digest: Buffer.alloc(15) }), isError(Err.RPC_ILLEGAL))
   t.throws(() => utilm.validateOutcomeRequestMsg({ cmdSeq: -1n }), isError(Err.RPC_ILLEGAL))
@@ -420,11 +426,15 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   }
   t.throws(() => utilm.validateEvent({
     type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: true,
-    agree: ['a', 'b'], disagree: ['b'],
+    agree: ['a', 'b'], disagree: ['b'], outcomes: null,
   }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
   t.throws(() => utilm.validateEvent({
     type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: false,
-    agree: ['a'], disagree: ['b', 'c'],
+    agree: ['a'], disagree: ['b', 'c'], outcomes: null,
+  }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
+  t.throws(() => utilm.validateEvent({
+    type: 'sync', status, cmdSeq: 1n, syncSeq: 2n, quorum: false,
+    agree: [], disagree: ['a', 'b', 'c'], outcomes: [[0, 'ok']],
   }, nodes, 'a'), isError(Err.RPC_ILLEGAL))
   t.end()
 })
