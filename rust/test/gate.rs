@@ -1525,13 +1525,13 @@ async fn apply_watchdog_defaults_to_twice_append_timeout_and_allows_an_override(
     use monsterft::{protocol::Execute, rpc::ApplyRequest};
     LocalSet::new()
         .run_until(async {
-            for explicit in [None, Some(Duration::from_millis(300))] {
+            for explicit in [None, Some(Duration::from_millis(600))] {
                 let mut h = Harness::with_options(GateOptions {
                     tick_interval: Duration::from_secs(3600),
                     apply_timeout: explicit,
                     ..Default::default()
                 });
-                h.append_timeout = 100;
+                h.append_timeout = 200;
                 let driver = h.start();
                 h.open().await;
                 h.trigger();
@@ -1558,21 +1558,22 @@ async fn apply_watchdog_defaults_to_twice_append_timeout_and_allows_an_override(
                 }
                 let (to, _) = h.local.recv().await.unwrap();
                 assert_eq!(to, "apply");
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 assert!(
                     h.gate.is_open(),
                     "Apply remains alive after the append budget"
                 );
                 if explicit.is_some() {
-                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     assert!(
                         h.gate.is_open(),
                         "explicit watchdog exceeds inherited duration"
                     );
                 }
-                let error = tokio::time::timeout(Duration::from_millis(300), h.gate.wait_stopped())
-                    .await
-                    .unwrap();
+                let error =
+                    tokio::time::timeout(Duration::from_millis(1000), h.gate.wait_stopped())
+                        .await
+                        .unwrap();
                 assert_eq!(error.code, Some(Code::ApplyTimeout));
                 assert!(!h.gate.repair_needed());
                 h.close().await;

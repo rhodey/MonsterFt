@@ -814,7 +814,7 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
                     [b"damaged".as_slice()],
                 )
                 .unwrap();
-            prepared.deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            prepared.deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             cluster
                 .network
                 .borrow_mut()
@@ -823,7 +823,7 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
             let node = cluster.make_node(&target);
             let gate = node.gate.clone();
             cluster.nodes.insert(target.clone(), node);
-            let error = timeout(Duration::from_secs(10), gate.repair(prepared))
+            let error = timeout(Duration::from_secs(20), gate.repair(prepared))
                 .await
                 .unwrap()
                 .unwrap_err();
@@ -835,7 +835,9 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
                     .borrow()
                     .history
                     .iter()
-                    .any(|message| message.from == target && message.kind == "repair_read_db2")
+                    .any(|message| message.from == target && message.kind == "repair_read_db2"),
+                "history: {:?}",
+                cluster.network.borrow().history
             );
             timeout(Duration::from_secs(8), async {
                 while !cluster

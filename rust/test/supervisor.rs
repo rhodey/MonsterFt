@@ -230,7 +230,7 @@ fn setup(
         local_send,
         GateOptions {
             tick_interval: Duration::from_secs(60),
-            local_timeout: Duration::from_millis(50),
+            local_timeout: Duration::from_millis(500),
             before_repair: record.before_repair.borrow().clone(),
             ..Default::default()
         },

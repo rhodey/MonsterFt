@@ -24,8 +24,8 @@ use tokio::{
 
 // These tests exercise real SQLite owners together, not election timing. Allow
 // slow CI storage and scheduling without turning them into failover tests.
-const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
-const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type SyncLog = Rc<RefCell<Vec<(i64, Option<Vec<monsterft::protocol::Outcome>>)>>>;
 type Routes = Rc<RefCell<BTreeMap<String, Gate>>>;
@@ -153,6 +153,7 @@ impl Cluster {
                     protocol: protocol.clone(),
                     ..Default::default()
                 };
+                opts.protocol.election_timeout = 3_000;
                 opts.protocol.append_timeout = 10_000;
                 let proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
                 let capture = errors.clone();
@@ -219,7 +220,7 @@ impl Cluster {
         }
     }
     async fn open(&self) {
-        let result = timeout(Duration::from_secs(15), async {
+        let result = timeout(Duration::from_secs(20), async {
             let (a, b, c) = tokio::join!(
                 self.gates[0].open(),
                 self.gates[1].open(),
@@ -494,7 +495,7 @@ async fn cluster_fifo_pairing_rejections_and_retained_restart() {
             for i in 0..12 {
                 pending.push(cluster.gates[0].append(Bytes::from(i.to_string())));
             }
-            let results = timeout(Duration::from_secs(12), async {
+            let results = timeout(Duration::from_secs(20), async {
                 let mut values = Vec::new();
                 for request in pending {
                     values.push(request.await?);

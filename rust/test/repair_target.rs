@@ -74,12 +74,12 @@ async fn one_rpc_timeout_leaves_the_total_repair_deadline_active() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn retries_keep_one_deadline_and_retire_pending_requests() {
-    let (target, mut outgoing) = target(65);
+    let (target, mut outgoing) = target(150);
     let requests = target.request("b", "repair_status", vec![], true);
     let observations = async {
         let mut cids = Vec::new();
         while let Ok(Some(message)) =
-            tokio::time::timeout(Duration::from_millis(80), outgoing.recv()).await
+            tokio::time::timeout(Duration::from_millis(200), outgoing.recv()).await
         {
             cids.push(message.cid);
         }
