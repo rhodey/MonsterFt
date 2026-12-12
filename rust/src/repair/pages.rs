@@ -727,9 +727,11 @@ pub async fn validate_repair(
     for role in ProcRole::ALL {
         check()?;
         claim(paths.proc(role), "monsterft_meta", &generation)?;
+        yield_work(check).await?;
     }
     check()?;
     claim(&paths.apply, "monsterft_generation", &generation)?;
+    yield_work(check).await?;
     let image = RepairImage::pin(&paths.apply, true)?;
     if image.info().page_count != db2.page_count {
         return Err(repair_failed("DB2 donation page count differs"));
@@ -759,6 +761,7 @@ pub async fn validate_repair(
         agreed = Some(digest);
         image.with_db(|db| storage::reconcile_receipt(db, &receipt).map(|_| ()))?;
         image.close()?;
+        yield_work(check).await?;
     }
     check()?;
     Ok(receipt)

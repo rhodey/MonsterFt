@@ -154,6 +154,11 @@ impl RepairTarget {
         }
         Ok(())
     }
+    async fn yield_work(&self) -> Result<()> {
+        self.check()?;
+        tokio::task::yield_now().await;
+        self.check()
+    }
     pub(crate) fn close(&self, error: Error) {
         let mut state = self.0.borrow_mut();
         if !state.active {
@@ -488,6 +493,7 @@ impl RepairTarget {
                 ("boundary", value(&status.boundary)?),
             ]),
         )?;
+        self.yield_work().await?;
         let paths = storage::database_paths(&settings.database_path)?;
         let db1format = PageFormat {
             page_size: status.db1.page_size,
@@ -496,6 +502,7 @@ impl RepairTarget {
         let mut writers = Vec::new();
         for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c] {
             writers.push(RepairWriter::open(path, db1format, true)?);
+            self.yield_work().await?;
         }
         let full = inventory.as_ref().is_none_or(|old| {
             old.info.page_size != status.db2.info.page_size
@@ -509,6 +516,7 @@ impl RepairTarget {
             },
             full,
         )?;
+        self.yield_work().await?;
         let mut complete = None;
         let mut start = 1u64;
         while start <= u64::from(status.db1.page_count) {
@@ -542,6 +550,7 @@ impl RepairTarget {
         for writer in &mut writers {
             self.check()?;
             writer.finish(complete.page_count)?;
+            self.yield_work().await?;
         }
         let groups: Vec<u32> = if full {
             (0..status.db2.hashes.len() as u32).collect()
@@ -576,6 +585,7 @@ impl RepairTarget {
         }
         self.check()?;
         db2.finish(status.db2.info.page_count)?;
+        self.yield_work().await?;
         pages::validate_repair(
             &settings.database_path,
             &Db1Manifest {
