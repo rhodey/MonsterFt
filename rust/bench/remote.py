@@ -338,6 +338,18 @@ def trial(args,remotes,name,window,*,before_start=None):
             except Exception as e:print(f'artifact collection {node}: {e}',file=sys.stderr)
 
 
+def run_pinned_trial(args,remotes,name,window,pinned_leader,max_attempts=25):
+    for attempt in range(1,max_attempts+1):
+        attempt_name=name if attempt==1 else f'{name}-try{attempt}'
+        before=None if pinned_leader is None else (lambda _nodes,_rdir,elected:elected['leader']==pinned_leader)
+        result=trial(args,remotes,attempt_name,window,before_start=before)
+        if not result.get('skipped'):
+            result['attempts']=attempt
+            return result
+        print(f"Retry {name}: elected leader {result['elected']['leader']} != pinned {pinned_leader} (attempt {attempt}/{max_attempts})",flush=True)
+    raise RuntimeError(f'{name}: failed to elect pinned leader {pinned_leader} after {max_attempts} attempts')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--hosts',required=True);p.add_argument('--private-hosts',required=True)
@@ -350,6 +362,7 @@ def main():
     p.add_argument('--windows',default='1,32');p.add_argument('--repeats',type=int,default=3)
     p.add_argument('--batch-size',type=int,default=1)
     p.add_argument('--append-timeout-ms',type=int)
+    p.add_argument('--leader',choices=('1','2','3'),help='pin elected leader across every trial (default: first trial leader)')
     p.add_argument('--profile',choices=('same-az','multi-az'),default='same-az')
     p.add_argument('--skip-rtt',action='store_true')
     args=p.parse_args();args.hosts=args.hosts.split(',');args.private_hosts=args.private_hosts.split(',')
@@ -363,8 +376,10 @@ def main():
     args.artifacts=args.artifacts.resolve();args.artifacts.mkdir(parents=True,exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='mftssh-') as control:
         remotes=[Remote(args,h,control) for h in args.hosts]
+        pinned_leader=args.leader
         summary=dict(date=datetime.now(timezone.utc).isoformat(),topology='three physical hosts; private TCP; no injected delay',
-                     settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},machines=[],rtt=[],trials=[])
+                     settings={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},
+                     pinned_leader=pinned_leader,machines=[],rtt=[],trials=[])
         def save():write_json(args.artifacts/'summary.json',summary)
         try:
             summary['machines']=parallel(lambda r:r.call('_meta',str(Path(args.remote_root).parent)),remotes)
@@ -385,9 +400,14 @@ def main():
             for repeat in range(1,args.repeats+1):
                 for window in windows if repeat%2 else reversed(windows):
                     name=f'q{window}-r{repeat}';print('Start',name,flush=True)
-                    result=trial(args,remotes,name,window);result.update(repeat=repeat,profile=args.profile)
+                    result=run_pinned_trial(args,remotes,name,window,pinned_leader)
+                    if pinned_leader is None:
+                        pinned_leader=result['result']['leader'];summary['pinned_leader']=pinned_leader
+                        print(f'Pinned leader: {pinned_leader}',flush=True)
+                    assert result['result']['leader']==pinned_leader,(result['result']['leader'],pinned_leader)
+                    result.update(repeat=repeat,profile=args.profile)
                     summary['trials'].append(result);save()
-                    print(name,f"{result['result']['commands_per_sec']:.2f} CMD/s; verified",flush=True)
+                    print(name,f"leader={result['result']['leader']} {result['result']['commands_per_sec']:.2f} CMD/s; verified",flush=True)
             print('Completed all remote trials.',flush=True)
         except Exception as e:
             summary['failure']=str(e);save();raise
