@@ -8,7 +8,7 @@ change and the return value.
 
 MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
 MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
-plus hard drive faults.
+plus hardware faults.
 
 ## Minimal example
 
@@ -223,8 +223,9 @@ and other inquiries. Opening GitHub issues is also encouraged.
 
 ### Install
 
-The software is on NPM with version `0.9.3`. The primary purpose of this
-README is introductory, not exhaustive. `1.0.0` will aim for exhaustive doc.
+
+The software is on NPM with version `0.9.3`. You'd use [the rust/](rust/)
+pretty much in all prod cases but the JS is here for dev/prototype:
 
 ```sh
 npm install monsterft
