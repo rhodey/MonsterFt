@@ -93,8 +93,8 @@ turn "strong leader" Raft into "strong correct leader" in the presence of
 cosmic bit flips.
 
 `send(to, frame)` and `localSend(to, frame)` allow MonsterFt to be fully
-transport-agnostic. send is allowed to be lossy and unordered but localSend
-is required to be reliable and ordered. frame is `Buffer` for both. See
+transport-agnostic. send must be ordered but is allowed to be lossy. localSend
+must be ordered and reliable. frame is `Buffer` for both. See
 [example2/](example2/) for a demo using TCP between nodes and Unix Domain
 Sockets between local processes.
 

@@ -221,7 +221,7 @@ test('oversized commands reject before log mutation or leadership change', (t) =
       t.equal(outputs.at(-1).message.code, Err.RPC_ILLEGAL)
     }
     f.proc.executor.run(f.proc.executor.timems, () => engine.receive('b', {
-      type: 'fwd_cmd', cid: rpcId('oversized-forward'), term, items: [large],
+      type: 'fwd_cmd', cid: 1n, term, items: [large],
     }))
     t.equal(outputs.at(-1).message.code, Err.RPC_ILLEGAL)
     t.equal(warnings.at(-1).error.code, Err.RPC_ILLEGAL)

@@ -25,6 +25,14 @@ class Random {
     }
     return bytes.toString('hex')
   }
+
+  rpcCid() {
+    const bytes = Buffer.allocUnsafe(8)
+    bytes.writeInt32LE(this.generator.next(), 0)
+    bytes.writeInt32LE(this.generator.next(), 4)
+    const value = bytes.readBigUInt64LE(0)
+    return value === 0n ? 1n : value
+  }
 }
 
 export { Random }

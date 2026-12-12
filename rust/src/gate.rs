@@ -592,9 +592,9 @@ impl GateRunner {
     fn send_repair(&mut self, outgoing: Outgoing) -> Result<()> {
         if let Err(error) = guarded(|| (self.send)(&outgoing.to, outgoing.frame)) {
             if let Some(target) = &self.repair_target {
-                target.send_failed(&outgoing.cid, error);
+                target.send_failed(outgoing.cid, error);
             } else if let Some(installed) = self.repair_installed.as_mut() {
-                installed.send_failed(&outgoing.cid);
+                installed.send_failed(outgoing.cid);
             }
         }
         Ok(())
@@ -1569,7 +1569,7 @@ impl GateRunner {
                 && let Some(settings) = self.view.borrow().repair_settings.clone()
             {
                 let mut installed =
-                    RepairInstalled::new(self.id.clone(), self.nodes.clone(), session, settings);
+                    RepairInstalled::new(self.id.clone(), self.nodes.clone(), session, settings)?;
                 installed.change(&self.view.borrow().status);
                 self.repair_installed = Some(installed);
             }
@@ -1829,6 +1829,12 @@ pub(crate) fn random_id() -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| Error::new(Code::FsError, e.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+pub(crate) fn random_u64() -> Result<u64> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|e| Error::new(Code::FsError, e.to_string()))?;
+    let value = u64::from_le_bytes(bytes);
+    Ok(if value == 0 { 1 } else { value })
 }
 
 impl Drop for GateRunner {

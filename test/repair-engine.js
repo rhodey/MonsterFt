@@ -14,8 +14,8 @@ const envelope = (reply, type, to) => messages(reply, type, to)[0]
 
 function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   const f = protocol({ repairPages: 2, ...options }, nodes).leader()
-  let nextCid = 0
-  const rpc = (type, fields, from=nodes.at(-1)) => f.rpc({ type, cid: rpcId(`repair-${++nextCid}`), ...fields }, from)
+  let nextCid = 0n
+  const rpc = (type, fields, from=nodes.at(-1)) => f.rpc({ type, cid: ++nextCid, ...fields }, from)
   const ack = (message, from) => f.rpc({ type: 'ack', term: message.term,
     cid: message.cid, seq: message.seqP + 1n }, from)
   const receipt = f.proc.engine.lastReceipt
@@ -115,7 +115,7 @@ test('repair request rejections leave protocol processing available', (t) => {
       [f.rpcRepair('repair_request', { term: session.term, attempt: rpcId('busy'),
         repairPages: 2 }), Err.REPAIR_BUSY],
       [f.rpcRepair('repair_report', { session, report: f.report() }), Err.REPAIR_FAILED],
-      [follower.rpc({ type: 'repair_request', cid: rpcId('not-leader'), term: session.term,
+      [follower.rpc({ type: 'repair_request', cid: 101n, term: session.term,
         attempt: rpcId('follower-attempt'), repairPages: 2 }, 'e'), Err.NOT_LEADER],
     ]
     for (const [reply, code] of checks) { t.equal(envelope(reply, 'err', 'e').code, code) }
@@ -209,7 +209,7 @@ test('DB1 preparation keeps each Proc outcome until ordinary output agreement', 
       const work = gate._runInput({ type: 'cluster_message', cid: rpcId('prepare-status-input'),
         tickCount: f.proc.tickCount + 1n, timems: f.proc.executor.timems,
         frame: wire.encodeFrame({ to: 'a', message: {
-          from: 'e', type: 'repair_status', cid: rpcId('prepare-status'),
+          from: 'e', type: 'repair_status', cid: 102n,
           term: session.term, attempt: session.attempt,
         } }),
       })
@@ -269,7 +269,7 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
       const work = gate._runInput({ type: 'cluster_message', cid: rpcId('read-input'),
         tickCount: f.proc.tickCount + 1n, timems: f.proc.executor.timems,
         frame: wire.encodeFrame({ to: 'a', message: {
-          from: 'e', type: 'repair_read_db1', cid: rpcId('read-db1'), session, start: 1, count: 1,
+          from: 'e', type: 'repair_read_db1', cid: 103n, session, start: 1, count: 1,
         } }),
       })
       t.equal(reads.length, 3, 'each Proc reads before its ordinary input returns')
@@ -284,7 +284,7 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
         t.deepEqual(errors.map((error) => error.code), [Err.LOCAL_DISAGREE])
         t.equal(sent.length, 0, 'disagreeing page bytes never leave Gate')
       } else {
-        const reply = sent.find(({ to, message }) => to === 'e' && message.cid === rpcId('read-db1')).message
+        const reply = sent.find(({ to, message }) => to === 'e' && message.cid === 103n).message
         t.equal(reply.type, 'ack')
         t.deepEqual(reply.pages[0].canonical, Buffer.alloc(4096, 1))
         t.deepEqual(errors, [])
@@ -416,11 +416,11 @@ test('release before delayed repair_begin application retires reader creation', 
   try {
     const proposed = f.begin()
     const session = f.getSession()
-    const release = d.rpc({ type: 'repair_release', cid: rpcId('early-release'), session }, 'a')
+    const release = d.rpc({ type: 'repair_release', cid: 104n, session }, 'a')
     const local = envelope(release, 'repair_db2_release', 'apply')
     t.notOk(envelope(release, 'ack', 'a'), 'release waits for Apply reader cleanup')
     const released = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
-    t.equal(envelope(released, 'ack', 'a').cid, rpcId('early-release'))
+    t.equal(envelope(released, 'ack', 'a').cid, 104n)
     const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
     t.notOk(envelope(committed, 'repair_db2_pin', 'apply'), 'the late boundary cannot ask Apply to pin')
     t.equal(d.proc.engine.localRepair, null)
@@ -435,7 +435,7 @@ test('release before a snapshot is assigned completes using the attempt identity
   const d = protocol({ repairPages: 2 }, f.nodes, 'd').setup()
   try {
     const session = { leader: 'a', target: 'e', term: 1n, attempt: rpcId('uncommitted') }
-    const cid = rpcId('release-uncommitted')
+    const cid = 105n
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
     const reply = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
@@ -451,7 +451,7 @@ test('nested Apply repair errors preserve their details through Proc coordinatio
   try {
     f.begin()
     const session = f.getSession()
-    const cid = rpcId('failed-release')
+    const cid = 106n
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
     const error = { code: Err.SQLITE_ERROR, sqlCode: 10, message: 'reader close failed' }
@@ -665,7 +665,7 @@ test('repair expiry starts release retries and a new term ends them', (t) => {
     t.ok(repeat, 'release retries continue beyond the repair deadline')
     t.notEqual(repeat.cid, release.cid)
     t.deepEqual(repeat.session, session)
-    f.rpc({ type: 'append', cid: rpcId('higher-term'), term: session.term + 1n,
+    f.rpc({ type: 'append', cid: 107n, term: session.term + 1n,
       seqP: f.proc.engine.seq, termP: f.proc.engine.log.term,
       commitSeq: f.proc.engine.commitSeq, replCancelled: false }, 'b')
     t.equal(f.proc.engine.repairReleases.size, 0, 'leadership change retires release retries')

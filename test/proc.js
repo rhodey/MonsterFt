@@ -454,7 +454,7 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
         BEGIN SELECT RAISE(ABORT, 'injected CMD insert'); END
       `)
       const response = forwarded ? receive({
-        type: 'fwd_cmd', cid: rpcId('forwarded'), term: 1n, items: [Buffer.from('cmd')],
+        type: 'fwd_cmd', cid: 1n, term: 1n, items: [Buffer.from('cmd')],
       }) : f.input(0, 'append', { clientId: rpcId('local'), items: [Buffer.from('cmd')] })
       t.equal(response?.type, 'err', `${forwarded ? 'forwarded' : 'local'} SQL failure returns best-effort ERR`)
       t.equal(response?.code, Err.SQLITE_ERROR)
@@ -474,7 +474,7 @@ test('Proc independently matches Apply replies to the original execution identit
     try {
       f.input(0, 'start')
       const committed = f.input(0, 'cluster_message', { frame: wire.encodeFrame({
-        to: 'a', message: { type: 'append', from: 'b', cid: rpcId('setup'), term: 1n,
+        to: 'a', message: { type: 'append', from: 'b', cid: 2n, term: 1n,
           termP: -1n, seqP: -1n, commitSeq: 0n,
           data: [{ term: 1n, entry: Buffer.alloc(0) }],
         },
@@ -639,7 +639,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
   try {
     f.input(0, 'start')
     const frame = wire.encodeFrame({ to: 'a', message: {
-      type: 'append', from: 'b', cid: rpcId('replication'), term: 9n,
+      type: 'append', from: 'b', cid: 3n, term: 9n,
       seqP: -1n, termP: -1n, commitSeq: -1n,
       data: [{ term: 9n, entry: Buffer.from('must not write') }],
     } })
@@ -658,7 +658,7 @@ test('Proc independently verifies nested cluster frames before applying them', (
 
 test('remote decode and envelope failures complete ordered inputs and still run due timers', (t) => {
   const envelope = { to: 'a', message: {
-    from: 'b', type: 'append', cid: rpcId('remote'), term: 9n,
+    from: 'b', type: 'append', cid: 4n, term: 9n,
     seqP: -1n, termP: -1n, commitSeq: -1n,
     data: [{ term: 9n, entry: Buffer.from('must not write') }],
   } }
@@ -701,7 +701,7 @@ test('remote decode and envelope failures complete ordered inputs and still run 
           ['vote_request', 'vote_request', 'change'], 'due election and final change still publish')
       }
       const heartbeat = wire.encodeFrame({ to: 'a', message: {
-        from: 'b', type: 'append', cid: rpcId('next-heartbeat'), term: 2n,
+        from: 'b', type: 'append', cid: 5n, term: 2n,
         seqP: -1n, termP: -1n, commitSeq: -1n, replCancelled: false,
       } })
       const continued = f.procs.map((proc, i) => {

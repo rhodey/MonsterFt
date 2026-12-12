@@ -80,7 +80,7 @@ function fixture() {
 }
 
 const append = (overrides = {}) => ({
-  type: 'append', cid: rpcId('replication'), term: 1n,
+  type: 'append', cid: 1n, term: 1n,
   seqP: -1n, termP: -1n, commitSeq: -1n,
   ...(overrides.data === undefined ? { replCancelled: false } : {}), ...overrides,
 })
@@ -97,16 +97,16 @@ test('Raft rejects malformed replication and forwarding before changing durable 
       const role = f.proc.engine.state
       for (const incoming of [term, term + 9n]) {
         const cases = [
-          { type: 'append', cid: rpcId('missing-fields'), term: incoming, data: [Buffer.from('not replication')] },
-          append({ cid: rpcId('buffer-data'), term: incoming, data: Buffer.from('not records') }),
-          append({ cid: rpcId('bad-term'), term: incoming, data: [record(-1n, 'bad')] }),
-          append({ cid: rpcId('bad-payload'), term: incoming, data: [{ term: 0n, entry: 'bad' }] }),
-          append({ cid: rpcId('bad-commit'), term: incoming, commitSeq: 0 }),
-          { type: 'fwd_cmd', cid: rpcId('bad-command'), term: incoming, items: [1] },
+          { type: 'append', cid: 10n, term: incoming, data: [Buffer.from('not replication')] },
+          append({ cid: 11n, term: incoming, data: Buffer.from('not records') }),
+          append({ cid: 12n, term: incoming, data: [record(-1n, 'bad')] }),
+          append({ cid: 13n, term: incoming, data: [{ term: 0n, entry: 'bad' }] }),
+          append({ cid: 14n, term: incoming, commitSeq: 0 }),
+          { type: 'fwd_cmd', cid: 15n, term: incoming, items: [1] },
         ]
         for (const message of cases) {
           const reply = f.rpc(message)
-          t.equal(response(f, reply, message.cid).code, Err.RPC_ILLEGAL, message.cid)
+          t.equal(response(f, reply, message.cid).code, Err.RPC_ILLEGAL, String(message.cid))
           t.equal(f.proc.engine.term, term, 'term stays unchanged')
           t.equal(f.proc.engine.state, role, 'role stays unchanged')
           t.ok(stateDigest(f.state()).equals(before), 'durable state stays unchanged')
@@ -123,11 +123,11 @@ test('Raft same-term valid APPEND steps down a leader; lower term cannot', (t) =
     const term = f.proc.engine.term
     const before = stateDigest(f.state())
     const old = f.rpc(append({ term: term - 1n, seqP: 0n, termP: term, commitSeq: 0n }))
-    t.equal(response(f, old, rpcId('replication')).code, Err.TERM_DIFF)
+    t.equal(response(f, old, 1n).code, Err.TERM_DIFF)
     t.equal(f.proc.engine.state, 'leader')
     t.ok(stateDigest(f.state()).equals(before))
     const valid = f.rpc(append({ term, seqP: 0n, termP: term, commitSeq: 0n }))
-    t.equal(response(f, valid, rpcId('replication')).type, 'ack')
+    t.equal(response(f, valid, 1n).type, 'ack')
     t.equal(f.proc.engine.state, 'follower')
     t.equal(f.proc.engine.leader, 'b')
     t.equal(f.proc.engine.term, term)
@@ -177,10 +177,10 @@ test('Raft reconciliation compares both terms and payload bytes', (t) => {
     const f = fixture()
     try {
       const original = [record(1n, 'prefix'), record(1n, 'same'), record(1n, 'old tail')]
-      t.equal(response(f, f.rpc(append({ data: original })), rpcId('replication')).type, 'ack')
+      t.equal(response(f, f.rpc(append({ data: original })), 1n).type, 'ack')
       const replacement = [original[0], changed, record(3n, 'new tail')]
       const reply = f.rpc(append({ term: 3n, data: replacement }))
-      t.equal(response(f, reply, rpcId('replication')).type, 'ack')
+      t.equal(response(f, reply, 1n).type, 'ack')
       t.deepEqual(f.rows(), replacement, 'only matching term-and-payload prefix survives')
       t.equal(f.proc.engine.term, 3n)
       t.equal(f.state().election.term, 3n, 'higher term and replacement committed together')
@@ -396,7 +396,7 @@ test('Raft append rejects data entries whose term exceeds message term', (t) => 
   const f = fixture()
   try {
     const before = stateDigest(f.state())
-    const cid = rpcId('future-entry-term')
+    const cid = 42n
     const reply = f.rpc(append({ cid, term: 2n, data: [record(3n, 'future')] }))
     t.equal(response(f, reply, cid).code, Err.RPC_ILLEGAL, 'rejects entry term > message term')
     t.equal(f.proc.engine.term, 0n, 'term stays unchanged')
@@ -406,47 +406,75 @@ test('Raft append rejects data entries whose term exceeds message term', (t) => 
   t.end()
 })
 
-test('Raft checkCommit skips offline followers and caps in-flight commit heartbeats', (t) => {
+test('Raft checkCommit sends one-way Commit and caps cancelled-follower heartbeats', (t) => {
   const f = fixture().leader()
   try {
     const engine = f.proc.engine
     const term = engine.term
-    // Leader setup committed seq 0 via b; c never responded so c is not in followers.
-    t.equal(engine.replication.get('c').heartbeatCids.size, 0, 'offline c receives no commit heartbeat')
-    // Leave b's initial seq-0 commit heartbeat unacknowledged (simulating 1 dropped heartbeat ACK).
-    t.equal(engine.replication.get('b').heartbeatCids.size, 1)
-    // Commit via b while b ACKs subsequent commit heartbeats: b keeps getting commit heartbeats despite 1 lost ACK.
+    // Leader setup committed seq 0 via b: non-cancelled followers receive one-way Commit (0 heartbeats).
+    t.equal(engine.replication.get('b').heartbeatCids.size, 0, 'normal follower receives Commit instead of heartbeat')
+    t.equal(engine.replication.get('c').heartbeatCids.size, 0, 'offline follower receives no commit heartbeat')
+
+    // Commit another entry via b: both non-cancelled followers receive Commit without ACK tracking.
     let seq
     f.proc.executor.enqueue(() => { seq = engine.appendEntry(Buffer.alloc(0), () => {}) })
     let page = f.outputs(f.input('tick')).find(({ to, message }) => to === 'b' && message.type === 'append' && message.data).message
     let committed = f.rpc({ type: 'ack', cid: page.cid, term, seq: page.seqP + 1n }, 'b')
-    let hbB = f.outputs(committed).filter(({ to, message }) => to === 'b' && message.type === 'append' && !message.data)
-    let hbC = f.outputs(committed).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
-    t.equal(hbB.length, 1, 'healthy b still receives commit heartbeat after one dropped heartbeat ACK')
-    t.equal(hbC.length, 0, 'offline c still receives no commit heartbeat')
-    f.rpc({ type: 'ack', cid: hbB[0].message.cid, term, seq: seq + 1n }, 'b')
-    t.equal(engine.replication.get('b').heartbeatCids.size, 1)
+    const commitB = f.outputs(committed).filter(({ to, message }) => to === 'b' && message.type === 'commit')
+    const commitC = f.outputs(committed).filter(({ to, message }) => to === 'c' && message.type === 'commit')
+    t.equal(commitB.length, 1, 'healthy b receives one-way commit')
+    t.equal(commitB[0].message.seq, seq)
+    t.equal(commitB[0].message.term, term)
+    t.equal(commitC.length, 1, 'c receives one-way commit')
+    t.equal(engine.replication.get('b').heartbeatCids.size, 0)
 
-    // Now make c live, then let c stop ACKing heartbeats across 6 commits: c is capped at 4 in flight.
+    // Make c live and cancel c's replication with REPL_FORGOT, then commit 6 entries via b:
+    // live cancelled c is capped at 4 in-flight commit heartbeats.
     const cInit = engine.replication.get('c')
     f.rpc({ type: 'ack', cid: cInit.cid, term, seq: 0n }, 'c')
+    const cPage = f.outputs(f.input('tick')).find(({ to, message }) => to === 'c' && message.type === 'append' && message.data)?.message
+      ?? { cid: engine.replication.get('c').cid }
+    f.rpc({ type: 'err', cid: cPage.cid, term, code: Err.REPL_FORGOT, message: 'pruned' }, 'c')
+    t.equal(engine.replication.get('c').cancelled, true)
     let cHeartbeats = 0
     for (let i = 0; i < 6; i++) {
       f.proc.executor.enqueue(() => { seq = engine.appendEntry(Buffer.alloc(0), () => {}) })
       page = f.outputs(f.input('tick')).find(({ to, message }) => to === 'b' && message.type === 'append' && message.data).message
       committed = f.rpc({ type: 'ack', cid: page.cid, term, seq: page.seqP + 1n }, 'b')
-      hbB = f.outputs(committed).filter(({ to, message }) => to === 'b' && message.type === 'append' && !message.data)
-      hbC = f.outputs(committed).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
+      const hbC = f.outputs(committed).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
       cHeartbeats += hbC.length
-      if (hbB.length === 1) { f.rpc({ type: 'ack', cid: hbB[0].message.cid, term, seq: seq + 1n }, 'b') }
     }
-    t.equal(cHeartbeats, 4, 'live but silent c is capped at 4 commit heartbeats')
+    t.equal(cHeartbeats, 4, 'live cancelled silent c is capped at 4 commit heartbeats')
     t.equal(engine.replication.get('c').heartbeatCids.size, 4)
     // Periodic heartbeat still probes c even at the commit-heartbeat cap.
     const periodic = f.input('tick', { timems: f.proc.executor.timems + Math.ceil(engine.opts.electionTimeout * 0.3) })
     const periodicC = f.outputs(periodic).filter(({ to, message }) => to === 'c' && message.type === 'append' && !message.data)
     t.equal(periodicC.length, 1, 'periodic heartbeat still probes c')
     t.equal(engine.replication.get('c').heartbeatCids.size, 5)
+  } finally { f.close() }
+  t.end()
+})
+
+test('Raft one-way Commit advances follower commit without ACK and ignores stale/invalid hints', (t) => {
+  const f = fixture()
+  try {
+    const stored = f.rpc(append({ cid: 1n, term: 1n, commitSeq: -1n, data: [record(1n, '')] }), 'b')
+    t.equal(response(f, stored, 1n).type, 'ack')
+    t.equal(f.proc.engine.commitSeq, -1n)
+    for (const [from, msg] of [
+      ['c', { type: 'commit', term: 1n, seq: 0n }],
+      ['b', { type: 'commit', term: 2n, seq: 0n }],
+      ['b', { type: 'commit', term: 1n, seq: 1n }],
+    ]) {
+      const ignored = f.rpc(msg, from)
+      t.equal(f.outputs(ignored).length, 0)
+      t.equal(f.proc.engine.commitSeq, -1n)
+    }
+    const committed = f.rpc({ type: 'commit', term: 1n, seq: 0n }, 'b')
+    t.equal(f.proc.engine.commitSeq, 0n)
+    t.notOk(f.outputs(committed).some(({ to }) => to === 'b'), 'one-way commit sends no reply to leader')
+    t.ok(f.outputs(committed).some(({ to, message }) => to === 'apply' && message.seq === 0n),
+      'one-way commit schedules Apply')
   } finally { f.close() }
   t.end()
 })

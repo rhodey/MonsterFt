@@ -39,7 +39,7 @@ fn term(target: &RepairTarget, term: i64) {
         "c",
         "a",
         "append",
-        "heartbeat-0000000000000000000000",
+        1,
         vec![
             ("term", term.into()),
             ("termP", 4.into()),
@@ -52,7 +52,7 @@ fn term(target: &RepairTarget, term: i64) {
     target.receive(&frame).unwrap();
 }
 fn ack(target: &RepairTarget, outgoing: &Outgoing, fields: Vec<(&str, Value)>) {
-    let response = frame(&outgoing.to, "a", "ack", &outgoing.cid, fields).unwrap();
+    let response = frame(&outgoing.to, "a", "ack", outgoing.cid, fields).unwrap();
     target.receive(&response).unwrap();
 }
 
@@ -170,22 +170,24 @@ fn installed_notification_retries_fresh_cids_and_stops_on_ack_or_new_term() {
         vec!["a".into(), "b".into(), "c".into()],
         session(),
         settings.clone(),
-    );
+    )
+    .unwrap();
     let first = installed.on_time().unwrap().unwrap();
     installed.deadline = Some(Instant::now());
     assert!(installed.on_time().unwrap().is_none());
     installed.deadline = Some(Instant::now());
     let second = installed.on_time().unwrap().unwrap();
     assert_ne!(first.cid, second.cid);
-    assert!(!installed.receive(&frame("b", "a", "ack", &first.cid, vec![]).unwrap()));
-    assert!(installed.receive(&frame("b", "a", "ack", &second.cid, vec![]).unwrap()));
+    assert!(!installed.receive(&frame("b", "a", "ack", first.cid, vec![]).unwrap()));
+    assert!(installed.receive(&frame("b", "a", "ack", second.cid, vec![]).unwrap()));
     assert!(installed.on_time().unwrap().is_none());
     let mut installed = RepairInstalled::new(
         "a".into(),
         vec!["a".into(), "b".into(), "c".into()],
         session(),
         settings,
-    );
+    )
+    .unwrap();
     installed.change(&Status {
         state: crate::protocol::State::Follower,
         leader: None,
@@ -208,7 +210,7 @@ async fn malformed_err_reply_delivers_rpc_illegal_instead_of_node_not_open() {
             &message.to,
             "a",
             "err",
-            &message.cid,
+            message.cid,
             vec![("term", 4.into()), ("message", 123.into())],
         )
         .unwrap();

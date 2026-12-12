@@ -35,7 +35,7 @@ fn append(seq_p: i64, commit_seq: i64, entries: Option<Vec<Vec<u8>>>) -> Bytes {
         message: OutputMessage::Cluster(RpcEnvelope {
             from: "1".into(),
             rpc: Rpc::Append {
-                cid: rpc_id("audit"),
+                cid: 1,
                 term: 1,
                 term_p: 1,
                 seq_p,
@@ -97,8 +97,4 @@ fn heartbeat_single_cmd_and_reversed_entries_are_not_pairs() -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
 }

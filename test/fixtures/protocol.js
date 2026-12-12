@@ -13,7 +13,7 @@ const record = (term=1n, entry='') => ({ term, entry: Buffer.from(entry) })
 const cmd = (items=[Buffer.from('item')], matchIndex=[0n, 0n, 0n]) =>
   pack({ type: 'cmd', items, matchIndex })
 const append = (fields={}) => ({
-  type: 'append', cid: rpcId('page'), term: 1n, termP: -1n, seqP: -1n, commitSeq: -1n,
+  type: 'append', cid: 1n, term: 1n, termP: -1n, seqP: -1n, commitSeq: -1n,
   ...(fields.data === undefined ? { replCancelled: false } : {}), ...fields,
 })
 const outputs = (reply) => (reply?.outputs ?? []).map(decodePayload)

@@ -91,7 +91,8 @@ for (const size of [3, 5]) {
     const n = network(ids, ({ from, to, message }) => {
       // Final outputs are preserved, but remote delivery is not required for
       // the local shutdown handshake or the successor-election progression.
-      if (message.type === 'append' && message.commitSeq >= 2n) {
+      if ((message.type === 'append' && message.commitSeq >= 2n) ||
+          (message.type === 'commit' && message.seq >= 2n)) {
         lostCommits.push({ from, to, message })
         return false
       }
@@ -150,7 +151,8 @@ for (const size of [3, 5]) {
       'each terminal leader completes with an agreed fence control last')
       t.ok(lostCommits.length > 0, 'final commit notifications are attempted but deliberately lost')
       t.equal(lostCommits.length, n.sent.filter(({ message }) =>
-        message.type === 'append' && message.commitSeq >= 2n).length,
+        (message.type === 'append' && message.commitSeq >= 2n) ||
+        (message.type === 'commit' && message.seq >= 2n)).length,
       'no final commit notification reaches another member')
       t.ok(n.sent.some(({ from, to, message }) => from !== 'a' &&
         ids.indexOf(to) >= quorum && message.type === 'append' &&

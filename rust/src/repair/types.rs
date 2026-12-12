@@ -292,52 +292,52 @@ impl RepairApplyRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairMessage {
     RepairDiscover {
-        cid: String,
+        cid: u64,
     },
     RepairRequest {
-        cid: String,
+        cid: u64,
         term: i64,
         attempt: String,
         #[serde(rename = "repairPages")]
         repair_pages: u32,
     },
     RepairStatus {
-        cid: String,
+        cid: u64,
         attempt: String,
         term: i64,
     },
     RepairReadDb1 {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         start: u32,
         count: u32,
     },
     RepairReadDb2 {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         group: u32,
     },
     RepairInstalled {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairCancel {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairRelease {
-        cid: String,
+        cid: u64,
         session: RepairSession,
     },
     RepairPinned {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         receipt: Receipt,
         #[serde(rename = "pageCount")]
         page_count: u32,
     },
     RepairReport {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<RepairReport>,
@@ -345,13 +345,13 @@ pub enum RepairMessage {
         error: Option<Error>,
     },
     RepairFetch {
-        cid: String,
+        cid: u64,
         session: RepairSession,
         group: u32,
     },
 }
 impl RepairMessage {
-    pub fn cid(&self) -> &str {
+    pub fn cid(&self) -> u64 {
         match self {
             Self::RepairDiscover { cid }
             | Self::RepairRequest { cid, .. }
@@ -363,12 +363,12 @@ impl RepairMessage {
             | Self::RepairRelease { cid, .. }
             | Self::RepairPinned { cid, .. }
             | Self::RepairReport { cid, .. }
-            | Self::RepairFetch { cid, .. } => cid,
+            | Self::RepairFetch { cid, .. } => *cid,
         }
     }
     pub fn validate(&self) -> Result<()> {
         let bad = || Error::new(Code::RpcIllegal, "repair request is illegal");
-        if !is_cid(self.cid()) {
+        if self.cid() < 1 {
             return Err(bad());
         }
         let page = |p: u32| p > 0 && p <= 0xffff_fffe;

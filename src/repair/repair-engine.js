@@ -681,7 +681,7 @@ class RepairEngine extends MonsterEngine {
       if (![Err.RPC_ILLEGAL, Err.NOT_LEADER, Err.TERM_DIFF, Err.REPAIR_BUSY, Err.REPAIR_FAILED].includes(error.code)) {
         throw error
       }
-      if (util.isCid(message.cid)) { this.rpcError(from, message.cid, error) }
+      if (util.isRpcCid(message.cid)) { this.rpcError(from, message.cid, error) }
       else { this.warn(error) }
     }
   }

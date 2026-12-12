@@ -22,7 +22,7 @@ const respond = (message, fields = {}, from = 'b') => wire.encodeFrame({ to: 'a'
   message: { from, type: 'ack', cid: message.cid, ...fields } })
 const observeTerm = (target, term, type = 'append') => target.receive(wire.encodeFrame({ to: 'a',
   message: { from: 'c', type, term, termP: 4n, seqP: 10n,
-    ...(type === 'append' ? { cid: rpcId(`term-${term}`), commitSeq: 10n, replCancelled: false } : {}),
+    ...(type === 'append' ? { cid: term + 1n, commitSeq: 10n, replCancelled: false } : {}),
   } }))
 
 function remoteGate(send) {
@@ -102,7 +102,7 @@ test('repair target accepts only the current peer request and observes validated
     t.ok(target.active, 'a malformed high-term packet does not retire repair')
     const waiting = target.wait().catch((error) => error)
     target.receive(wire.encodeFrame({ to: 'a', message: {
-      from: 'c', type: 'append', cid: rpcId('new-leader'), term: 5n,
+      from: 'c', type: 'append', cid: 99n, term: 5n,
       termP: 4n, seqP: 10n, commitSeq: 10n, replCancelled: false,
     } }))
     t.equal((await waiting).code, Err.TERM_DIFF)

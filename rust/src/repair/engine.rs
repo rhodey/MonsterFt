@@ -111,7 +111,7 @@ struct Fetch {
     sources: Vec<String>,
     index: usize,
     to: String,
-    cid: String,
+    cid: u64,
     transient: Option<Error>,
 }
 #[derive(Clone, Debug)]
@@ -133,7 +133,7 @@ pub(crate) struct Pending {
 }
 #[derive(Clone, Debug)]
 enum ReadAction {
-    Direct { to: String, cid: String },
+    Direct { to: String, cid: u64 },
     Fetch(Box<Fetch>),
 }
 #[derive(Clone, Debug)]
@@ -144,7 +144,7 @@ pub(crate) struct Read {
 #[derive(Clone, Debug)]
 pub(crate) struct Release {
     session: RepairSession,
-    remote: Option<(String, String)>,
+    remote: Option<(String, u64)>,
 }
 const MAX_RELEASE_ATTEMPTS: u32 = 8;
 const MAX_FOLLOWER_RELEASES: usize = 4;
@@ -160,7 +160,7 @@ struct FollowerRelease {
 #[derive(Clone, Debug)]
 pub enum RepairTask {
     Input(RepairInput),
-    Timeout(String),
+    Timeout(u64),
     Expire(RepairSession),
     Report {
         session: RepairSession,
@@ -171,7 +171,7 @@ pub enum RepairTask {
 pub(crate) struct RepairState {
     pub donor: Option<Donor>,
     pub local: Option<LocalRepair>,
-    pub requests: BTreeMap<String, Pending>,
+    pub requests: BTreeMap<u64, Pending>,
     pub reads: BTreeMap<String, Read>,
     pub releases: BTreeMap<String, Release>,
     retired: BTreeSet<AttemptKey>,
@@ -218,19 +218,13 @@ impl Engine {
         add(&mut message, "from", self.id.clone().into());
         self.repair_output(ctx, to, &message)
     }
-    fn repair_ack(
-        &self,
-        ctx: &mut Context<'_>,
-        to: &str,
-        cid: &str,
-        mut data: Value,
-    ) -> Result<()> {
+    fn repair_ack(&self, ctx: &mut Context<'_>, to: &str, cid: u64, mut data: Value) -> Result<()> {
         add(&mut data, "type", "ack".into());
         add(&mut data, "cid", cid.into());
         add(&mut data, "term", self.term.into());
         self.repair_send(ctx, to, data)
     }
-    fn repair_empty_ack(&self, ctx: &mut Context<'_>, to: &str, cid: &str) -> Result<()> {
+    fn repair_empty_ack(&self, ctx: &mut Context<'_>, to: &str, cid: u64) -> Result<()> {
         self.repair_ack(ctx, to, cid, Value::Map(vec![]))
     }
     fn repair_request(
@@ -240,11 +234,11 @@ impl Engine {
         mut message: Value,
         action: RequestAction,
     ) -> Result<()> {
-        let cid = self.random.cid();
-        add(&mut message, "cid", cid.clone().into());
+        let cid = self.next_rpc_cid();
+        add(&mut message, "cid", cid.into());
         let timer = ctx.executor.after(
             self.rpc_timeout(),
-            Task::Repair(RepairTask::Timeout(cid.clone())),
+            Task::Repair(RepairTask::Timeout(cid)),
             0,
         )?;
         self.repair.requests.insert(
@@ -425,7 +419,7 @@ impl Engine {
                     self.record_pinned(ctx, &self.id.clone(), &session)?;
                 } else {
                     let message = value(&RepairMessage::RepairPinned {
-                        cid: String::new(),
+                        cid: 0,
                         session: session.clone(),
                         receipt: info.receipt,
                         page_count: info.info.page_count,
@@ -479,7 +473,7 @@ impl Engine {
                         ctx,
                         &session,
                         value(&RepairMessage::RepairReport {
-                            cid: String::new(),
+                            cid: 0,
                             session: session.clone(),
                             report: Some(report),
                             error: None,
@@ -540,7 +534,7 @@ impl Engine {
                                 ));
                             }
                             add(&mut result, "session", value(&reply.session)?);
-                            self.repair_ack(ctx, &to, &cid, result)
+                            self.repair_ack(ctx, &to, cid, result)
                         }
                     }
                     ReadAction::Fetch(fetch) => {
@@ -563,7 +557,7 @@ impl Engine {
                     if let Some(error) = reply.error {
                         self.rpc_error(ctx, to, cid, error, None);
                     } else {
-                        self.repair_empty_ack(ctx, &to, &cid)?;
+                        self.repair_empty_ack(ctx, &to, cid)?;
                     }
                 }
                 Ok(())
@@ -594,7 +588,7 @@ impl Engine {
                 ctx,
                 &session,
                 value(&RepairMessage::RepairReport {
-                    cid: String::new(),
+                    cid: 0,
                     session: session.clone(),
                     report: None,
                     error: Some(error),
@@ -954,7 +948,7 @@ impl Engine {
         &mut self,
         ctx: &mut Context<'_>,
         session: &RepairSession,
-        remote: Option<(String, String)>,
+        remote: Option<(String, u64)>,
     ) -> Result<()> {
         self.repair.retired.insert(session.key());
         ctx.repair1.release(session)?;
@@ -1058,10 +1052,7 @@ impl Engine {
         self.repair_request(
             ctx,
             key.1.clone(),
-            value(&RepairMessage::RepairRelease {
-                cid: String::new(),
-                session,
-            })?,
+            value(&RepairMessage::RepairRelease { cid: 0, session })?,
             RequestAction::Release { key: key.clone() },
         )
     }
@@ -1210,7 +1201,7 @@ impl Engine {
                 ctx,
                 source,
                 value(&RepairMessage::RepairFetch {
-                    cid: String::new(),
+                    cid: 0,
                     session: fetch.session.clone(),
                     group: fetch.group,
                 })?,
@@ -1244,7 +1235,7 @@ impl Engine {
         } else {
             let mut result = result.unwrap_or_else(|| Value::Map(vec![]));
             add(&mut result, "session", value(&fetch.session)?);
-            self.repair_ack(ctx, &fetch.to, &fetch.cid, result)
+            self.repair_ack(ctx, &fetch.to, fetch.cid, result)
         }
     }
     fn complete_repair_request(
@@ -1334,10 +1325,12 @@ impl Engine {
         let kind = local::field(message, "type")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let cid = local::field(message, "cid").and_then(Value::as_str);
+        let cid = local::field(message, "cid")
+            .and_then(Value::as_u64)
+            .filter(|cid| *cid >= 1);
         if matches!(kind, "ack" | "err")
             && let Some(cid) = cid
-            && self.repair.requests.get(cid).is_some_and(|r| r.to == from)
+            && self.repair.requests.get(&cid).is_some_and(|r| r.to == from)
         {
             let Some(term) = local::field(message, "term")
                 .and_then(Value::as_i64)
@@ -1361,7 +1354,7 @@ impl Engine {
                 None
             };
             self.advance_term(ctx, term, None, self.state == State::Leader)?;
-            if let Some(request) = self.repair.requests.remove(cid) {
+            if let Some(request) = self.repair.requests.remove(&cid) {
                 ctx.executor.cancel(request.timer);
                 self.complete_repair_request(ctx, request, error, Some(message.clone()))?;
             }
@@ -1390,8 +1383,8 @@ impl Engine {
             ) {
                 return Err(error);
             }
-            if let Some(cid) = cid.filter(|id| is_cid(id)) {
-                self.rpc_error(ctx, from.into(), cid.into(), error, None);
+            if let Some(cid) = cid {
+                self.rpc_error(ctx, from.into(), cid, error, None);
             } else {
                 self.warn(ctx, error);
             }
@@ -1416,7 +1409,7 @@ impl Engine {
     ) -> Result<()> {
         match message {
             RepairMessage::RepairDiscover { cid } => {
-                self.repair_ack(ctx, from, &cid, fields([("leader", value(&self.leader)?)]))
+                self.repair_ack(ctx, from, cid, fields([("leader", value(&self.leader)?)]))
             }
             RepairMessage::RepairRequest {
                 cid,
@@ -1428,7 +1421,7 @@ impl Engine {
                 self.repair_ack(
                     ctx,
                     from,
-                    &cid,
+                    cid,
                     fields([
                         ("accepted", true.into()),
                         ("attempt", attempt.into()),
@@ -1464,7 +1457,7 @@ impl Engine {
                     return Ok(());
                 };
                 if donor.phase != Phase::Ready {
-                    return self.repair_ack(ctx, from, &cid, fields([("pending", true.into())]));
+                    return self.repair_ack(ctx, from, cid, fields([("pending", true.into())]));
                 }
                 let status = RepairStatus {
                     session: donor.session.clone(),
@@ -1472,7 +1465,7 @@ impl Engine {
                     db1: self.repair.local.as_ref().and_then(|l| l.db1).unwrap(),
                     db2: donor.db2.clone().unwrap(),
                 };
-                self.repair_ack(ctx, from, &cid, value(&status)?)
+                self.repair_ack(ctx, from, cid, value(&status)?)
             }
             RepairMessage::RepairRelease { cid, session } => {
                 if session.leader != from
@@ -1495,7 +1488,7 @@ impl Engine {
                     return Err(failed("repair vote belongs to an inactive attempt"));
                 }
                 self.record_pinned(ctx, from, &session)?;
-                self.repair_empty_ack(ctx, from, &cid)
+                self.repair_empty_ack(ctx, from, cid)
             }
             RepairMessage::RepairReport {
                 cid,
@@ -1514,7 +1507,7 @@ impl Engine {
                     return Err(failed("repair vote belongs to an inactive attempt"));
                 }
                 self.record_repair_report(ctx, from.into(), &session, report, error)?;
-                self.repair_empty_ack(ctx, from, &cid)
+                self.repair_empty_ack(ctx, from, cid)
             }
             RepairMessage::RepairFetch {
                 cid,
@@ -1551,7 +1544,7 @@ impl Engine {
                 {
                     self.end_repair(ctx, false, None)?;
                 }
-                self.repair_empty_ack(ctx, from, &cid)
+                self.repair_empty_ack(ctx, from, cid)
             }
             RepairMessage::RepairInstalled { cid, session } => {
                 if self
@@ -1563,13 +1556,13 @@ impl Engine {
                     && self.state == State::Leader
                     && self.term == session.term
                 {
-                    return self.repair_empty_ack(ctx, from, &cid);
+                    return self.repair_empty_ack(ctx, from, cid);
                 }
                 if self.require_donor(from, &session)?.phase != Phase::Ready {
                     return Err(failed("repair image is not ready"));
                 }
                 self.end_repair(ctx, true, None)?;
-                self.repair_empty_ack(ctx, from, &cid)
+                self.repair_empty_ack(ctx, from, cid)
             }
             RepairMessage::RepairReadDb1 {
                 cid,
@@ -1590,7 +1583,7 @@ impl Engine {
                 let result = ctx.repair1.read(&session, start, count)?;
                 let mut result = value(&result)?;
                 add(&mut result, "session", value(&session)?);
-                self.repair_ack(ctx, from, &cid, result)
+                self.repair_ack(ctx, from, cid, result)
             }
             RepairMessage::RepairReadDb2 {
                 cid,

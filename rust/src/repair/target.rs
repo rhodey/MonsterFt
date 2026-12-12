@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Value,
     error::{Code, Error, Result},
-    gate::random_id,
+    gate::{random_id, random_u64},
     local,
     protocol::{Envelope, Status},
     rpc::Rpc,
@@ -37,7 +37,7 @@ pub struct PreparedRepair {
 
 pub(crate) struct Outgoing {
     pub to: String,
-    pub cid: String,
+    pub cid: u64,
     pub frame: bytes::Bytes,
 }
 struct Pending {
@@ -49,12 +49,13 @@ struct TargetState {
     nodes: Vec<String>,
     prepared: PreparedRepair,
     attempt: String,
+    next_cid: u64,
     session: Option<RepairSession>,
     admission: Option<RepairSession>,
     observed_term: i64,
     active: bool,
     failure: Option<Error>,
-    requests: BTreeMap<String, Pending>,
+    requests: BTreeMap<u64, Pending>,
     outgoing: mpsc::Sender<Outgoing>,
     changed: Rc<Notify>,
 }
@@ -90,7 +91,7 @@ fn frame(
     id: &str,
     to: &str,
     kind: &str,
-    cid: &str,
+    cid: u64,
     fields: Vec<(&str, Value)>,
 ) -> Result<bytes::Bytes> {
     let mut message = vec![
@@ -123,6 +124,7 @@ impl RepairTarget {
             nodes,
             prepared,
             attempt: random_id()?,
+            next_cid: random_u64()?,
             session: None,
             admission: None,
             observed_term: -1,
@@ -164,8 +166,8 @@ impl RepairTarget {
         }
         state.changed.notify_waiters();
     }
-    pub(crate) fn send_failed(&self, cid: &str, error: Error) {
-        if let Some(pending) = self.0.borrow_mut().requests.remove(cid) {
+    pub(crate) fn send_failed(&self, cid: u64, error: Error) {
+        if let Some(pending) = self.0.borrow_mut().requests.remove(&cid) {
             let _ = pending.reply.send(Err(error.with_code(Code::SendError)));
         }
     }
@@ -176,7 +178,7 @@ impl RepairTarget {
         }
         let message = envelope(&state.id, &state.nodes, frame)?;
         let kind = local::kind(&message)?;
-        if matches!(kind, "append" | "vote_request")
+        if matches!(kind, "append" | "vote_request" | "commit")
             && let Ok(rpc) = Rpc::parse(message.clone())
             && let Some(term) = rpc.term()
         {
@@ -192,18 +194,21 @@ impl RepairTarget {
                 return Ok(());
             }
         }
-        let Some(cid) = field(&message, "cid").and_then(Value::as_str) else {
+        let Some(cid) = field(&message, "cid")
+            .and_then(Value::as_u64)
+            .filter(|cid| *cid >= 1)
+        else {
             return Ok(());
         };
         let from = field(&message, "from").and_then(Value::as_str).unwrap();
         if state
             .requests
-            .get(cid)
+            .get(&cid)
             .is_none_or(|request| request.to != from)
         {
             return Ok(());
         }
-        let pending = state.requests.remove(cid).unwrap();
+        let pending = state.requests.remove(&cid).unwrap();
         let result = match kind {
             "ack" => Ok(message),
             "err" => Err(response_error(&message).unwrap_or_else(|err| err)),
@@ -230,9 +235,10 @@ impl RepairTarget {
     ) -> Result<Value> {
         loop {
             self.check()?;
-            let cid = random_id()?;
-            let (rx, deadline) = {
+            let (cid, rx, deadline) = {
                 let mut state = self.0.borrow_mut();
+                let cid = state.next_cid;
+                state.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
                 let pages = matches!(kind, "repair_read_db1" | "repair_read_db2");
                 let timeout = state
                     .prepared
@@ -242,9 +248,9 @@ impl RepairTarget {
                 let deadline =
                     (Instant::now() + Duration::from_millis(timeout)).min(state.prepared.deadline);
                 let (reply, rx) = oneshot::channel();
-                let frame = frame(&state.id, to, kind, &cid, fields.clone())?;
+                let frame = frame(&state.id, to, kind, cid, fields.clone())?;
                 state.requests.insert(
-                    cid.clone(),
+                    cid,
                     Pending {
                         to: to.to_owned(),
                         reply,
@@ -254,7 +260,7 @@ impl RepairTarget {
                     .outgoing
                     .try_send(Outgoing {
                         to: to.to_owned(),
-                        cid: cid.clone(),
+                        cid,
                         frame,
                     })
                     .is_err()
@@ -262,7 +268,7 @@ impl RepairTarget {
                     state.requests.remove(&cid);
                     return Err(failure(Code::SendError, "repair transport stopped"));
                 }
-                (rx, deadline)
+                (cid, rx, deadline)
             };
             let result = match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(result)) => result,
@@ -592,19 +598,20 @@ impl RepairTarget {
     }
     pub(crate) fn cancel(&self, error: Error) -> Option<Outgoing> {
         self.close(error);
-        let state = self.0.borrow();
-        let session = state.session.as_ref().or(state.admission.as_ref())?;
-        let cid = random_id().ok()?;
+        let mut state = self.0.borrow_mut();
+        let session = state.session.as_ref().or(state.admission.as_ref())?.clone();
+        let cid = state.next_cid;
+        state.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
         let frame = frame(
             &state.id,
             &session.leader,
             "repair_cancel",
-            &cid,
-            vec![("session", value(session).ok()?)],
+            cid,
+            vec![("session", value(&session).ok()?)],
         )
         .ok()?;
         Some(Outgoing {
-            to: session.leader.clone(),
+            to: session.leader,
             cid,
             frame,
         })
@@ -651,7 +658,8 @@ pub(crate) struct RepairInstalled {
     nodes: Vec<String>,
     session: RepairSession,
     settings: RepairSettings,
-    cid: Option<String>,
+    cid: Option<u64>,
+    next_cid: u64,
     pub(crate) deadline: Option<Instant>,
     active: bool,
 }
@@ -661,16 +669,17 @@ impl RepairInstalled {
         nodes: Vec<String>,
         session: RepairSession,
         settings: RepairSettings,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             id,
             nodes,
             session,
             settings,
             cid: None,
+            next_cid: random_u64()?,
             deadline: Some(Instant::now()),
             active: true,
-        }
+        })
     }
     pub(crate) fn change(&mut self, status: &Status) {
         if status.term > self.session.term
@@ -694,8 +703,8 @@ impl RepairInstalled {
             self.deadline = Some(Instant::now() + Duration::from_millis(self.settings.retryms));
         }
     }
-    pub(crate) fn send_failed(&mut self, cid: &str) {
-        if self.cid.as_deref() == Some(cid) {
+    pub(crate) fn send_failed(&mut self, cid: u64) {
+        if self.cid == Some(cid) {
             self.retry();
         }
     }
@@ -711,17 +720,18 @@ impl RepairInstalled {
             self.retry();
             return Ok(None);
         }
-        let cid = random_id()?;
+        let cid = self.next_cid;
+        self.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
         let outgoing = Outgoing {
             to: self.session.leader.clone(),
             frame: frame(
                 &self.id,
                 &self.session.leader,
                 "repair_installed",
-                &cid,
+                cid,
                 vec![("session", value(&self.session)?)],
             )?,
-            cid: cid.clone(),
+            cid,
         };
         self.cid = Some(cid);
         self.deadline = Some(Instant::now() + Duration::from_millis(self.settings.rpc_timeout));
@@ -734,7 +744,7 @@ impl RepairInstalled {
         let Ok(message) = envelope(&self.id, &self.nodes, frame) else {
             return false;
         };
-        if field(&message, "cid").and_then(Value::as_str) != self.cid.as_deref()
+        if field(&message, "cid").and_then(Value::as_u64) != self.cid
             || field(&message, "from").and_then(Value::as_str) != Some(self.session.leader.as_str())
         {
             return false;

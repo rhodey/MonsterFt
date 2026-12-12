@@ -411,7 +411,7 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         assert!(rmpv::ext::from_value::<Inventory>(message).is_err());
     }
     let request = RepairMessage::RepairRequest {
-        cid: rpc_id("request"),
+        cid: 1,
         term: 2,
         attempt: rpc_id("attempt"),
         repair_pages: 2,
@@ -468,7 +468,7 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
 fn append_rejects_max_int_seq_p() {
     use monsterft::rpc::Rpc;
     let hb = Rpc::Append {
-        cid: rpc_id("hb"),
+        cid: 1,
         term: 1,
         term_p: 0,
         seq_p: i64::MAX,

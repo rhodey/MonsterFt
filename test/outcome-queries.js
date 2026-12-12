@@ -17,7 +17,7 @@ const queries = (reply) => outputs(reply).filter(({ message }) =>
 const begin = (f, forwarded=false) => {
   const items = [Buffer.from('one')]
   const reply = forwarded
-    ? f.rpc({ type: 'fwd_cmd', cid: rpcId('caller'), term: f.proc.engine.term, items }, 'c')
+    ? f.rpc({ type: 'fwd_cmd', cid: 10n, term: f.proc.engine.term, items }, 'c')
     : f.input('append', { clientId: rpcId('caller'), items })
   return messages(ack(f, page(reply)), 'execute', 'apply')[0]
 }
@@ -36,7 +36,7 @@ for (const forwarded of [false, true]) {
       t.deepEqual(queries(decided), [], 'a ready announcement needs no retry, even at the deadline')
       t.equal(unpack(page(decided).data[0].entry).type, 'sync')
       t.ok(!f.proc.executor.timers.has(timer))
-      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === rpcId('caller'))
+      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === 10n)
         : messages(decided, 'ack', 'gate').find((m) => m.clientId === rpcId('caller'))
       t.deepEqual(result.results, [[0, 'ok']])
       t.ok(f.procs.every((proc) => proc.engine.leaderCommand.phase === 'sync'))

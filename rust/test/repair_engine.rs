@@ -18,6 +18,13 @@ use support::{Outputs, Protocol, ack, append, executes, page};
 fn cid(name: &str) -> String {
     format!("{name:0<32}")
 }
+fn rcid(name: &str) -> u64 {
+    let mut hash = 1u64;
+    for byte in name.bytes() {
+        hash = hash.wrapping_mul(131).wrapping_add(u64::from(byte)).max(1);
+    }
+    hash
+}
 fn options() -> engine::Options {
     engine::Options {
         keep: None,
@@ -70,7 +77,7 @@ fn request(f: &mut Protocol, target: &str, attempt: &str) -> Outputs {
         f,
         target,
         RepairMessage::RepairRequest {
-            cid: cid("request"),
+            cid: rcid("request"),
             term: f.status.as_ref().unwrap().term,
             attempt: cid(attempt),
             repair_pages: 256,
@@ -124,7 +131,7 @@ fn local_append_failure_during_repair_pinned_stops_all_three_procs() {
         &f,
         "b",
         RepairMessage::RepairPinned {
-            cid: cid("pinned"),
+            cid: rcid("pinned"),
             session,
             receipt: f.receipt(),
             page_count: 3,
@@ -149,7 +156,7 @@ fn malformed_stale_and_inactive_repair_requests_remain_peer_errors() {
             message: Value::Map(vec![
                 ("from".into(), "b".into()),
                 ("type".into(), "repair_read_db1".into()),
-                ("cid".into(), cid("malformed").into()),
+                ("cid".into(), rcid("malformed").into()),
             ]),
         })
         .unwrap(),
@@ -159,7 +166,7 @@ fn malformed_stale_and_inactive_repair_requests_remain_peer_errors() {
         &mut f,
         "b",
         RepairMessage::RepairRequest {
-            cid: cid("stale"),
+            cid: rcid("stale"),
             term: term - 1,
             attempt: cid("stale-attempt"),
             repair_pages: 256,
@@ -170,7 +177,7 @@ fn malformed_stale_and_inactive_repair_requests_remain_peer_errors() {
         &mut f,
         "b",
         RepairMessage::RepairStatus {
-            cid: cid("status"),
+            cid: rcid("status"),
             attempt: cid("inactive"),
             term,
         },
@@ -190,7 +197,7 @@ fn malformed_stale_and_inactive_repair_requests_remain_peer_errors() {
         &mut f,
         "b",
         RepairMessage::RepairPinned {
-            cid: cid("invalid-receipt"),
+            cid: rcid("invalid-receipt"),
             session,
             receipt,
             page_count: 3,
@@ -220,7 +227,7 @@ fn polling_an_expired_repair_returns_its_saved_failure_without_stopping_donor() 
         &mut f,
         "c",
         RepairMessage::RepairStatus {
-            cid: cid("expired-status"),
+            cid: rcid("expired-status"),
             attempt: session.attempt,
             term: session.term,
         },
@@ -336,7 +343,7 @@ fn committed_boundary_pins_both_databases_and_pin_failure_makes_quorum_impossibl
         &mut f,
         "c",
         RepairMessage::RepairStatus {
-            cid: cid("status"),
+            cid: rcid("status"),
             attempt: session.attempt,
             term: session.term,
         },
@@ -360,7 +367,7 @@ fn release_before_boundary_replay_prevents_reopening_retired_snapshot() {
         &mut f,
         "b",
         RepairMessage::RepairRelease {
-            cid: cid("release"),
+            cid: rcid("release"),
             session: session.clone(),
         },
     );
@@ -436,11 +443,7 @@ fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
         rpc::field(&report, "receipt")
     );
     assert_ne!(rpc::field(&retry, "cid"), rpc::field(&report, "cid"));
-    let cid = rpc::field(&retry, "cid")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let cid = rpc::field(&retry, "cid").unwrap().as_u64().unwrap();
     let out = f.rpc(
         "b",
         Rpc::Err {
@@ -464,16 +467,12 @@ fn release_retries_stop_after_term_change() {
         &mut f,
         "c",
         RepairMessage::RepairCancel {
-            cid: cid("cancel"),
+            cid: rcid("cancel"),
             session: session.clone(),
         },
     );
     let release = named(&out, "b", "repair_release").remove(0);
-    let old_cid = rpc::field(&release, "cid")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let old_cid = rpc::field(&release, "cid").unwrap().as_u64().unwrap();
     f.rpc(
         "b",
         Rpc::VoteRequest {
@@ -650,7 +649,7 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
             &mut f,
             "b",
             RepairMessage::RepairReport {
-                cid: cid("b-report"),
+                cid: rcid("b-report"),
                 session: session.clone(),
                 report: Some(RepairReport {
                     info,
@@ -664,7 +663,7 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
             &mut f,
             "c",
             RepairMessage::RepairReport {
-                cid: cid("c-report"),
+                cid: rcid("c-report"),
                 session: session.clone(),
                 report: None,
                 error: Some(Error::new(Code::NodeNotOpen, "member fenced after pinning")),
@@ -679,7 +678,7 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
                 f,
                 "e",
                 RepairMessage::RepairStatus {
-                    cid: cid("status"),
+                    cid: rcid("status"),
                     attempt: session.attempt.clone(),
                     term: session.term,
                 },
@@ -693,7 +692,7 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
             &mut f,
             "d",
             RepairMessage::RepairReport {
-                cid: cid("d-report"),
+                cid: rcid("d-report"),
                 session: session.clone(),
                 report: Some(RepairReport {
                     info,
@@ -847,7 +846,7 @@ fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repe
         &mut c,
         "a",
         RepairMessage::RepairCancel {
-            cid: cid("cancel-a"),
+            cid: rcid("cancel-a"),
             session: first,
         },
     );
@@ -941,7 +940,7 @@ fn repair_status_scopes_saved_failure_and_checks_term() {
         &mut f,
         "c",
         RepairMessage::RepairStatus {
-            cid: cid("same"),
+            cid: rcid("same"),
             attempt: session.attempt.clone(),
             term: session.term,
         },
@@ -951,7 +950,7 @@ fn repair_status_scopes_saved_failure_and_checks_term() {
         &mut f,
         "c",
         RepairMessage::RepairStatus {
-            cid: cid("other-attempt"),
+            cid: rcid("other-attempt"),
             attempt: cid("unrelated"),
             term: session.term,
         },
@@ -961,7 +960,7 @@ fn repair_status_scopes_saved_failure_and_checks_term() {
         &mut f,
         "b",
         RepairMessage::RepairStatus {
-            cid: cid("other-target"),
+            cid: rcid("other-target"),
             attempt: session.attempt.clone(),
             term: session.term,
         },
@@ -971,7 +970,7 @@ fn repair_status_scopes_saved_failure_and_checks_term() {
         &mut f,
         "c",
         RepairMessage::RepairStatus {
-            cid: cid("stale-term"),
+            cid: rcid("stale-term"),
             attempt: session.attempt,
             term: session.term + 1,
         },
@@ -985,11 +984,7 @@ fn malformed_correlated_repair_err_warns_without_crashing_or_advancing_term() {
     let (_session, _) = boundary(&mut f);
     let out = f.tick(f.clock + 201);
     let release = named(&out, "b", "repair_release")[0].clone();
-    let release_cid = rpc::field(&release, "cid")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let release_cid = rpc::field(&release, "cid").unwrap().as_u64().unwrap();
     let term_before = f.status.as_ref().unwrap().term;
     // Malformed err (non-string `message`) with higher term must not advance term or crash Proc.
     let message = Value::Map(vec![
@@ -1020,7 +1015,7 @@ fn repair_report_rejects_negative_receipt_seq() {
         &mut f,
         "b",
         RepairMessage::RepairReport {
-            cid: cid("neg-receipt"),
+            cid: rcid("neg-receipt"),
             session,
             report: Some(RepairReport {
                 info: ImageInfo {
@@ -1046,7 +1041,7 @@ fn repair_request_rejects_group_size_exceeding_local_limit() {
         &mut f,
         "c",
         RepairMessage::RepairRequest {
-            cid: cid("too-large"),
+            cid: rcid("too-large"),
             term,
             attempt: cid("attempt-large"),
             repair_pages: 257,
@@ -1069,11 +1064,7 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
     let end = f.clock + 3_600;
     while f.clock < end {
         for msg in named(&out, "c", "append") {
-            let cid = rpc::field(&msg, "cid")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let cid = rpc::field(&msg, "cid").unwrap().as_u64().unwrap();
             let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
             f.rpc(
                 "c",
@@ -1103,18 +1094,14 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
         &mut f2,
         "c",
         RepairMessage::RepairCancel {
-            cid: cid("cancel-cap"),
+            cid: rcid("cancel-cap"),
             session: session2,
         },
     );
     let mut attempts = 0;
     for _ in 0..20 {
         for msg in named(&out2, "c", "append") {
-            let cid = rpc::field(&msg, "cid")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .to_owned();
+            let cid = rpc::field(&msg, "cid").unwrap().as_u64().unwrap();
             let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
             f2.rpc(
                 "c",
@@ -1132,11 +1119,7 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
             break;
         }
         attempts += rels.len();
-        let rel_cid = rpc::field(&rels[0], "cid")
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let rel_cid = rpc::field(&rels[0], "cid").unwrap().as_u64().unwrap();
         f2.rpc(
             "b",
             Rpc::Err {
@@ -1159,7 +1142,7 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
             &mut f3,
             "c",
             RepairMessage::RepairRequest {
-                cid: cid(&format!("req-{i}")),
+                cid: rcid(&format!("req-{i}")),
                 term: term3,
                 attempt: attempt.clone(),
                 repair_pages: 4,
@@ -1170,7 +1153,7 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
             &mut f3,
             "c",
             RepairMessage::RepairCancel {
-                cid: cid(&format!("can-{i}")),
+                cid: rcid(&format!("can-{i}")),
                 session: monsterft::repair::types::RepairSession {
                     target: "c".into(),
                     attempt,

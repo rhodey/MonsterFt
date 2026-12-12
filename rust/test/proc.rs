@@ -588,7 +588,7 @@ fn append_input(previous: i64, commit: i64, entries: Vec<monsterft::log::LogEntr
             message: RpcEnvelope {
                 from: "b".into(),
                 rpc: Rpc::Append {
-                    cid: rpc_id(format!("append-{previous}")),
+                    cid: (previous + 2) as u64,
                     term: 1,
                     term_p: if previous < 0 { -1 } else { 1 },
                     seq_p: previous,
@@ -613,7 +613,7 @@ fn cancellation_input(term: i64) -> Input {
             message: RpcEnvelope {
                 from: "b".into(),
                 rpc: Rpc::Append {
-                    cid: rpc_id("cancel"),
+                    cid: 99,
                     term,
                     term_p: -1,
                     seq_p: -1,

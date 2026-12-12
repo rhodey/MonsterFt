@@ -155,6 +155,9 @@ pub enum Task {
     Repair(RepairTask),
     Election,
     Heartbeat,
+    NotifyCommit {
+        seq: i64,
+    },
     ApplyReady,
     PumpLeader,
     Decide,
@@ -172,7 +175,7 @@ pub enum Task {
         id: u64,
     },
     RequestTimeout {
-        cid: String,
+        cid: u64,
     },
     RequestComplete {
         request: Box<PendingRequest>,
@@ -194,7 +197,7 @@ pub enum RequestKind {
         to: String,
         id: u64,
         term: i64,
-        cid: String,
+        cid: u64,
     },
     Replication {
         to: String,
@@ -203,6 +206,7 @@ pub enum RequestKind {
         begin: i64,
         seq_p: i64,
         matched: i64,
+        commit_seq: i64,
     },
     Forward {
         request: CommandRequest,
@@ -222,9 +226,13 @@ pub enum AppendKind {
     RepairBegin { session: RepairSession },
 }
 #[derive(Clone, Debug)]
+pub(crate) enum CallTarget {
+    Local(String),
+    Remote { to: String, cid: u64 },
+}
+#[derive(Clone, Debug)]
 pub struct CommandRequest {
-    pub(crate) to: String,
-    pub(crate) call_id: String,
+    pub(crate) target: CallTarget,
     pub(crate) items: Vec<Bytes>,
     pub(crate) replied: bool,
     pub(crate) scrub: Option<ScrubRange>,
@@ -242,10 +250,10 @@ pub(crate) struct Replication {
     pub term: i64,
     pub next_index: i64,
     pub match_index: i64,
-    pub cid: Option<String>,
+    pub cid: Option<u64>,
     pub retry_timer: Option<TimerId>,
     pub cancelled: bool,
-    pub heartbeat_cids: BTreeSet<String>,
+    pub heartbeat_cids: BTreeSet<u64>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Phase {
@@ -294,8 +302,9 @@ pub struct Engine {
     pub applied_seq: i64,
     pub(crate) opts: Options,
     pub(crate) random: Random,
+    pub(crate) next_cid: u64,
     pub(crate) voted_for: Option<String>,
-    pub(crate) requests: BTreeMap<String, PendingRequest>,
+    pub(crate) requests: BTreeMap<u64, PendingRequest>,
     pub(crate) replication: BTreeMap<String, Replication>,
     pub(crate) append_waiters: BTreeMap<u64, AppendWaiter>,
     pub(crate) pongs: BTreeMap<String, u64>,
@@ -387,6 +396,8 @@ impl Engine {
                 })
             })
             .transpose()?;
+        let mut random = Random::new(seed)?;
+        let next_cid = random.rpc_cid();
         Ok(Self {
             id,
             nodes,
@@ -399,7 +410,8 @@ impl Engine {
             commit_term,
             applied_seq: commit_seq,
             opts,
-            random: Random::new(seed)?,
+            random,
+            next_cid,
             requests: BTreeMap::new(),
             replication: BTreeMap::new(),
             append_waiters: BTreeMap::new(),
@@ -445,6 +457,11 @@ impl Engine {
         self.repair.requests.clear();
         self.repair.reads.clear();
         self.repair.releases.clear();
+    }
+    pub(crate) fn next_rpc_cid(&mut self) -> u64 {
+        let cid = self.next_cid;
+        self.next_cid = if cid == u64::MAX { 1 } else { cid + 1 };
+        cid
     }
     pub(crate) fn operation(&mut self) -> Result<u64> {
         self.next_operation = self
@@ -527,7 +544,7 @@ impl Engine {
         &self,
         ctx: &mut Context<'_>,
         to: String,
-        cid: String,
+        cid: u64,
         mut error: Error,
         log_seq: Option<i64>,
     ) {
@@ -555,50 +572,52 @@ impl Engine {
             return;
         }
         request.replied = true;
-        let message = if request.to == "gate" {
-            OutputMessage::Client(match error {
-                Some(mut error) => {
-                    error.stack = None;
-                    ClientReply::Err {
-                        client_id: request.call_id.clone(),
-                        error,
-                    }
-                }
-                None => ClientReply::Ack {
-                    client_id: request.call_id.clone(),
-                    result: Some(CommandResult {
-                        cmd_seq: seq,
-                        results: outcomes.unwrap_or_default(),
-                    }),
-                },
-            })
-        } else {
-            OutputMessage::Cluster(RpcEnvelope {
-                from: self.id.clone(),
-                rpc: match error {
+        let (to, message) = match &request.target {
+            CallTarget::Local(client_id) => (
+                "gate".to_owned(),
+                OutputMessage::Client(match error {
                     Some(mut error) => {
                         error.stack = None;
-                        Rpc::Err {
-                            cid: request.call_id.clone(),
-                            term: self.term,
+                        ClientReply::Err {
+                            client_id: client_id.clone(),
                             error,
-                            log_seq: None,
                         }
                     }
-                    None => Rpc::Ack {
-                        cid: request.call_id.clone(),
-                        term: self.term,
-                        seq: None,
-                        cmd_seq: Some(seq),
-                        results: outcomes,
+                    None => ClientReply::Ack {
+                        client_id: client_id.clone(),
+                        result: Some(CommandResult {
+                            cmd_seq: seq,
+                            results: outcomes.unwrap_or_default(),
+                        }),
                     },
-                },
-            })
+                }),
+            ),
+            CallTarget::Remote { to, cid } => (
+                to.clone(),
+                OutputMessage::Cluster(RpcEnvelope {
+                    from: self.id.clone(),
+                    rpc: match error {
+                        Some(mut error) => {
+                            error.stack = None;
+                            Rpc::Err {
+                                cid: *cid,
+                                term: self.term,
+                                error,
+                                log_seq: None,
+                            }
+                        }
+                        None => Rpc::Ack {
+                            cid: *cid,
+                            term: self.term,
+                            seq: None,
+                            cmd_seq: Some(seq),
+                            results: outcomes,
+                        },
+                    },
+                }),
+            ),
         };
-        ctx.outputs.push(Output {
-            to: request.to.clone(),
-            message,
-        });
+        ctx.outputs.push(Output { to, message });
     }
     pub fn dispatch(&mut self, task: Task, ctx: &mut Context<'_>) -> Result<()> {
         if self.stopped || self.fatal_error.is_some() {
@@ -623,6 +642,7 @@ impl Engine {
                 Ok(())
             }
             Task::Heartbeat => self.heartbeat(ctx),
+            Task::NotifyCommit { seq } => self.notify_commit(ctx, seq),
             Task::ApplyReady => self.apply_ready(ctx),
             Task::PumpLeader => self.pump_leader(ctx),
             Task::Decide => self.decide(ctx),

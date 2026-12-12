@@ -348,7 +348,7 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
     };
     assert_eq!(pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
     let pinned = RepairMessage::RepairPinned {
-        cid: cid.clone(),
+        cid: 1,
         session: full_session,
         receipt: bad_receipt,
         page_count: 4,

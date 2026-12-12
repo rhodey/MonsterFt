@@ -195,7 +195,10 @@ class MonsterEngine extends RaftEngine {
     this.repairState = repair
     this.reports.clear()
     this.event('sync', { cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree })
-    if (repair !== Err.REPAIR_NONE) { this.fatal(this.repairError()) }
+    if (repair !== Err.REPAIR_NONE) {
+      this.notifyCommit(this.commitSeq)
+      this.fatal(this.repairError())
+    }
   }
 
   rememberReport(from, digest) {
@@ -476,7 +479,7 @@ class MonsterEngine extends RaftEngine {
   receive(from, msg) {
     if (super.receive(from, msg)) { return }
     if (msg.type === 'fwd_cmd') {
-      if (!util.isCid(msg.cid)) {
+      if (!util.isRpcCid(msg.cid)) {
         this.warn(failure(`fwd_cmd from ${from} cid is illegal`, Err.RPC_ILLEGAL))
         return
       }

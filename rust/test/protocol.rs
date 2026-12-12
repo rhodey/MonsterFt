@@ -677,7 +677,7 @@ fn heartbeats_report_each_followers_cancellation_without_marking_ordinary_retrie
         f.rpc(
             "b",
             Rpc::Err {
-                cid: data.cid().unwrap().into(),
+                cid: data.cid().unwrap(),
                 term: 1,
                 error: Error::new(
                     if terminal {
@@ -734,8 +734,8 @@ fn lost_page_ack_can_fence_a_caught_up_follower_after_retention_prunes_the_retry
     let retransmit = a.rpc("c", rpcs(&rejected, "a").remove(0));
     let confirmed = c.rpc("a", page(&retransmit, "c", true));
     let committed = a.rpc("c", rpcs(&confirmed, "a").remove(0));
-    b.rpc("a", page(&committed, "b", false));
-    c.rpc("a", page(&committed, "c", false));
+    b.rpc("a", commit(&committed, "b"));
+    c.rpc("a", commit(&committed, "c"));
     let expected = a.snapshot()[0].1.clone();
     assert_eq!(expected.first().unwrap().seq, 3);
     for f in [&a, &b, &c] {
@@ -852,7 +852,7 @@ fn heartbeat_does_not_change_data_retry_deadline_and_new_term_cancels_old_work()
     f.rpc(
         "b",
         Rpc::Err {
-            cid: data.cid().unwrap().into(),
+            cid: data.cid().unwrap(),
             term: 1,
             error: Error::new(Code::RpcIllegal, "temporary rejection"),
             log_seq: None,

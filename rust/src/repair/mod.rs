@@ -6,7 +6,7 @@ pub mod pages;
 pub mod target;
 pub mod types;
 use crate::{
-    engine::{CommandRequest, Context, Engine, PendingCommand, Task},
+    engine::{CallTarget, CommandRequest, Context, Engine, PendingCommand, Task},
     error::{Code, Error, Result},
     protocol::{ApplyCompletion, Hash, Outcome, ScrubRange, ScrubResult, State},
     storage::{self, REPAIR_NONE},
@@ -71,8 +71,7 @@ impl Engine {
         if self.repair.next.as_ref().is_some_and(|next| next.due) {
             let next = self.repair.next.take().unwrap();
             return Ok(Some(CommandRequest {
-                to: String::new(),
-                call_id: String::new(),
+                target: CallTarget::Local(String::new()),
                 items: Vec::new(),
                 replied: false,
                 scrub: None,
@@ -104,8 +103,7 @@ impl Engine {
                 ));
             }
             return Ok(Some(CommandRequest {
-                to: String::new(),
-                call_id: String::new(),
+                target: CallTarget::Local(String::new()),
                 items: Vec::new(),
                 replied: false,
                 repair_complete: None,

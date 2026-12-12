@@ -288,6 +288,7 @@ impl Engine {
             },
         );
         if repair != REPAIR_NONE {
+            self.notify_commit(ctx, self.commit_seq)?;
             self.fatal(ctx, self.repair_error(None));
         }
         Ok(())
@@ -796,8 +797,7 @@ impl Engine {
         items: Vec<Bytes>,
     ) -> Result<()> {
         let mut request = CommandRequest {
-            to: "gate".into(),
-            call_id: client_id,
+            target: CallTarget::Local(client_id),
             items,
             replied: false,
             scrub: None,
@@ -850,7 +850,7 @@ impl Engine {
                 return Ok(());
             }
             let to = self.leader.clone().expect("leader checked");
-            let cid = self.random.cid();
+            let cid = self.next_rpc_cid();
             let message = Rpc::FwdCmd {
                 cid,
                 term: self.term,
@@ -876,8 +876,7 @@ impl Engine {
         match message {
             Rpc::FwdCmd { cid, term, items } => {
                 let mut request = CommandRequest {
-                    to: from,
-                    call_id: cid,
+                    target: CallTarget::Remote { to: from, cid },
                     items,
                     replied: false,
                     scrub: None,

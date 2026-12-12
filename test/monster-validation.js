@@ -313,7 +313,7 @@ test('forwarding preserves state rejections and shared remote error stacks', (t)
     t.equal(rejected.code, Err.NO_LEADER)
     t.equal(rejected.clientId, rpcId('no-leader'))
     t.notOk(Object.hasOwn(rejected, 'cid'))
-    const request = { type: 'fwd_cmd', cid: rpcId('forward'), term: 0n, items: [Buffer.from('x')] }
+    const request = { type: 'fwd_cmd', cid: 1n, term: 0n, items: [Buffer.from('x')] }
     t.equal(response(f.rpc(request), request.cid).code, Err.NOT_LEADER)
     f.leader()
     t.equal(response(f.rpc(request), request.cid).code, Err.TERM_DIFF)
@@ -456,7 +456,7 @@ test('leader scrub REPAIR_OUTSIDE steps down and rejects queued forwarded comman
       type: 'ack', cid: replication.cid, term: engine.term, seq: engine.leaderCommand.cmdSeq,
     }, 'b')
     const execute = messages(committed, 'execute', 'apply')[0]
-    const fwdCid = rpcId('queued-fwd')
+    const fwdCid = 2n
     f.rpc({ type: 'fwd_cmd', cid: fwdCid, term: engine.term, items: [Buffer.from('queued')] }, 'b')
     t.equal(engine.commands.length, 1, 'forwarded command queued behind active scrub')
     const fenced = f.input('apply_result', {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import * as Err from '../error.js'
 import * as wire from '../wire.js'
-import { raftSchemas } from '../util.js'
+import { raftSchemas, MAX_UINT64 } from '../util.js'
 import * as utilr from './utilr.js'
 import { databasePaths } from '../storage.js'
 import {
@@ -12,6 +12,10 @@ import {
 const error = (message, code) => new Err.ErrorWithCode(message, code)
 const same = (a, b) => wire.encodePayload(a).equals(wire.encodePayload(b))
 const noop = () => {}
+const randomRpcCid = () => {
+  const value = crypto.randomBytes(8).readBigUInt64LE(0)
+  return value === 0n ? 1n : value
+}
 
 function envelope(gate, frame) {
   const value = wire.decodeFrame(frame)
@@ -37,9 +41,16 @@ class RepairTarget {
     this.waiters = new Set()
     this.writers = []
     this.failure = null
+    this.nextCid = randomRpcCid()
     this.timer = setTimeout(() => this.close(
       error('online repair deadline expired', Err.REPAIR_TIMEOUT),
     ), Math.max(0, settings.deadline - Date.now()))
+  }
+
+  nextRpcCid() {
+    const cid = this.nextCid
+    this.nextCid = cid === MAX_UINT64 ? 1n : cid + 1n
+    return cid
   }
 
   checkActive = () => {
@@ -83,7 +94,8 @@ class RepairTarget {
     catch (err) { this.gate._emitSafe('warn', Err.wrapError(err)); return }
     const session = this.session ?? this.admission
     const schema = message.type === 'append' ? raftSchemas.append
-      : message.type === 'vote_request' ? raftSchemas.voteRequest : null
+      : message.type === 'vote_request' ? raftSchemas.voteRequest
+      : message.type === 'commit' ? raftSchemas.commit : null
     if (schema?.safeParse(message).success) {
       if (message.term > this.observedTerm) { this.observedTerm = message.term }
       if (session && message.term > session.term) {
@@ -107,7 +119,7 @@ class RepairTarget {
       this.checkActive()
       try {
         return await new Promise((resolve, reject) => {
-          const cid = crypto.randomUUID()
+          const cid = this.nextRpcCid()
           const finish = (err, reply) => {
             const pending = this.requests.get(cid)
             if (!pending) { return }
@@ -279,7 +291,7 @@ class RepairTarget {
         try {
           Promise.resolve(this.gate._send(session.leader, wire.encodeFrame({
             to: session.leader, message: {
-              from: this.gate.id, type: 'repair_cancel', cid: crypto.randomUUID(), session,
+              from: this.gate.id, type: 'repair_cancel', cid: this.nextRpcCid(), session,
             },
           }))).catch(noop)
         } catch { }
@@ -299,6 +311,7 @@ class RepairInstalled {
     this.session = session
     this.settings = settings
     this.cid = null
+    this.nextCid = randomRpcCid()
     this.timer = null
     this.active = true
     this.change = (status) => {
@@ -313,9 +326,15 @@ class RepairInstalled {
     this.send()
   }
 
+  nextRpcCid() {
+    const cid = this.nextCid
+    this.nextCid = cid === MAX_UINT64 ? 1n : cid + 1n
+    return cid
+  }
+
   send() {
     if (!this.active || !this.gate.isOpen) { return }
-    const cid = this.cid = crypto.randomUUID()
+    const cid = this.cid = this.nextRpcCid()
     const retry = () => { if (this.cid === cid) { this.retry() } }
     this.timer = setTimeout(retry, this.settings.rpcTimeout)
     try {

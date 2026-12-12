@@ -28,8 +28,12 @@ pub enum Rpc {
         #[serde(rename = "seqP")]
         seq_p: i64,
     },
+    Commit {
+        term: i64,
+        seq: i64,
+    },
     Append {
-        cid: String,
+        cid: u64,
         term: i64,
         #[serde(rename = "termP")]
         term_p: i64,
@@ -47,7 +51,7 @@ pub enum Rpc {
         repl_cancelled: Option<bool>,
     },
     Ack {
-        cid: String,
+        cid: u64,
         term: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<i64>,
@@ -57,7 +61,7 @@ pub enum Rpc {
         results: Option<Vec<Outcome>>,
     },
     Err {
-        cid: String,
+        cid: u64,
         term: i64,
         #[serde(flatten)]
         error: Error,
@@ -70,7 +74,7 @@ pub enum Rpc {
         log_seq: Option<i64>,
     },
     FwdCmd {
-        cid: String,
+        cid: u64,
         term: i64,
         items: Vec<Bytes>,
     },
@@ -136,6 +140,7 @@ impl Rpc {
                 seq_p,
                 ..
             } => *term >= 0 && *term_p >= -1 && *seq_p >= -1,
+            Self::Commit { term, seq } => *term >= 0 && *seq >= 0,
             Self::Append {
                 cid,
                 term,
@@ -145,7 +150,7 @@ impl Rpc {
                 data,
                 ..
             } => {
-                crate::repair::types::is_cid(cid)
+                *cid >= 1
                     && *term >= 0
                     && *term_p >= -1
                     && *seq_p >= -1
@@ -160,12 +165,8 @@ impl Rpc {
                                 .is_some()
                     })
             }
-            Self::Ack { cid, term, .. } | Self::Err { cid, term, .. } => {
-                crate::repair::types::is_cid(cid) && *term >= 0
-            }
-            Self::FwdCmd { cid, term, items } => {
-                crate::repair::types::is_cid(cid) && *term >= 0 && !items.is_empty()
-            }
+            Self::Ack { cid, term, .. } | Self::Err { cid, term, .. } => *cid >= 1 && *term >= 0,
+            Self::FwdCmd { cid, term, items } => *cid >= 1 && *term >= 0 && !items.is_empty(),
             Self::MonsterOutcome { cmd_seq, .. } | Self::MonsterOutcomeRequest { cmd_seq } => {
                 *cmd_seq >= 0
             }
@@ -177,12 +178,12 @@ impl Rpc {
         }
     }
 
-    pub fn cid(&self) -> Option<&str> {
+    pub fn cid(&self) -> Option<u64> {
         match self {
             Self::Append { cid, .. }
             | Self::Ack { cid, .. }
             | Self::Err { cid, .. }
-            | Self::FwdCmd { cid, .. } => Some(cid),
+            | Self::FwdCmd { cid, .. } => Some(*cid),
             _ => None,
         }
     }
@@ -190,6 +191,7 @@ impl Rpc {
         match self {
             Self::VoteRequest { term, .. }
             | Self::Vote { term, .. }
+            | Self::Commit { term, .. }
             | Self::Append { term, .. }
             | Self::Ack { term, .. }
             | Self::Err { term, .. }

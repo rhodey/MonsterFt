@@ -57,7 +57,7 @@ struct Traffic {
 struct Network {
     routes: BTreeMap<String, Gate>,
     history: Vec<Traffic>,
-    requests: BTreeMap<String, String>,
+    requests: BTreeMap<u64, String>,
     drop_ack: BTreeSet<String>,
     dropped: BTreeSet<String>,
     drop_requests: BTreeSet<String>,
@@ -126,13 +126,13 @@ impl Cluster {
             let decoded: Value = wire::decode_frame(&frame)?;
             let message = field(&decoded, "message").unwrap();
             let kind = string(message, "type").unwrap();
-            let cid = string(message, "cid");
+            let cid = field(message, "cid").and_then(Value::as_u64);
             let mut state = network.borrow_mut();
-            if let Some(cid) = &cid
+            if let Some(cid) = cid
                 && kind != "ack"
                 && kind != "err"
             {
-                state.requests.insert(cid.clone(), kind.clone());
+                state.requests.insert(cid, kind.clone());
             }
             let status = if field(message, "db2").is_some() {
                 rmpv::ext::from_value(message.clone()).ok()

@@ -46,7 +46,7 @@ test('malformed remote ack_err headers warn without settling or advancing a requ
       t.equal(messages(result, 'err', 'b').length, 0, 'no ERR is sent in response to a malformed reply')
     }
     const before = warnings(f).length
-    f.rpc({ ...reply, cid: rpcId('unmatched'), seq: 'bad' })
+    f.rpc({ ...reply, cid: 999_999n, seq: 'bad' })
     f.rpc({ ...reply, seq: 'bad' }, 'c')
     t.equal(warnings(f).length, before, 'unmatched and wrong-peer replies remain quiet')
     waiting(t, f, request, snapshot)
@@ -233,7 +233,7 @@ test('requests without usable CIDs and unknown message types warn without replie
       }
     }
     const before = f.diagnostics.length
-    const result = f.rpc({ type: 'future_protocol', cid: rpcId('unknown'), term: 100n })
+    const result = f.rpc({ type: 'future_protocol', cid: 1n, term: 100n })
     warned(t, f, before, 'future_protocol')
     t.equal(outputs(result).filter(({ to }) => to === 'b').length, 0, 'unknown type receives no generic ERR')
     t.deepEqual(f.state(), snapshot)
@@ -251,7 +251,7 @@ test('Monster messages retain the inherited sender and stopped guards', (t) => {
     engine.output = (to, message) => effects.push({ to, message })
     engine.queueLocalEvent = (type, error) => effects.push({ type, error })
     const receive = (from) => f.proc.executor.run(f.proc.executor.timems, () => engine.receive(from, {
-      type: 'fwd_cmd', cid: rpcId('guarded-forward'), term: engine.term, items: [Buffer.from('one')],
+      type: 'fwd_cmd', cid: 1n, term: engine.term, items: [Buffer.from('one')],
     }))
     for (const from of [engine.id, 'nonmember']) {
       receive(from)

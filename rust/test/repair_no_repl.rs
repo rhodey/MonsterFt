@@ -236,7 +236,7 @@ async fn until(mut predicate: impl FnMut() -> bool) {
 
 fn append(seq_p: i64, commit_seq: i64, data: Option<Vec<LogEntry>>, cancelled: bool) -> Rpc {
     Rpc::Append {
-        cid: rpc_id(if cancelled { "cancel" } else { "append" }),
+        cid: if cancelled { 2 } else { 1 },
         term: 1,
         term_p: if seq_p < 0 { -1 } else { 1 },
         seq_p,
@@ -357,7 +357,7 @@ async fn race(seq: i64, boundary: Boundary) {
             .remote
             .borrow()
             .iter()
-            .any(|rpc| matches!(rpc, Rpc::Ack { cid, .. } if cid == &rpc_id("cancel")))
+            .any(|rpc| matches!(rpc, Rpc::Ack { cid, .. } if *cid == 2))
     );
 
     let committed = !matches!(boundary, Boundary::RollbackOnClose);
@@ -416,8 +416,4 @@ async fn race(seq: i64, boundary: Boundary) {
         assert_eq!(meta.pending_cmd_seq, (committed && seq > 0).then_some(seq));
     }
     reopened.finish().await;
-}
-
-fn rpc_id(value: impl AsRef<str>) -> String {
-    format!("{:0<32}", value.as_ref())
 }

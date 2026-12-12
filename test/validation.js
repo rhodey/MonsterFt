@@ -86,12 +86,14 @@ test('repair commands and sessions separate member IDs from request identifiers'
     isError(Err.MONSTER_CORRUPT), 'the nomination must still name a cluster member')
 
   const session = { target: 'b', leader: 'a', attempt: rpcId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
-  const request = { type: 'repair_read_db2', cid: rpcId('read'), session, group: 0 }
-  const apply = { ...request, type: 'repair_db2_read' }
+  const request = { type: 'repair_read_db2', cid: 1n, session, group: 0 }
+  const apply = { ...request, cid: rpcId('read'), type: 'repair_db2_read' }
   t.equal(utilr.validateRepairMessage(request), request, 'repair RPCs accept short target and leader IDs')
   t.equal(utilm.validateApplyRequest(apply), apply, 'Apply repair work accepts the same member IDs')
-  for (const cid of ['', 'a', 'a'.repeat(31)]) {
+  for (const cid of [0n, 1, '', 'a', 'a'.repeat(32)]) {
     t.throws(() => utilr.validateRepairMessage({ ...request, cid }), isError(Err.RPC_ILLEGAL))
+  }
+  for (const cid of ['', 'a', 'a'.repeat(31), 1n]) {
     t.throws(() => utilm.validateApplyRequest({ ...apply, cid }), isError(Err.RPC_ILLEGAL))
   }
   for (const changed of [{ target: '' }, { leader: '' }, { attempt: 'a' }]) {
@@ -371,8 +373,8 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   t.doesNotThrow(() => utilm.validateCmdEntry(node, cmd, 2n))
   t.deepEqual(utilm.decodeEntry(pack(cmd)), { ...cmd, items: cmd.items.map((bytes) => Buffer.from(bytes)) },
     'decoding retains extension fields and payload bytes')
-  t.ok(utilm.isFwdCmdMsg({ type: 'fwd_cmd', cid: rpcId('forward'), term: 0n, items: cmd.items }))
-  t.notOk(utilm.isFwdCmdMsg({ cid: rpcId('forward'), term: 0n, items: [] }))
+  t.ok(utilm.isFwdCmdMsg({ type: 'fwd_cmd', cid: 1n, term: 0n, items: cmd.items }))
+  t.notOk(utilm.isFwdCmdMsg({ cid: 1n, term: 0n, items: [] }))
   t.doesNotThrow(() => utilm.validateOutcomeMsg({ cmdSeq: 1n, digest: new Uint8Array(16) }))
   t.throws(() => utilm.validateOutcomeMsg({ cmdSeq: 1n, digest: Buffer.alloc(15) }), isError(Err.RPC_ILLEGAL))
   t.throws(() => utilm.validateOutcomeRequestMsg({ cmdSeq: -1n }), isError(Err.RPC_ILLEGAL))
