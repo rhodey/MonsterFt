@@ -457,9 +457,9 @@ class Gate extends EventEmitter {
       }
       // The pending request exists before sending, including synchronous transports.
       this._request('apply', message, this.applyTimeout,
-        wire.framePayload(payload, hash)).then((reply) => {
+        wire.framePayload(payload, hash)).then((replyFrame) => {
         if (this._stopped) { return }
-        this._enqueue({ type: 'apply_result', reply })
+        this._enqueue({ type: 'apply_result', frame: replyFrame })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
       if (message.type === 'repair_db1_prepare') {
@@ -606,7 +606,12 @@ class Gate extends EventEmitter {
             return
           }
         }
-        // Execution ACK, scrub REPAIR_OUTSIDE, and repair ACK/ERR are replies for the ordered Proc input.
+        // Execution ACK and scrub REPAIR_OUTSIDE forward Apply's raw checksummed frame so Procs verify it directly.
+        if (request.message.type === 'execute') {
+          request.finish(null, utilm.asBuffer(frame))
+          return
+        }
+        // Repair ACK/ERR are replies for the ordered Proc input.
         request.finish(null, message)
         return
       }

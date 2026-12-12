@@ -322,7 +322,7 @@ impl Protocol {
         storage::write_receipt(db, &receipt).unwrap();
         db.execute_batch("COMMIT").unwrap();
         self.input(Input::ApplyResult {
-            reply: ApplyCompletion {
+            frame: wire::encode_frame(&monsterft::local::LocalReply::completion(ApplyCompletion {
                 cid: execute.cid,
                 tick_count: execute.tick_count,
                 receipt,
@@ -332,8 +332,8 @@ impl Protocol {
                     .iter()
                     .map(|_| Outcome::Fulfilled("ok".into()))
                     .collect(),
-            }
-            .into(),
+            }))
+            .unwrap(),
         })
     }
     pub fn setup(&mut self) {

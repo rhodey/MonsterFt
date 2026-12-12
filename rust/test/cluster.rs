@@ -90,13 +90,14 @@ impl Cluster {
                 if inject.get() == 2
                     && to != "procA"
                     && let Ok(monsterft::local::OrderedInput {
-                        input:
-                            monsterft::local::Input::ApplyResult {
-                                reply: monsterft::protocol::ApplyReply::Completion(reply),
-                            },
+                        input: monsterft::local::Input::ApplyResult { frame: reply_frame },
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
-                    && reply.receipt.seq > 0
+                    && let Ok(monsterft::local::LocalReply::Ack {
+                        receipt: Some(receipt),
+                        ..
+                    }) = monsterft::wire::decode_frame(&reply_frame)
+                    && receipt.seq > 0
                 {
                     return Ok(());
                 }

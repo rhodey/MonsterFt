@@ -67,8 +67,8 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
       const receipt = { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) }
       db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
         .run(receipt.seq, receipt.entry_hash, receipt.local_digest)
-      return input('apply_result', { reply: { type: 'ack', cid: execute.cid,
-        tickCount: execute.tickCount, receipt, outcomes: [] } })
+      return input('apply_result', { frame: wire.encodeFrame({ type: 'ack', cid: execute.cid,
+        tickCount: execute.tickCount, receipt, outcomes: [] }) })
     },
     close() {
       for (const member of procs) { member.close() }

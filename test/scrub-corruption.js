@@ -29,7 +29,7 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     local({ id, from, to, frame, deliver }) {
       if (id !== targetId || from !== 'gate' || to !== 'procC' || !holdThird) { return }
       const message = decodeFrame(frame)
-      if (message.type === 'apply_result' && message.reply.type === 'err') {
+      if (message.type === 'apply_result' && decodeFrame(message.frame).type === 'err') {
         held = { message, deliver }
         return false
       }
@@ -55,8 +55,9 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     const [commandSeq] = await c.leader().append(Buffer.from('before damaged scrub'))
     await until(() => held && broken.procA._fenced && broken.procB._fenced,
       'the first two Procs durably fence on the failed scrub')
-    t.equal(held.message.reply.code, Err.REPAIR_OUTSIDE, 'Apply reports a repair-required execution result')
-    t.ok(held.message.reply.message.includes('freelist count does not match its graph'),
+    const reply = decodeFrame(held.message.frame)
+    t.equal(reply.code, Err.REPAIR_OUTSIDE, 'Apply reports a repair-required execution result')
+    t.ok(reply.message.includes('freelist count does not match its graph'),
       'the result preserves the classification diagnostic')
     for (const role of ['procA', 'procB']) {
       t.equal(meta(broken, role).repair_state, BigInt(Err.REPAIR_OUTSIDE), `${role} committed its fence`)

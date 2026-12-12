@@ -308,33 +308,19 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
         let setup = latest_execute(&locals);
         finish_execute(&mut locals, 3, setup);
         let command = latest_execute(&locals);
-        let input = OrderedInput {
-            cid: rpc_id("malformed-apply-outcomes"),
-            tick_count: 4,
-            timems: 4,
-            input: Input::ApplyResult {
-                reply: ApplyCompletion {
-                    cid: command.cid,
-                    tick_count: command.tick_count,
-                    receipt: storage::Receipt {
-                        seq: command.seq,
-                        entry_hash: Some(command.entry_hash),
-                        local_digest: Some([1; 16]),
-                    },
-                    outcomes: vec![Outcome::Fulfilled("ok".into())],
-                }
-                .into(),
+        let reply = LocalReply::completion(ApplyCompletion {
+            cid: command.cid,
+            tick_count: command.tick_count,
+            receipt: storage::Receipt {
+                seq: command.seq,
+                entry_hash: Some(command.entry_hash),
+                local_digest: Some([1; 16]),
             },
-        };
-        let mut value: Value = wire::decode_frame(&wire::encode_frame(&input).unwrap()).unwrap();
-        let Value::Map(fields) = &mut value else {
-            unreachable!()
-        };
-        let reply = fields
-            .iter_mut()
-            .find(|(key, _)| key.as_str() == Some("reply"))
-            .unwrap();
-        let Value::Map(fields) = &mut reply.1 else {
+            outcomes: vec![Outcome::Fulfilled("ok".into())],
+        });
+        let mut reply_value: Value =
+            wire::decode_frame(&wire::encode_frame(&reply).unwrap()).unwrap();
+        let Value::Map(fields) = &mut reply_value else {
             unreachable!()
         };
         let field = fields
@@ -342,7 +328,15 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
             .find(|(key, _)| key.as_str() == Some("outcomes"))
             .unwrap();
         field.1 = outcomes;
-        let frame = wire::encode_frame(&value).unwrap();
+        let input = OrderedInput {
+            cid: rpc_id("malformed-apply-outcomes"),
+            tick_count: 4,
+            timems: 4,
+            input: Input::ApplyResult {
+                frame: wire::encode_frame(&reply_value).unwrap(),
+            },
+        };
+        let frame = wire::encode_frame(&input).unwrap();
         for (index, proc) in locals.procs.iter_mut().enumerate() {
             let before = storage::read_state(proc.store.db().unwrap()).unwrap();
             let count = locals.replies[index].borrow().len();
@@ -360,6 +354,73 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
                 before
             );
         }
+    }
+}
+
+#[test]
+fn corrupted_apply_result_frame_fails_all_procs_with_frame_corrupt() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{ApplyCompletion, Outcome},
+    };
+    let mut locals = LocalProcs::new();
+    deliver(
+        &mut locals,
+        2,
+        append_input(
+            -1,
+            1,
+            vec![
+                LogEntry {
+                    term: 1,
+                    entry: Vec::new(),
+                },
+                command_entry(),
+            ],
+        ),
+    );
+    let setup = latest_execute(&locals);
+    finish_execute(&mut locals, 3, setup);
+    let command = latest_execute(&locals);
+    let mut apply_frame = wire::encode_frame(&LocalReply::completion(ApplyCompletion {
+        cid: command.cid,
+        tick_count: command.tick_count,
+        receipt: storage::Receipt {
+            seq: command.seq,
+            entry_hash: Some(command.entry_hash),
+            local_digest: Some([1; 16]),
+        },
+        outcomes: vec![Outcome::Fulfilled("ok".into())],
+    }))
+    .unwrap()
+    .to_vec();
+    let last = apply_frame.len() - 1;
+    apply_frame[last] ^= 0xff;
+    let frame = wire::encode_frame(&OrderedInput {
+        cid: rpc_id("corrupt-apply-frame"),
+        tick_count: 4,
+        timems: 4,
+        input: Input::ApplyResult {
+            frame: apply_frame.into(),
+        },
+    })
+    .unwrap();
+    for (index, proc) in locals.procs.iter_mut().enumerate() {
+        let before = storage::read_state(proc.store.db().unwrap()).unwrap();
+        let count = locals.replies[index].borrow().len();
+        proc.on_receive(frame.clone(), "gate");
+        assert!(proc.is_stopped());
+        assert_eq!(proc.fatal_error().unwrap().code, Some(Code::FrameCorrupt));
+        assert_eq!(locals.replies[index].borrow().len(), count + 1);
+        assert!(matches!(
+            locals.replies[index].borrow().last(),
+            Some(LocalReply::Err { error, .. }) if error.code == Some(Code::FrameCorrupt)
+        ));
+        assert_eq!(proc.tick_count, 3);
+        assert_eq!(
+            storage::read_database(&proc.store.log.path, storage::read_state).unwrap(),
+            before
+        );
     }
 }
 
@@ -775,15 +836,15 @@ fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protoc
         locals,
         tick,
         Input::ApplyResult {
-            reply: ApplyCompletion {
+            frame: wire::encode_frame(&LocalReply::completion(ApplyCompletion {
                 cid: request.cid,
                 tick_count: request.tick_count,
                 receipt,
                 outcomes: request.items.map_or_else(Vec::new, |items| {
                     items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
                 }),
-            }
-            .into(),
+            }))
+            .unwrap(),
         },
     );
 }

@@ -113,7 +113,7 @@ function fixture(callback = null) {
           const committed = await this.rpcAll({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
           const execute = output(committed[0], 'apply', 'execute')
           const reply = await this.ack('apply', execute)
-          await this.inputAll('apply_result', { reply })
+          await this.inputAll('apply_result', { frame: encodeFrame(reply) })
         },
         async commitCommand(value) {
           const appended = await this.inputAll('append', {
@@ -347,8 +347,9 @@ for (const imports of [0, 1, 2, 3]) {
       await old.elect()
       const execute = await old.commitCommand('committed once')
       const reply = await old.ack('apply', execute)
+      const frame = encodeFrame(reply)
       for (const role of roles.slice(0, imports)) {
-        t.equal((await old.input(role, 'apply_result', { reply }))?.type, 'ack')
+        t.equal((await old.input(role, 'apply_result', { frame }))?.type, 'ack')
       }
       t.equal(roles.filter((role) => readMeta(old.components[role].db).applied_seq === 1n).length,
         imports, 'only the selected imports reached DB1')
@@ -356,7 +357,7 @@ for (const imports of [0, 1, 2, 3]) {
       await next.open()
       await next.finish()
       const before = f.snapshot()
-      fenced(t, old, 'procC', await old.input('procC', 'apply_result', { reply }), 'late receipt import')
+      fenced(t, old, 'procC', await old.input('procC', 'apply_result', { frame }), 'late receipt import')
       t.deepEqual(f.snapshot(), before, 'late old-generation import cannot disturb replacement state')
       t.ok(roles.every((role) => readMeta(next.components[role].db).applied_seq === 1n),
         'all replacement Procs retain the completed receipt')

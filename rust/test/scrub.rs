@@ -34,10 +34,17 @@ fn page_count(f: &Protocol) -> u32 {
 
 fn persist(f: &Protocol, execute: &Execute, outcomes: Vec<Outcome>) -> ApplyCompletion {
     let db = Connection::open(storage::database_paths(&f.base).unwrap().apply).unwrap();
+    let local_digest = if execute.seq == 0 {
+        [0; 16]
+    } else if execute.scrub.is_some() || execute.repair_complete.is_some() {
+        monsterft::protocol::digest_cmd(execute.term, execute.seq, &[], &outcomes).unwrap()
+    } else {
+        [7; 16]
+    };
     let receipt = Receipt {
         seq: execute.seq,
         entry_hash: Some(execute.entry_hash),
-        local_digest: Some(if execute.seq == 0 { [0; 16] } else { [7; 16] }),
+        local_digest: Some(local_digest),
     };
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     storage::write_receipt(&db, &receipt).unwrap();
@@ -105,15 +112,19 @@ impl Driver {
                     continue;
                 }
                 let reply = self.completion(&execute);
-                queue.extend(self.f.input(Input::ApplyResult {
-                    reply: reply.into(),
-                }));
+                let digest = reply.receipt.local_digest.unwrap();
+                queue.extend(
+                    self.f.input(Input::ApplyResult {
+                        frame: wire::encode_frame(&monsterft::local::LocalReply::completion(reply))
+                            .unwrap(),
+                    }),
+                );
                 if execute.seq > 0 {
                     queue.extend(self.f.rpc(
                         "b",
                         Rpc::MonsterOutcome {
                             cmd_seq: execute.seq,
-                            digest: [7; 16],
+                            digest,
                         },
                     ));
                 }
@@ -145,13 +156,11 @@ impl Driver {
                         ));
                     }
                     Rpc::MonsterOutcomeRequest { cmd_seq } => {
-                        queue.extend(self.f.rpc(
-                            &output.to,
-                            Rpc::MonsterOutcome {
-                                cmd_seq,
-                                digest: [7; 16],
-                            },
-                        ));
+                        let digest = self.f.receipt().local_digest.unwrap_or([7; 16]);
+                        queue.extend(
+                            self.f
+                                .rpc(&output.to, Rpc::MonsterOutcome { cmd_seq, digest }),
+                        );
                     }
                     _ => {}
                 }
@@ -633,7 +642,8 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
             driver
                 .f
                 .try_input(Input::ApplyResult {
-                    reply: reply.into()
+                    frame: wire::encode_frame(&monsterft::local::LocalReply::completion(reply))
+                        .unwrap(),
                 })
                 .is_none(),
             "{name} must not publish a completion"
@@ -649,6 +659,34 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
         assert_eq!(driver.f.snapshot(), before, "{name}: DB1 must roll back");
         assert_eq!(driver.f.receipt().seq, execute.seq);
     }
+
+    let mut driver = Driver::new(Scrub {
+        pages: 1,
+        interval_cmd: 1,
+        interval_ms: 0,
+    });
+    driver.elect();
+    driver.hold_scrub = true;
+    driver.submit(1);
+    let execute = driver.held.take().unwrap();
+    let before = driver.f.snapshot();
+    let mut reply = driver.completion(&execute);
+    reply.receipt.local_digest.as_mut().unwrap()[0] ^= 1;
+    assert!(
+        driver
+            .f
+            .try_input(Input::ApplyResult {
+                frame: wire::encode_frame(&monsterft::local::LocalReply::completion(reply))
+                    .unwrap(),
+            })
+            .is_none(),
+        "tampered scrub digest must not publish a completion"
+    );
+    for proc in &driver.f.procs {
+        let error = proc.fatal_error().unwrap();
+        assert_eq!(error.code, Some(Code::MonsterIllegal));
+    }
+    assert_eq!(driver.f.snapshot(), before);
 }
 
 #[test]
@@ -679,16 +717,17 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
     driver.advance(600);
     assert_eq!(driver.executed.len(), executions);
     let reply = driver.completion(&execute);
+    let digest = reply.receipt.local_digest.unwrap();
     driver.hold_scrub = false;
     let out = driver.f.input(Input::ApplyResult {
-        reply: reply.into(),
+        frame: wire::encode_frame(&monsterft::local::LocalReply::completion(reply)).unwrap(),
     });
     driver.drive(out);
     let out = driver.f.rpc(
         "b",
         Rpc::MonsterOutcome {
             cmd_seq: execute.seq,
-            digest: [7; 16],
+            digest,
         },
     );
     driver.drive(out);

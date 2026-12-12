@@ -124,7 +124,10 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
         let receipt = f.receipt();
         assert!(
             f.try_input(Input::ApplyResult {
-                reply: reply.into()
+                frame: monsterft::wire::encode_frame(&monsterft::local::LocalReply::completion(
+                    reply
+                ))
+                .unwrap(),
             })
             .is_none(),
             "{case}"

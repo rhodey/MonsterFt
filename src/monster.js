@@ -151,7 +151,7 @@ class MonsterEngine extends RaftEngine {
     // Reports belong to this execution, including any received before Apply finishes.
     this.reports.clear()
     this.pendingApply = {
-      cid, seq, hash, tickCount: this.tickCount,
+      cid, term: record.term, seq, hash, tickCount: this.tickCount,
       count: entry?.scrub || entry?.repairComplete ? 1 : entry?.items.length ?? 0,
       scrub: entry?.scrub ?? null, repairComplete: entry?.repairComplete ?? null,
     }
@@ -404,6 +404,12 @@ class MonsterEngine extends RaftEngine {
     util.validate(utilm.monsterSchemas.outcomes, reply.outcomes, 'Apply outcomes', Err.RPC_ILLEGAL)
     if (reply.outcomes.length !== pending.count) {
       throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
+    }
+    if (pending.scrub || pending.repairComplete !== null) {
+      const expected = utilm.digestWireCmd(pending.term, receipt.seq, Buffer.alloc(0), reply.outcomes)
+      if (!utilm.asBuffer(receipt.local_digest).equals(expected)) {
+        throw failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_ILLEGAL)
+      }
     }
     this.recordApply(receipt, reply.outcomes)
     this.appliedSeq = receipt.seq

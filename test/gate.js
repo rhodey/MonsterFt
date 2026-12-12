@@ -373,7 +373,7 @@ test('Gate sends each ordered operation directly in its type field', async (t) =
     t.deepEqual(inputs.find(({ message }) => message.type === 'cluster_message').message.frame,
       remote, 'cluster message retains the original remote frame')
     const apply = inputs.find(({ message }) => message.type === 'apply_result').message
-    t.equal(apply.reply.type, 'ack', 'Apply completion keeps its own ACK type')
+    t.equal(wire.decodeFrame(apply.frame).type, 'ack', 'Apply completion keeps its own checksummed ACK frame')
     t.deepEqual(h.errors, [])
   } finally { await h.gate.close() }
   t.end()
@@ -512,7 +512,7 @@ test('Gate duplicate local CIDs reject the new request without replacing or send
     t.deepEqual(h.errors, [])
     const completion = executionReply(message)
     h.reply('apply', completion)
-    t.deepEqual(await first, completion, 'the original request still receives its reply')
+    t.deepEqual(wire.decodeFrame(await first), completion, 'the original request still receives its reply frame')
     t.equal(h.gate._requests.size, 0)
   } finally { await h.gate.close() }
   t.end()

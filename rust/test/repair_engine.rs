@@ -545,10 +545,7 @@ fn vote_counts_require_echoed_candidate_head_but_higher_terms_still_advance() {
 
 #[test]
 fn unreadable_scrub_result_fences_all_three_proc_files_without_advancing_receipt() {
-    use monsterft::{
-        protocol::{ApplyFailure, ApplyReply, ScrubRange},
-        storage,
-    };
+    use monsterft::{protocol::ScrubRange, storage};
     let mut f = Protocol::new(options());
     f.setup();
     let before = f.receipt();
@@ -569,11 +566,12 @@ fn unreadable_scrub_result_fences_all_three_proc_files_without_advancing_receipt
     let out = f.rpc("b", append(1, 0, 1, 1, Some(vec![entry])));
     let execute = executes(&out).remove(0);
     let out = f.input(Input::ApplyResult {
-        reply: ApplyReply::Failure(ApplyFailure {
+        frame: wire::encode_frame(&monsterft::local::LocalReply::Err {
             cid: execute.cid,
-            tick_count: execute.tick_count,
+            tick_count: Some(execute.tick_count),
             error: Error::new(Code::RepairOutside, "scrub page is unreadable"),
-        }),
+        })
+        .unwrap(),
     });
     assert_eq!(named(&out, "gate", "fence").len(), 1);
     assert_eq!(f.receipt(), before);

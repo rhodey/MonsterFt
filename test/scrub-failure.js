@@ -2,6 +2,7 @@ import test from 'tape'
 import { unpack } from 'msgpackr'
 import { protocol, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase, readState } from '../src/storage.js'
+import { digestWireCmd } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
 for (const phase of ['cmd', 'sync']) {
@@ -20,10 +21,11 @@ for (const phase of ['cmd', 'sync']) {
           type: 'ack', cid: replication.cid, term: engine.term, seq: command.cmdSeq,
         }, 'b')
         const execute = messages(committed, 'execute', 'apply')[0]
-        const digest = Buffer.alloc(16, 7)
-        f.complete(execute, [[0, {
-          pageCount: Number(f.db2.prepare('PRAGMA page_count').get().page_count), digest,
-        }]], digest)
+        const outcomes = [[0, {
+          pageCount: Number(f.db2.prepare('PRAGMA page_count').get().page_count), digest: Buffer.alloc(16, 7),
+        }]]
+        const digest = digestWireCmd(execute.term, execute.seq, Buffer.alloc(0), outcomes)
+        f.complete(execute, outcomes, digest)
         f.rpc({ type: 'monster_outcome', cmdSeq: command.cmdSeq, digest }, 'b')
       }
       t.equal(engine.leaderCommand.phase, phase, 'the requested append is awaiting commitment')
@@ -74,7 +76,8 @@ for (const [name, outcome, code] of [
       const execute = messages(committed, 'execute', 'apply')[0]
       const metadata = () => f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
       const before = metadata()
-      t.equal(f.complete(execute, [outcome], digest), undefined,
+      const expectedDigest = digestWireCmd(execute.term, execute.seq, Buffer.alloc(0), [outcome])
+      t.equal(f.complete(execute, [outcome], expectedDigest), undefined,
         'the invalid completion publishes no successful output')
       for (const proc of f.procs) {
         t.equal(proc._fatalError?.code, code, `${proc.role} reports the expected error code`)
@@ -84,3 +87,32 @@ for (const [name, outcome, code] of [
     t.end()
   })
 }
+
+test('scrub completion rejects mismatched local_digest with MONSTER_ILLEGAL', (t) => {
+  const f = protocol({
+    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
+  }).leader()
+  try {
+    const engine = f.proc.engine
+    const replication = engine.replication.get('b')
+    const committed = f.rpc({
+      type: 'ack', cid: replication.cid, term: engine.term, seq: engine.leaderCommand.cmdSeq,
+    }, 'b')
+    const execute = messages(committed, 'execute', 'apply')[0]
+    const metadata = () => f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
+    const before = metadata()
+    const outcomes = [[0, {
+      pageCount: Number(f.db2.prepare('PRAGMA page_count').get().page_count), digest,
+    }]]
+    const tampered = Buffer.from(digestWireCmd(execute.term, execute.seq, Buffer.alloc(0), outcomes))
+    tampered[0] ^= 1
+    t.equal(f.complete(execute, outcomes, tampered), undefined,
+      'tampered scrub digest publishes no successful output')
+    for (const proc of f.procs) {
+      t.equal(proc._fatalError?.code, Err.MONSTER_ILLEGAL, `${proc.role} reports MONSTER_ILLEGAL`)
+    }
+    t.deepEqual(metadata(), before, 'all DB1 metadata writes roll back')
+  } finally { f.close() }
+  t.end()
+})

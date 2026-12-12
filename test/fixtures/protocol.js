@@ -98,9 +98,9 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
       const receipt = { seq: execute.seq, entry_hash: execute.entryHash, local_digest: digest }
       db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
         .run(receipt.seq, receipt.entry_hash, digest)
-      return f.input('apply_result', { reply: {
+      return f.input('apply_result', { frame: encodeFrame({
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount, receipt, outcomes,
-      } })
+      }) })
     },
     setup() {
       const reply = f.rpc(append({ data: [record()], commitSeq: 0n }))

@@ -273,6 +273,7 @@ pub(crate) struct PendingCommand {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
     pub cid: String,
+    pub term: i64,
     pub seq: i64,
     pub hash: Hash,
     pub tick_count: i64,

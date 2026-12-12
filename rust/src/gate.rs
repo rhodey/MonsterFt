@@ -5,10 +5,7 @@ use crate::{
     diagnostics::{Diagnostics, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
-    protocol::{
-        self, ApplyCompletion, ApplyFailure, ApplyReply, CommandResult, Envelope, Event, Execute,
-        Outcome, State, Status,
-    },
+    protocol::{self, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
     repair::{
         pages,
         target::{Outgoing, RepairInstalled, RepairTarget},
@@ -1287,12 +1284,17 @@ impl GateRunner {
         {
             return Ok(());
         }
-        let message: Value = wire::decode_frame(&frame)?;
-        if local::kind(&message)? == "repair_db1_prepare_result" {
+        let payload = wire::verify_frame(&frame)?;
+        let envelope: local::LocalEnvelope<'_> = wire::decode_payload(payload)?;
+        let kind = envelope
+            .kind
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "message type is illegal"))?;
+        if kind == "repair_db1_prepare_result" {
             if self.stopped() {
                 return Ok(());
             }
-            let reply: RepairIdentity = local::decode_value(message)?;
+            let reply: RepairIdentity =
+                wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
             reply.session.validate(true)?;
             if !is_cid(&reply.cid) || !PROCS.contains(&from.as_str()) {
                 return Err(Error::new(
@@ -1316,7 +1318,7 @@ impl GateRunner {
             }
             return Ok(());
         }
-        if local::kind(&message)? == "repair_db2_inventory_result" {
+        if kind == "repair_db2_inventory_result" {
             if self.stopped() {
                 return Ok(());
             }
@@ -1326,12 +1328,13 @@ impl GateRunner {
                     "DB2 inventory sender is illegal",
                 ));
             }
-            let input: RepairInput = local::decode_value(message)?;
+            let input: RepairInput =
+                wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
             input.validate()?;
             return self.enqueue(Input::Repair(input));
         }
-        let cid = local::field(&message, "cid")
-            .and_then(Value::as_str)
+        let cid = envelope
+            .cid
             .ok_or_else(|| Error::new(Code::RpcIllegal, "local reply cid is illegal"))?;
         let key = (from.clone(), cid.to_owned());
         if let Some(Pending {
@@ -1341,7 +1344,7 @@ impl GateRunner {
         {
             let request = request.clone();
             let identity = request.identity();
-            let kind = local::kind(&message)?;
+            let message: Value = wire::decode_payload(payload)?;
             let outcome = match kind {
                 "ack" => {
                     self.requests.remove(&key);
@@ -1398,72 +1401,65 @@ impl GateRunner {
             };
             return self.enqueue(Input::Repair(input));
         }
-        let reply: LocalReply = wire::decode_frame(&frame)?;
-        if !is_cid(reply.cid()) {
+        if !is_cid(cid) {
             return Err(Error::new(Code::RpcIllegal, "local ack_err cid is illegal"));
         }
-        let key = (from.clone(), reply.cid().to_owned());
         let Some(pending) = self.requests.get(&key) else {
+            let _: LocalReply = wire::decode_payload(payload)?;
             return Ok(());
         };
+        if let Purpose::Apply(request) = &pending.purpose {
+            let expected = request.tick_count;
+            let header: local::ApplyHeader = wire::decode_payload(payload)?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(expected) {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyResult { frame });
+                }
+                local::ApplyHeader::Err { tick_count, error } => {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != expected {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    if error.code != Some(Code::RepairOutside) {
+                        return Err(error);
+                    }
+                    return self.enqueue(Input::ApplyResult { frame });
+                }
+            }
+        }
         let purpose = pending.purpose.clone();
+        let reply: LocalReply = wire::decode_payload(payload)?;
         if let LocalReply::Ack {
             tick_count,
             outputs,
             ..
         } = &reply
+            && let Purpose::Input(expected) = &purpose
+            && (*tick_count != Some(*expected)
+                || outputs.is_none()
+                || from != "procA" && outputs.as_ref().unwrap().iter().any(|p| p.len() != 8))
         {
-            match &purpose {
-                Purpose::Input(expected) => {
-                    if *tick_count != Some(*expected)
-                        || outputs.is_none()
-                        || from != "procA" && outputs.as_ref().unwrap().iter().any(|p| p.len() != 8)
-                    {
-                        return Err(Error::new(
-                            Code::MonsterIllegal,
-                            "Proc completion is illegal",
-                        ));
-                    }
-                }
-                Purpose::Apply(request) => {
-                    if *tick_count != Some(request.tick_count) {
-                        return Err(Error::new(
-                            Code::MonsterIllegal,
-                            "Apply completion tickCount is illegal",
-                        ));
-                    }
-                }
-                _ => {}
-            }
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Proc completion is illegal",
+            ));
         }
         self.requests.remove(&key);
         match reply {
-            LocalReply::Err {
-                cid,
-                tick_count,
-                error,
-            } => {
-                if let Purpose::Apply(request) = purpose {
-                    let tick_count = tick_count.ok_or_else(|| {
-                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
-                    })?;
-                    if tick_count != request.tick_count {
-                        return Err(Error::new(
-                            Code::MonsterIllegal,
-                            "Apply completion tickCount is illegal",
-                        ));
-                    }
-                    if error.code != Some(Code::RepairOutside) {
-                        return Err(error);
-                    }
-                    return self.enqueue(Input::ApplyResult {
-                        reply: ApplyReply::Failure(ApplyFailure {
-                            cid,
-                            tick_count,
-                            error,
-                        }),
-                    });
-                }
+            LocalReply::Err { error, .. } => {
                 if matches!(purpose, Purpose::Close) {
                     self.close_error.get_or_insert(error);
                     self.finish_close();
@@ -1473,16 +1469,13 @@ impl GateRunner {
                 }
             }
             LocalReply::Ack {
-                cid,
-                tick_count,
                 outputs,
                 selection,
                 state,
-                receipt,
-                outcomes,
                 page_count,
                 append_timeout,
                 repair,
+                ..
             } => match purpose {
                 Purpose::Hello => {
                     if PROCS.contains(&from.as_str()) {
@@ -1528,22 +1521,8 @@ impl GateRunner {
                 }
                 Purpose::Startup => self.startup_reply(&from, selection, state, page_count),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
-                Purpose::Apply(_) => {
-                    let reply = ApplyCompletion {
-                        cid,
-                        tick_count: tick_count.unwrap(),
-                        receipt: receipt
-                            .ok_or_else(|| Error::new(Code::RpcIllegal, "Apply receipt missing"))?,
-                        outcomes: outcomes.ok_or_else(|| {
-                            Error::new(Code::RpcIllegal, "Apply outcomes missing")
-                        })?,
-                    };
-                    self.enqueue(Input::ApplyResult {
-                        reply: reply.into(),
-                    })
-                }
+                Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::RepairPrepare => Ok(()),
-                Purpose::RepairApply(_) => unreachable!(),
                 Purpose::Close => {
                     self.finish_close();
                     Ok(())

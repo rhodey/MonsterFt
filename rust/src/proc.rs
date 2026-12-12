@@ -285,14 +285,61 @@ impl Proc {
             Input::Drain { client_id } => Task::Drain {
                 client_id: client_id.clone(),
             },
-            Input::ApplyResult { reply } => match reply {
-                protocol::ApplyReply::Completion(reply) => Task::Apply(reply.clone()),
-                protocol::ApplyReply::Failure(reply) => Task::ApplyError {
-                    cid: reply.cid.clone(),
-                    tick_count: reply.tick_count,
-                    error: reply.error.clone(),
-                },
-            },
+            Input::ApplyResult { frame } => {
+                // Gate accepted this checksum already. A failure here is local and terminal.
+                let payload = wire::verify_frame(frame)?;
+                let reply: LocalReply = wire::decode_payload(payload)
+                    .map_err(|error| error.with_code(Code::RpcIllegal))?;
+                match reply {
+                    LocalReply::Ack {
+                        cid,
+                        tick_count,
+                        receipt,
+                        outcomes,
+                        ..
+                    } => {
+                        let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc apply_result reply is illegal")
+                        })?;
+                        if !crate::repair::types::is_cid(&cid) {
+                            return Err(Error::new(
+                                Code::RpcIllegal,
+                                "Proc apply_result reply is illegal",
+                            ));
+                        }
+                        Task::Apply(protocol::ApplyCompletion {
+                            cid,
+                            tick_count,
+                            receipt: receipt.ok_or_else(|| {
+                                Error::new(Code::RpcIllegal, "Apply receipt missing")
+                            })?,
+                            outcomes: outcomes.ok_or_else(|| {
+                                Error::new(Code::RpcIllegal, "Apply outcomes missing")
+                            })?,
+                        })
+                    }
+                    LocalReply::Err {
+                        cid,
+                        tick_count,
+                        error,
+                    } => {
+                        let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc apply_result reply is illegal")
+                        })?;
+                        if !crate::repair::types::is_cid(&cid) {
+                            return Err(Error::new(
+                                Code::RpcIllegal,
+                                "Proc apply_result reply is illegal",
+                            ));
+                        }
+                        Task::ApplyError {
+                            cid,
+                            tick_count,
+                            error,
+                        }
+                    }
+                }
+            }
             Input::Repair(input) => Task::Repair(RepairTask::Input(input.clone())),
             Input::ClusterMessage { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.

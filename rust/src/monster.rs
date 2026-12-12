@@ -196,6 +196,7 @@ impl Engine {
         self.reports.clear();
         self.pending_apply = Some(PendingApply {
             cid: cid.clone(),
+            term,
             seq,
             hash,
             tick_count: ctx.tick_count,
@@ -741,6 +742,16 @@ impl Engine {
                 Code::MonsterIllegal,
                 "Apply outcome count does not match execution",
             ));
+        }
+        if pending.scrub.is_some() || pending.repair_complete.is_some() {
+            let expected =
+                crate::protocol::digest_cmd(pending.term, reply.receipt.seq, &[], &reply.outcomes)?;
+            if reply.receipt.local_digest != Some(expected) {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "Apply receipt digest does not match execution outcomes",
+                ));
+            }
         }
         self.record_apply(ctx, &reply, pending.scrub)?;
         self.repair.last_receipt = reply.receipt.clone();

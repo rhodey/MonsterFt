@@ -1,5 +1,5 @@
 //! Repair messages and configuration shared by the existing owners.
-use super::pages::{ImageInfo, RepairPage};
+use super::pages::ImageInfo;
 use crate::{
     Value,
     error::{Code, Error, Result},
@@ -165,10 +165,6 @@ pub(crate) struct InventoryResult {
     #[serde(with = "super::pages::hashes")]
     pub hashes: Vec<Hash>,
 }
-#[derive(Deserialize)]
-struct ReadResult {
-    pages: Vec<RepairPage>,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairInput {
@@ -225,8 +221,10 @@ impl RepairInput {
                     }
                 }
                 Self::RepairDb2ReadResult { .. } => {
-                    let result: ReadResult = crate::local::decode_value(value.clone())?;
-                    validate_pages(&result.pages)?;
+                    let pages = crate::local::field(value, "pages").ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "repair read pages are illegal")
+                    })?;
+                    validate_repair_pages(pages)?;
                 }
                 Self::RepairDb2ReleaseResult { .. } => {}
                 Self::RepairDb1PrepareFinish { .. } => unreachable!(),
@@ -446,21 +444,25 @@ impl RepairMessage {
         Ok(())
     }
 }
-fn validate_pages(pages: &[RepairPage]) -> Result<()> {
-    if pages
-        .iter()
-        .any(|p| !(1..=0xffff_fffe).contains(&p.pgno) || p.kind > 3)
-    {
-        return Err(Error::new(
-            Code::RpcIllegal,
-            "repair read pages are illegal",
-        ));
+pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
+    let bad = || Error::new(Code::RpcIllegal, "repair read pages are illegal");
+    let pages = value.as_array().ok_or_else(bad)?;
+    for page in pages {
+        let Some(pgno) = crate::local::field(page, "pgno").and_then(Value::as_u64) else {
+            return Err(bad());
+        };
+        let Some(kind) = crate::local::field(page, "type").and_then(Value::as_u64) else {
+            return Err(bad());
+        };
+        let Some(canonical) = crate::local::field(page, "canonical") else {
+            return Err(bad());
+        };
+        if !(1..=0xffff_fffe).contains(&pgno) || kind > 3 || !matches!(canonical, Value::Binary(_))
+        {
+            return Err(bad());
+        }
     }
     Ok(())
-}
-pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
-    let pages: Vec<RepairPage> = crate::local::decode_value(value.clone())?;
-    validate_pages(&pages)
 }
 pub(crate) fn validate_info(info: &ImageInfo) -> Result<()> {
     if info.page_count == 0

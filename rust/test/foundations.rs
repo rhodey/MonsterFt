@@ -281,7 +281,7 @@ fn executor_failed_input_skips_completion_and_clears_runnable_work() -> Result<(
 fn protocol_local_and_repair_validators_enforce_boundaries() {
     use monsterft::{
         local::{Input, OrderedInput},
-        protocol::{ApplyFailure, ApplyReply, Entry, Event, State, Status},
+        protocol::{Entry, Event, State, Status},
         repair::types::{RepairApplyRequest, RepairMessage, RepairSession},
         storage::Receipt,
     };
@@ -355,23 +355,23 @@ fn protocol_local_and_repair_validators_enforce_boundaries() {
     };
     assert_eq!(pinned.validate().unwrap_err().code, Some(Code::RpcIllegal));
 
-    // OrderedInput::validate checks ApplyResult reply cid and tick_count.
-    let bad_apply = OrderedInput {
+    // OrderedInput round-trips ApplyResult raw frames without altering bytes.
+    let raw = wire::encode_frame(&monsterft::local::LocalReply::Err {
+        cid: cid.clone(),
+        tick_count: Some(1),
+        error: Error::new(Code::ApplyError, "fail"),
+    })
+    .unwrap();
+    let apply_input = OrderedInput {
         cid: cid.clone(),
         tick_count: 1,
         timems: 10,
-        input: Input::ApplyResult {
-            reply: ApplyReply::Failure(ApplyFailure {
-                cid: "short".into(),
-                tick_count: 1,
-                error: Error::new(Code::ApplyError, "fail"),
-            }),
-        },
+        input: Input::ApplyResult { frame: raw.clone() },
     };
-    assert_eq!(
-        bad_apply.validate().unwrap_err().code,
-        Some(Code::RpcIllegal)
-    );
+    apply_input.validate().unwrap();
+    let decoded: OrderedInput =
+        wire::decode_frame(&wire::encode_frame(&apply_input).unwrap()).unwrap();
+    assert!(matches!(decoded.input, Input::ApplyResult { frame } if frame == raw));
 
     // Event::validate rejects overlapping sync agree/disagree and !quorum with agree.
     let status = Status {

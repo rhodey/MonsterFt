@@ -22,6 +22,20 @@ fn stopped() -> Error {
 fn value<T: Serialize>(item: T) -> Result<Value> {
     crate::wire::decode_payload(&crate::wire::encode_payload(&item)?)
 }
+fn pages_value(pages: Vec<RepairPage>) -> Value {
+    Value::Array(
+        pages
+            .into_iter()
+            .map(|page| {
+                fields(vec![
+                    ("pgno", page.pgno.into()),
+                    ("type", page.kind.into()),
+                    ("canonical", Value::Binary(page.canonical.to_vec())),
+                ])
+            })
+            .collect(),
+    )
+}
 fn fields(items: Vec<(&str, Value)>) -> Value {
     Value::Map(
         items
@@ -224,7 +238,7 @@ impl RepairDb2 {
                 }
                 RepairApplyRequest::RepairDb2Read { session, group, .. } => Ok(fields(vec![(
                     "pages",
-                    value(self.read(self.find(&session)?, group)?)?,
+                    pages_value(self.read(self.find(&session)?, group)?),
                 )])),
                 RepairApplyRequest::RepairDb2Inventory { session, .. } => {
                     let snapshot = self.find(&session)?;

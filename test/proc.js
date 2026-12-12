@@ -443,11 +443,11 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
       const committed = receive({ type: 'ack', term: 1n, cid: append.cid, seq: 0n })
       const execute = committed.outputs.map(wire.decodePayload)
         .find(({ to }) => to === 'apply').message
-      f.input(0, 'apply_result', { reply: {
+      f.input(0, 'apply_result', { frame: wire.encodeFrame({
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
         outcomes: [],
-      } })
+      }) })
       t.equal(proc.engine.appliedSeq, 0n, 'real election no-op and setup completed')
       proc.db.exec(`
         CREATE TRIGGER reject_cmd BEFORE INSERT ON raft_log WHEN NEW.seq = 1
@@ -469,7 +469,7 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
 })
 
 test('Proc independently matches Apply replies to the original execution identity', (t) => {
-  for (const kind of ['original', 'missing tick', 'delivery tick', 'number tick', 'wrong cid', 'missing cid']) {
+  for (const kind of ['original', 'corrupt frame', 'missing tick', 'delivery tick', 'number tick', 'wrong cid', 'missing cid']) {
     const f = fixture().startup()
     try {
       f.input(0, 'start')
@@ -492,7 +492,9 @@ test('Proc independently matches Apply replies to the original execution identit
       if (kind === 'number tick') { reply.tickCount = Number(execute.tickCount) }
       if (kind === 'wrong cid') { reply.cid = rpcId('unrelated-execution') }
       if (kind === 'missing cid') { delete reply.cid }
-      const completion = f.input(0, 'apply_result', { reply })
+      const frame = Buffer.from(wire.encodeFrame(reply))
+      if (kind === 'corrupt frame') { frame[frame.length - 1] ^= 0xff }
+      const completion = f.input(0, 'apply_result', { frame })
       const applied = readDatabase(f.paths.procA, (db) =>
         db.prepare('SELECT applied_seq FROM monsterft_meta').get().applied_seq)
       if (kind === 'original') {
@@ -500,8 +502,10 @@ test('Proc independently matches Apply replies to the original execution identit
         t.equal(applied, 0n, 'the completed setup receipt is copied')
         t.ok(proc.isOpen)
       } else {
-        const code = kind === 'delivery tick' || kind === 'wrong cid'
-          ? Err.MONSTER_ILLEGAL : Err.RPC_ILLEGAL
+        const code = kind === 'corrupt frame'
+          ? Err.FRAME_CORRUPT
+          : kind === 'delivery tick' || kind === 'wrong cid'
+            ? Err.MONSTER_ILLEGAL : Err.RPC_ILLEGAL
         t.equal(completion?.type, 'err', `${kind}: mismatched identity sends best-effort ERR`)
         t.equal(completion?.code, code)
         t.equal(f.events[0].find(({ type }) => type === 'error').value.code, code)
