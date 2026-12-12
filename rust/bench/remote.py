@@ -23,9 +23,6 @@ import sys
 import tempfile
 import time
 
-# Let glibc reuse SQLite journal and result buffers between commands.
-MALLOC_ENV = dict(MALLOC_TRIM_THRESHOLD_='8388608', MALLOC_MMAP_THRESHOLD_='8388608')
-
 
 def command(args, cwd=None):
     try:
@@ -40,7 +37,7 @@ def machine(root, artifacts):
                 revision=command(['git', 'rev-parse', 'HEAD'], root),
                 git_status=command(['git', 'status', '--short'], root),
                 filesystem=command(['df', '-h', str(artifacts)]),
-                allocator_env=MALLOC_ENV)
+                allocator='jemalloc' if platform.system() == 'Linux' else 'system')
     if platform.system() == 'Darwin':
         data['cpu'] = command(['sysctl', '-n', 'machdep.cpu.brand_string'])
         data['physical_cpus'] = command(['sysctl', '-n', 'hw.physicalcpu'])
@@ -126,7 +123,7 @@ def host_run(node, directory, binary):
         try:
             process = subprocess.Popen([binary, 'node', node, str(config_path)], stdout=log,
                                        stderr=subprocess.STDOUT, start_new_session=True,
-                                       env=os.environ | MALLOC_ENV | {'FT_IPC_POLL_US': str(config['ipc_poll_us'])})
+                                       env=os.environ | {'FT_IPC_POLL_US': str(config['ipc_poll_us'])})
         except BaseException:
             monitor.terminate()
             monitor.wait(timeout=5)
@@ -359,7 +356,7 @@ def main():
     p.add_argument('--remote-root',required=True);p.add_argument('--artifacts',required=True,type=Path)
     p.add_argument('--base-port',type=int,default=43000)
     p.add_argument('--warmup',type=float,default=10);p.add_argument('--seconds',type=float,default=30)
-    p.add_argument('--windows',default='1,32');p.add_argument('--repeats',type=int,default=3)
+    p.add_argument('--windows',default='1,16');p.add_argument('--repeats',type=int,default=3)
     p.add_argument('--batch-size',type=int,default=1)
     p.add_argument('--append-timeout-ms',type=int)
     p.add_argument('--leader',choices=('1','2','3'),help='pin elected leader across every trial (default: first trial leader)')

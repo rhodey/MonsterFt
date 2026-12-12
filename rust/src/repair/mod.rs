@@ -57,7 +57,7 @@ impl Engine {
 
     pub(crate) fn next_command(
         &mut self,
-        completing: Option<PendingCommand>,
+        completing: Option<(bool, bool)>,
     ) -> Result<Option<CommandRequest>> {
         if self.draining
             || self
@@ -80,13 +80,11 @@ impl Engine {
         }
         // decide() can append the next CMD together with a not-yet-applied SYNC.
         let count = i128::from(self.scrub_cmd_count)
-            + i128::from(completing.as_ref().is_some_and(|command| {
-                command.scrub.is_none() && command.repair_complete.is_none()
-            }));
+            + i128::from(
+                completing.is_some_and(|(scrub, repair_complete)| !scrub && !repair_complete),
+            );
         if let Some(scrub) = self.opts.scrub
-            && completing
-                .as_ref()
-                .is_none_or(|command| command.scrub.is_none())
+            && completing.is_none_or(|(has_scrub, _)| !has_scrub)
             && (self.scrub_due
                 || (scrub.interval_cmd > 0 && count >= i128::from(scrub.interval_cmd)))
         {
@@ -120,7 +118,7 @@ impl Engine {
     pub(crate) fn write_command_decision(
         &mut self,
         ctx: &mut Context<'_>,
-        command: PendingCommand,
+        command: &PendingCommand,
         seq: i64,
         hash: Hash,
         repair: i64,

@@ -259,25 +259,30 @@ impl Engine {
         else {
             return Err(Error::new(Code::MonsterCorrupt, "decision is not SYNC"));
         };
-        let command = self
-            .pending_command
-            .as_ref()
-            .filter(|c| c.seq == cmd_seq)
-            .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
-        let repair = if !quorum {
-            REPAIR_NO_QUORUM
-        } else if self.sync_agrees(&entry, &command.digest) {
-            REPAIR_NONE
-        } else {
-            REPAIR_OUTSIDE
+        let repair = {
+            let command = self
+                .pending_command
+                .as_ref()
+                .filter(|c| c.seq == cmd_seq)
+                .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
+            if !quorum {
+                REPAIR_NO_QUORUM
+            } else if self.sync_agrees(&entry, &command.digest) {
+                REPAIR_NONE
+            } else {
+                REPAIR_OUTSIDE
+            }
         };
+        let mut command = self.pending_command.take().unwrap();
+        if let Err(err) = self.write_command_decision(ctx, &command, seq, hash, repair) {
+            self.pending_command = Some(command);
+            return Err(err);
+        }
         let outcomes = if repair == REPAIR_NONE {
-            command.outcomes.clone()
+            command.outcomes.take()
         } else {
             None
         };
-        self.write_command_decision(ctx, command.clone(), seq, hash, repair)?;
-        self.pending_command = None;
         self.applied_seq = seq;
         self.repair_state = repair;
         self.reports.clear();
@@ -310,18 +315,18 @@ impl Engine {
         }
     }
     fn announce_outcome(&mut self, ctx: &mut Context<'_>) {
-        let Some(command) = self.pending_command.clone() else {
+        let Some((seq, digest)) = self.pending_command.as_ref().map(|c| (c.seq, c.digest)) else {
             return;
         };
         if self.state == State::Leader {
-            self.remember_report(ctx, self.id.clone(), command.digest);
+            self.remember_report(ctx, self.id.clone(), digest);
         } else if let Some(leader) = &self.leader {
             self.send(
                 ctx,
                 leader.clone(),
                 Rpc::MonsterOutcome {
-                    cmd_seq: command.seq,
-                    digest: command.digest,
+                    cmd_seq: seq,
+                    digest,
                 },
             );
         }
@@ -444,14 +449,18 @@ impl Engine {
                     })))
                 },
                 command.cmd_seq,
-                command.outcomes.clone(),
+                command.outcomes.take(),
             );
         }
         self.leader_command = Some(command);
         if has_quorum && !agrees {
             return self.fence_leader(ctx);
         }
-        if agrees && let Some(command) = self.next_command(self.pending_command.clone())? {
+        let completing = self
+            .pending_command
+            .as_ref()
+            .map(|c| (c.scrub.is_some(), c.repair_complete.is_some()));
+        if agrees && let Some(command) = self.next_command(completing)? {
             return self.append_command(ctx, command, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();

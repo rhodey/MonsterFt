@@ -16,6 +16,15 @@ use tokio::{
     task::LocalSet,
 };
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(target_os = "linux")]
+#[unsafe(export_name = "malloc_conf")]
+pub static MALLOC_CONF: &[u8] =
+    b"narenas:1,background_thread:false,dirty_decay_ms:30000,muzzy_decay_ms:30000,tcache_max:262144\0";
+
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Start {
     leader: String,
