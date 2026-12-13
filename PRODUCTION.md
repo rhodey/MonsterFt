@@ -117,18 +117,17 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 ## 2. Environment Variables
 
-All `FT_*` integer variables must be positive integers (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
+Environment variables cover lower-level defaults kept out of the main option structs — most deployments should never need to change them. All `FT_*` integer variables must be positive (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
 
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
-| `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Runtime | Maximum wire/IPC frame size in bytes (must exceed hash trailer and stay `<= u32::MAX`). |
-| `FT_NET_MAX_CONNECTIONS` | `64` | Runtime | Maximum concurrent inbound TCP connections accepted per node. |
-| `FT_NET_BODY_TIMEOUT_MS` | `10,000` | Runtime | Maximum milliseconds to receive a frame body once its 4-byte length header has started arriving. |
-| `FT_MAX_WAITERS` | `1,024` | Runtime | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
-| `FT_MAX_COMMANDS` | `1,024` | Runtime | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
-| `FT_MAX_REQUESTS` | `1,024` | Runtime | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
+| `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Wire | Maximum wire/IPC frame size in bytes (must exceed hash trailer and stay `<= u32::MAX`). |
+| `FT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
+| `FT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 4-byte length header has started arriving. |
+| `FT_MAX_WAITERS` | `1,024` | `Gate` | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
+| `FT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
+| `FT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
 | `FT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `FT_IPC_POLL_US=60` for low-latency Linux runs). |
-| `LIBSQLITE3_FLAGS` | `"SQLITE_ENABLE_DBPAGE_VTAB SQLITE_DEFAULT_DEFENSIVE"` | Build (`.cargo/config.toml`) | Required compile-time flags for `libsqlite3-sys` so SQLite exposes the `sqlite_dbpage` virtual table for online repair. |
 
 ---
 
