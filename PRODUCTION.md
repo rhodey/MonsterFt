@@ -159,5 +159,5 @@ let _ = supervisor.on_error(|err| eprintln!("supervisor error: {err:?}"));
 
 ## 4. Final Notes
 
-- **End-to-end application checksums:** Because `Gate` and callers sit outside 3-`Proc` redundancy, attach a checksum to commands before `Gate::append()` / `Gate::append_batch()`, verify it in `Apply` before writing DB2, and checksum `Apply` return values so callers can detect bit-flips across the `Gate`/client boundary.
-- **Allocator (`tikv-jemallocator`):** On Linux, the `monsterft` library crate stays allocator-agnostic, while production binaries benefit from using `tikv-jemallocator` instead of the default system allocator. See [rust/bench/README.md](rust/bench/README.md) for the exact allocator flags and benchmark details.
+- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are append. Also you'll choose to have your `Apply` function add checksums to return values, too. The situation is this library protects things at append time but what happens before append and what happens with the return value handed to you we can't control.
+- **Allocator (`tikv-jemallocator`):** On Linux the `monsterft` library stays allocator-agnostic. We've found that production binaries benefit from `tikv-jemallocator`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.
