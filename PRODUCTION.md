@@ -2,7 +2,7 @@
 
 ## 1. Configuration
 
-### Optimized for: 100 GB DB2 Cluster
+### How to Optimize: 100 GB DB2
 
 Each node stores two SQLite database types: **DB1** (three copies, one per `Proc`, holding Raft logs and protocol metadata) and **DB2** (one copy in `Apply`, holding application state). This example assumes a 100 GiB DB2 (`26,214,400` 4 KiB pages), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
 
@@ -117,7 +117,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 ## 2. Environment Variables
 
-Environment variables cover lower-level defaults kept out of the main option structs — most deployments should never need to change them. All `FT_*` integer variables must be positive (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
+Environment variables cover defaults kept out of the main option structs — most deployments should not need to change these. All `FT_*` integer variables must be positive (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
 
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
