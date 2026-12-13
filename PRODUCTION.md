@@ -133,8 +133,6 @@ Environment variables cover defaults kept out of the main option structs — mos
 
 ## 3. Events
 
-Wire diagnostics and protocol events across every running component:
-
 ```rust
 let _ = supervisor.on_open(|gate| {
     let _ = gate.on(EventKind::Change, |ev| { /* inspect leader, term, followers */ });
