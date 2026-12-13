@@ -55,7 +55,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | --- | --- | --- |
 | `quorum` | Majority (`floor(N/2)+1`) | Custom quorum size. |
 | `election_timeout` | `1,500` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. Raise when cross-AZ RTT is high or GC/IO pauses cause spurious elections. |
-| `append_timeout` | `1,500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution, and retried forwarded commands can execute twice — make commands idempotent. |
+| `append_timeout` | `1,500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
 | `keep.target` | `100,000` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |
 | `keep.trigger` | `102,000` | Prune threshold; must be strictly greater than `target` when enabled. |
 | `scrub.pages` | `1,024` | DB2 pages hashed per scrub step (`0` / `None` disables scrubbing and ignores both intervals). |
@@ -63,8 +63,8 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `scrub.interval_ms` | `30,000` ms | Milliseconds between scrubs (`0` disables timer trigger). At least one interval must be positive when `pages > 0`. |
 | `repair.pages` | `256` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
 | `repair.timeout` | `600,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (`0` disables repair). Both `pages` and `timeout` must be positive or both `0`. |
-| `rpc_max` | `1,024` | Max log entries per `append` replication RPC. |
-| `rpc_max_bytes` | `32 MiB` | Max entry payload bytes per `append` RPC. |
+| `rpc_max` | `1,024` | Max log entries per internal replication RPC. |
+| `rpc_max_bytes` | `32 MiB` | Max entry payload bytes per internal replication RPC. |
 
 #### `proc::Options`
 
@@ -82,7 +82,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `local_timeout` | `1,000` ms | Handshake/local RPC deadline to workers (`procA`/`B`/`C`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
 | `mailbox_capacity` | `1,024` | Pending message queue bound on `Gate`. |
-| `before_repair` | `None` (`true`) | Hook running after old DB owners exit; return `Ok(false)` to block automatic repair and keep the node stopped (useful for alerting or rate-limiting large rebuilds). |
+| `before_repair` | `None` (`true`) | Return `Ok(false)` to block automatic repair and keep the node stopped. |
 
 #### `net::tcpcluster::TcpOptions`
 
@@ -117,17 +117,17 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 ## 2. Environment Variables
 
-Environment variables cover defaults kept out of the main option structs — most deployments should not need to change these. All `FT_*` integer variables must be positive (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
+Environment variables cover defaults kept out of the main option structs — most deployments don't need to change these. All `FT_*` integer variables must be positive (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
 
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
-| `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Wire | Maximum wire/IPC frame size in bytes (must exceed hash trailer and stay `<= u32::MAX`). |
+| `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Wire | Maximum wire/IPC frame size in bytes. |
 | `FT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
 | `FT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 4-byte length header has started arriving. |
 | `FT_MAX_WAITERS` | `1,024` | `Gate` | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
 | `FT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
 | `FT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
-| `FT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `FT_IPC_POLL_US=60` for low-latency Linux runs). |
+| `FT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `FT_IPC_POLL_US=60` for low-latency Linux). |
 
 ---
 
