@@ -2,9 +2,9 @@
 
 ## 1. Configuration
 
-### Example: 100 GB DB2 Cluster
+### Optimized for: 100 GB DB2 Cluster
 
-Assumes 4 KiB SQLite pages (`26,214,400` pages for 100 GiB), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
+Each node stores two SQLite database types: **DB1** (three copies, one per `Proc`, holding Raft logs and protocol metadata) and **DB2** (one copy in `Apply`, holding application state). This example assumes a 100 GiB DB2 (`26,214,400` 4 KiB pages), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
 
 ```rust
 // Rust configuration (monsterft::{proc, engine, gate, repair, supervisor})
@@ -159,13 +159,13 @@ let _ = supervisor.on_error(|err| eprintln!("supervisor error: {err:?}"));
 | `Gate` | `GateEvent::Cmd { cmd_seq, cmd_count }` | Application batch committed (`cmd_count == 0` marks an internal protocol command such as scrub/repair). |
 | `Gate` | `GateEvent::Sync { ... }` | Result of command/scrub quorum verification: `cmd_seq`, `sync_seq`, `quorum`, `agree`, `disagree`, and `outcomes` (`Some(Vec<Outcome>)` when quorum agrees with this node; `None` otherwise). |
 | `Gate` | `on_warn`, `on_error`, `GateEvent::Close` | Non-fatal transport/protocol warnings, fatal node errors (`Error::code`), and `Gate` shutdown. |
-| `Supervisor` | `on_open`, `on_error`, `on_close` | New supervised `&Gate` ready, supervision/repair failure, and permanent stop. |
 | `Proc` / `Apply` (`diagnostics`) | `on_warn`, `on_error`, `on_close` | Per-worker diagnostics (`proc.diagnostics` / `apply.diagnostics`), e.g., local SQLite errors or generation conflicts. |
 | `TcpCluster` | `on_warn`, `on_error` | Connection/framing drops (`io::Error` via `on_warn`) and socket/listener failures (`io::Error` via `on_error`). |
+| `Supervisor` | `on_open`, `on_error`, `on_close` | New supervised `&Gate` ready, supervision/repair failure, and permanent stop. |
 
 ---
 
-## 4. Storage & Rust Performance
+## 4. Final Notes
 
-- **Filesystem:** Place DB1 and DB2 on local NVMe formatted with `ext4` mounted `noatime`. Avoid network filesystems (such as NFS or EFS) for SQLite WAL/SHM databases.
-- **Rust tuning:** On Linux, the `monsterft` library stays allocator-agnostic, while production binaries benefit from `tikv-jemallocator` configured as in [rust/bench/README.md](rust/bench/README.md) (`unprefixed_malloc_on_supported_platforms`, `narenas:1,background_thread:false,dirty_decay_ms:30000,muzzy_decay_ms:30000,tcache_max:262144`), combined with `FT_IPC_POLL_US=60`, `Gate::append_batch`, and multiple outstanding windows.
+- **End-to-end application checksums:** Because `Gate` and callers sit outside 3-`Proc` redundancy, attach a checksum to commands before `Gate::append()` / `Gate::append_batch()`, verify it in `Apply` before writing DB2, and checksum `Apply` return values so callers can detect bit-flips across the `Gate`/client boundary.
+- **Allocator (`tikv-jemallocator`):** On Linux, the `monsterft` library crate stays allocator-agnostic, while production binaries benefit from using `tikv-jemallocator` instead of the default system allocator. See [rust/bench/README.md](rust/bench/README.md) for the exact allocator flags and benchmark details.
