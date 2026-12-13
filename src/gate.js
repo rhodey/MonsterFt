@@ -11,6 +11,7 @@ import * as utilr from './repair/utilr.js'
 
 const PROCS = ['procA', 'procB', 'procC']
 const COMPONENTS = [...PROCS, 'apply']
+const DEFAULT_MAILBOX_CAPACITY = 1_024
 const noop = () => {}
 const nodeClosed = () => new Err.ErrorWithCode('node not open', Err.NODE_NOT_OPEN)
 const illegal = (message) => new Err.ErrorWithCode(message, Err.ARGUMENT_ILLEGAL)
@@ -45,7 +46,7 @@ class Gate extends EventEmitter {
     this.tickInterval = opts.tickInterval ?? 10
     this.localTimeout = opts.localTimeout ?? 1_000
     this.applyTimeout = opts.applyTimeout ?? null
-    this.mailboxCapacity = opts.mailboxCapacity ?? envPositiveInt('FT_MAILBOX_CAPACITY', 1_024)
+    this.mailboxCapacity = opts.mailboxCapacity ?? DEFAULT_MAILBOX_CAPACITY
     this.maxWaiters = envPositiveInt('FT_MAX_WAITERS', 1_024)
     this._appendTimeout = null
     if (opts.beforeRepair !== undefined && typeof opts.beforeRepair !== 'function') {

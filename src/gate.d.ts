@@ -25,6 +25,8 @@ export interface GateOptions {
   localTimeout?: number
   /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
+  /** Pending message queue bound; defaults to 1,024. */
+  mailboxCapacity?: number
   /** Runs after owner cleanup. Omission or true permits repair; false leaves the node stopped. */
   beforeRepair?: (context: RepairContext) => boolean | Promise<boolean>
 }

@@ -1982,22 +1982,21 @@ test('Gate rejects repair_db1_prepare_result whose session disagrees with the re
   t.end()
 })
 
-test('Gate enforces FT_MAILBOX_CAPACITY and FT_MAX_WAITERS overrides', async (t) => {
-  const prevCap = process.env.FT_MAILBOX_CAPACITY
+test('Gate enforces mailboxCapacity option and FT_MAX_WAITERS override', async (t) => {
   const prevWait = process.env.FT_MAX_WAITERS
-  process.env.FT_MAILBOX_CAPACITY = '2'
   process.env.FT_MAX_WAITERS = '2'
   const held = []
   let h
   try {
     h = harness({
+      opts: { mailboxCapacity: 2 },
       local({ to, message, complete }) {
         if (message.type !== 'append') { return false }
         held.push(() => complete(to, message, [client(message)]))
         return true
       },
     })
-    t.equal(h.gate.mailboxCapacity, 2, 'FT_MAILBOX_CAPACITY overrides default')
+    t.equal(h.gate.mailboxCapacity, 2, 'mailboxCapacity option overrides default')
     t.equal(h.gate.maxWaiters, 2, 'FT_MAX_WAITERS overrides default')
     await h.gate.open()
     const first = h.gate.append(Buffer.from('a'))
@@ -2015,7 +2014,6 @@ test('Gate enforces FT_MAILBOX_CAPACITY and FT_MAX_WAITERS overrides', async (t)
     await assert.rejects(h.gate.awaitEvent('change', () => false), { code: Err.SEND_ERROR })
     t.ok(h.gate.isOpen, 'waiter capacity rejection does not stop Gate')
   } finally {
-    if (prevCap === undefined) { delete process.env.FT_MAILBOX_CAPACITY } else { process.env.FT_MAILBOX_CAPACITY = prevCap }
     if (prevWait === undefined) { delete process.env.FT_MAX_WAITERS } else { process.env.FT_MAX_WAITERS = prevWait }
     if (h) { await h.gate.close() }
   }

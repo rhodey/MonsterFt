@@ -63,8 +63,8 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `scrub.interval_ms` | `30,000` ms | Milliseconds between scrubs (`0` disables timer trigger). At least one interval must be positive when `pages > 0`. |
 | `repair.pages` | `256` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
 | `repair.timeout` | `600,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (`0` disables repair). Both `pages` and `timeout` must be positive or both `0`. |
-| `rpc_max` | `FT_RPL_MAX` (`1,024`) | Max log entries per `append` replication RPC. Explicit value overrides `FT_RPL_MAX`. |
-| `rpc_max_bytes` | `FT_RPL_MAX_BYTES` (`32 MiB`) | Max entry payload bytes per `append` RPC. Explicit value overrides `FT_RPL_MAX_BYTES`. |
+| `rpc_max` | `1,024` | Max log entries per `append` replication RPC. |
+| `rpc_max_bytes` | `32 MiB` | Max entry payload bytes per `append` RPC. |
 
 #### `proc::Options`
 
@@ -81,15 +81,8 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `tick_interval` | `10` ms | Protocol clock cadence. |
 | `local_timeout` | `1,000` ms | Handshake/local RPC deadline to workers (`procA`/`B`/`C`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
-| `mailbox_capacity` | `FT_MAILBOX_CAPACITY` (`1,024`) | Pending message queue bound on `Gate`. Explicit value overrides `FT_MAILBOX_CAPACITY`. |
+| `mailbox_capacity` | `1,024` | Pending message queue bound on `Gate`. |
 | `before_repair` | `None` (`true`) | Hook running after old DB owners exit; return `Ok(false)` to block automatic repair and keep the node stopped (useful for alerting or rate-limiting large rebuilds). |
-
-#### `supervisor::SupervisorOptions`
-
-| Option | Default | Notes |
-| --- | --- | --- |
-| `restart_delay` | `1,000` ms | Backoff between supervision restart attempts. |
-| `startup_timeout` | `5,000` ms | Maximum wait for `Gate` + all 4 workers to open cleanly; raise if opening large DBs or cold caches takes > 5 s. |
 
 #### `net::tcpcluster::TcpOptions`
 
@@ -99,10 +92,10 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `reconnect_delay` | `250` ms | Delay before reconnecting a closed outgoing peer socket. |
 | `connect_timeout` | `5,000` ms | Outbound TCP connect timeout per attempt. |
 | `frames.max_frame_bytes` | `FT_MAX_FRAME_BYTES` (`64 MiB`) | Maximum single encoded frame size. |
-| `frames.max_queued_bytes` | `FT_MAX_QUEUED_BYTES` (`128 MiB`) | Outbound queued byte limit per peer connection (worst-case total `(N - 1) × limit`). |
-| `frames.max_queued_messages` | `FT_NET_MAX_QUEUED_MESSAGES` (`64`) | Outbound queued frame count limit per peer connection. |
-| `inbound_bytes` | `128 MiB` (`FT_MAX_QUEUED_BYTES`) | Shared inbound byte budget across all accepted peer sockets waiting for `recv()` (must be `>= max_frame_bytes + 4`). |
-| `inbound_messages` | `64` (`FT_NET_MAX_QUEUED_MESSAGES`) | Shared inbound channel capacity for decoded frames waiting for `recv()`. |
+| `frames.max_queued_bytes` | `max(128 MiB, 2 × max_frame_bytes)` | Outbound queued byte limit per peer connection (worst-case total `(N - 1) × limit`). |
+| `frames.max_queued_messages` | `64` | Outbound queued frame count limit per peer connection. |
+| `inbound_bytes` | `max(128 MiB, 2 × max_frame_bytes)` | Shared inbound byte budget across all accepted peer sockets waiting for `recv()` (must be `>= max_frame_bytes + 4`). |
+| `inbound_messages` | `64` | Shared inbound channel capacity for decoded frames waiting for `recv()`. |
 
 #### `net::ipc::IpcOptions`
 
@@ -110,8 +103,15 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | --- | --- | --- |
 | `namespace` | `None` | Named IPC directory and prefix (macOS `iceoryx2` only; unused on Linux `shmem-ipc`). |
 | `max_frame_bytes` | `FT_MAX_FRAME_BYTES` (`64 MiB`) | Maximum single encoded IPC frame size. |
-| `max_queued_bytes` | `FT_MAX_QUEUED_BYTES` (`128 MiB`) | Queued byte limit per IPC endpoint. |
-| `max_queued_messages` | `FT_NET_MAX_QUEUED_MESSAGES` (`64`) | Queued frame count limit per IPC endpoint. |
+| `max_queued_bytes` | `max(128 MiB, 2 × max_frame_bytes)` | Queued byte limit per IPC endpoint. |
+| `max_queued_messages` | `64` | Queued frame count limit per IPC endpoint. |
+
+#### `supervisor::SupervisorOptions`
+
+| Option | Default | Notes |
+| --- | --- | --- |
+| `restart_delay` | `1,000` ms | Backoff between supervision restart attempts. |
+| `startup_timeout` | `5,000` ms | Maximum wait for `Gate` + all 4 workers to open cleanly; raise if opening large DBs or cold caches takes > 5 s. |
 
 ---
 
@@ -122,16 +122,11 @@ All `FT_*` integer variables must be positive integers (`>= 1`), except `FT_IPC_
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
 | `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Runtime | Maximum wire/IPC frame size in bytes (must exceed hash trailer and stay `<= u32::MAX`). |
-| `FT_MAX_QUEUED_BYTES` | `max(128 MiB, 2 × FT_MAX_FRAME_BYTES)` | Runtime | Per-peer outbound TCP queue byte limit (`FrameOptions` / `TcpOptions` / `IpcOptions`). Total worst-case buffering across `N` peers is `(N - 1) × limit`. |
-| `FT_NET_MAX_QUEUED_MESSAGES` | `64` | Runtime | Per-peer outbound queued message limit. |
 | `FT_NET_MAX_CONNECTIONS` | `64` | Runtime | Maximum concurrent inbound TCP connections accepted per node. |
 | `FT_NET_BODY_TIMEOUT_MS` | `10,000` | Runtime | Maximum milliseconds to receive a frame body once its 4-byte length header has started arriving. |
-| `FT_MAILBOX_CAPACITY` | `1,024` | Runtime | Default `Gate` mailbox capacity (overridden by explicit `GateOptions::mailbox_capacity`). |
 | `FT_MAX_WAITERS` | `1,024` | Runtime | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
 | `FT_MAX_COMMANDS` | `1,024` | Runtime | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
 | `FT_MAX_REQUESTS` | `1,024` | Runtime | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
-| `FT_RPL_MAX` | `1,024` | Runtime | Default `engine::Options::rpc_max` (overridden by explicit `engine::Options`). |
-| `FT_RPL_MAX_BYTES` | `33,554,432` (`32 MiB`) | Runtime | Default `engine::Options::rpc_max_bytes` (overridden by explicit `engine::Options`). |
 | `FT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `FT_IPC_POLL_US=60` for low-latency Linux runs). |
 | `LIBSQLITE3_FLAGS` | `"SQLITE_ENABLE_DBPAGE_VTAB SQLITE_DEFAULT_DEFENSIVE"` | Build (`.cargo/config.toml`) | Required compile-time flags for `libsqlite3-sys` so SQLite exposes the `sqlite_dbpage` virtual table for online repair. |
 

@@ -59,14 +59,16 @@ impl Default for Scrub {
         }
     }
 }
+const DEFAULT_RPL_MAX: usize = 1024;
+const DEFAULT_RPL_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 impl Default for Options {
     fn default() -> Self {
         Self {
             election_timeout: 1500,
             append_timeout: 1500,
-            rpc_max: protocol::env_positive_usize("FT_RPL_MAX", 1024).unwrap_or(0),
-            rpc_max_bytes: protocol::env_positive_usize("FT_RPL_MAX_BYTES", 32 * 1024 * 1024)
-                .unwrap_or(0),
+            rpc_max: DEFAULT_RPL_MAX,
+            rpc_max_bytes: DEFAULT_RPL_MAX_BYTES,
             quorum: None,
             keep: Some(Retention::default()),
             scrub: Some(Scrub::default()),
