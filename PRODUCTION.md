@@ -133,8 +133,6 @@ Environment variables cover defaults kept out of the main option structs — mos
 
 ## 3. Events
 
-In general see [rust/example2/](/rust/example2), using the events makes sense there.
-
 | Emitter | Event / Hook | Payload / Meaning |
 | --- | --- | --- |
 | `Gate` | `GateEvent::Change(Status)` | Emitted on role/leader/term/follower changes: `Status { state, leader, term, seq, commit_seq, commit_term, followers }`. |
