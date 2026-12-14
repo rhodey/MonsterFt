@@ -37,7 +37,7 @@ python3 test/supervised_fault_smoke.py --no-build
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.800ms | 1.443ms |
+| 1 | 0.811ms | 1.443ms |
 | 256 | 1.867ms | 2.570ms |
 | 512 | 2.895ms | 3.496ms |
 | 1024 | 5.060ms | 5.642ms |

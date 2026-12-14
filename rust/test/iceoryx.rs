@@ -417,3 +417,128 @@ fn oversized_namespace_path_is_rejected_before_socket_creation() {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     });
 }
+
+fn walk_matching_files(
+    dir: &std::path::Path,
+    suffix: &str,
+    mut f: impl FnMut(&std::path::Path),
+) -> usize {
+    let mut matched = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(suffix))
+            {
+                f(&path);
+                matched += 1;
+            }
+        }
+    }
+    matched
+}
+
+#[test]
+fn cleanup_namespace_recovers_dead_node_missing_details() {
+    run(async {
+        let live_ns = TestNamespace::new();
+        let (live_a, live_b) = names();
+        let live_endpoint = IpcEndpoint::open(&live_a, &live_b, live_ns.options()).unwrap();
+        let live_before = shm_state_count(&live_ns.namespace.prefix);
+        assert!(live_before > 0);
+
+        let dead_ns = TestNamespace::new();
+        let (an, bn) = names();
+        let mut endpoint = IpcEndpoint::open(&an, &bn, dead_ns.options()).unwrap();
+        let mut child = ChildGuard(Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "namespace_child", "--nocapture"])
+                .env("MFT_NAMESPACE_DIR", &dead_ns.namespace.directory)
+                .env("MFT_NAMESPACE_PREFIX", &dead_ns.namespace.prefix)
+                .env("MFT_NAMESPACE_A", &an)
+                .env("MFT_NAMESPACE_B", &bn)
+                .spawn()
+                .unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), endpoint.ready())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut child = child.take();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(endpoint);
+
+        let removed = walk_matching_files(
+            &dead_ns.namespace.directory.join("nodes"),
+            ".details",
+            |path| std::fs::remove_file(path).unwrap(),
+        );
+        assert!(removed > 0);
+
+        dead_ns.cleanup();
+        assert_eq!(shm_state_count(&dead_ns.namespace.prefix), 0);
+        assert!(!dead_ns.namespace.directory.join("nodes").exists());
+        assert!(!dead_ns.namespace.directory.join("services").exists());
+        dead_ns.cleanup();
+
+        assert_eq!(shm_state_count(&live_ns.namespace.prefix), live_before);
+        let err = cleanup_namespace(&live_ns.namespace).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        drop(live_endpoint);
+        live_ns.cleanup();
+        assert_eq!(shm_state_count(&live_ns.namespace.prefix), 0);
+    });
+}
+
+#[test]
+fn cleanup_namespace_recovers_dead_node_corrupt_service_internal_error() {
+    run(async {
+        let dead_ns = TestNamespace::new();
+        let (an, bn) = names();
+        let mut endpoint = IpcEndpoint::open(&an, &bn, dead_ns.options()).unwrap();
+        let mut child = ChildGuard(Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "namespace_child", "--nocapture"])
+                .env("MFT_NAMESPACE_DIR", &dead_ns.namespace.directory)
+                .env("MFT_NAMESPACE_PREFIX", &dead_ns.namespace.prefix)
+                .env("MFT_NAMESPACE_A", &an)
+                .env("MFT_NAMESPACE_B", &bn)
+                .spawn()
+                .unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), endpoint.ready())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut child = child.take();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(endpoint);
+
+        let corrupted = walk_matching_files(
+            &dead_ns.namespace.directory.join("services"),
+            ".service",
+            |path| {
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"corrupt").unwrap();
+            },
+        );
+        assert!(corrupted > 0);
+
+        dead_ns.cleanup();
+        assert_eq!(shm_state_count(&dead_ns.namespace.prefix), 0);
+        assert!(!dead_ns.namespace.directory.join("nodes").exists());
+        assert!(!dead_ns.namespace.directory.join("services").exists());
+        dead_ns.cleanup();
+    });
+}

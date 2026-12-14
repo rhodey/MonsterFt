@@ -1,6 +1,6 @@
 [package]
 name = "monsterft"
-version = "0.5.5"
+version = "0.9.4"
 edition = "2024"
 rust-version = "1.94"
 license = "AGPL-3.0-only"
@@ -44,6 +44,10 @@ tikv-jemallocator = { version = "=0.8.0", features = ["unprefixed_malloc_on_supp
 [[test]]
 name = "foundations"
 path = "test/foundations.rs"
+
+[[test]]
+name = "diagnostics"
+path = "test/diagnostics.rs"
 
 [[test]]
 name = "apply"

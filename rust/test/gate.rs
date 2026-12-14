@@ -10,8 +10,31 @@ use monsterft::{
     storage::{Capture, ProcRole},
     wire,
 };
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::RwLock, time::Duration};
 use tokio::{sync::mpsc, task::LocalSet};
+
+static INBOX_ENV_LOCK: RwLock<()> = RwLock::new(());
+
+struct InboxEnvGuard(Option<String>);
+impl InboxEnvGuard {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var("FT_MAX_INBOX").ok();
+        // SAFETY: callers hold INBOX_ENV_LOCK exclusively while mutating FT_MAX_INBOX across Gate::new.
+        unsafe { std::env::set_var("FT_MAX_INBOX", value) };
+        Self(previous)
+    }
+}
+impl Drop for InboxEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold INBOX_ENV_LOCK exclusively until after this guard drops.
+        unsafe {
+            match &self.0 {
+                Some(value) => std::env::set_var("FT_MAX_INBOX", value),
+                None => std::env::remove_var("FT_MAX_INBOX"),
+            }
+        }
+    }
+}
 
 type Frame = (String, Bytes);
 struct Harness {
@@ -30,6 +53,16 @@ impl Harness {
         })
     }
     fn with_options(options: GateOptions) -> Self {
+        let _guard = INBOX_ENV_LOCK.read().unwrap();
+        Self::new_inner(options)
+    }
+    fn with_max_inbox(options: GateOptions, max_inbox: usize) -> Self {
+        let _lock = INBOX_ENV_LOCK.write().unwrap();
+        let value = max_inbox.to_string();
+        let _env = InboxEnvGuard::set(&value);
+        Self::new_inner(options)
+    }
+    fn new_inner(options: GateOptions) -> Self {
         let (local_tx, local) = mpsc::unbounded_channel();
         let (remote_tx, remote) = mpsc::unbounded_channel();
         let (error_tx, errors) = mpsc::unbounded_channel();
@@ -812,13 +845,16 @@ async fn late_close_wait_does_not_reinvoke_earlier_false_conditions() {
 async fn panicking_local_transport_stops_gate_and_reports_local_failure() {
     LocalSet::new()
         .run_until(async {
-            let (gate, runner) = Gate::new(
-                "a",
-                vec!["a".into(), "b".into(), "c".into()],
-                Box::new(|_, _| Ok(())),
-                Box::new(|_, _| panic!("local transport panicked")),
-                GateOptions::default(),
-            )
+            let (gate, runner) = {
+                let _guard = INBOX_ENV_LOCK.read().unwrap();
+                Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new(|_, _| panic!("local transport panicked")),
+                    GateOptions::default(),
+                )
+            }
             .unwrap();
             let errors = Rc::new(RefCell::new(Vec::new()));
             let capture = errors.clone();
@@ -1298,10 +1334,22 @@ async fn condition_shutdown_rejects_itself_and_all_other_ordinary_waits() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn rejected_shutdown_admission_does_not_mark_gate_stopped() {
-    let h = Harness::with_options(GateOptions {
-        mailbox_capacity: 1,
-        ..Default::default()
-    });
+    {
+        let _lock = INBOX_ENV_LOCK.write().unwrap();
+        let _env = InboxEnvGuard::set("0");
+        let err = match Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions::default(),
+        ) {
+            Ok(_) => panic!("zero FT_MAX_INBOX must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(err.code, Some(Code::ArgumentIllegal));
+    }
+    let h = Harness::with_max_inbox(GateOptions::default(), 1);
     drop(h.gate.open());
     assert_eq!(
         h.gate.close().await.unwrap_err().code,
@@ -1852,11 +1900,8 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
     LocalSet::new()
         .run_until(async {
             // 1. Drain rejects with SendError when ordered queue is full, without stopping Gate.
-            let opts = GateOptions {
-                mailbox_capacity: 4,
-                ..Default::default()
-            };
-            let mut h = Harness::with_options(opts.clone());
+            let opts = GateOptions::default();
+            let mut h = Harness::with_max_inbox(opts.clone(), 4);
             let driver = h.start();
             h.open().await;
             // Occupy in-flight slot + fill ordered queue to capacity (4).
@@ -1878,8 +1923,8 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
             h.close().await;
             driver.abort();
 
-            // 2. Saturated pre-open queue fatals startup at Stage::Ready instead of exceeding mailbox_capacity.
-            let mut h2 = Harness::with_options(opts);
+            // 2. Saturated pre-open queue fatals startup at Stage::Ready instead of exceeding FT_MAX_INBOX.
+            let mut h2 = Harness::with_max_inbox(opts, 4);
             let driver2 = h2.start();
             let open = h2.gate.open();
             let mut hello_cids = Vec::new();

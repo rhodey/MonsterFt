@@ -28,12 +28,10 @@ pub(crate) fn default_max_frame_bytes() -> usize {
     crate::wire::max_frame_bytes().unwrap_or(usize::MAX)
 }
 pub(crate) fn default_max_queued_bytes(max_frame_bytes: usize) -> usize {
-    let fallback = MAX_QUEUED_BYTES.max(max_frame_bytes.saturating_mul(2));
-    crate::protocol::env_positive_usize("FT_MAX_QUEUED_BYTES", fallback).unwrap_or(0)
+    MAX_QUEUED_BYTES.max(max_frame_bytes.saturating_mul(2))
 }
 pub(crate) fn default_max_queued_messages() -> usize {
-    crate::protocol::env_positive_usize("FT_NET_MAX_QUEUED_MESSAGES", MAX_QUEUED_MESSAGES)
-        .unwrap_or(0)
+    MAX_QUEUED_MESSAGES
 }
 pub(crate) fn default_max_connections() -> io::Result<usize> {
     crate::protocol::env_positive_usize("FT_NET_MAX_CONNECTIONS", MAX_CONNECTIONS)

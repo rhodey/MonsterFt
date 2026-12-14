@@ -1,7 +1,6 @@
 import net from 'node:net'
 import { Duplex } from 'node:stream'
 import * as Err from '../error.js'
-import { envPositiveInt } from '../util.js'
 import { maxFrameBytes as defaultMaxFrameBytes } from '../wire.js'
 
 const noop = () => {}
@@ -13,10 +12,8 @@ const KEEPALIVE_MS = 5_000
 
 function frameOptions(opts = {}) {
   const maxFrameBytes = opts.maxFrameBytes ?? defaultMaxFrameBytes()
-  const maxQueuedBytes = opts.maxQueuedBytes ??
-    envPositiveInt('FT_MAX_QUEUED_BYTES', Math.max(MAX_QUEUED_BYTES, maxFrameBytes * 2))
-  const maxQueuedMessages = opts.maxQueuedMessages ??
-    envPositiveInt('FT_NET_MAX_QUEUED_MESSAGES', MAX_QUEUED_MESSAGES)
+  const maxQueuedBytes = opts.maxQueuedBytes ?? Math.max(MAX_QUEUED_BYTES, maxFrameBytes * 2)
+  const maxQueuedMessages = opts.maxQueuedMessages ?? MAX_QUEUED_MESSAGES
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 0 || maxFrameBytes > 0xffff_ffff) {
     throw new Err.ErrorWithCode('illegal maxFrameBytes', Err.ARGUMENT_ILLEGAL)
   }

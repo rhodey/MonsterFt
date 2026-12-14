@@ -7,6 +7,7 @@
 
 use bytes::Bytes;
 use iceoryx2::{
+    node::{DeadNodeView, NodeCleanupFailure, NodeView},
     port::{
         listener::{Listener, ListenerWaitError},
         notifier::Notifier,
@@ -176,29 +177,58 @@ fn configuration(namespace: Option<&IpcNamespace>) -> io::Result<Config> {
 /// The caller still owns removal of its temporary directory.
 pub fn cleanup_namespace(namespace: &IpcNamespace) -> io::Result<()> {
     let config = configuration(Some(namespace))?;
+    let mut dead: Vec<DeadNodeView<ipc::Service>> = Vec::new();
     let mut error = None;
-    Node::<ipc::Service>::list(&config, |state| {
-        match state {
-            NodeState::Dead(view) => {
-                if let Err(e) = view.blocking_remove_stale_resources(Duration::from_secs(5)) {
-                    error = Some(other(e));
-                }
-            }
-            NodeState::Alive(_) => {
-                error = Some(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "IPC namespace still has a live owner",
-                ))
-            }
-            _ => error = Some(io::Error::other("IPC owner state is unavailable")),
+    Node::<ipc::Service>::list(&config, |state| match state {
+        NodeState::Dead(view) => {
+            dead.push(view);
+            CallbackProgression::Continue
         }
-        CallbackProgression::Continue
+        NodeState::Alive(_) => {
+            error = Some(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "IPC namespace still has a live owner",
+            ));
+            CallbackProgression::Stop
+        }
+        _ => {
+            error = Some(io::Error::other("IPC owner state is unavailable"));
+            CallbackProgression::Stop
+        }
     })
     .map_err(other)?;
-    match error {
-        Some(error) => Err(error),
-        None => cleanup_stale_shm_state(&namespace.prefix),
+    if let Some(error) = error {
+        return Err(error);
     }
+
+    let mut needs_dir_sweep = false;
+    let mut fatal_err: Option<io::Error> = None;
+    for view in dead {
+        if view.details().is_none() {
+            // Skip iceoryx2 cleanup when node details are absent so it cannot
+            // fall back to Config::global_config() outside this namespace.
+            needs_dir_sweep = true;
+            continue;
+        }
+        match view.blocking_remove_stale_resources(Duration::from_secs(5)) {
+            Ok(()) | Err(NodeCleanupFailure::ResourcesAlreadyCleanedUp) => {}
+            Err(NodeCleanupFailure::InternalError) => {
+                needs_dir_sweep = true;
+            }
+            Err(e) => {
+                fatal_err.get_or_insert_with(|| other(e));
+            }
+        }
+    }
+    if let Some(error) = fatal_err {
+        return Err(error);
+    }
+
+    cleanup_stale_shm_state(&namespace.prefix)?;
+    if needs_dir_sweep {
+        cleanup_stale_namespace_dir(namespace)?;
+    }
+    Ok(())
 }
 
 /// Sweep macOS iceoryx2 `/tmp/<prefix>*.shm_state` trampolines and unlink their
@@ -278,6 +308,65 @@ fn cleanup_stale_shm_state(prefix: &str) -> io::Result<()> {
         Some(err) => Err(err),
         None => Ok(()),
     }
+}
+
+/// Remove leftover iceoryx2 namespace state directories after every owner is dead.
+fn cleanup_stale_namespace_dir(namespace: &IpcNamespace) -> io::Result<()> {
+    let mut first_error = None;
+    for sub in ["nodes", "services"] {
+        if let Err(e) = std::fs::remove_dir_all(namespace.directory.join(sub))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            first_error.get_or_insert(e);
+        }
+    }
+    let entries = match std::fs::read_dir(&namespace.directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return first_error.map_or(Ok(()), Err);
+        }
+        Err(e) => {
+            first_error.get_or_insert(e);
+            return Err(first_error.unwrap());
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(&namespace.prefix) {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => {
+                if let Err(e) = std::fs::remove_dir_all(&path)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    first_error.get_or_insert(e);
+                }
+            }
+            Ok(_) => {
+                if let Err(e) = std::fs::remove_file(&path)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    first_error.get_or_insert(e);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn data_service(node: &Node<ipc::Service>, name: &str) -> io::Result<DataService> {
