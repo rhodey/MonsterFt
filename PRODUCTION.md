@@ -133,7 +133,7 @@ Environment variables cover defaults kept out of the main option structs — mos
 
 ## 3. Events
 
-In general see [rust/example1/](/rust/example1) and [rust/example2/](/rust/example2), using the events makes more sense there.
+In general see [rust/example2/](/rust/example2), using the events makes sense there.
 
 | Emitter | Event / Hook | Payload / Meaning |
 | --- | --- | --- |
@@ -142,7 +142,7 @@ In general see [rust/example1/](/rust/example1) and [rust/example2/](/rust/examp
 | `Gate` | `GateEvent::Cmd { cmd_seq, cmd_count }` | Application batch committed (`cmd_count == 0` marks an internal protocol command such as scrub/repair). |
 | `Gate` | `GateEvent::Sync { ... }` | Result of command/scrub quorum verification: `cmd_seq`, `sync_seq`, `quorum`, `agree`, `disagree`, and `outcomes` (`Some(Vec<Outcome>)` when quorum agrees with this node; `None` otherwise). |
 | `Gate` | `on_warn`, `on_error`, `GateEvent::Close` | Non-fatal transport/protocol warnings, fatal node errors (`Error::code`), and `Gate` shutdown. |
-| `Proc` / `Apply` (`diagnostics`) | `on_warn`, `on_error`, `on_close` | Per-worker warnings and errors (see [example1/](/rust/example1) and [example2/](/rust/example2)). |
+| `Proc` / `Apply` (`diagnostics`) | `on_warn`, `on_error`, `on_close` | Per-worker warnings and errors (see [rust/example2/](/rust/example2)). |
 | `TcpCluster` | `on_warn`, `on_error` | Connection/framing drops (`io::Error` via `on_warn`) and socket/listener failures (`io::Error` via `on_error`). |
 | `Supervisor` | `on_open`, `on_error`, `on_close` | New supervised `&Gate` ready, supervision/repair failure, and permanent stop. |
 
