@@ -11,7 +11,7 @@ import * as utilr from './repair/utilr.js'
 
 const PROCS = ['procA', 'procB', 'procC']
 const COMPONENTS = [...PROCS, 'apply']
-const DEFAULT_MAILBOX_CAPACITY = 1_024
+const DEFAULT_MAX_INBOX = 1_024
 const noop = () => {}
 const nodeClosed = () => new Err.ErrorWithCode('node not open', Err.NODE_NOT_OPEN)
 const illegal = (message) => new Err.ErrorWithCode(message, Err.ARGUMENT_ILLEGAL)
@@ -46,14 +46,14 @@ class Gate extends EventEmitter {
     this.tickInterval = opts.tickInterval ?? 10
     this.localTimeout = opts.localTimeout ?? 1_000
     this.applyTimeout = opts.applyTimeout ?? null
-    this.mailboxCapacity = opts.mailboxCapacity ?? DEFAULT_MAILBOX_CAPACITY
+    this.maxInbox = envPositiveInt('FT_MAX_INBOX', DEFAULT_MAX_INBOX)
     this.maxWaiters = envPositiveInt('FT_MAX_WAITERS', 1_024)
     this._appendTimeout = null
     if (opts.beforeRepair !== undefined && typeof opts.beforeRepair !== 'function') {
       throw illegal('beforeRepair must be a function')
     }
     this._beforeRepair = opts.beforeRepair
-    for (const name of ['tickInterval', 'localTimeout', 'applyTimeout', 'mailboxCapacity']) {
+    for (const name of ['tickInterval', 'localTimeout', 'applyTimeout']) {
       if (name === 'applyTimeout' && this.applyTimeout === null) { continue }
       if (!Number.isSafeInteger(this[name]) || this[name] < 1) {
         throw illegal(`${name} must be a positive safe integer`)
@@ -206,7 +206,7 @@ class Gate extends EventEmitter {
 
   _enqueue(input) {
     if (this._stopped) { return }
-    if (this._queue.length >= this.mailboxCapacity) {
+    if (this._queue.length >= this.maxInbox) {
       if (input.type === 'cluster_message') { return }
       if (input.type === 'tick') { this._tickQueued = false; return }
       this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
@@ -218,7 +218,7 @@ class Gate extends EventEmitter {
 
   _clientApiCall(type, fields = {}) {
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
-    if (this._queue.length >= this.mailboxCapacity || this._clients.size >= this.mailboxCapacity) {
+    if (this._queue.length >= this.maxInbox || this._clients.size >= this.maxInbox) {
       return Promise.reject(new Err.ErrorWithCode('Gate command capacity is exhausted', Err.SEND_ERROR))
     }
     const clientId = this._nextClientId()
@@ -426,7 +426,7 @@ class Gate extends EventEmitter {
   drainCmd() {
     if (this._drainWork !== null) { return this._drainWork }
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
-    if (this._queue.length >= this.mailboxCapacity || this._clients.size >= this.mailboxCapacity) {
+    if (this._queue.length >= this.maxInbox || this._clients.size >= this.maxInbox) {
       return Promise.reject(new Err.ErrorWithCode('Gate command capacity is exhausted', Err.SEND_ERROR))
     }
     this._drainWork = this._clientApiCall('drain').then(() => this.close())
@@ -693,7 +693,7 @@ class Gate extends EventEmitter {
       }
       const [ready] = await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
-      if (this._queue.length >= this.mailboxCapacity) {
+      if (this._queue.length >= this.maxInbox) {
         throw new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR)
       }
       this._open = true

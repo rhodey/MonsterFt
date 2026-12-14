@@ -173,18 +173,18 @@ impl Setup {
     }
 }
 
+const MAILBOX_CAPACITY: usize = 128;
+
 #[derive(Clone, Debug)]
 pub struct SupervisorOptions {
     pub restart_delay: Duration,
     pub startup_timeout: Duration,
-    pub mailbox_capacity: usize,
 }
 impl Default for SupervisorOptions {
     fn default() -> Self {
         Self {
             restart_delay: Duration::from_millis(1000),
             startup_timeout: Duration::from_secs(5),
-            mailbox_capacity: 128,
         }
     }
 }
@@ -236,13 +236,13 @@ impl Supervisor {
         F: FnMut() -> Fut + 'static,
         Fut: Future<Output = Result<Setup>> + 'static,
     {
-        if options.startup_timeout.is_zero() || options.mailbox_capacity == 0 {
+        if options.startup_timeout.is_zero() {
             return Err(Error::new(
                 Code::ArgumentIllegal,
-                "Supervisor startup timeout and mailbox capacity must be positive",
+                "Supervisor startup timeout must be positive",
             ));
         }
-        let (commands, receiver) = mpsc::channel(options.mailbox_capacity);
+        let (commands, receiver) = mpsc::channel(MAILBOX_CAPACITY);
         let view = Rc::new(RefCell::new(View {
             gate: None,
             stopped: false,

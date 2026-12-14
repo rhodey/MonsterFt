@@ -35,7 +35,6 @@ let gate_opts = monsterft::gate::GateOptions {
 let supervisor_opts = monsterft::supervisor::SupervisorOptions {
     restart_delay: Duration::from_millis(1_000),
     startup_timeout: Duration::from_secs(10),
-    ..Default::default()
 };
 ```
 
@@ -81,7 +80,6 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `tick_interval` | `10` ms | Protocol clock cadence. |
 | `local_timeout` | `1,000` ms | Handshake/local RPC deadline to workers (`procA`/`B`/`C`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
-| `mailbox_capacity` | `1,024` | Pending message queue bound on `Gate`. |
 | `before_repair` | `None` (`true`) | Return `Ok(false)` to block automatic repair and keep the node stopped. |
 
 #### `net::tcpcluster::TcpOptions`
@@ -124,6 +122,7 @@ Environment variables cover defaults kept out of the main option structs — mos
 | `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Wire | Maximum wire/IPC frame size in bytes. |
 | `FT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
 | `FT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 4-byte length header has started arriving. |
+| `FT_MAX_INBOX` | `1,024` | `Gate` | Maximum pending messages and client operations queued on `Gate`. |
 | `FT_MAX_WAITERS` | `1,024` | `Gate` | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
 | `FT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
 | `FT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |

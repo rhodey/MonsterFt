@@ -34,14 +34,13 @@ use tokio::{
     time::Instant,
 };
 
-const DEFAULT_MAILBOX_CAPACITY: usize = 1024;
+const DEFAULT_MAX_INBOX: usize = 1024;
 
 #[derive(Clone)]
 pub struct GateOptions {
     pub tick_interval: Duration,
     pub local_timeout: Duration,
     pub apply_timeout: Option<Duration>,
-    pub mailbox_capacity: usize,
     pub before_repair: Option<BeforeRepair>,
 }
 impl Default for GateOptions {
@@ -50,7 +49,6 @@ impl Default for GateOptions {
             tick_interval: Duration::from_millis(10),
             local_timeout: Duration::from_millis(1000),
             apply_timeout: None,
-            mailbox_capacity: DEFAULT_MAILBOX_CAPACITY,
             before_repair: None,
         }
     }
@@ -63,7 +61,6 @@ impl std::fmt::Debug for GateOptions {
             .field("tick_interval", &self.tick_interval)
             .field("local_timeout", &self.local_timeout)
             .field("apply_timeout", &self.apply_timeout)
-            .field("mailbox_capacity", &self.mailbox_capacity)
             .field("before_repair", &self.before_repair.is_some())
             .finish()
     }
@@ -179,16 +176,16 @@ impl Gate {
             || options
                 .apply_timeout
                 .is_some_and(|timeout| timeout.is_zero())
-            || options.mailbox_capacity == 0
         {
             return Err(Error::new(
                 Code::ArgumentIllegal,
-                "Gate timeouts and mailbox capacity must be positive",
+                "Gate timeouts must be positive",
             ));
         }
+        let max_inbox = protocol::env_positive_usize("FT_MAX_INBOX", DEFAULT_MAX_INBOX)?;
         let max_waiters = protocol::env_positive_usize("FT_MAX_WAITERS", 1024)?;
-        let (commands, command_rx) = mpsc::channel(options.mailbox_capacity);
-        let (incoming, incoming_rx) = mpsc::channel(options.mailbox_capacity);
+        let (commands, command_rx) = mpsc::channel(max_inbox);
+        let (incoming, incoming_rx) = mpsc::channel(max_inbox);
         let view = Rc::new(RefCell::new(View {
             status: Status {
                 state: State::Follower,
@@ -223,7 +220,7 @@ impl Gate {
             errors: errors.clone(),
             waiters: waiters.clone(),
         };
-        let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(options.mailbox_capacity);
+        let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(max_inbox);
         let runner = GateRunner {
             id,
             nodes,
@@ -274,6 +271,7 @@ impl Gate {
             listeners,
             waiters,
             leader_waiters: Vec::new(),
+            max_inbox,
             max_waiters,
         };
         Ok((gate, runner))
@@ -608,6 +606,7 @@ pub struct GateRunner {
     listeners: Listeners<(EventKind, Listener)>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
     leader_waiters: Vec<(bool, Reply<()>)>,
+    max_inbox: usize,
     max_waiters: usize,
 }
 impl GateRunner {
@@ -868,9 +867,7 @@ impl GateRunner {
                     let _ = reply.send(Err(self.error()));
                     return Ok(());
                 }
-                if self.queue.len() >= self.options.mailbox_capacity
-                    || self.clients.len() >= self.options.mailbox_capacity
-                {
+                if self.queue.len() >= self.max_inbox || self.clients.len() >= self.max_inbox {
                     let _ = reply.send(Err(Error::new(
                         Code::SendError,
                         "Gate command capacity is exhausted",
@@ -900,9 +897,7 @@ impl GateRunner {
                     let _ = reply.send(Err(Error::new(Code::Draining, "node draining")));
                     return Ok(());
                 }
-                if self.queue.len() >= self.options.mailbox_capacity
-                    || self.clients.len() >= self.options.mailbox_capacity
-                {
+                if self.queue.len() >= self.max_inbox || self.clients.len() >= self.max_inbox {
                     let _ = reply.send(Err(Error::new(
                         Code::SendError,
                         "Gate command capacity is exhausted",
@@ -985,7 +980,7 @@ impl GateRunner {
         Ok(())
     }
     fn enqueue(&mut self, input: Input) -> Result<()> {
-        if self.queue.len() >= self.options.mailbox_capacity {
+        if self.queue.len() >= self.max_inbox {
             return Err(Error::new(
                 Code::SendError,
                 "Gate ordered input capacity is exhausted",
@@ -1130,7 +1125,7 @@ impl GateRunner {
                     .ok_or_else(|| {
                         Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
                     })?;
-                if self.queue.len() >= self.options.mailbox_capacity {
+                if self.queue.len() >= self.max_inbox {
                     return Err(Error::new(
                         Code::SendError,
                         "Gate ordered input capacity is exhausted",
@@ -1269,7 +1264,7 @@ impl GateRunner {
             }
         }
         if self.next_tick.is_some_and(|deadline| deadline <= now) && !self.stopped() {
-            if !self.tick_queued && self.queue.len() < self.options.mailbox_capacity {
+            if !self.tick_queued && self.queue.len() < self.max_inbox {
                 self.enqueue(Input::Tick)?;
                 self.tick_queued = true;
             }
@@ -1342,7 +1337,7 @@ impl GateRunner {
         if let Err(error) = wire::verify_frame(&frame) {
             return self.warning(error.context("cluster frame: "));
         }
-        if self.queue.len() < self.options.mailbox_capacity {
+        if self.queue.len() < self.max_inbox {
             self.enqueue(Input::ClusterMessage { frame })?;
         }
         Ok(())

@@ -289,7 +289,6 @@ fn options() -> SupervisorOptions {
     SupervisorOptions {
         restart_delay: Duration::from_millis(5),
         startup_timeout: Duration::from_secs(2),
-        ..Default::default()
     }
 }
 
