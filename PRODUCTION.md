@@ -52,7 +52,6 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `quorum` | Majority (`floor(N/2)+1`) | Custom quorum size. |
 | `election_timeout` | `1,500` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. Raise when cross-AZ RTT is high or GC/IO pauses cause spurious elections. |
 | `append_timeout` | `1,500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
 | `keep.target` | `100,000` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |
