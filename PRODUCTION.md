@@ -149,4 +149,4 @@ Environment variables cover defaults kept out of the main option structs — mos
 ## 4. Final Notes
 
 - **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are append. Also you'll choose to have your `Apply` function add checksums to return values, too. The situation is this library protects things at append time but what happens before append and what happens with the return value handed to you we can't control.
-- **Allocator (`tikv-jemallocator`):** On Linux the `monsterft` library stays allocator-agnostic. We've found that production binaries benefit from `tikv-jemallocator`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.
+- **Allocator (`tikv-jemallocator`):** On Linux the `monsterft` library stays allocator-agnostic. We've found that production binaries benefit with `tikv-jemallocator`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.
