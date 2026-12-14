@@ -8,10 +8,11 @@ change and the return value.
 
 MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
 MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
-plus hardware faults.
+plus hardware faults. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
+and watch live!
 
 <a href="https://www.youtube.com/@rhodeyorbits8103/live">
-  <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="400">
+  <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
 </a>
 
 ## Minimal example
