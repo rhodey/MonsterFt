@@ -11,7 +11,7 @@ MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en
 plus hardware faults. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
 and watch live!
 
-<a href="https://www.youtube.com/@rhodeyorbits8103/live">
+<a href="https://www.youtube.com/@AmericanSmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
 </a>
 
