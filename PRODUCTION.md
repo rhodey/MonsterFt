@@ -61,15 +61,15 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `scrub.interval_ms` | `30,000` ms | Milliseconds between scrubs (`0` disables timer trigger). At least one interval must be positive when `pages > 0`. |
 | `repair.pages` | `256` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
 | `repair.timeout` | `600,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (`0` disables repair). Both `pages` and `timeout` must be positive or both `0`. |
-| `rpc_max` | `1,024` | Max log entries per internal replication RPC. |
-| `rpc_max_bytes` | `32 MiB` | Max entry payload bytes per internal replication RPC. |
+| `rpc_max` | `1,024` | Max log entries per replication RPC. |
+| `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
 
 #### `proc::Options`
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `protocol` | `engine::Options::default()` | Raft, replication, retention, scrub, and repair options. |
-| `local_timeout` | `1,000` ms | Local IPC/ack timeout between `Gate` and `proc*`. |
+| `protocol` | `engine::Options::default()` | From the above table. |
+| `local_timeout` | `1,000` ms | Local IPC/ack timeout between `Gate` and `Proc*`. |
 | `iter_step` | `1,024` | Max SQLite entries read per replication scan step. |
 
 #### `gate::GateOptions`
