@@ -10,6 +10,10 @@ MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
 MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
 plus hardware faults.
 
+<a href="https://www.youtube.com/@rhodeyorbits8103/live">
+  <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="400">
+</a>
+
 ## Minimal example
 
 Create at least three nodes with the same membership IDs:
