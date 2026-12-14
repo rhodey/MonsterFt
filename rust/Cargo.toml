@@ -46,6 +46,10 @@ name = "foundations"
 path = "test/foundations.rs"
 
 [[test]]
+name = "diagnostics"
+path = "test/diagnostics.rs"
+
+[[test]]
 name = "apply"
 path = "test/apply.rs"
 
