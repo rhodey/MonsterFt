@@ -1,14 +1,15 @@
 # MonsterFt
 
-MonsterFt is a fixed-membership replicated SQLite state machine. For each
-command (request), every available node executes the application and
-captures its database change as an [SQLite Session Extension](https://sqlite.org/sessionintro.html)
-patchset. The command succeeds when a configured quorum agrees on the database
-change and the return value.
+MonsterFt survives [Cosmic Radiation](https://en.wikipedia.org/wiki/Single-event_upset)
+and hardware faults and builds on crowd favorites Raft and SQLite. For each
+command (request), every available node in a cluster executes the application
+and captures its change as an [SQLite Session Extension](https://sqlite.org/sessionintro.html)
+patchset. The command succeeds when a quorum agrees on the database change
+and the return value.
 
-MonsterFt is built on top of standard, unmodified Raft. Raft orders commands;
-MonsterFt adds SQLite agreement above it. Why? [Cosmic Ray Bit-flips](https://en.wikipedia.org/wiki/Single-event_upset)
-plus hardware faults. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
+[DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
+reveals that even ECC RAM has an error rate of 1 error per 100 server-years
+(Earth). Thus a 100 server fleet is 1 error per 1 year. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
 and watch live!
 
 <a href="https://www.youtube.com/@AmericanSmeagol/live">
