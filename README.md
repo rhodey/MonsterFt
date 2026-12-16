@@ -12,7 +12,7 @@ reveals that even ECC RAM has an error rate of 1 error per 100 server-years
 (Earth). Thus a 100 server fleet is 1 error per 1 year. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
 and watch live!
 
-<a href="https://www.youtube.com/@AmericanSmeagol/live">
+<a href="https://www.youtube.com/@americansmeagol/live">
   <img src="https://lock.host/assets/demo-thumb.jpg" alt="Watch the 24/7 live demo" width="600">
 </a>
 
