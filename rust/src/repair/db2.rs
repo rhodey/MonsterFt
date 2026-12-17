@@ -1,7 +1,7 @@
 //! Apply's independent pinned DB2 reader; it never writes application pages.
 use super::{
     pages::{Inventory, RepairImage, RepairPage},
-    types::{AttemptKey, PinInfo, RepairApplyRequest, RepairResult, RepairSession},
+    types::{AttemptKey, PinInfo, RepairApplyRequest, RepairSession},
 };
 use crate::{
     Value,
@@ -43,6 +43,58 @@ fn fields(items: Vec<(&str, Value)>) -> Value {
             .map(|(key, value)| (key.into(), value))
             .collect(),
     )
+}
+fn session_value(session: &RepairSession) -> Value {
+    let mut items = vec![
+        ("target", Value::from(session.target.as_str())),
+        ("attempt", Value::from(session.attempt.as_str())),
+        ("leader", Value::from(session.leader.as_str())),
+        ("term", Value::from(session.term)),
+    ];
+    if let Some(seq) = session.seq {
+        items.push(("seq", Value::from(seq)));
+    }
+    if let Some(hash) = session.hash {
+        items.push(("hash", Value::Binary(hash.to_vec())));
+    }
+    fields(items)
+}
+fn error_entries(error: Error) -> Vec<(Value, Value)> {
+    let mut items = vec![
+        ("message".into(), Value::from(error.message)),
+        (
+            "code".into(),
+            error
+                .code
+                .map_or(Value::Nil, |code| Value::from(code.number())),
+        ),
+        (
+            "sqlCode".into(),
+            error.sql_code.map_or(Value::Nil, Value::from),
+        ),
+    ];
+    if let Some(stack) = error.stack {
+        items.push(("stack".into(), Value::from(stack)));
+    }
+    items
+}
+fn repair_result_value(
+    cid: u64,
+    session: &RepairSession,
+    result: Option<Value>,
+    error: Option<Error>,
+) -> Value {
+    let mut items = vec![
+        ("cid", Value::from(cid)),
+        ("session", session_value(session)),
+    ];
+    if let Some(result) = result {
+        items.push(("result", result));
+    }
+    if let Some(error) = error {
+        items.push(("error", Value::Map(error_entries(error))));
+    }
+    fields(items)
 }
 type InventoryWork = Shared<LocalBoxFuture<'static, Result<Inventory>>>;
 struct Snapshot {
@@ -261,13 +313,12 @@ impl RepairDb2 {
                                 ("type", "repair_db2_inventory_result".into()),
                                 (
                                     "reply",
-                                    value(RepairResult {
-                                        cid: identity.cid,
-                                        session: identity.session,
+                                    repair_result_value(
+                                        identity.cid,
+                                        &identity.session,
                                         result,
                                         error,
-                                    })
-                                    .expect("repair result encodes"),
+                                    ),
                                 ),
                             ]))
                         }
@@ -277,29 +328,84 @@ impl RepairDb2 {
                 }
             }
         })();
-        let session_value = value(&identity.session).expect("repair session encodes");
+        let session = session_value(&identity.session);
         let reply = match result {
             Ok(Value::Map(mut fields)) => {
                 fields.push(("type".into(), "ack".into()));
                 fields.push(("cid".into(), identity.cid.into()));
                 if !is_inventory {
-                    fields.push(("session".into(), session_value));
+                    fields.push(("session".into(), session));
                 }
                 Value::Map(fields)
             }
             Ok(_) => unreachable!(),
             Err(error) => {
-                let mut reply = value(error)
-                    .expect("repair error encodes")
-                    .as_map()
-                    .unwrap()
-                    .clone();
+                let mut reply = error_entries(error);
                 reply.push(("type".into(), "err".into()));
                 reply.push(("cid".into(), identity.cid.into()));
-                reply.push(("session".into(), session_value));
+                reply.push(("session".into(), session));
                 Value::Map(reply)
             }
         };
         Dispatch { reply, completion }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repair::types::RepairResult;
+
+    #[test]
+    fn manual_repair_values_match_serde_without_panicking() {
+        let session = RepairSession {
+            target: "c".into(),
+            attempt: "a".repeat(32),
+            leader: "a".into(),
+            term: 3,
+            seq: Some(9),
+            hash: Some([7; 16]),
+        };
+        assert_eq!(session_value(&session), value(&session).unwrap());
+
+        let mut error = Error::new(Code::RepairFailed, "boom");
+        error.sql_code = Some(11);
+        error.stack = Some("trace".into());
+        assert_eq!(
+            Value::Map(error_entries(error.clone())),
+            value(error.clone()).unwrap()
+        );
+
+        let result = RepairResult {
+            cid: 42,
+            session: session.clone(),
+            result: Some(fields(vec![("ok", true.into())])),
+            error: None,
+        };
+        assert_eq!(
+            repair_result_value(
+                result.cid,
+                &result.session,
+                result.result.clone(),
+                result.error.clone(),
+            ),
+            value(result).unwrap()
+        );
+
+        let err_result = RepairResult {
+            cid: 43,
+            session: session.clone(),
+            result: None,
+            error: Some(error),
+        };
+        assert_eq!(
+            repair_result_value(
+                err_result.cid,
+                &err_result.session,
+                err_result.result.clone(),
+                err_result.error.clone(),
+            ),
+            value(err_result).unwrap()
+        );
     }
 }

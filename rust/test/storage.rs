@@ -903,3 +903,27 @@ fn copy_apply_into_rejects_initial_negative_receipt_as_corrupt() {
         Some(Code::MonsterCorrupt)
     );
 }
+
+#[test]
+fn db1_and_db2_connections_enforce_defensive_mode_at_runtime() {
+    use rusqlite::config::DbConfig;
+    let locals = Locals::new();
+    let db1 = locals.stores[0].db().unwrap();
+    let db2 = &locals.apply;
+    for (name, db) in [("DB1", db1), ("DB2", db2)] {
+        assert!(
+            db.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap(),
+            "{name} must enable SQLITE_DBCONFIG_DEFENSIVE at runtime"
+        );
+        let page1: Vec<u8> = db
+            .query_row("SELECT data FROM sqlite_dbpage WHERE pgno = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            db.execute("UPDATE sqlite_dbpage SET data = ? WHERE pgno = 1", [&page1])
+                .is_err(),
+            "{name} must reject raw sqlite_dbpage writes"
+        );
+    }
+}

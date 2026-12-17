@@ -88,6 +88,7 @@ fn generation_template(page_size: usize) -> Result<Vec<u8>> {
             return Ok(template.clone());
         }
         let db = Connection::open_in_memory()?;
+        crate::storage::enable_defensive(&db)?;
         db.execute_batch(&format!("PRAGMA page_size = {page_size}"))?;
         // Zero is a deterministic placeholder, rejected by generation checks.
         create_generation(&db, &[0; 16])?;

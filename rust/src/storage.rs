@@ -249,6 +249,11 @@ pub(crate) fn schema(db: &Connection) -> Result<Vec<(String, String)>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+pub(crate) fn enable_defensive(db: &Connection) -> Result<()> {
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    Ok(())
+}
+
 pub fn read_database<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     if !file_exists(path)? {
         return Err(corrupt(format!("database is missing: {}", path.display())));
@@ -257,6 +262,7 @@ pub fn read_database<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<T>
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    enable_defensive(&db)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("BEGIN")?;
     let result = read(&db)?;
@@ -522,6 +528,7 @@ fn reset_damaged_db1(path: &Path, format: Db1Format) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let fresh = Connection::open(path)?;
+    enable_defensive(&fresh)?;
     fresh.busy_timeout(std::time::Duration::ZERO)?;
     fresh.execute_batch(&format!(
         "PRAGMA page_size={}; PRAGMA auto_vacuum={}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -766,6 +773,7 @@ pub fn open_apply_database(base: &Path, generation: &Digest) -> Result<Connectio
         std::fs::create_dir_all(parent)?;
     }
     let db = Connection::open(paths.apply)?;
+    enable_defensive(&db)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")?;
     if schema(&db)?.is_empty() {
@@ -1029,6 +1037,7 @@ impl ProtocolStore {
                         path,
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )?;
+                    enable_defensive(&db)?;
                     db.busy_timeout(std::time::Duration::ZERO)?;
                     db.execute_batch("BEGIN")?;
                     check_generation(&db, "monsterft_meta", &generation)?;

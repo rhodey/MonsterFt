@@ -183,6 +183,7 @@ pub struct RepairImage {
 impl RepairImage {
     pub fn pin(filename: impl AsRef<Path>, db2: bool) -> Result<Self> {
         let db = Connection::open_with_flags(filename, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        storage::enable_defensive(&db)?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         db.execute_batch("BEGIN")?;
         Self::from_connection(db, db2, "main")
@@ -516,6 +517,7 @@ impl RepairWriter {
             }
             fs::create_dir_all(directory(filename))?;
             let fresh = Connection::open(filename)?;
+            storage::enable_defensive(&fresh)?;
             fresh.busy_timeout(std::time::Duration::ZERO)?;
             fresh.execute_batch(&format!("PRAGMA page_size={page_size}; PRAGMA auto_vacuum={auto_vacuum};
                 PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE monsterft_repair_seed(value);"))?;
@@ -704,6 +706,7 @@ fn claim(
     election: Option<&Election>,
 ) -> Result<()> {
     let db = Connection::open(filename)?;
+    storage::enable_defensive(&db)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE")?;
     storage::claim_generation(&db, table, generation)?;
