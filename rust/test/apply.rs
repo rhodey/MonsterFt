@@ -1049,3 +1049,90 @@ async fn fatal_err_reply_and_db2_close_precede_error_listeners() {
     );
     assert_eq!(*order.borrow(), vec!["reply", "error", "close"]);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn scrub_flushes_pcache_to_detect_disk_flip() {
+    use monsterft::{protocol::ScrubRange, storage};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let callback = apply_sync(|db, command, _| {
+        if command.is_none() {
+            db.execute_batch("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT) STRICT")?;
+            return Ok(Value::Nil);
+        }
+        let body = "A".repeat(200);
+        db.execute("INSERT INTO blobs VALUES (1, ?)", [body])?;
+        let len: i64 = db.query_row("SELECT length(body) FROM blobs WHERE id = 1", [], |r| {
+            r.get(0)
+        })?;
+        Ok(len.into())
+    });
+    let mut apply = Apply::new("one", &path, callback).unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+    apply.execute(request(1, &[b"insert"])).await.unwrap();
+
+    let paths = storage::database_paths(&path).unwrap();
+    let (page_size, root_page, page_count): (usize, u32, u32) = {
+        let helper = rusqlite::Connection::open(&paths.apply).unwrap();
+        let _: (i64, i64, i64) = helper
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        let page_size: i64 = helper
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        let root_page: u32 = helper
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'blobs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let page_count: u32 = helper
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        (page_size as usize, root_page, page_count)
+    };
+
+    let scrub_req = |seq: i64, start: u32, count: u32| {
+        let mut req = request(seq, &[]);
+        req.items = Some(vec![]);
+        req.scrub = Some(ScrubRange {
+            start,
+            count,
+            cycle_end: page_count,
+        });
+        req
+    };
+
+    let baseline = apply.execute(scrub_req(2, root_page, 1)).await.unwrap();
+
+    // Mutate one byte of the blobs row directly on disk in DB2 (bypassing SQLite PCache).
+    let raw = std::fs::read(&paths.apply).unwrap();
+    let page_start = (root_page as usize - 1) * page_size;
+    let needle = vec![b'A'; 100];
+    let rel = raw[page_start..page_start + page_size]
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .expect("blobs page must be present in main DB2 file");
+    let offset = (page_start + rel) as u64;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&paths.apply)
+        .unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(b"B").unwrap();
+    file.sync_all().unwrap();
+
+    // Post-flip scrub must flush PCache via PRAGMA shrink_memory and observe the on-disk byte flip.
+    let after_flip = apply.execute(scrub_req(3, root_page, 1)).await.unwrap();
+    assert_ne!(after_flip.outcomes, baseline.outcomes);
+}

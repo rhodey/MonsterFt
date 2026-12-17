@@ -1,4 +1,4 @@
-//! Four-byte big-endian framing over ordinary plaintext TCP.
+//! Eight-byte checksummed big-endian framing over ordinary plaintext TCP.
 use bytes::{Buf, Bytes, BytesMut};
 use std::{
     io::{self, IoSlice},
@@ -10,6 +10,8 @@ use tokio::{
     net::{TcpStream, ToSocketAddrs},
 };
 
+pub const HEADER_BYTES: usize = 8;
+const FRAME_HEADER_MAGIC: u32 = 0x4d4e_5354;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_QUEUED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_QUEUED_MESSAGES: usize = 64;
@@ -23,6 +25,20 @@ const KEEPALIVE_INTERVAL_SECS: libc::c_int = 2;
 const KEEPALIVE_PROBES: libc::c_int = 3;
 #[cfg(target_os = "linux")]
 const TCP_USER_TIMEOUT_MS: libc::c_int = 10_000;
+
+pub fn frame_header_check(length: u32) -> u32 {
+    let mut x = length ^ FRAME_HEADER_MAGIC;
+    x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+    x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
+    x ^ (x >> 16)
+}
+
+pub fn encode_header(length: u32) -> [u8; HEADER_BYTES] {
+    let mut header = [0u8; HEADER_BYTES];
+    header[..4].copy_from_slice(&length.to_be_bytes());
+    header[4..].copy_from_slice(&frame_header_check(length).to_be_bytes());
+    header
+}
 
 pub(crate) fn default_max_frame_bytes() -> usize {
     crate::wire::max_frame_bytes().unwrap_or(usize::MAX)
@@ -62,7 +78,7 @@ impl Default for FrameOptions {
 impl FrameOptions {
     pub fn validate(&self) -> io::Result<()> {
         if self.max_frame_bytes > u32::MAX as usize
-            || self.max_queued_bytes < 4
+            || self.max_queued_bytes < HEADER_BYTES
             || self.max_queued_messages == 0
         {
             return Err(io::Error::new(
@@ -105,7 +121,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if let Some(len) = self.expected {
             return Ok(Some(len));
         }
-        while self.buf.len() < 4 {
+        while self.buf.len() < HEADER_BYTES {
             if self.buf.capacity() - self.buf.len() < MIN_READ_SPACE {
                 self.buf.reserve(READ_BUF_BYTES);
             }
@@ -120,9 +136,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 ));
             }
         }
-        let header: [u8; 4] = self.buf[..4].try_into().unwrap();
-        self.buf.advance(4);
-        let len = u32::from_be_bytes(header) as usize;
+        let header: [u8; HEADER_BYTES] = self.buf[..HEADER_BYTES].try_into().unwrap();
+        self.buf.advance(HEADER_BYTES);
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let check = u32::from_be_bytes(header[4..].try_into().unwrap());
+        if check != frame_header_check(length) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame header checksum differs",
+            ));
+        }
+        let len = length as usize;
         if len > self.max_frame_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -238,7 +262,7 @@ pub async fn write_frame(
             "TCP frame is too large",
         ));
     }
-    let header = (frame.len() as u32).to_be_bytes();
+    let header = encode_header(frame.len() as u32);
     let mut header_offset = 0;
     let mut payload_offset = 0;
     while header_offset < header.len() || payload_offset < frame.len() {

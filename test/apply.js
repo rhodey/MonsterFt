@@ -955,3 +955,52 @@ test('Apply promotes runtime SQLITE_CORRUPT/NOTADB/IOERR during callback to REPA
   }
   t.end()
 })
+
+test('Apply scrub flushes PCache so out-of-band on-disk bit-flips are observed', async (t) => {
+  const f = fixture((db, data, term, seq) => {
+    if (seq === 0n) {
+      db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT) STRICT')
+      return
+    }
+    db.prepare('INSERT INTO blobs VALUES (1, ?)').run('A'.repeat(200))
+    return db.prepare('SELECT body FROM blobs WHERE id = 1').get().body.length
+  })
+  try {
+    await f.start()
+    await f.execute(0n, null)
+    await f.execute(1n, [buf('insert')])
+    f.component.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+    const pageSize = Number(f.component.db.prepare('PRAGMA page_size').get().page_size)
+    const rootPage = Number(
+      f.component.db.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'blobs'").get().rootpage,
+    )
+    const pageCount = Number(f.component.db.prepare('PRAGMA page_count').get().page_count)
+    const baseline = await f.execute(2n, [], {
+      scrub: { start: rootPage, count: 1, cycleEnd: pageCount },
+    })
+    t.equal(baseline.type, 'ack', 'single-page baseline scrub succeeds')
+    // Read blobs row so rootPage is definitely warm in Apply SQLite PCache.
+    t.equal(f.component.db.prepare('SELECT length(body) AS n FROM blobs WHERE id = 1').get().n, 200n)
+
+    // Mutate the payload byte directly in DB2 on disk (bypassing SQLite PCache).
+    const db2Path = `${f.base}2`
+    const file = fs.readFileSync(db2Path)
+    const pageStart = (rootPage - 1) * pageSize
+    const markerOffset = file.indexOf(Buffer.from('A'.repeat(100)), pageStart)
+    t.ok(markerOffset >= pageStart && markerOffset < pageStart + pageSize,
+      'blobs page is present in main DB2 file')
+    const fd = fs.openSync(db2Path, 'r+')
+    try {
+      fs.writeSync(fd, Buffer.from('B'), 0, 1, markerOffset)
+    } finally { fs.closeSync(fd) }
+
+    // Next scrub must drop SQLite PCache via PRAGMA shrink_memory and observe the on-disk flip.
+    const afterFlip = await f.execute(3n, [], {
+      scrub: { start: rootPage, count: 1, cycleEnd: pageCount },
+    })
+    t.equal(afterFlip.type, 'ack', 'post-flip scrub returns digest')
+    t.notDeepEqual(afterFlip.outcomes[0][1].digest, baseline.outcomes[0][1].digest,
+      'scrub flushes PCache and detects out-of-band on-disk page bit-flip')
+  } finally { await f.close() }
+  t.end()
+})

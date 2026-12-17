@@ -66,16 +66,19 @@ fn framing_empty_fragmented_combined_and_cancelled_read() {
     run(async {
         let (mut writer, reader) = tokio::io::duplex(64);
         let mut reader = FrameReader::new(reader, 32).unwrap();
-        writer.write_all(&[0, 0]).await.unwrap();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&tcp::encode_header(3));
+        stream.extend_from_slice(b"abc");
+        stream.extend_from_slice(&tcp::encode_header(0));
+        stream.extend_from_slice(&tcp::encode_header(1));
+        stream.push(b'x');
+        writer.write_all(&stream[..2]).await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(5), reader.recv())
                 .await
                 .is_err()
         );
-        writer
-            .write_all(&[0, 3, b'a', b'b', b'c', 0, 0, 0, 0, 0, 0, 0, 1, b'x'])
-            .await
-            .unwrap();
+        writer.write_all(&stream[2..]).await.unwrap();
         assert_eq!(
             reader.recv().await.unwrap(),
             Some(Bytes::from_static(b"abc"))
@@ -89,16 +92,29 @@ fn framing_empty_fragmented_combined_and_cancelled_read() {
 #[test]
 fn framing_checks_length_before_payload_and_detects_partial_eof() {
     run(async {
-        let (mut writer, reader) = tokio::io::duplex(8);
+        let (mut writer, reader) = tokio::io::duplex(16);
         let mut reader = FrameReader::new(reader, 3).unwrap();
-        writer.write_all(&4u32.to_be_bytes()).await.unwrap();
+        writer.write_all(&tcp::encode_header(4)).await.unwrap();
         assert_eq!(
             reader.recv().await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        let (mut writer, reader) = tokio::io::duplex(8);
+        // Any single-bit flip in the 8-byte header is rejected immediately without reading body.
+        assert_eq!(tcp::frame_header_check(0), 0xe139_11d7);
+        for bit in 0..64usize {
+            let (mut writer, reader) = tokio::io::duplex(16);
+            let mut reader = FrameReader::new(reader, 64 * 1024 * 1024).unwrap();
+            let mut header = tcp::encode_header(200);
+            header[bit / 8] ^= 1 << (bit % 8);
+            writer.write_all(&header).await.unwrap();
+            let err = reader.recv().await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "frame header checksum differs");
+        }
+        let (mut writer, reader) = tokio::io::duplex(16);
         let mut reader = FrameReader::new(reader, 20).unwrap();
-        writer.write_all(&[0, 0, 0, 5, 1, 2]).await.unwrap();
+        writer.write_all(&tcp::encode_header(5)).await.unwrap();
+        writer.write_all(&[1, 2]).await.unwrap();
         writer.shutdown().await.unwrap();
         assert!(reader.recv().await.is_err());
     });
@@ -115,8 +131,8 @@ fn partial_vectored_writes_preserve_exact_bytes() {
         let recv = async {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await.unwrap();
-            assert_eq!(&bytes[..4], &4096u32.to_be_bytes());
-            assert_eq!(&bytes[4..], &frame);
+            assert_eq!(&bytes[..tcp::HEADER_BYTES], &tcp::encode_header(4096));
+            assert_eq!(&bytes[tcp::HEADER_BYTES..], &frame);
         };
         tokio::join!(send, recv);
     });
@@ -230,7 +246,7 @@ fn malformed_peer_warns_without_stopping_local_transport() {
             }
         });
         let mut bad = TcpStream::connect(address).await.unwrap();
-        bad.write_all(&9u32.to_be_bytes()).await.unwrap();
+        bad.write_all(&tcp::encode_header(9)).await.unwrap();
         let mut byte = [0];
         assert_eq!(bad.read(&mut byte).await.unwrap(), 0);
         while !warned.get() {
@@ -261,13 +277,13 @@ fn queue_budget_includes_prefix_until_write_completion() {
     run(async {
         let members = peers(&["a", "b"]);
         let mut opts = options();
-        opts.frames.max_queued_bytes = 8;
+        opts.frames.max_queued_bytes = 12;
         let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
         let mut b = TcpCluster::open("b", members, options()).await.unwrap();
         connected(&a.sender(), &["b"]).await;
         let sender = a.sender();
         assert!(sender.send("b", Bytes::from_static(b"1234")).unwrap());
-        assert_eq!(sender.queued_bytes("b"), 8);
+        assert_eq!(sender.queued_bytes("b"), 12);
         assert!(!sender.send("b", Bytes::new()).unwrap());
         assert!(a.is_open());
         assert_eq!(
@@ -288,7 +304,7 @@ fn listener_panic_stops_helper_and_later_error_listeners_run() {
     run(async {
         let members = peers(&["a", "b"]);
         let mut opts = options();
-        opts.frames.max_queued_bytes = 4;
+        opts.frames.max_queued_bytes = 8;
         let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
         let mut b = TcpCluster::open("b", members, options()).await.unwrap();
         connected(&a.sender(), &["b"]).await;
@@ -346,9 +362,10 @@ fn connection_carries_raw_length_then_payload() {
                 .is_err()
         );
         a.sender().send("b", Bytes::from_static(b"abc")).unwrap();
-        let mut frame = [0; 7];
+        let mut frame = [0; tcp::HEADER_BYTES + 3];
         socket.read_exact(&mut frame).await.unwrap();
-        assert_eq!(&frame, b"\0\0\0\x03abc");
+        assert_eq!(&frame[..tcp::HEADER_BYTES], &tcp::encode_header(3));
+        assert_eq!(&frame[tcp::HEADER_BYTES..], b"abc");
         a.close().await.unwrap();
     });
 }
@@ -393,9 +410,10 @@ fn reconnect_never_replays_old_connection_queue() {
                 .is_err()
         );
         a.sender().send("b", Bytes::from_static(b"new")).unwrap();
-        let mut frame = [0; 7];
+        let mut frame = [0; tcp::HEADER_BYTES + 3];
         replacement.read_exact(&mut frame).await.unwrap();
-        assert_eq!(&frame, b"\0\0\0\x03new");
+        assert_eq!(&frame[..tcp::HEADER_BYTES], &tcp::encode_header(3));
+        assert_eq!(&frame[tcp::HEADER_BYTES..], b"new");
         a.close().await.unwrap();
     });
 }
@@ -475,7 +493,7 @@ fn frame_reader_incremental_and_message_count_limit() {
         let (mut client, server) = tokio::io::duplex(64);
         let mut reader = FrameReader::new(server, 16 * 1024 * 1024).unwrap();
         client
-            .write_all(&(16 * 1024 * 1024u32).to_be_bytes())
+            .write_all(&tcp::encode_header(16 * 1024 * 1024))
             .await
             .unwrap();
         client.write_all(b"tiny").await.unwrap();
@@ -558,13 +576,13 @@ fn stalled_body_timeout_releases_inbound_budget_for_healthy_peer() {
         let members = peers(&["a", "b"]);
         let mut opts = options();
         opts.frames.max_frame_bytes = 256;
-        opts.inbound_bytes = 260;
+        opts.inbound_bytes = 264;
         let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
         let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
 
         // Stalled peer sends a 256-byte header, pinning 100% of inbound_bytes, then sends nothing.
         let mut stalled = TcpStream::connect(addr).await.unwrap();
-        stalled.write_all(&256u32.to_be_bytes()).await.unwrap();
+        stalled.write_all(&tcp::encode_header(256)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         // Healthy peer sends a small frame while budget is pinned; must arrive once stalled peer times out.
@@ -591,7 +609,7 @@ fn mixed_size_budget_waiters_reentrant_warn_and_recv_after_stop() {
         let members = peers(&["a", "b"]);
         let mut opts = options();
         opts.frames.max_frame_bytes = 200;
-        opts.inbound_bytes = 204;
+        opts.inbound_bytes = 208;
         let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
         let addr = (Ipv4Addr::LOCALHOST, members["a"].port);
 
@@ -630,7 +648,7 @@ fn mixed_size_budget_waiters_reentrant_warn_and_recv_after_stop() {
         // Re-entrant warn listener (calling send on a full queue) must not panic or fatal TcpCluster.
         let members = peers(&["a", "b"]);
         let mut opts = options();
-        opts.frames.max_queued_bytes = 4;
+        opts.frames.max_queued_bytes = 8;
         let mut a = TcpCluster::open("a", members.clone(), opts).await.unwrap();
         let mut b = TcpCluster::open("b", members, options()).await.unwrap();
         connected(&a.sender(), &["b"]).await;

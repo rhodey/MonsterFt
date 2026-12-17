@@ -205,6 +205,8 @@ class MonsterApply extends EventEmitter {
         if (msg.scrub) {
           let result
           try {
+            // Drop clean SQLite PCache pages so scrub reads through to OS/storage.
+            db.exec('PRAGMA shrink_memory')
             result = readDb2Range(db, msg.scrub)
           } catch (err) {
             err = Err.wrapError(err)

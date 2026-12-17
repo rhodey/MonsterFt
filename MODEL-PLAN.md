@@ -194,7 +194,24 @@ All three items are **fully completed** across JavaScript and Rust (`0.9.5-model
 
 ---
 
-## 9. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 9. Completed: Tier 2 — Cache-Bypassing `DB2` Scrub & Checksummed TCP Frame Headers
+
+> **`MODEL.md` Tier 2:** `OS page cache / SQLite PCache masks disk rot from scrub`  
+> **`MODEL.md` Tier 2:** `TCP framing desync (unchecksummed 4-byte length prefix)`
+
+Both items are **fully completed** across JavaScript and Rust (`0.9.5-model` in MonsterFt, and TCP framing in MonsterXt `0.9.1-model`):
+
+- **Cache-bypassing `DB2` scrub (MonsterFt JS & Rust):**
+  - **Locations:** [src/apply.js](src/apply.js), [rust/src/apply.rs](rust/src/apply.rs).
+  - Before `readDb2Range` / `read_db2_range` runs inside a `scrub` command, `Apply` executes `PRAGMA shrink_memory` on its live `DB2` connection (dropping clean SQLite `PCache` pages in both JS and Rust so silent `PCache` DRAM rot and on-disk changes are not masked).
+  - On Linux, Rust `Apply` additionally invokes `libc::posix_fadvise(..., POSIX_FADV_DONTNEED)` on page 1, the scrubbed `DB2` byte slice `[(start - 1) * pageSize .. +count * pageSize)`, and `DB2-wal` (`0, 0`), forcing media readback without harming hot pages outside the scrub window. Node.js intentionally stays free of custom native addons (documented in [doc/APPLY.md](doc/APPLY.md)).
+- **8-byte checksummed stream/TCP frame header (MonsterFt & MonsterXt, JS & Rust):**
+  - **Locations:** MonsterFt [src/net/stream.js](src/net/stream.js), [src/net/stream.d.ts](src/net/stream.d.ts), [rust/src/net/tcp.rs](rust/src/net/tcp.rs), [rust/src/net/tcpcluster.rs](rust/src/net/tcpcluster.rs); MonsterXt `src/net/stream.js`, `src/net/stream.d.ts`, `rust/src/net/tcp.rs`, `rust/src/net/tcpcluster.rs`.
+  - Replaced the unchecksummed 4-byte big-endian length prefix with an 8-byte header `[u32be length][u32be fmix32(length ^ 0x4d4e5354)]`. Any bit-flip in `length` or `headerCheck` (or all-zero garbage) is rejected immediately on byte 8 with `FRAME_CORRUPT` / `InvalidData` and closes the socket immediately instead of stalling for `bodyTimeout` (10s) or desynchronizing the TCP stream.
+
+---
+
+## 10. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -222,7 +239,7 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 10. Operational & Deferred Decisions
+## 11. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
 - **Blank-Disk Replacement Public API / Guard:** **Deferred.** Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); replacement nodes joining an already-running cluster must enter `RepairTarget` rather than cold-booting pristine.
@@ -231,8 +248,8 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 11. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 12. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
-- **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, per-chunk repair verification + `repair_cancel` reliability, TCP framing length checksum).
+- **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, per-chunk repair verification + `repair_cancel` reliability).

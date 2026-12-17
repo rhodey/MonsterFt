@@ -2,6 +2,7 @@ import net from 'node:net'
 import dns from 'node:dns'
 import test from 'tape'
 import { tcpServer, tcpClient } from '../src/net/tcp.js'
+import { encodeFrameHeader } from '../src/net/stream.js'
 import { encodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
@@ -108,8 +109,8 @@ test('TCP callback and malformed-input failures retain useful stacks', async (t)
     try {
       await event(socket, 'connect')
       const closing = closed(socket)
-      if (source === 'length') socket.write(Buffer.from([255, 255, 255, 255]))
-      else if (source === 'receive') socket.write(Buffer.from([0, 0, 0, 1, 9]))
+      if (source === 'length') socket.write(encodeFrameHeader(0xffff_ffff))
+      else if (source === 'receive') socket.write(Buffer.concat([encodeFrameHeader(1), Buffer.from([9])]))
       const err = await timeout(reported)
       await timeout(closing)
       if (source === 'length') {
@@ -187,7 +188,9 @@ test('TCP outbound wire contains no greeting, encryption header, or additional c
     client.write(empty)
     client.end(frame)
     await timeout(ended)
-    t.deepEqual(Buffer.concat(chunks), Buffer.from([0, 0, 0, 0, 0, 0, 0, 3, 0, 255, 8]))
+    t.deepEqual(Buffer.concat(chunks), Buffer.concat([
+      encodeFrameHeader(0), encodeFrameHeader(3), Buffer.from([0, 255, 8]),
+    ]))
   } finally { client.destroy(); peer.destroy(); await closeServer(server) }
   t.end()
 })

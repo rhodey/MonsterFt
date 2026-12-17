@@ -56,7 +56,12 @@ no findings
 ## `_execute`
 
 Executes setup, user commands, or internal commands in DB2 and commits their
-outcomes with a durable apply receipt.
+outcomes with a durable apply receipt. Before running `readDb2Range` on a scrub
+command, runs `PRAGMA shrink_memory` to drop clean SQLite `PCache` pages (and
+the Rust implementation additionally calls Linux `posix_fadvise(POSIX_FADV_DONTNEED)`
+on page 1, the scrubbed `DB2` byte slice, and `DB2-wal` to bypass the kernel
+page cache; the Node.js implementation omits `posix_fadvise` to stay free of
+custom native addons).
 
 ### findings
 

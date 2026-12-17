@@ -1,6 +1,6 @@
 import test from 'tape'
 import { Duplex } from 'node:stream'
-import { FrameSocket, frameOptions } from '../src/net/stream.js'
+import { FrameSocket, frameOptions, encodeFrameHeader, frameHeaderCheck } from '../src/net/stream.js'
 import * as Err from '../src/error.js'
 
 const event = (target, name) => new Promise((resolve) => target.once(name, resolve))
@@ -23,11 +23,7 @@ class Socket extends Duplex {
 }
 
 function framed(frames) {
-  return Buffer.concat(frames.flatMap((frame) => {
-    const header = Buffer.alloc(4)
-    header.writeUInt32BE(frame.length)
-    return [header, frame]
-  }))
+  return Buffer.concat(frames.flatMap((frame) => [encodeFrameHeader(frame.length), frame]))
 }
 
 test('framing options validate limits and preserve their defaults', (t) => {
@@ -39,15 +35,15 @@ test('framing options validate limits and preserve their defaults', (t) => {
   for (const value of [-1, 0x1_0000_0000, 1.5, NaN, Infinity, '1']) {
     t.throws(() => frameOptions({ maxFrameBytes: value }), /illegal maxFrameBytes/)
   }
-  for (const value of [0, 3, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+  for (const value of [0, 7, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     t.throws(() => frameOptions({ maxQueuedBytes: value }), /illegal maxQueuedBytes/)
   }
   for (const value of [0, -1, 1.5, NaN, Infinity, '1']) {
     t.throws(() => frameOptions({ maxQueuedMessages: value }), /illegal maxQueuedMessages/)
   }
-  t.deepEqual(frameOptions({ maxFrameBytes: 0, maxQueuedBytes: 4 }), {
+  t.deepEqual(frameOptions({ maxFrameBytes: 0, maxQueuedBytes: 8 }), {
     maxFrameBytes: 0,
-    maxQueuedBytes: 4,
+    maxQueuedBytes: 8,
     maxQueuedMessages: 64,
   })
   t.end()
@@ -136,18 +132,48 @@ test('framing rejects oversized lengths before collecting their payload', async 
   const socket = new Socket()
   const connection = new FrameSocket(socket, { maxFrameBytes: 10 })
   const failed = event(connection, 'error')
-  const header = Buffer.alloc(4)
-  header.writeUInt32BE(11)
-  socket.push(header)
+  socket.push(encodeFrameHeader(11))
   const err = await failed
   t.equal(err.code, Err.FRAME_CORRUPT)
+  t.equal(err.message, 'frame exceeds maxFrameBytes')
   t.equal(connection.parts.length, 0, 'does not accumulate the oversized payload')
   t.ok(connection.destroyed)
   t.ok(socket.destroyed)
   t.end()
 })
 
-for (const bytes of [Buffer.from([0]), Buffer.from([0, 0, 0]), Buffer.from([0, 0, 0, 2, 9])]) {
+test('framing rejects any single-bit flip in length or header check immediately without body stall', async (t) => {
+  // Exact cross-language vector check (must match Rust frame_header_check).
+  t.equal(frameHeaderCheck(0), 0xe139_11d7)
+  for (let bit = 0; bit < 64; bit++) {
+    const socket = new Socket()
+    const connection = new FrameSocket(socket, { maxFrameBytes: 64 * 1024 * 1024, bodyTimeout: 5000 })
+    const failed = event(connection, 'error')
+    const header = Buffer.from(encodeFrameHeader(200))
+    header[bit >>> 3] ^= 1 << (bit & 7)
+    socket.push(header)
+    const err = await failed
+    t.equal(err.code, Err.FRAME_CORRUPT, `bit ${bit}: rejected with FRAME_CORRUPT`)
+    t.equal(err.message, 'frame header checksum differs')
+    t.ok(connection.destroyed)
+    t.ok(socket.destroyed)
+  }
+  // All-zero header is also rejected immediately.
+  const zeroSocket = new Socket()
+  const zeroConn = new FrameSocket(zeroSocket)
+  const zeroFailed = event(zeroConn, 'error')
+  zeroSocket.push(Buffer.alloc(8))
+  const zeroErr = await zeroFailed
+  t.equal(zeroErr.code, Err.FRAME_CORRUPT)
+  t.equal(zeroErr.message, 'frame header checksum differs')
+  t.end()
+})
+
+for (const bytes of [
+  Buffer.from([0]),
+  Buffer.from([0, 0, 0, 0, 0, 0, 0]),
+  Buffer.concat([encodeFrameHeader(2), Buffer.from([9])]),
+]) {
   test('framing rejects incomplete input on EOF', async (t) => {
     const socket = new Socket()
     const connection = new FrameSocket(socket)
@@ -163,19 +189,19 @@ for (const bytes of [Buffer.from([0]), Buffer.from([0, 0, 0]), Buffer.from([0, 0
 
 test('framing queue accounting includes in-flight writes and empty-frame headers', async (t) => {
   const socket = new Socket(true)
-  const connection = new FrameSocket(socket, { maxFrameBytes: 8, maxQueuedBytes: 12 })
+  const connection = new FrameSocket(socket, { maxFrameBytes: 8, maxQueuedBytes: 16 })
   t.ok(connection.canSend(Buffer.alloc(8)), 'the exact queue boundary is admitted')
   connection.write(Buffer.alloc(8))
-  t.equal(connection.queuedBytes, 12, 'counts payload and header before callback')
+  t.equal(connection.queuedBytes, 16, 'counts payload and header before callback')
   t.notOk(connection.canSend(Buffer.alloc(0)), 'even empty frames require queue capacity')
   socket.release()
-  t.equal(connection.queuedBytes, 12, 'header completion does not release the payload reservation')
+  t.equal(connection.queuedBytes, 16, 'header completion does not release the payload reservation')
   socket.release()
   await immediate()
   t.equal(connection.queuedBytes, 0, 'complete frame releases reservation')
   connection.cork()
-  for (let i = 0; i < 3; i++) { connection.write(Buffer.alloc(0)) }
-  t.equal(connection.queuedBytes, 12, 'corked empty messages cannot evade limits')
+  for (let i = 0; i < 2; i++) { connection.write(Buffer.alloc(0)) }
+  t.equal(connection.queuedBytes, 16, 'corked empty messages cannot evade limits')
   t.notOk(connection.canSend(Buffer.alloc(0)))
   connection.destroy()
   await immediate()
@@ -185,7 +211,7 @@ test('framing queue accounting includes in-flight writes and empty-frame headers
 
 test('framing end includes its final payload in the queue limit', async (t) => {
   const socket = new Socket(true)
-  const connection = new FrameSocket(socket, { maxQueuedBytes: 8 })
+  const connection = new FrameSocket(socket, { maxQueuedBytes: 12 })
   const failed = event(connection, 'error')
   let cbErr = null
   connection.write(Buffer.alloc(4))
@@ -265,9 +291,7 @@ test('framing enforces maxQueuedMessages and writeOnly first-byte rejection', as
   const stall = new FrameSocket(stallSocket, { bodyTimeout: 40 })
   stall.resume()
   const stallErrP = event(stall, 'error')
-  const hdr = Buffer.alloc(4)
-  hdr.writeUInt32BE(10)
-  stallSocket.push(Buffer.concat([hdr, Buffer.from('123')]))
+  stallSocket.push(Buffer.concat([encodeFrameHeader(10), Buffer.from('123')]))
   const stallErr = await stallErrP
   t.equal(stallErr.code, Err.FRAME_CORRUPT)
   t.equal(stallErr.message, 'frame body read timed out')

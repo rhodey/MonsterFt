@@ -5,7 +5,7 @@ use crate::{
     diagnostics::{Diagnostics, StopHandle, panic_error},
     error::{Code, Error, Result},
     local::{self, LocalReply, Received, SendFrame, StartupRequest},
-    protocol::{ApplyCompletion, Execute, Outcome, Seed, digest_cmd},
+    protocol::{ApplyCompletion, Execute, Outcome, ScrubRange, Seed, digest_cmd},
     repair::{
         db2::{Dispatch, RepairDb2},
         types::RepairApplyRequest,
@@ -21,6 +21,45 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
+
+/// Advisory OS page-cache eviction for the scrubbed DB2 byte slice (+ page 1 and WAL).
+#[cfg(target_os = "linux")]
+fn evict_db2_scrub_cache(apply_path: &Path, page_size: i64, range: &ScrubRange) {
+    use std::os::fd::AsRawFd;
+    let Some(page_size) = u64::try_from(page_size).ok().filter(|size| *size >= 512) else {
+        return;
+    };
+    if let Ok(file) = std::fs::File::open(apply_path) {
+        let fd = file.as_raw_fd();
+        if let Ok(header_len) = libc::off_t::try_from(page_size) {
+            // SAFETY: `fd` is an open read-only descriptor; advisory DONTNEED only drops clean kernel cache pages.
+            unsafe {
+                libc::posix_fadvise(fd, 0, header_len, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+        if let Some(offset) = u64::from(range.start.saturating_sub(1)).checked_mul(page_size)
+            && let Some(len) = u64::from(range.count).checked_mul(page_size)
+            && let (Ok(offset), Ok(len)) =
+                (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+        {
+            // SAFETY: `fd` is an open read-only descriptor; advisory DONTNEED only drops clean kernel cache pages.
+            unsafe {
+                libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+    let mut wal = apply_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    if let Ok(file) = std::fs::File::open(wal) {
+        // SAFETY: `fd` is an open read-only descriptor; (0, 0) drops clean kernel cache pages for the whole WAL file.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evict_db2_scrub_cache(_apply_path: &Path, _page_size: i64, _range: &ScrubRange) {}
 
 /// Context shared by all items in one CMD. Setup receives sequence zero and no command.
 #[derive(Clone, Debug)]
@@ -353,7 +392,15 @@ impl<C: ApplyCallback> Apply<C> {
             let mut session = Session::new(db)?;
             session.attach::<&str>(None)?;
             if let Some(range) = &request.scrub {
-                let result = read_db2_range(db, range, "main").map_err(|error| {
+                let result = (|| -> Result<_> {
+                    let page_size: i64 =
+                        db.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
+                    db.execute_batch("PRAGMA shrink_memory;")?;
+                    let apply_path = storage::database_paths(&self.path)?.apply;
+                    evict_db2_scrub_cache(&apply_path, page_size, range);
+                    read_db2_range(db, range, "main")
+                })()
+                .map_err(|error| {
                     if matches!(error.code, Some(Code::MonsterCorrupt | Code::SqliteError)) {
                         let mut error = error.with_code(Code::RepairOutside);
                         error.message = format!("DB2 scrub {}", error.message);
