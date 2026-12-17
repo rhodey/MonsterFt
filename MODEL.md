@@ -7,22 +7,23 @@
 
 ## 1. Executive Verdict
 
-> [!IMPORTANT]
-> **5-Node Rust Production Verdict (Hardened User Contract + Tuned `DB2` Scrubbing + 3-Physical-Core CPU Pinning):**
-> MonsterFt **meets and exceeds the $10^{-11}$ / server-year target** (1 error per 100 billion server-years) for **both Silent Data Corruption (Safety)** and **Unrecoverable Quorum Loss (Availability)** across both DRAM-only and Full-Hardware fault profiles (up to ~100 GiB idle `DB2` with tuned scrubbing).
+> **5-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, 3-Physical-Core CPU Pinning):**
+> MonsterFt **meets and exceeds the $10^{-11}$ / server-year target** (1 error per 100 billion server-years) out of the box for **both Silent Data Corruption (Safety)** and **Unrecoverable Quorum Loss (Availability)** across both DRAM-only (`4.93e-13`, 1 in 2.0 trillion) and Full-Hardware (`8.06e-12`, 1 in 124 billion) fault profiles.
 >
 > **Without 3-physical-core CPU pinning** (i.e., if `procA/B/C` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size. Pinning `procA`, `procB`, and `procC` onto **3 distinct physical cores** closes that correlated core-defect boundary across the entire protocol stack.
 
-### Headline Quantitative Summary (Rust Production Runtime, Hardened User Contract, 3-Core Pinning)
+### Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 3-Core Pinning)
 
-| Metric | 3-Node Cluster | **5-Node Cluster** | Target |
+Library scrub defaults (`scrubPages = 4_096` = 16 MiB/step, `scrubIntervalCmd = 0`, `scrubIntervalMs = 5_000` = 5 s; 3.2 MiB/s background read I/O; $T_{\text{scrub}} = 8.92\text{ hr}$, $T_{\text{repair}} = 300\text{ s}$):
+
+| Metric (100 GiB `DB2`, defaults) | 3-Node Cluster | **5-Node Cluster** | Target |
 | :--- | :--- | :--- | :--- |
 | **Silent Data Corruption (SDC — Safety)** *(Full HW)* | `< 1e-15` *(> 1 in 1 quadrillion srv-yr)* | **`< 1e-15`** *(> 1 in 1 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(10 GiB idle, DRAM-only $10^{-2}$/yr)* | `1.2e-07` *(1 in 8.1M srv-yr)* | **`2.7e-12`** *(1 in 370B srv-yr — 3.7× better)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(10 GiB idle, Full HW, default scrub)* | `7.6e-07` *(1 in 1.3M srv-yr)* | `4.4e-11` *(1 in 23B srv-yr — 4.4× over)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(10 GiB idle, Full HW, tuned scrub)* | `3.3e-08` *(1 in 30M srv-yr)* | **`8.5e-14`** *(1 in 11.8T srv-yr — 118× better)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(100 GiB idle, Full HW, tuned scrub)* | `3.2e-07` *(1 in 3.1M srv-yr)* | **`8.1e-12`** *(1 in 124B srv-yr — 1.2× better)* | `1.0e-11` *(1 in 100B)* |
+| **Unrecoverable Quorum Loss** *(DRAM-only $10^{-2}$/yr)* | `5.28e-08` *(1 in 18.9M srv-yr)* | **`4.93e-13`** *(1 in 2.0T srv-yr — 20× better)* | `1.0e-11` *(1 in 100B)* |
+| **Unrecoverable Quorum Loss** *(Full HW)* | `3.24e-07` *(1 in 3.1M srv-yr)* | **`8.06e-12`** *(1 in 124B srv-yr — 1.2× better)* | `1.0e-11` *(1 in 100B)* |
 | **Cold Unscrubbed `DB1` Quorum Loss** *(1-yr uptime, Full HW, local 2-of-3 healing)* | `~1e-11`–`1e-13` | **`6.3e-18`–`8.7e-21`** *(online DB1 scrub not required)* | `1.0e-11` *(1 in 100B)* |
+
+*(See §3.3 for tuned **10 GiB** and **1 TiB** configurations and results.)*
 
 **Structural takeaway on 3-node vs. 5-node:**
 - **Safety (SDC):** Both **3-node** and **5-node** clusters exceed $10^{-11}$ / server-year by $> 4$ orders of magnitude under independent hardware faults + 3-physical-core pinning.
@@ -78,32 +79,31 @@ We evaluate two hardware profiles (rates per physical server-year):
 - **Full-Hardware Profile:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year + $\lambda_{\text{CPU-SDC}} = 1.0 \times 10^{-3}$ / server-year (1 in 1,000 server-years, mercurial-core field rate) + $\lambda_{\text{disk}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years, silent storage/NVMe corruption).
 
 ### 3.2 Exact `DB2` Full Scrub Cycle Time $T_{\text{scrub}}$
-Both `scrubCmdCount` and `scrubIntervalMs` reset after each scrub `SYNC` ([src/repair/repair-engine.js](src/repair/repair-engine.js), [rust/src/repair/engine.rs](rust/src/repair/engine.rs)). For `DB2` page count $N = \lceil D / 4096 \rceil$, step size $S = \text{scrubPages}$, command interval $K = \text{scrubIntervalCmd}$, timer $\Delta t = \text{scrubIntervalMs}/1000$, command rate $\lambda_{\text{cmd}}$, and step latency $t_{\text{step}}$:
+Both `scrubCmdCount` and `scrubIntervalMs` reset after each scrub `SYNC` ([src/repair/repair-engine.js](src/repair/repair-engine.js), [rust/src/repair/engine.rs](rust/src/repair/engine.rs)). With the library default `scrubIntervalCmd = 0`, scrubbing is purely time-driven (`scrubIntervalMs`), making scrub bandwidth, `PRAGMA shrink_memory` cadence, and $T_{\text{scrub}}$ completely predictable and independent of cluster traffic rate. For `DB2` page count $N = \lceil D / 4096 \rceil$, step size $S = \text{scrubPages}$, optional command interval $K = \text{scrubIntervalCmd}$, timer $\Delta t = \text{scrubIntervalMs}/1000$, command rate $\lambda_{\text{cmd}}$, and step latency $t_{\text{step}}$:
 
 $$T_{\text{scrub}} = \left\lceil \frac{N}{S} \right\rceil \cdot \left[\min\!\left(\frac{K}{\lambda_{\text{cmd}}},\; \Delta t\right) + t_{\text{step}}\right]$$
 
-| `DB2` Size | Default Idle ($\le 3.3\text{ cmd/s}$, `1024p / 30s`) | Default Busy (`100 cmd/s`) | Tuned Fast Idle (`4096p / 5s`) |
-| :--- | ---: | ---: | ---: |
-| **100 MiB** | 13.0 min | 26.5 s | 35.1 s |
-| **1 GiB** | 2.13 hr | 4.4 min | 5.4 min |
-| **10 GiB** | 21.35 hr | 43.5 min | 53.5 min |
-| **100 GiB** | **8.89 days** | 7.25 hr | 8.92 hr |
+| `DB2` Size & Profile | Scrub Config (`pages` / `cmd` / `ms`) | Background Read I/O | Full Sweep $T_{\text{scrub}}$ |
+| :--- | :--- | ---: | ---: |
+| **100 GiB** *(library defaults)* | `4_096` (16 MiB) / `0` / `5_000` (5 s) | `3.2 MiB/s` | **8.92 hr** |
+| **10 GiB** *(library defaults)* | `4_096` (16 MiB) / `0` / `5_000` (5 s) | `3.2 MiB/s` | **53.5 min** |
+| **10 GiB** *(low-I/O tuning)* | `2_048` (8 MiB) / `0` / `10_000` (10 s) | `0.8 MiB/s` | **3.56 hr** |
+| **1 TiB** *(practical daily sweep)* | `16_384` (64 MiB) / `0` / `5_000` (5 s) | `12.8 MiB/s` | **22.98 hr** |
 
 On every scrub, `Apply` executes `PRAGMA shrink_memory` to drop clean SQLite `PCache` pages, and on Linux additionally calls `posix_fadvise(..., POSIX_FADV_DONTNEED)` on page 1, the scrubbed `DB2` byte slice, and `DB2-wal` via SQLite's already-open `/proc/self/fd` descriptors (cached at `Apply::open` and verified in $O(1)$ by inode via `fstat` so POSIX `fcntl` locks are never dropped).
 
-### 3.3 Exact CTMC Unrecoverable Quorum Loss (`REPAIR_NO_QUORUM`)
+### 3.3 Exact CTMC Unrecoverable Quorum Loss (`REPAIR_NO_QUORUM`) Across 100 GiB, 10 GiB, and 1 TiB
 Solved via an exact Continuous-Time Markov Chain over states $(l, r)$ ($l$ latent corrupt nodes, $r$ fenced/repairing nodes, absorbing at $l + r > f$), modeling **parallel scrub detection** ($l / (0.5\,T_{\text{scrub}})$) and **serial single-donor online repair** ($1 / T_{\text{repair}}$):
 
-| Scenario (Rust Runtime) | DRAM-Only: $N=3$ | **DRAM-Only: $N=5$** | Full HW: $N=3$ | **Full HW: $N=5$** | $N=5$ Full HW vs. $10^{-11}$ |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **100 MiB / Idle** *(defaults, 15s repair)* | `1.32e-09` | `3.06e-16` | `8.05e-09` | **`5.00e-15`** | 2,000× better |
-| **1 GiB / Idle** *(defaults, 30s repair)* | `1.25e-08` | `2.74e-14` | `7.65e-08` | **`4.50e-13`** | 22× better |
-| **10 GiB / Idle** *(defaults, 60s repair)* | `1.23e-07` | `2.69e-12` | `7.59e-07` | `4.43e-11` | **4.4× over** |
-| **10 GiB / Busy 100 cmd/s** *(defaults)* | `4.46e-09` | `3.52e-15` | `2.72e-08` | **`5.70e-14`** | 176× better |
-| **100 GiB / Idle** *(defaults, 300s repair)* | `1.23e-06` | `2.68e-10` | `7.57e-06` | `4.42e-09` | **442× over** |
-| **100 GiB / Busy 100 cmd/s** *(defaults)* | `4.32e-08` | `3.30e-13` | `2.65e-07` | **`5.39e-12`** | 1.9× better |
-| **10 GiB / Tuned** (`4096p / 5s`, idle) | `5.42e-09` | `5.20e-15` | `3.31e-08` | **`8.45e-14`** | 118× better |
-| **100 GiB / Tuned** (`4096p / 5s`, idle) | `5.29e-08` | `4.93e-13` | `3.24e-07` | **`8.07e-12`** | 1.2× better |
+| Scenario (Rust Runtime, `intervalCmd = 0`) | Assumed $T_{\text{repair}}$ | DRAM-Only: $N=3$ | **DRAM-Only: $N=5$** | Full HW: $N=3$ | **Full HW: $N=5$** | $N=5$ Full HW vs. $10^{-11}$ |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **100 GiB / Defaults** (`4_096p / 5s`, 3.2 MiB/s) | `5 min` | `5.28e-08` | **`4.93e-13`** *(1 in 2.0T)* | `3.24e-07` | **`8.06e-12`** *(1 in 124B)* | **1.2× better** |
+| **10 GiB / Low-I/O Tuned** (`2_048p / 10s`, 0.8 MiB/s) | `60 s` | `2.08e-08` | **`7.64e-14`** *(1 in 13.1T)* | `1.28e-07` | **`1.26e-12`** *(1 in 794B)* | **8.0× better** |
+| **10 GiB / Defaults** (`4_096p / 5s`, 3.2 MiB/s) | `60 s` | `5.42e-09` | **`5.19e-15`** *(1 in 193T)* | `3.31e-08` | **`8.43e-14`** *(1 in 11.9T)* | **119× better** |
+| **1 TiB / Practical Daily** (`16_384p / 5s`, 12.8 MiB/s) | `30 min` | `1.41e-07` | **`3.51e-12`** *(1 in 285B)* | `8.59e-07` | `5.69e-11` *(1 in 17.6B)* | **5.7× over** |
+
+- **10 GiB sizing note:** Using the gentle low-I/O config (`2_048p / 10s`, 0.8 MiB/s) keeps `PRAGMA shrink_memory` at a 10s cadence while staying **8× better** than $10^{-11}$ (`1 in 794B`). Leaving the 100 GiB defaults untouched reaches `1 in 11.9T`.
+- **1 TiB sizing note:** At practical 12.8 MiB/s daily scrubbing (`16_384p / 5s`), a 5-node 1 TiB cluster still beats $10^{-11}$ under DRAM-only (`1 in 285B`), and reaches **`1 in 17.6B`** under Full Hardware. Pushing to `intervalMs = 2_000` (32 MiB/s, $T_{\text{scrub}} = 9.33\text{ hr}$) brings 1 TiB Full Hardware right to the $10^{-11}$ boundary (`1.09e-11`, or `1 in 92B`).
 
 **Cold `DB1` sensitivity (with strict local 2-of-3 `DB1` self-healing):**
 - With local 2-of-3 `DB1` healing active on restart/runtime `Proc` `REPAIR_CORRUPT`, a single damaged `DB1` heals locally from the other two agreeing copies; losing a node's `DB1` requires $\ge 2$ of its 3 local `DB1` files to fail simultaneously.

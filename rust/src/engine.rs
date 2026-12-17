@@ -53,9 +53,9 @@ pub struct Scrub {
 impl Default for Scrub {
     fn default() -> Self {
         Self {
-            pages: 1024,
-            interval_cmd: 100,
-            interval_ms: 30_000,
+            pages: 4_096,
+            interval_cmd: 0,
+            interval_ms: 5_000,
         }
     }
 }

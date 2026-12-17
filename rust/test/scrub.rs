@@ -229,9 +229,9 @@ impl Driver {
 fn defaults_enable_scrubbing_and_retention() {
     let options = Options::default();
     let scrub = options.scrub.unwrap();
-    assert_eq!(scrub.pages, 1024);
-    assert_eq!(scrub.interval_cmd, 100);
-    assert_eq!(scrub.interval_ms, 30_000);
+    assert_eq!(scrub.pages, 4_096);
+    assert_eq!(scrub.interval_cmd, 0);
+    assert_eq!(scrub.interval_ms, 5_000);
     let keep = options.keep.unwrap();
     assert_eq!(keep.target, 100_000);
     assert_eq!(keep.trigger, 102_000);
@@ -300,8 +300,14 @@ fn defaults_enable_scrubbing_and_retention() {
     }
     assert_eq!(
         driver.scrubs().len(),
+        1,
+        "default command interval is disabled"
+    );
+    driver.advance(5_000);
+    assert_eq!(
+        driver.scrubs().len(),
         2,
-        "default command threshold is active"
+        "default timer threshold is active"
     );
     let mut disabled = Driver::with_options(Options {
         scrub: Some(Scrub {

@@ -122,7 +122,7 @@ const inventoryResultSchema = z.object({
 })
 
 const normalizeScrubOptions = (opts) => {
-  const { scrubPages = 1_024, scrubIntervalCmd = 100, scrubIntervalMs = 30_000 } = opts
+  const { scrubPages = 4_096, scrubIntervalCmd = 0, scrubIntervalMs = 5_000 } = opts
   if (scrubPages === 0) { return null }
   for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
     if (!Number.isSafeInteger(value) || value < 0) {

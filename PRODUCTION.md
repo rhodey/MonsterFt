@@ -4,7 +4,7 @@
 
 ### How to Optimize: 100 GB DB2
 
-Each node stores two SQLite database types: **DB1** (three copies, one per `Proc`, holding Raft logs and protocol metadata) and **DB2** (one copy in `Apply`, holding application state). This example assumes a 100 GiB DB2 (`26,214,400` 4 KiB pages), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
+Each node stores two SQLite database types: **DB1** (three copies, one per `Proc`, holding Raft logs and protocol metadata) and **DB2** (one copy in `Apply`, holding application state). This example assumes a 5-node cluster (recommended for 1-in-100-billion availability as well as safety; see [MODEL.md](MODEL.md)), a 100 GiB DB2 (`26,214,400` 4 KiB pages), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
 
 ```rust
 // Rust configuration (monsterft::{proc, engine, gate, repair, supervisor})
@@ -16,9 +16,9 @@ proc_opts.protocol.keep = Some(monsterft::engine::Retention {
     trigger: 370_000,                        // prune 10,000 entries every ~50-100 s
 });
 proc_opts.protocol.scrub = Some(monsterft::engine::Scrub {
-    pages: 2_048,                            // 8 MiB/scrub; 12,800 scrubs x 13 s ≈ 46.2 h full cycle (~630 KiB/s)
-    interval_cmd: 0,                         // disable CMD trigger (at 100 batches/s, default 100 would scrub every 1 s)
-    interval_ms: 13_000,
+    pages: 4_096,                            // library default: 16 MiB/scrub; 6,400 scrubs x 5 s ≈ 8.92 h full cycle (3.2 MiB/s)
+    interval_cmd: 0,                         // library default: time-driven only, decoupled from write bursts
+    interval_ms: 5_000,
 });
 proc_opts.protocol.repair = monsterft::repair::types::RepairOptions {
     pages: 1_024,                            // 4 MiB/group -> 25,600 groups (400 KiB hash list); ~10-20 ms per RPC
@@ -40,8 +40,8 @@ let supervisor_opts = monsterft::supervisor::SupervisorOptions {
 
 Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
 - **Repair inventory & RPC budget:** `repair.pages = 1_024` yields `25,600` groups × 16 B (`400 KiB`), well below the `64 MiB` `FT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single group transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `450 ms`), or repair RPCs will time out and retry whole groups.
-- **Scrub cycle:** Default `scrub.interval_cmd = 100` would trigger a scrub every second at `100` batches/s; setting `interval_cmd = 0` and `interval_ms = 13_000` with `pages = 2_048` decouples scrubbing from traffic bursts, keeps background reads at ≈ `630 KiB/s`, and finishes a full 100 GiB pass (`12,800` scrubs) in ≈ 46.2 hours.
-- **WAL growth during repair:** Donors hold a read snapshot until repair finishes or `repair.timeout` expires, pausing WAL checkpointing. At `100` batches/s touching 50–100 dirty 4 KiB pages per batch, a 15-minute (`900 s`) repair pause accumulates ≈ `18–35 GiB` in donor `db2-wal`.
+- **Scrub cycle:** The library defaults (`pages = 4_096`, `interval_cmd = 0`, `interval_ms = 5_000`) are already tuned for a 100 GiB DB2 — keeping background reads at a steady `3.2 MiB/s` decoupled from traffic bursts and completing a full 100 GiB pass (`6,400` scrubs) in ≈ `8.92` hours (with `PRAGMA shrink_memory` and Linux `posix_fadvise(POSIX_FADV_DONTNEED)` forcing media readback). For smaller 10 GiB DBs you can dial this down (e.g., `2_048` pages every `10_000` ms = `0.8 MiB/s`); for 1 TiB DBs, raise it (e.g., `16_384` pages every `5_000` ms = `12.8 MiB/s`, ≈ 23 h cycle). See [MODEL.md](MODEL.md) for the exact 3-node and 5-node numbers.
+- **WAL growth during repair:** Donors hold a read snapshot on `DB2` (followers do not pin `DB1`) until repair finishes or `repair.timeout` expires, pausing WAL checkpointing. At `100` batches/s touching 50–100 dirty 4 KiB pages per batch, a 15-minute (`900 s`) repair pause accumulates ≈ `18–35 GiB` in donor `db2-wal`.
 - **Total disk budget:** Each node holds 3 copies of DB1 (`procA`, `procB`, `procC`) + 1 copy of DB2 (`apply`), plus WAL files and repair headroom. At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs), `keep.target = 360_000` is ≈ `10.8 GiB` across all three Procs, retains 30–60 minutes of Raft history before `Code::RepairNoRepl`, and puts per-node local NVMe sizing at **≈ 150 GiB** (`100 GiB` DB2 + `≈ 10.8 GiB` DB1 + up to `≈ 35 GiB` repair WAL + safety margin).
 
 ---
@@ -56,9 +56,9 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `append_timeout` | `1,500` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
 | `keep.target` | `100,000` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |
 | `keep.trigger` | `102,000` | Prune threshold; must be strictly greater than `target` when enabled. |
-| `scrub.pages` | `1,024` | DB2 pages hashed per scrub step (`0` / `None` disables scrubbing and ignores both intervals). |
-| `scrub.interval_cmd` | `100` | Application CMD batches between scrubs (`0` disables command trigger). |
-| `scrub.interval_ms` | `30,000` ms | Milliseconds between scrubs (`0` disables timer trigger). At least one interval must be positive when `pages > 0`. |
+| `scrub.pages` | `4,096` | DB2 pages hashed per scrub step (`0` / `None` disables scrubbing and ignores both intervals). |
+| `scrub.interval_cmd` | `0` | Application CMD batches between scrubs (`0` disables command trigger; default is time-driven only). |
+| `scrub.interval_ms` | `5,000` ms | Milliseconds between scrubs (`0` disables timer trigger). At least one interval must be positive when `pages > 0`. |
 | `repair.pages` | `256` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
 | `repair.timeout` | `600,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (`0` disables repair). Both `pages` and `timeout` must be positive or both `0`. |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
@@ -120,7 +120,7 @@ Environment variables cover defaults kept out of the main option structs — mos
 | --- | --- | --- | --- |
 | `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Wire | Maximum wire/IPC frame size in bytes. |
 | `FT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
-| `FT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 4-byte length header has started arriving. |
+| `FT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 8-byte checksummed length header has started arriving. |
 | `FT_MAX_INBOX` | `1,024` | `Gate` | Maximum pending messages and client operations queued on `Gate`. |
 | `FT_MAX_WAITERS` | `1,024` | `Gate` | Maximum concurrent `await_event()` / `await_leader()` waiters on `Gate`. |
 | `FT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::RepairBusy` / capacity rejection above limit). |
@@ -146,5 +146,6 @@ Environment variables cover defaults kept out of the main option structs — mos
 
 ## 4. Final Notes
 
-- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are append. Also you'll choose to have your `Apply` function add checksums to return values, too. The situation is this library protects things at append time but what happens before append and what happens with the return value handed to you we can't control.
+- **Application checksums & idempotency:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your `Apply` callback verify the input checksum and add a checksum (bound to `cmdSeq` and request identity) to return values too. This library protects commands once appended, but what happens before `Gate` and on return values handed back to your caller is outside our control. Deduplicate by `requestId` in `DB2` if duplicate `fwd_cmd` execution must be idempotent.
+- **3-physical-core CPU pinning (Linux):** To isolate `procA`, `procB`, and `procC` against deterministic single-core CPU ("mercurial core") defects across all Raft, `XXH3`, and `DB1` paths, pin each `Proc` process to a **distinct physical core** (never SMT/Hyper-Threading siblings of the same core). See [MODEL.md](MODEL.md) for details.
 - **Allocator (`tikv-jemallocator`):** On Linux the `monsterft` library stays allocator-agnostic. We've found that production binaries benefit with `tikv-jemallocator`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.

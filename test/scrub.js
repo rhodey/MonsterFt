@@ -36,7 +36,7 @@ test('default options enable scrubbing and retention through normal cluster star
     for (const node of c.nodes.values()) {
       for (const role of roles) {
         t.deepEqual(node[role].engine.scrub,
-          { pages: 1024, intervalCmd: 100n, intervalMs: 30_000 }, 'Proc uses the default scrub schedule')
+          { pages: 4_096, intervalCmd: null, intervalMs: 5_000 }, 'Proc uses the default scrub schedule')
         t.deepEqual(node[role].engine.keep,
           { target: 100_000n, trigger: 102_000n }, 'Proc enables default retention')
       }
@@ -47,9 +47,8 @@ test('default options enable scrubbing and retention through normal cluster star
     t.equal((await leader.append(command('default command')))[1], 'default command',
       'application commands still complete with both features enabled')
     await waitProgress(c, (row) => row.scrub_cmd_count === 1n)
-    await Promise.all(Array.from({ length: 99 }, (_, index) => leader.append(command(`default-${index}`))))
     await until(() => [...c.nodes.values()].every((node) => scrubEntries(node).length === 2),
-      'default command interval scrub on every member')
+      'default timer interval scrub on every member', 10_000)
     await waitProgress(c, (row) => row.scrub_cmd_count === 0n)
     t.equal(c.errors.length, 0)
   } finally { await c.close() }

@@ -21,11 +21,11 @@ export interface ProcOptions {
   keepTarget?: number
   /** Prune at this entry count; defaults to 102,000. Must exceed an enabled keepTarget, which must be >= 2. */
   keepTrigger?: number
-  /** Pages per DB2 scrub; defaults to 1,024. Zero disables scrubbing and ignores both intervals. */
+  /** Pages per DB2 scrub; defaults to 4,096. Zero disables scrubbing and ignores both intervals. */
   scrubPages?: number
-  /** Application CMD batches between scrubs; defaults to 100. Zero disables this trigger. */
+  /** Application CMD batches between scrubs; defaults to 0 (disabled). */
   scrubIntervalCmd?: number
-  /** Milliseconds between scrubs; defaults to 30,000. Zero disables this trigger. A new leader may scrub earlier. */
+  /** Milliseconds between scrubs; defaults to 5,000. Zero disables this trigger. A new leader may scrub earlier. */
   scrubIntervalMs?: number
   /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 256. Both repair settings must be zero to disable. */
   repairPages?: number
