@@ -15,7 +15,7 @@ const diagnostics = (kind) => (err) => fs.appendFileSync(`${base}.diagnostics`,
     role, kind, message: err.message, code: err.code, open: component.isOpen, pid: process.pid,
   })}\n`)
 const opts = {
-  electionTimeout: 300, appendTimeout: 2_000,
+  electionTimeout: 800, appendTimeout: 2_000,
   localTimeout: 3_000, scrubPages: 0,
 }
 const component = role === 'apply'

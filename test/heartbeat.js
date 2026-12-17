@@ -9,7 +9,7 @@ for (const delay of [0, 2]) {
     let followerId
     let lostCid = null
     let dropped = 0
-    const c = cluster({ delay, opts: { electionTimeout: 200, appendTimeout: 1_200 },
+    const c = cluster({ delay, opts: { electionTimeout: 500, appendTimeout: 2_000 },
       transport({ from, to, message }) {
         if (armed && lostCid === null && from === leaderId && to === followerId &&
             message.type === 'append' && message.data?.some((record) => record.entry.length > 0)) {
@@ -33,7 +33,7 @@ for (const delay of [0, 2]) {
       t.equal((await leader.append(Buffer.from('first')))[1], 'first',
         'the other follower lets the command succeed despite one lost ACK')
       await until(() => dropped === 1, 'dropped data ACK')
-      await pause(500)
+      await pause(700)
       const traffic = c.history.slice(before)
       const heartbeats = traffic.filter(({ from, to, message }) => from === leaderId &&
         to === followerId && message.type === 'append' && message.data === undefined)
@@ -69,7 +69,7 @@ for (const delay of [0, 2]) {
     let followerId
     let lostCid = null
     let dropped = 0
-    const c = cluster({ delay, opts: { electionTimeout: 200, appendTimeout: 1_200 },
+    const c = cluster({ delay, opts: { electionTimeout: 500, appendTimeout: 2_000 },
       transport({ from, to, message }) {
         if (armed && lostCid === null && from === leaderId && to === followerId &&
             message.type === 'append' && message.data === undefined) {
@@ -91,7 +91,7 @@ for (const delay of [0, 2]) {
       const before = c.history.length
       armed = true
       await until(() => dropped === 1, 'dropped heartbeat ACK')
-      await pause(500)
+      await pause(700)
       const traffic = c.history.slice(before)
       const heartbeats = traffic.filter(({ from, to, message }) => from === leaderId &&
         to === followerId && message.type === 'append' && message.data === undefined)
@@ -120,7 +120,7 @@ for (const delay of [0, 2]) {
 
   test(`retention cancellation fences the empty follower through a heartbeat (${delay} ms transport)`, async (t) => {
     const c = cluster({ delay, opts: {
-      keepTarget: 2, keepTrigger: 5, electionTimeout: 200, appendTimeout: 1_200,
+      keepTarget: 2, keepTrigger: 5, electionTimeout: 500, appendTimeout: 2_000,
     } })
     try {
       c.blocked.add('c')

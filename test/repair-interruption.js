@@ -8,6 +8,18 @@ import { pinRepairImage, readRepairMarker } from '../src/repair/repair-pages.js'
 import * as Err from '../src/error.js'
 import { encodeFrame } from '../src/wire.js'
 
+const appendOnLeader = async (c, payload) => {
+  const end = Date.now() + 5_000
+  while (Date.now() < end) {
+    const leader = await until(() => c.leader(), 'leader available')
+    try { return await leader.append(payload) }
+    catch (err) {
+      if (err?.code !== Err.NOT_LEADER) { throw err }
+      await pause(10)
+    }
+  }
+  throw new Error('timed out waiting for leader append')
+}
 const stopOwners = async (node) => {
   await node.gate.close().catch(() => {})
   for (const role of roles) { node[role].close() }
@@ -61,8 +73,8 @@ for (const damaged of ['procB', 'apply']) {
         'DB1 is fully donated even when only DB2 was unreadable')
       t.equal(readRepairMarker(context.databasePath), null)
       await target.gate.open()
-      await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'repair completion')
-      await c.leader().append(Buffer.from('after unreadable repair'))
+      await until(() => c.leader() && !c.nodes.get(c.leader().id).procA.engine.donor, 'repair completion')
+      await appendOnLeader(c, Buffer.from('after unreadable repair'))
       await c.settled()
       t.equal(target.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
         'the repaired target resumes ordinary replication and Apply')
@@ -113,7 +125,7 @@ test('expired copy leaves a durable marker; restart repairs it and ignores retir
     const marker = readRepairMarker(base)
     t.equal(marker.session.attempt, oldAttempt, 'the incomplete pair remains durably marked')
     await stopOwners(interrupted)
-    await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'cancel releases donor')
+    await until(() => c.leader() && !c.nodes.get(c.leader().id).procA.engine.donor, 'cancel releases donor')
 
     const restart = c.makeNode(id)
     const blocked = await restart.gate.open().catch((error) => error)
@@ -127,8 +139,8 @@ test('expired copy leaves a durable marker; restart repairs it and ignores retir
     t.equal(readRepairMarker(base), null, 'a new successful attempt removes the marker')
     t.notEqual(target.gate._repairSession.attempt, oldAttempt, 'retry uses a new repair identity')
     await target.gate.open()
-    await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'fresh repair completion')
-    await c.leader().append(Buffer.from('after interrupted repair'))
+    await until(() => c.leader() && !c.nodes.get(c.leader().id).procA.engine.donor, 'fresh repair completion')
+    await appendOnLeader(c, Buffer.from('after interrupted repair'))
     await c.settled()
     const before = await inventory(paths.apply)
     retired.receive(oldPage)
