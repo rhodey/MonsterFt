@@ -137,10 +137,10 @@ impl Proc {
     }
 
     pub fn close(&mut self) -> Result<()> {
-        self.close_with(None)
+        self.close_with(None, None)
     }
 
-    fn close_with(&mut self, error: Option<Error>) -> Result<()> {
+    fn close_with(&mut self, error: Option<Error>, reply: Option<LocalReply>) -> Result<()> {
         if self.stopped {
             return self.close_error.clone().map_or(Ok(()), Err);
         }
@@ -157,6 +157,11 @@ impl Proc {
         if self.close_error.is_none() {
             self.close_error = store_error;
         }
+        // Send best-effort fatal ERR after closing storage and before local error
+        // listeners run (a child owner may exit synchronously inside an error listener).
+        if let Some(reply) = reply {
+            self.send_best_effort(reply);
+        }
         if let Some(error) = error {
             self.diagnostics.error(&error);
         }
@@ -169,11 +174,15 @@ impl Proc {
     }
 
     fn fatal(&mut self, error: Error) {
+        self.fatal_with_reply(error, None);
+    }
+
+    fn fatal_with_reply(&mut self, error: Error, reply: Option<LocalReply>) {
         if self.stopped {
             return;
         }
         self.fatal_error = Some(error.clone());
-        let _ = self.close_with(Some(error));
+        let _ = self.close_with(Some(error), reply);
     }
 
     fn warn(&mut self, error: Error) {
@@ -508,14 +517,12 @@ impl Proc {
                 } else {
                     error
                 };
-                self.fatal(error.clone());
-                if input.cid >= 1 {
-                    self.send_best_effort(LocalReply::Err {
-                        cid: input.cid,
-                        error: error.without_stack(),
-                        tick_count: Some(input.tick_count),
-                    });
-                }
+                let reply = (input.cid >= 1).then(|| LocalReply::Err {
+                    cid: input.cid,
+                    error: error.clone().without_stack(),
+                    tick_count: Some(input.tick_count),
+                });
+                self.fatal_with_reply(error, reply);
                 return Ok(());
             }
             // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
@@ -627,29 +634,29 @@ impl Proc {
         match processed {
             Ok(Ok(())) => (),
             Ok(Err(error)) => {
-                let error = if error.is_corruption() {
-                    error.with_code(Code::RepairCorrupt)
-                } else {
-                    error
-                };
-                self.fatal(error.clone());
-                if let Some(cid) = reply_cid {
-                    self.send_best_effort(LocalReply::Err {
+                if !self.stopped {
+                    let error = if error.is_corruption() {
+                        error.with_code(Code::RepairCorrupt)
+                    } else {
+                        error
+                    };
+                    let reply = reply_cid.map(|cid| LocalReply::Err {
                         cid,
-                        error: error.without_stack(),
+                        error: error.clone().without_stack(),
                         tick_count: None,
                     });
+                    self.fatal_with_reply(error, reply);
                 }
             }
             Err(panic) => {
-                let error = panic_error(panic);
-                self.fatal(error.clone());
-                if let Some(cid) = reply_cid {
-                    self.send_best_effort(LocalReply::Err {
+                if !self.stopped {
+                    let error = panic_error(panic);
+                    let reply = reply_cid.map(|cid| LocalReply::Err {
                         cid,
-                        error: error.without_stack(),
+                        error: error.clone().without_stack(),
                         tick_count: None,
                     });
+                    self.fatal_with_reply(error, reply);
                 }
             }
         }

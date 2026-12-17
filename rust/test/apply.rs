@@ -929,3 +929,123 @@ async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_wi
         assert_eq!(monsterft::storage::read_apply(&db).unwrap().seq, 0);
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn fatal_err_reply_and_db2_close_precede_error_listeners() {
+    use monsterft::{
+        local::{LocalReply, Received, SendFrame, StartupRequest},
+        rpc::ApplyRequest,
+        wire,
+    };
+    use tokio::sync::mpsc;
+
+    // 1. Runtime execution failure (RepairCorrupt): DB2 closes & ERR reply sends before on_error.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut apply = Apply::new(
+        "node",
+        &path,
+        apply_sync(move |db, command, _| {
+            if command.is_none() {
+                return setup(db);
+            }
+            db.execute("UPDATE counter SET value=value+1", [])?;
+            let mut err = Error::new(Code::SqliteError, "corrupt page");
+            err.sql_code = Some(11);
+            Err(err)
+        }),
+    )
+    .unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let db2_path = format!("{}2", path.display());
+    let seen = order.clone();
+    apply.diagnostics().on_error(move |error| {
+        assert_eq!(error.code, Some(Code::RepairCorrupt));
+        // DB2 write transaction & connection must already be closed before on_error runs.
+        let check = Connection::open(&db2_path).unwrap();
+        check.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
+        seen.borrow_mut().push("error");
+    });
+    let seen = order.clone();
+    apply
+        .diagnostics()
+        .on_close(move || seen.borrow_mut().push("close"));
+    let seen = order.clone();
+    let send: SendFrame = Box::new(move |_to, frame| {
+        let reply: LocalReply = wire::decode_frame(&frame)?;
+        assert!(matches!(
+            reply,
+            LocalReply::Err {
+                error: Error {
+                    code: Some(Code::RepairCorrupt),
+                    ..
+                },
+                ..
+            }
+        ));
+        seen.borrow_mut().push("reply");
+        Ok(())
+    });
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(Received {
+        from: "gate".into(),
+        frame: wire::encode_frame(&ApplyRequest::Execute {
+            execute: request(1, &[b"boom"]),
+        })
+        .unwrap(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        apply.run(rx, send).await.unwrap_err().code,
+        Some(Code::RepairCorrupt)
+    );
+    assert_eq!(*order.borrow(), vec!["reply", "error", "close"]);
+
+    // 2. Startup failure (Open before Hello): ERR reply sends before on_error.
+    let path2 = dir.path().join("db2");
+    let apply = Apply::new("node", &path2, apply_sync(|_, _, _| Ok(Value::Nil))).unwrap();
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let seen = order.clone();
+    apply.diagnostics().on_error(move |error| {
+        assert_eq!(error.code, Some(Code::MonsterIllegal));
+        seen.borrow_mut().push("error");
+    });
+    let seen = order.clone();
+    apply
+        .diagnostics()
+        .on_close(move || seen.borrow_mut().push("close"));
+    let seen = order.clone();
+    let send: SendFrame = Box::new(move |_to, frame| {
+        let reply: LocalReply = wire::decode_frame(&frame)?;
+        assert!(matches!(
+            reply,
+            LocalReply::Err {
+                error: Error {
+                    code: Some(Code::MonsterIllegal),
+                    ..
+                },
+                ..
+            }
+        ));
+        seen.borrow_mut().push("reply");
+        Ok(())
+    });
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(Received {
+        from: "gate".into(),
+        frame: wire::encode_frame(&StartupRequest::Open { cid: rpc_id("o") }).unwrap(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        apply.run(rx, send).await.unwrap_err().code,
+        Some(Code::MonsterIllegal)
+    );
+    assert_eq!(*order.borrow(), vec!["reply", "error", "close"]);
+}

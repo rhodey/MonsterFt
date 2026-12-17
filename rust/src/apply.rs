@@ -148,12 +148,18 @@ impl<C: ApplyCallback> Apply<C> {
     }
 
     pub fn hello(&mut self, seed: Seed) -> Result<()> {
+        match self.hello_inner(seed) {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail(error),
+        }
+    }
+    fn hello_inner(&mut self, seed: Seed) -> Result<()> {
         self.check_running()?;
         if seed == [0; 16] {
-            return self.fail(Error::new(Code::RpcIllegal, "seed must be nonzero"));
+            return Err(Error::new(Code::RpcIllegal, "seed must be nonzero"));
         }
         if self.past_hello {
-            return self.fail(Error::new(
+            return Err(Error::new(
                 Code::MonsterIllegal,
                 "Apply received hello after startup",
             ));
@@ -162,27 +168,30 @@ impl<C: ApplyCallback> Apply<C> {
         Ok(())
     }
     pub fn open(&mut self) -> Result<()> {
-        let result = (|| {
-            self.check_running()?;
-            let seed = self
-                .seed
-                .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply has not received hello"))?;
-            self.past_hello = true;
-            if self.db.is_some() {
-                return Err(Error::new(Code::MonsterIllegal, "Apply is already open"));
-            }
-            self.db = Some(storage::open_apply_database(&self.path, &seed).map_err(startup_error)?);
-            Ok(())
-        })();
-        if let Err(e) = result {
-            return self.fail(e);
+        match self.open_inner() {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail(error),
         }
+    }
+    fn open_inner(&mut self) -> Result<()> {
+        self.check_running()?;
+        let seed = self
+            .seed
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply has not received hello"))?;
+        self.past_hello = true;
+        if self.db.is_some() {
+            return Err(Error::new(Code::MonsterIllegal, "Apply is already open"));
+        }
+        self.db = Some(storage::open_apply_database(&self.path, &seed).map_err(startup_error)?);
         Ok(())
     }
     pub fn ready(&mut self) -> Result<()> {
-        self.ready_page_count().map(|_| ())
+        match self.ready_page_count_inner() {
+            Ok(_) => Ok(()),
+            Err(error) => self.fail(error),
+        }
     }
-    fn ready_page_count(&mut self) -> Result<u32> {
+    fn ready_page_count_inner(&mut self) -> Result<u32> {
         let result = (|| {
             self.check_running()?;
             if self.ready {
@@ -205,10 +214,7 @@ impl<C: ApplyCallback> Apply<C> {
             self.ready = true;
             Ok(count)
         })();
-        match result {
-            Ok(count) => Ok(count),
-            Err(e) => self.fail(startup_error(e)),
-        }
+        result.map_err(startup_error)
     }
     fn check_running(&self) -> Result<()> {
         if self.stop.is_stopped() {
@@ -221,18 +227,56 @@ impl<C: ApplyCallback> Apply<C> {
         }
     }
     fn fail<T>(&mut self, error: Error) -> Result<T> {
-        if !self.stop.is_stopped() {
-            self.stop.stop();
-            self.ready = false;
+        self.fail_with_reply(error, None, None)
+    }
+    fn fail_with_reply<T>(
+        &mut self,
+        error: Error,
+        send: Option<&mut SendFrame>,
+        reply: Option<LocalReply>,
+    ) -> Result<T> {
+        let first = !self.stop.is_stopped();
+        if first {
             self.fatal_error = Some(error.clone());
+        }
+        let close_needed = self.close_result.is_none();
+        let close_result = if close_needed {
+            self.close_resources()
+        } else {
+            self.close_result.clone().unwrap()
+        };
+        // Send best-effort fatal ERR after closing DB2 and before local error
+        // listeners run (a child owner may exit synchronously inside an error listener).
+        if first
+            && let Some(send) = send
+            && let Some(reply) = reply
+        {
+            let _ = send_reply(send, reply);
+        }
+        if first {
             self.diagnostics.error(&error);
         }
-        let _ = self.close();
+        if close_needed {
+            self.emit_close_diagnostics(&close_result);
+        }
         Err(error)
     }
     /// The owner runner retains this future until completion, even if its caller stops waiting.
     pub async fn execute(&mut self, request: Execute) -> Result<ApplyCompletion> {
-        let result = AssertUnwindSafe(self.execute_inner(&request))
+        match self.execute_run(&request).await {
+            Ok(value) => Ok(value),
+            Err(error)
+                if request.scrub.is_some()
+                    && error.code == Some(Code::RepairOutside)
+                    && !self.stop.is_stopped() =>
+            {
+                Err(error)
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+    async fn execute_run(&mut self, request: &Execute) -> Result<ApplyCompletion> {
+        let result = AssertUnwindSafe(self.execute_inner(request))
             .catch_unwind()
             .await;
         match result {
@@ -250,7 +294,7 @@ impl<C: ApplyCallback> Apply<C> {
                     } else {
                         error
                     };
-                    return self.fail(error);
+                    return Err(error);
                 }
                 Err(error)
             }
@@ -260,9 +304,9 @@ impl<C: ApplyCallback> Apply<C> {
                 } else {
                     error
                 };
-                self.fail(error)
+                Err(error)
             }
-            Err(panic) => self.fail(panic_error(panic)),
+            Err(panic) => Err(panic_error(panic)),
         }
     }
     async fn execute_inner(&mut self, request: &Execute) -> Result<ApplyCompletion> {
@@ -398,8 +442,7 @@ impl<C: ApplyCallback> Apply<C> {
             patchset_hash,
         })
     }
-    /// Stops once and retains the first cleanup result. An active runner accepts stop before awaiting work.
-    pub fn close(&mut self) -> Result<()> {
+    fn close_resources(&mut self) -> Result<()> {
         if let Some(result) = &self.close_result {
             return result.clone();
         }
@@ -418,10 +461,21 @@ impl<C: ApplyCallback> Apply<C> {
         };
         let result = repair_result.and(db_result);
         self.close_result = Some(result.clone());
-        match &result {
+        result
+    }
+    fn emit_close_diagnostics(&self, result: &Result<()>) {
+        match result {
             Ok(()) => self.diagnostics.close(),
             Err(error) => self.diagnostics.error(error),
         }
+    }
+    /// Stops once and retains the first cleanup result. An active runner accepts stop before awaiting work.
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(result) = &self.close_result {
+            return result.clone();
+        }
+        let result = self.close_resources();
+        self.emit_close_diagnostics(&result);
         result
     }
 
@@ -472,9 +526,14 @@ impl<C: ApplyCallback> Apply<C> {
                 continue;
             }
             let request = match parse_request(&message.frame) {
-                Ok(request) => request,
-                Err(error) => {
-                    let _ = self.fail::<()>(error);
+                (_, Ok(request)) => request,
+                (correlation, Err(error)) => {
+                    let reply = correlation.map(|(cid, tick_count)| LocalReply::Err {
+                        cid,
+                        tick_count,
+                        error: error.clone().without_stack(),
+                    });
+                    let _ = self.fail_with_reply::<()>(error, Some(&mut send), reply);
                     break;
                 }
             };
@@ -483,15 +542,12 @@ impl<C: ApplyCallback> Apply<C> {
                     if !self.ready {
                         let cid = request.identity().cid;
                         let error = Error::new(Code::MonsterIllegal, "Apply is not ready");
-                        let _ = self.fail::<()>(error.clone());
-                        let _ = send_reply(
-                            &mut send,
-                            LocalReply::Err {
-                                cid,
-                                tick_count: None,
-                                error: error.without_stack(),
-                            },
-                        );
+                        let reply = LocalReply::Err {
+                            cid,
+                            tick_count: None,
+                            error: error.clone().without_stack(),
+                        };
+                        let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
                         break;
                     }
                     let seed = self.seed.unwrap_or_default();
@@ -504,13 +560,11 @@ impl<C: ApplyCallback> Apply<C> {
                     let cid = request.cid();
                     let close = matches!(request, StartupRequest::Close { .. });
                     let result = match request {
-                        StartupRequest::Hello { seed, .. } => self.hello(seed).map(|()| None),
-                        StartupRequest::Open { .. } => self.open().map(|()| None),
-                        StartupRequest::Ready { .. } => self.ready_page_count().map(Some),
+                        StartupRequest::Hello { seed, .. } => self.hello_inner(seed).map(|()| None),
+                        StartupRequest::Open { .. } => self.open_inner().map(|()| None),
+                        StartupRequest::Ready { .. } => self.ready_page_count_inner().map(Some),
                         StartupRequest::Close { .. } => self.close().map(|()| None),
-                        _ => {
-                            self.fail(Error::new(Code::RpcIllegal, "Apply request is not execute"))
-                        }
+                        _ => Err(Error::new(Code::RpcIllegal, "Apply request is not execute")),
                     };
                     match result {
                         Ok(pages) => {
@@ -524,16 +578,23 @@ impl<C: ApplyCallback> Apply<C> {
                                 let _ = self.fail::<()>(error);
                             }
                         }
-                        Err(error) => {
-                            let wire_error = if close { error } else { error.without_stack() };
+                        Err(error) if close => {
                             let _ = send_reply(
                                 &mut send,
                                 LocalReply::Err {
                                     cid,
                                     tick_count: None,
-                                    error: wire_error,
+                                    error,
                                 },
                             );
+                        }
+                        Err(error) => {
+                            let reply = LocalReply::Err {
+                                cid,
+                                tick_count: None,
+                                error: error.clone().without_stack(),
+                            };
+                            let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
                         }
                     }
                 }
@@ -548,10 +609,11 @@ impl<C: ApplyCallback> Apply<C> {
                     let seed = self.seed.unwrap_or_default();
                     let cid = request.cid;
                     let tick_count = request.tick_count;
+                    let is_scrub = request.scrub.is_some();
                     // Only these owner-local handles remain accessible while the
                     // callback borrows DB2. Control never touches that connection.
                     let result = {
-                        let execution = self.execute(request);
+                        let execution = self.execute_run(&request);
                         tokio::pin!(execution);
                         loop {
                             tokio::select! {
@@ -574,7 +636,8 @@ impl<C: ApplyCallback> Apply<C> {
                                         }
                                         continue;
                                     }
-                                    match parse_request(&incoming.frame) {
+                                    let (correlation, parsed) = parse_request(&incoming.frame);
+                                    match parsed {
                                         Ok(Request::Startup(StartupRequest::Close{cid}))=>{
                                             stop.stop();
                                             if let Err(error)=repair.close() {control_failure.get_or_insert(error);}
@@ -587,12 +650,25 @@ impl<C: ApplyCallback> Apply<C> {
                                                 control_fatal(&stop,&diagnostics,&mut control_failure,error);
                                             }
                                         },
-                                        Ok(Request::Startup(StartupRequest::Hello{..}))=>control_fatal(&stop,&diagnostics,&mut control_failure,Error::new(Code::MonsterIllegal,"Apply received hello after startup")),
-                                        Ok(Request::Startup(StartupRequest::Open{..}))=>control_fatal(&stop,&diagnostics,&mut control_failure,Error::new(Code::MonsterIllegal,"Apply is already open")),
-                                        Ok(Request::Startup(StartupRequest::Ready{..}))=>control_fatal(&stop,&diagnostics,&mut control_failure,Error::new(Code::MonsterIllegal,"Apply startup is illegal")),
-                                        Ok(Request::Startup(_))=>control_fatal(&stop,&diagnostics,&mut control_failure,Error::new(Code::RpcIllegal,"Apply request is not execute")),
-                                        Ok(Request::Execute(_))=>control_fatal(&stop,&diagnostics,&mut control_failure,Error::new(Code::MonsterIllegal,"Apply is already executing")),
-                                        Err(error)=>control_fatal(&stop,&diagnostics,&mut control_failure,error),
+                                        Ok(request)=>{
+                                            let (req_cid, req_tick) = request.correlation();
+                                            let error = match request {
+                                                Request::Startup(StartupRequest::Hello{..}) => Error::new(Code::MonsterIllegal,"Apply received hello after startup"),
+                                                Request::Startup(StartupRequest::Open{..}) => Error::new(Code::MonsterIllegal,"Apply is already open"),
+                                                Request::Startup(StartupRequest::Ready{..}) => Error::new(Code::MonsterIllegal,"Apply startup is illegal"),
+                                                Request::Startup(_) => Error::new(Code::RpcIllegal,"Apply request is not execute"),
+                                                Request::Execute(_) => Error::new(Code::MonsterIllegal,"Apply is already executing"),
+                                                Request::Repair(_) => unreachable!(),
+                                            };
+                                            let _ = send_reply(&mut send, LocalReply::Err { cid: req_cid, tick_count: req_tick, error: error.clone().without_stack() });
+                                            control_fatal(&stop,&diagnostics,&mut control_failure,error);
+                                        },
+                                        Err(error)=>{
+                                            if let Some((req_cid, req_tick)) = correlation {
+                                                let _ = send_reply(&mut send, LocalReply::Err { cid: req_cid, tick_count: req_tick, error: error.clone().without_stack() });
+                                            }
+                                            control_fatal(&stop,&diagnostics,&mut control_failure,error);
+                                        },
                                     }
                                 },
                             }
@@ -627,16 +703,35 @@ impl<C: ApplyCallback> Apply<C> {
                             let _ = send_reply(&mut send, reply);
                         }
                     } else {
-                        let reply = match result {
-                            Ok(completion) => LocalReply::completion(completion),
-                            Err(error) => LocalReply::Err {
-                                cid,
-                                tick_count: Some(tick_count),
-                                error,
-                            },
-                        };
-                        if let Err(error) = send_reply(&mut send, reply) {
-                            let _ = self.fail::<()>(error);
+                        match result {
+                            Ok(completion) => {
+                                if let Err(error) =
+                                    send_reply(&mut send, LocalReply::completion(completion))
+                                {
+                                    let _ = self.fail::<()>(error);
+                                }
+                            }
+                            Err(error) if is_scrub && error.code == Some(Code::RepairOutside) => {
+                                if let Err(error) = send_reply(
+                                    &mut send,
+                                    LocalReply::Err {
+                                        cid,
+                                        tick_count: Some(tick_count),
+                                        error: error.without_stack(),
+                                    },
+                                ) {
+                                    let _ = self.fail::<()>(error);
+                                }
+                            }
+                            Err(error) => {
+                                let reply = LocalReply::Err {
+                                    cid,
+                                    tick_count: Some(tick_count),
+                                    error: error.clone().without_stack(),
+                                };
+                                let _ =
+                                    self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
+                            }
                         }
                     }
                 }
@@ -655,29 +750,59 @@ enum Request {
     Execute(Execute),
     Repair(RepairApplyRequest),
 }
+impl Request {
+    fn correlation(&self) -> (u64, Option<i64>) {
+        match self {
+            Self::Startup(request) => (request.cid(), None),
+            Self::Execute(request) => (request.cid, Some(request.tick_count)),
+            Self::Repair(request) => (request.identity().cid, None),
+        }
+    }
+}
 
-fn parse_request(frame: &[u8]) -> Result<Request> {
-    let mut value: Value = wire::decode_frame(frame)?;
+fn parse_request(frame: &[u8]) -> (Option<(u64, Option<i64>)>, Result<Request>) {
+    let mut value: Value = match wire::decode_frame(frame) {
+        Ok(value) => value,
+        Err(error) => return (None, Err(error)),
+    };
     if local::field(&value, "to").and_then(Value::as_str) == Some("apply") {
-        value = local::field(&value, "message")
-            .cloned()
-            .ok_or_else(|| Error::new(Code::RpcIllegal, "Apply envelope is illegal"))?;
+        value = match local::field(&value, "message").cloned() {
+            Some(message) => message,
+            None => {
+                return (
+                    None,
+                    Err(Error::new(Code::RpcIllegal, "Apply envelope is illegal")),
+                );
+            }
+        };
     }
-    if local::kind(&value)? == "execute" {
-        let ApplyRequest::Execute { execute } = local::decode_value(value)?;
-        execute.validate()?;
-        return Ok(Request::Execute(execute));
-    }
-    if local::kind(&value)?.starts_with("repair_") {
-        let request: RepairApplyRequest = local::decode_value(value)?;
-        request.validate()?;
-        return Ok(Request::Repair(request));
-    }
-    let request: StartupRequest = local::decode_value(value)?;
-    if request.cid() < 1 {
-        return Err(Error::new(Code::RpcIllegal, "Apply request cid is illegal"));
-    }
-    Ok(Request::Startup(request))
+    let correlation = local::field(&value, "cid")
+        .and_then(Value::as_u64)
+        .filter(|cid| *cid >= 1)
+        .map(|cid| {
+            let tick = local::field(&value, "tickCount")
+                .and_then(Value::as_i64)
+                .filter(|t| *t >= 0);
+            (cid, tick)
+        });
+    let parsed = (|| -> Result<Request> {
+        if local::kind(&value)? == "execute" {
+            let ApplyRequest::Execute { execute } = local::decode_value(value)?;
+            execute.validate()?;
+            return Ok(Request::Execute(execute));
+        }
+        if local::kind(&value)?.starts_with("repair_") {
+            let request: RepairApplyRequest = local::decode_value(value)?;
+            request.validate()?;
+            return Ok(Request::Repair(request));
+        }
+        let request: StartupRequest = local::decode_value(value)?;
+        if request.cid() < 1 {
+            return Err(Error::new(Code::RpcIllegal, "Apply request cid is illegal"));
+        }
+        Ok(Request::Startup(request))
+    })();
+    (correlation, parsed)
 }
 
 fn send_reply(send: &mut SendFrame, reply: impl serde::Serialize) -> Result<()> {

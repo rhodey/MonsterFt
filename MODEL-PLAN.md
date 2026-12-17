@@ -22,7 +22,7 @@ This document checkpoints progress against [MODEL.md](MODEL.md) and records conc
 | **#4** Single upper-bit flip in `gate.timems` freezes node clock | Tier 1 | **Completed** | Done in JS & Rust across both MonsterFt (`0.9.5-model`) and MonsterXt (`0.9.1-model`): switched `Gate` from wall-clock `Date.now()`/`SystemTime::now()` + sticky `max()` to monotonic elapsed ms (`process.hrtime.bigint()`/`tokio::time::Instant`) with fail-fast regression & forward-step checks, plus independent `Proc` post-start step bound `max(10 * electionTimeout, 2 * localTimeout)`. |
 | **#5** Broken local 2-of-3 `DB1` self-healing & zero online `DB1` scrubbing | Tier 1 | **Partially Completed** | **Local 2-of-3 DB1 healing completed** in MonsterFt JS & Rust (`0.9.5-model`): `checkLocals`/`open`/`capture` heal 1 missing/corrupt DB1 from 2 agreeing DB1s (strict 2-of-3 modality), and `Supervisor` attempts 1 local restart on runtime Proc `REPAIR_CORRUPT` before online repair. **Online DB1 scrubbing deferred** (strict 2-of-3 healing alone drops 5-node cold-DB1 quorum loss to `10^-18`–`10^-21`/srv-yr even without scrubbing). |
 | Remaining Tier 2 items (`seq=0` digest, cache-bypass scrub, `FREE_LEAF` / gen page, `REPAIR_CORRUPT` race, `commandBytes` margin, repair per-chunk verify, `reconcileReceipt` gap, TCP length prefix, `mailboxCapacity`) | Tier 2 | Queued | — |
-| Tier 3 Rust parity & hardening items (`on_error` ordering, `RepairDb2` `.expect()`, `SQLITE_DBCONFIG_DEFENSIVE`, `await_event` waiters) | Tier 3 | Queued | — |
+| Tier 3 Rust parity & hardening items (`on_error` ordering & `await_event` waiters completed; `RepairDb2` `.expect()` & `SQLITE_DBCONFIG_DEFENSIVE` queued) | Tier 3 | **Partially Completed** | Fatal `ERR` reply + DB close before `on_error` (`apply.rs`/`proc.rs`) and `Gate::await_event` `FT_MAX_WAITERS`/`XT_MAX_WAITERS` cap completed in MonsterFt & MonsterXt Rust; `RepairDb2` `.expect()` removal and runtime `SQLITE_DBCONFIG_DEFENSIVE` remain queued. |
 
 ---
 
@@ -127,7 +127,25 @@ This item is **fully completed** in both JavaScript and Rust across MonsterFt (`
 
 ---
 
-## 6. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 6. Completed: Tier 3 Rust Parity — Fatal `ERR`/Close Ordering & `Gate::await_event` Waiter Cap
+
+> **`MODEL.md` Tier 3 #1:** `[High — Parity Bug] Fatal ERR reply & DB2 close run after local on_error listeners`  
+> **`MODEL.md` Tier 3 #4:** `[Low — Parity] Gate::await_event bypasses FT_MAX_WAITERS for non-Close events`
+
+Both items are **fully completed** in Rust across MonsterFt (`0.9.5-model`) and MonsterXt (`0.9.1-model`) (JS was audited and confirmed already clean in both repos):
+
+- **Fatal `ERR` reply & storage close ordering:**
+  - **MonsterFt Rust:** [rust/src/proc.rs](rust/src/proc.rs), [rust/src/apply.rs](rust/src/apply.rs)
+  - **MonsterXt Rust:** `rust/src/apply.rs` (`rust/src/proc.rs` already sent best-effort `ERR` before `fatal`)
+  - Added `fatal_with_reply` / `close_with(error, reply)` in `Proc` and `close_resources` + `fail_with_reply` + `parse_request` correlation in `Apply`, ensuring the strict sequence: **close storage (`DB1`/`DB2` + repair readers) → send best-effort `LocalReply::Err` to `Gate` → run `on_error` listeners → emit `on_close`**. Even if a child owner exits synchronously inside `on_error`, `DB1`/`DB2` are closed cleanly and fatal replies (including `Code::RepairCorrupt`) reach `Gate`.
+- **`Gate::await_event` waiter capacity cap:**
+  - **MonsterFt Rust:** [rust/src/gate.rs](rust/src/gate.rs)
+  - **MonsterXt Rust:** `rust/src/gate.rs`
+  - Stored `max_waiters` on `Gate` and enforced `waiters.len() >= self.max_waiters` (after pruning closed waiters) on non-`Close` `await_event` registrations, returning `Code::SendError` (`"Gate waiter capacity is exhausted"`) in parity with JS and `Command::Wait`.
+
+---
+
+## 7. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -155,7 +173,7 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 7. Operational & Deferred Decisions
+## 8. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
 - **Blank-Disk Replacement Public API / Guard:** **Deferred.** Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); replacement nodes joining an already-running cluster must enter `RepairTarget` rather than cold-booting pristine.
@@ -164,9 +182,9 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 8. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 9. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
 - **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `FREE_LEAF` reads + generation-page validation, `REPAIR_CORRUPT` exit-vs-IPC race, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).
-- **Tier 3 (Rust):** Fatal `on_error` / `close` / best-effort `ERR` ordering in `Apply` and `Proc`, removing `.expect()` panics in `RepairDb2`, runtime `SQLITE_DBCONFIG_DEFENSIVE`, and `Gate::await_event` waiter cap parity.
+- **Tier 3 (Rust):** Removing `.expect()` panics in `RepairDb2` and runtime `SQLITE_DBCONFIG_DEFENSIVE`.

@@ -161,6 +161,7 @@ pub struct Gate {
     warnings: Listeners<ErrorListener>,
     errors: Listeners<ErrorListener>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
+    max_waiters: usize,
 }
 impl Gate {
     pub fn new(
@@ -221,6 +222,7 @@ impl Gate {
             warnings: warnings.clone(),
             errors: errors.clone(),
             waiters: waiters.clone(),
+            max_waiters,
         };
         let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(max_inbox);
         let runner = GateRunner {
@@ -461,6 +463,12 @@ impl Gate {
         let (tx, rx) = oneshot::channel();
         let mut waiters = self.waiters.borrow_mut();
         waiters.retain(|wait| !wait.reply.is_closed());
+        if waiters.len() >= self.max_waiters {
+            return Operation::failed(Error::new(
+                Code::SendError,
+                "Gate waiter capacity is exhausted",
+            ));
+        }
         waiters.push(EventWait {
             kind,
             condition: Box::new(matches),
@@ -1981,5 +1989,30 @@ mod tests {
             .next_timems_at(start + Duration::from_millis(1051))
             .unwrap_err();
         assert_eq!(err.code, Some(Code::MonsterIllegal));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn await_event_enforces_max_waiters_for_non_close_events() {
+        let (mut gate, _runner) = Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions::default(),
+        )
+        .unwrap();
+        gate.max_waiters = 2;
+        gate.view.borrow_mut().open = true;
+        let first = gate.await_event(EventKind::Change, |_| Ok(false));
+        let _second = gate.await_event(EventKind::Commit, |_| Ok(false));
+        let err = gate
+            .await_event(EventKind::Cmd, |_| Ok(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::SendError));
+        assert_eq!(err.message, "Gate waiter capacity is exhausted");
+        drop(first);
+        let _replacement = gate.await_event(EventKind::Sync, |_| Ok(false));
+        assert_eq!(gate.waiters.borrow().len(), 2);
     }
 }

@@ -1255,15 +1255,33 @@ fn warning_listener_failure_stops_before_later_listeners() {
 #[test]
 fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     let mut locals = LocalProcs::new();
-    let other = rusqlite::Connection::open(&locals.procs[0].store.log.path).unwrap();
+    let db1_path = locals.procs[0].store.log.path.clone();
+    let other = rusqlite::Connection::open(&db1_path).unwrap();
     other
         .execute(
             "UPDATE monsterft_meta SET generation = zeroblob(16) WHERE id = 1",
             [],
         )
         .unwrap();
+    drop(other);
     let before = locals.replies[0].borrow().len();
     let cid = rpc_id("corrupt-gen");
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let replies = locals.replies[0].clone();
+    let seen = order.clone();
+    let check_path = db1_path.clone();
+    locals.procs[0].diagnostics.on_error(move |error| {
+        assert_eq!(error.code, Some(Code::RepairCorrupt));
+        // Best-effort ERR reply must already be sent and DB1 closed before on_error runs.
+        assert_eq!(replies.borrow().len(), before + 1);
+        let check = rusqlite::Connection::open(&check_path).unwrap();
+        check.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
+        seen.borrow_mut().push("error");
+    });
+    let seen = order.clone();
+    locals.procs[0]
+        .diagnostics
+        .on_close(move || seen.borrow_mut().push("close"));
     locals.procs[0].on_receive(
         wire::encode_frame(&OrderedInput {
             cid,
@@ -1279,6 +1297,7 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
         locals.procs[0].fatal_error().unwrap().code,
         Some(Code::RepairCorrupt)
     );
+    assert_eq!(*order.borrow(), vec!["error", "close"]);
     let replies = locals.replies[0].borrow();
     assert_eq!(replies.len(), before + 1);
     assert!(matches!(
