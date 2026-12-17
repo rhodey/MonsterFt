@@ -362,3 +362,45 @@ fn scrub_validates_range_bounds_and_rejects_freelist_generation_root() -> Result
     db.execute_batch("ROLLBACK")?;
     Ok(())
 }
+
+#[test]
+fn scrub_reads_free_leaf_pages_from_disk_to_surface_io_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let db = seed(&path)?;
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let header = page(&db, 1);
+    let page_size = u64::from(u16::from_be_bytes(header[16..18].try_into().unwrap()));
+    let page_count = count(&db);
+    let trunk = u32::from_be_bytes(header[32..36].try_into().unwrap());
+    let trunk_data = page(&db, trunk);
+    let leaf_count = u32::from_be_bytes(trunk_data[4..8].try_into().unwrap()) as usize;
+    let max_leaf = (0..leaf_count)
+        .map(|i| u32::from_be_bytes(trunk_data[8 + i * 4..12 + i * 4].try_into().unwrap()))
+        .max()
+        .unwrap();
+    // Ensure our target FREE_LEAF is the final page, then truncate that page away on disk.
+    assert_eq!(max_leaf, page_count);
+    drop(db);
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_len(u64::from(page_count - 1) * page_size)?;
+    drop(file);
+
+    let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    reader.execute_batch("BEGIN")?;
+    let err = read_db2_range(
+        &reader,
+        &ScrubRange {
+            start: max_leaf,
+            count: 1,
+            cycle_end: page_count,
+        },
+        "main",
+    )
+    .unwrap_err();
+    assert!(
+        err.is_corruption() || err.code == Some(Code::MonsterCorrupt),
+        "truncated FREE_LEAF must fail scrub instead of hashing zeros: {err:?}"
+    );
+    Ok(())
+}

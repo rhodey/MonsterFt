@@ -1519,3 +1519,42 @@ test('Supervisor retries single-Proc runtime REPAIR_CORRUPT locally once before 
   }
   t.end()
 })
+
+test('Supervisor drains late REPAIR_CORRUPT frame when child exit beats IPC', async (t) => {
+  const repairSettings = {
+    databasePath: '/tmp/monsterft-supervisor-late-corrupt',
+    repairPages: 4, repairTimeout: 5_000, rpcTimeout: 450, retryms: 50,
+  }
+  let callbacks = 0
+  let delivered = false
+  const h = harness({
+    gateOptions: { tickInterval: 10, beforeRepair() { callbacks += 1; return false } },
+    local(run, to, message, reply) {
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings })
+        return true
+      }
+      if (to === 'procB' && message.type === 'open') {
+        // Simulate SIGCHLD arriving BEFORE the child's REPAIR_CORRUPT frame reaches Gate.
+        run.children.get('procB').kill('SIGKILL')
+        setTimeout(() => {
+          delivered = true
+          reply(to, {
+            type: 'err', cid: message.cid,
+            error: wire.errorToWire(new Err.ErrorWithCode('late startup corrupt', Err.REPAIR_CORRUPT, 11)),
+          })
+        }, 5)
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    const err = await h.supervisor.open().catch((e) => e)
+    t.ok(delivered, 'late REPAIR_CORRUPT frame was drained before transport teardown')
+    t.equal(callbacks, 1, 'Supervisor invoked beforeRepair instead of infinite restart loop')
+    t.ok(h.supervisor.isStopped)
+    t.ok(err instanceof Error)
+  } finally { await h.supervisor.close() }
+  t.end()
+})

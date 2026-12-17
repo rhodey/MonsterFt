@@ -73,6 +73,9 @@ no findings
 ## `_stopRun`
 
 Stops a supervision attempt and waits for child termination and host cleanup.
+On ungraceful teardown without an existing repair reason, briefly drains
+in-flight local `REPAIR_CORRUPT` replies before closing the local transport so a
+child exit (`SIGCHLD`) racing ahead of IPC cannot hide corruption.
 Optional graceful shutdown gives the database owners a chance to close first;
 forced cleanup still runs if that fails.
 

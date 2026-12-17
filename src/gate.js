@@ -81,6 +81,8 @@ class Gate extends EventEmitter {
     this._shutdownError = null
     this._stoppedWait = oneShot()
     this._requests = new Map()
+    this._stoppedRequests = new Map()
+    this._repairNotice = null
     this._clients = new Map()
     this._eventWaiters = new Set()
     this._closeWaiters = new Set()
@@ -317,7 +319,23 @@ class Gate extends EventEmitter {
     await this.awaitEvent('change', ready)
   }
 
+  _waitRepairNotice(timeoutMs = 25) {
+    if (this._repairReason !== null || this._stoppedRequests.size === 0) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        if (this._repairNotice === done) { this._repairNotice = null }
+        resolve()
+      }
+      const timer = setTimeout(done, timeoutMs)
+      this._repairNotice = done
+    })
+  }
+
   _stop(err) {
+    const wasOpen = this._open && !this._opening
     this._stopped = true
     this._open = false
     this._opening = false
@@ -329,6 +347,13 @@ class Gate extends EventEmitter {
     this._db1PrepareWork.clear()
     clearTimeout(this._tickTimer)
     this._tickTimer = null
+    if (this._repairReason === null) {
+      for (const [key, request] of this._requests) {
+        if (request.message.type !== 'close') {
+          this._stoppedRequests.set(key, { message: request.message, wasOpen })
+        }
+      }
+    }
     for (const request of [...this._requests.values()]) { request.finish(err) }
     for (const pending of [...this._clients.values()]) { pending.finish(err) }
     for (const fail of [...this._eventWaiters]) { fail(err) }
@@ -404,6 +429,8 @@ class Gate extends EventEmitter {
 
   _closeComponents() {
     if (this._closeWork !== null) { return this._closeWork }
+    this._stoppedRequests.clear()
+    this._repairNotice?.()
     // Publish the promise before synchronous owner listeners can call close again.
     this._closeWork = Promise.resolve().then(async () => {
       if (this._repairWork !== null) { await this._repairWork.catch(noop) }
@@ -617,7 +644,8 @@ class Gate extends EventEmitter {
   }
 
   _receiveLocal(frame, from) {
-    if (this._stopped && this._requests.size === 0) { return }
+    const canCaptureLateRepair = this._stopped && this._repairReason === null && this._stoppedRequests.size > 0
+    if (this._stopped && this._requests.size === 0 && !canCaptureLateRepair) { return }
     if (!this._opening && !this._open && !this._stopped) { return }
     if (!COMPONENTS.includes(from)) {
       this._emitSafe('warn', rpcIllegal('local reply has invalid sender'))
@@ -637,8 +665,26 @@ class Gate extends EventEmitter {
         return
       }
       utilm.validateAckErr(message)
-      const request = this._requests.get(`${from}:${message.cid}`)
-      if (!request) { return }
+      const key = `${from}:${message.cid}`
+      const request = this._requests.get(key)
+      if (!request) {
+        if (canCaptureLateRepair) {
+          const stopped = this._stoppedRequests.get(key)
+          if (stopped && message.type === 'err') {
+            utilm.validateLocalAckErr(message, stopped.message, from)
+            const error = wire.errorFromWire(message.error ?? message)
+            if (error.code === Err.REPAIR_CORRUPT) {
+              this._stoppedRequests.delete(key)
+              this._repairReason = error
+              if (stopped.wasOpen && PROCS.includes(from)) {
+                this._localRepairCandidate = true
+              }
+              this._repairNotice?.()
+            }
+          }
+        }
+        return
+      }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
       if (from === 'apply' && request.message.type === 'ready' && message.type === 'ack') {
@@ -672,6 +718,7 @@ class Gate extends EventEmitter {
       }
       request.finish(error, message)
     } catch (err) {
+      if (this._stopped && this._requests.size === 0) { return }
       this._fatal(err)
     }
   }

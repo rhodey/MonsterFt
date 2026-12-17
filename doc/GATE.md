@@ -101,7 +101,9 @@ no findings
 
 ## `_stop`
 
-Stops Gate's processing and cancels outstanding work.
+Stops Gate's processing and cancels outstanding work, retaining cancelled
+non-close local requests until `close()` so late `REPAIR_CORRUPT` replies
+arriving after an external stop are still recorded for repair.
 
 ### findings
 

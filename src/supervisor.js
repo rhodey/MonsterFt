@@ -169,6 +169,8 @@ class Supervisor extends EventEmitter {
         if (graceful) {
           try { await run.setup.gate.close() }
           catch (err) { closeError = Err.wrapError(err) }
+        } else {
+          await run.setup.gate._waitRepairNotice()
         }
       }
       let stopError = null

@@ -21,7 +21,9 @@ This document checkpoints progress against [MODEL.md](MODEL.md) and records conc
 | **#2** Permanent follower WAL-checkpoint pin leak | Tier 1 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): stopped pinning follower `DB1`s, armed local follower `repairTimeout` timer, simplified leader `releaseFollower` to 1 slot/peer with capped exponential backoff until ACK/replacement/term change, and added `(term, seq)` release watermark on followers. |
 | **#4** Single upper-bit flip in `gate.timems` freezes node clock | Tier 1 | **Completed** | Done in JS & Rust across both MonsterFt (`0.9.5-model`) and MonsterXt (`0.9.1-model`): switched `Gate` from wall-clock `Date.now()`/`SystemTime::now()` + sticky `max()` to monotonic elapsed ms (`process.hrtime.bigint()`/`tokio::time::Instant`) with fail-fast regression & forward-step checks, plus independent `Proc` post-start step bound `max(10 * electionTimeout, 2 * localTimeout)`. |
 | **#5** Broken local 2-of-3 `DB1` self-healing & zero online `DB1` scrubbing | Tier 1 | **Partially Completed** | **Local 2-of-3 DB1 healing completed** in MonsterFt JS & Rust (`0.9.5-model`): `checkLocals`/`open`/`capture` heal 1 missing/corrupt DB1 from 2 agreeing DB1s (strict 2-of-3 modality), and `Supervisor` attempts 1 local restart on runtime Proc `REPAIR_CORRUPT` before online repair. **Online DB1 scrubbing deferred** (strict 2-of-3 healing alone drops 5-node cold-DB1 quorum loss to `10^-18`–`10^-21`/srv-yr even without scrubbing). |
-| Remaining Tier 2 items (`seq=0` digest, cache-bypass scrub, `FREE_LEAF` / gen page, `REPAIR_CORRUPT` race, `commandBytes` margin, repair per-chunk verify, `reconcileReceipt` gap, TCP length prefix, `mailboxCapacity`) | Tier 2 | Queued | — |
+| **Tier 2: Generation page full validation & `FREE_LEAF` scrub reads** | Tier 2 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): `canonicalGenerationPage` validates the entire page byte-for-byte against `generationTemplate` outside the 16-byte generation; `readDb2Range` reads `FREE_LEAF` pages from SQLite (still hashing zeros) to surface media `IOERR`. |
+| **Tier 2: `REPAIR_CORRUPT` exit-vs-IPC race** | Tier 2 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): `Gate` retains cancelled in-flight local requests across external `stop()` to capture late `REPAIR_CORRUPT` replies (preserving single-Proc local-retry classification), and `Supervisor` drains pending repair notices before tearing down local IPC. |
+| Remaining Tier 2 items (`seq=0` digest, cache-bypass scrub, `commandBytes` margin, repair per-chunk verify, `reconcileReceipt` gap, TCP length prefix, `mailboxCapacity`) | Tier 2 | Queued | — |
 | Tier 3 Rust parity & hardening items (`on_error` ordering, `await_event` waiters, `RepairDb2` `.expect()`, `SQLITE_DBCONFIG_DEFENSIVE`) | Tier 3 | **Completed** | All 4 Tier 3 items completed: fatal `ERR`/close before `on_error` (`apply.rs`/`proc.rs`) and `Gate::await_event` waiter cap (Ft & Xt Rust); removed `.expect()`/`.unwrap()` panics in `RepairDb2` and enforced runtime `SQLITE_DBCONFIG_DEFENSIVE = true` on all ordinary SQLite connections (Ft Rust). |
 
 ---
@@ -153,7 +155,25 @@ All four Tier 3 items are **fully completed**:
 
 ---
 
-## 7. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 7. Completed: Tier 2 — Generation Page Validation, `FREE_LEAF` Scrub Reads & `REPAIR_CORRUPT` Exit-vs-IPC Race
+
+> **`MODEL.md` Tier 2:** `~4,060 unchecked bytes on monsterft_generation page & unread FREE_LEAF pages`  
+> **`MODEL.md` Tier 2:** `REPAIR_CORRUPT exit-vs-IPC race`
+
+Both items are **fully completed** in MonsterFt across JavaScript and Rust (`0.9.5-model`; neither applies to MonsterXt):
+
+- **Full `monsterft_generation` page validation & `FREE_LEAF` scrub reads:**
+  - **Locations:** [src/generation.js](src/generation.js), [src/dbpage.js](src/dbpage.js), [rust/src/generation.rs](rust/src/generation.rs), [rust/src/dbpage.rs](rust/src/dbpage.rs)
+  - `canonicalGenerationPage` / `canonical_generation_page` now validates `raw` byte-for-byte against `generationTemplate(raw.length)` everywhere outside the 16-byte `generation` slice (`[cell+5..cell+21]`), closing unchecked B-tree header fields (`firstFreeblock`, `fragmentedFreeBytes`, `contentStart`) and all unallocated zero bytes.
+  - `readDb2Range` / `read_db2_range` now reads `FREE_LEAF` pages via `sqlite_dbpage` before hashing the canonical zero template, matching `readImage` and surfacing media `IOERR`/truncated pages during scrub.
+- **`REPAIR_CORRUPT` exit-vs-IPC race:**
+  - **Locations:** [src/gate.js](src/gate.js), [src/supervisor.js](src/supervisor.js), [rust/src/gate.rs](rust/src/gate.rs), [rust/src/supervisor.rs](rust/src/supervisor.rs)
+  - `Gate._stop` / `GateRunner::stop_with` snapshot cancelled non-`close` in-flight local requests (with `wasOpen`) into `_stoppedRequests` / `stopped_requests` (cleared on `close()`), and `_receiveLocal` / `receive_local` match late checksum-verified `REPAIR_CORRUPT` replies against them (preserving `_localRepairCandidate` for single-Proc runtime corruption vs. startup/`Apply` online repair).
+  - `Supervisor._stopRun` / `SupervisorRunner::stop_attempt` briefly drain pending repair notices (`_waitRepairNotice` / `wait_repair_notice`, up to 25ms, waking immediately on arrival and 0ms when no requests were in flight) before tearing down the local IPC transport, eliminating the `SIGCHLD`-beats-IPC infinite restart loop even when a child exits synchronously inside `on_error`.
+
+---
+
+## 8. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -181,7 +201,7 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 8. Operational & Deferred Decisions
+## 9. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
 - **Blank-Disk Replacement Public API / Guard:** **Deferred.** Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); replacement nodes joining an already-running cluster must enter `RepairTarget` rather than cold-booting pristine.
@@ -190,8 +210,8 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 9. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 10. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
-- **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `FREE_LEAF` reads + generation-page validation, `REPAIR_CORRUPT` exit-vs-IPC race, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).
+- **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).

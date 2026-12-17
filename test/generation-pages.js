@@ -113,15 +113,20 @@ test('generation schema and singleton corruption are rejected before normalizati
   const f = fixture()
   try {
     const generationPage = snapshot(f.seed()).pages.find((page) => page.type === 2)
+    const cell = generationPage.raw.readUInt16BE(8)
     for (const [label, offset] of [
-      ['leaf kind', 0], ['cell count', 4], ['cell address', 8],
-      ['record header', generationPage.raw.readUInt16BE(8) + 2],
+      ['leaf kind', 0], ['first freeblock hi', 1], ['first freeblock lo', 2],
+      ['cell count', 4], ['content start hi', 5], ['content start lo', 6],
+      ['fragmented free bytes', 7], ['cell address', 8],
+      ['unallocated start', 10], ['unallocated end', cell - 1],
+      ['record header', cell + 2],
       ['generation bytes', generationPage.raw.length - 1],
     ]) {
       const damaged = Buffer.from(generationPage.raw)
       damaged[offset] ^= 1
       t.throws(() => canonicalGenerationPage(damaged, seed), corrupt, label)
     }
+    t.throws(() => canonicalGenerationPage(Buffer.alloc(123), seed), corrupt, 'invalid page size')
   } finally { f.close() }
   t.end()
 })

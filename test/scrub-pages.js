@@ -159,7 +159,7 @@ test('DB2 scrub normalizes generation, header counters and whole freelist leaves
     t.deepEqual(changed.digest, before.digest, 'only the agreed counter fields and free-leaf bytes are masked')
     t.notDeepEqual(changedVersion.digest, before.digest,
       'writer-version bytes participate in page hashing without a version guard')
-    t.notOk(visits.includes(leaf), 'free-leaf contents need not be read to hash their zero template')
+    t.ok(visits.includes(leaf), 'free-leaf page is read from disk while hashing its zero template')
   } finally { f.close() }
   t.end()
 })
@@ -174,6 +174,20 @@ test('DB2 scrub detects page classification disagreement even for zero page byte
     const leaf = trunkData.readUInt32BE(8)
     const selected = step(db, leaf)
     const before = range(db, selected)
+    const visits = []
+    db.exec('BEGIN')
+    t.deepEqual(readDb2Range(observed(db, visits), selected), before,
+      'reading a FREE_LEAF page preserves its zero canonical hash')
+    db.exec('ROLLBACK')
+    t.ok(visits.includes(leaf), 'scrub reads FREE_LEAF page from disk to surface media IOERR')
+    db.exec('BEGIN')
+    t.throws(() => readDb2Range(observed(db, [], (pgno, bytes) => {
+      if (pgno === leaf) {
+        throw Object.assign(new Error('disk I/O error'), { code: 'ERR_SQLITE_ERROR', errcode: 10 })
+      }
+      return bytes
+    }), selected), (err) => err.errcode === 10, 'IOERR on a FREE_LEAF page surfaces during scrub')
+    db.exec('ROLLBACK')
     db.exec('BEGIN')
     const different = readDb2Range(observed(db, [], (pgno, bytes) => {
       if (pgno === 1) { bytes.writeUInt32BE(bytes.readUInt32BE(36) - 1, 36) }

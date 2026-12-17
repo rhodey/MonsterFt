@@ -2160,3 +2160,89 @@ test('Gate rejects oversized commands with ARGUMENT_ILLEGAL before local IPC', a
   } finally { await h.gate.close() }
   t.end()
 })
+
+test('Gate captures late REPAIR_CORRUPT replies arriving after stop()', async (t) => {
+  // 1. Late startup REPAIR_CORRUPT from a Proc after Gate.stop() (simulating SIGCHLD beating IPC).
+  let openCid = null
+  const h1 = harness({
+    local({ to, message }) {
+      if (to === 'procB' && message.type === 'open') {
+        openCid = message.cid
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    const opening = h1.gate.open().catch((err) => err)
+    await immediate()
+    await delay(10)
+    t.ok(openCid !== null, 'procB open request is in flight')
+    h1.gate.stop()
+    await opening
+    t.notOk(h1.gate.repairNeeded, 'stop() alone has no repair reason yet')
+    h1.gate.onReceive(wire.encodeFrame({
+      type: 'err', cid: openCid, code: Err.REPAIR_CORRUPT, message: 'startup db corrupt', sqlCode: 11,
+    }), 'procB')
+    t.ok(h1.gate.repairNeeded, 'late startup REPAIR_CORRUPT marks Gate for repair')
+    t.equal(h1.gate._repairReason.code, Err.REPAIR_CORRUPT)
+    t.notOk(h1.gate._localRepairCandidate, 'startup REPAIR_CORRUPT does not use local retry')
+  } finally { await h1.gate.close() }
+
+  // 2. Late runtime REPAIR_CORRUPT from a Proc after Gate.stop() preserves _localRepairCandidate.
+  let appendCid = null
+  const h2 = harness({
+    local({ to, message }) {
+      if (to === 'procB' && message.type === 'append') {
+        appendCid = message.cid
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    await h2.gate.open()
+    const pending = h2.gate.append(Buffer.from('x')).catch((err) => err)
+    await immediate()
+    t.ok(appendCid !== null, 'procB append request is in flight')
+    h2.gate.stop()
+    await pending
+    h2.gate.onReceive(wire.encodeFrame({
+      type: 'err', cid: appendCid, code: Err.REPAIR_CORRUPT, message: 'runtime db1 corrupt', sqlCode: 11,
+    }), 'procB')
+    t.ok(h2.gate.repairNeeded, 'late runtime Proc REPAIR_CORRUPT marks Gate for repair')
+    t.ok(h2.gate._localRepairCandidate, 'runtime Proc REPAIR_CORRUPT remains eligible for local retry')
+  } finally { await h2.gate.close() }
+
+  // 3. Late runtime REPAIR_CORRUPT from Apply execute after Gate.stop() does not set _localRepairCandidate.
+  let execMsg = null
+  const h3 = harness({
+    local({ to, message, complete }) {
+      if (to === 'apply' && message.type === 'execute') {
+        execMsg = message
+        return true
+      }
+      if (message.type !== 'append') { return false }
+      complete(to, message, [
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('late-exec'), message.tickCount) }),
+      ])
+      return true
+    },
+  })
+  try {
+    await h3.gate.open()
+    const pending = h3.gate.append(Buffer.from('y')).catch((err) => err)
+    await immediate()
+    await immediate()
+    t.ok(execMsg !== null, 'Apply execute request is in flight')
+    h3.gate.stop()
+    await pending
+    h3.gate.onReceive(wire.encodeFrame({
+      type: 'err', cid: execMsg.cid, tickCount: execMsg.tickCount,
+      code: Err.REPAIR_CORRUPT, message: 'runtime db2 corrupt', sqlCode: 11,
+    }), 'apply')
+    t.ok(h3.gate.repairNeeded, 'late Apply REPAIR_CORRUPT marks Gate for repair')
+    t.notOk(h3.gate._localRepairCandidate, 'Apply REPAIR_CORRUPT escalates directly to online repair')
+  } finally { await h3.gate.close() }
+  t.end()
+})

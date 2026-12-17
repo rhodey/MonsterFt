@@ -323,14 +323,32 @@ fn canonical_generation_page_rejects_corrupt_cell_content_area() -> Result<()> {
             .code,
         Some(Code::MonsterCorrupt)
     );
-    let cell = u16::from_be_bytes([raw[8], raw[9]]);
-    let mut bad_high = raw.clone();
-    bad_high[5..7].copy_from_slice(&(cell + 1).to_be_bytes());
+    let cell = u16::from_be_bytes([raw[8], raw[9]]) as usize;
+    for (label, offset) in [
+        ("first freeblock hi", 1usize),
+        ("first freeblock lo", 2),
+        ("content start hi", 5),
+        ("content start lo", 6),
+        ("fragmented free bytes", 7),
+        ("unallocated start", 10),
+        ("unallocated end", cell - 1),
+    ] {
+        let mut damaged = raw.clone();
+        damaged[offset] ^= 1;
+        assert_eq!(
+            monsterft::generation::canonical_generation_page(&damaged, &info.generation)
+                .unwrap_err()
+                .code,
+            Some(Code::MonsterCorrupt),
+            "{label}"
+        );
+    }
     assert_eq!(
-        monsterft::generation::canonical_generation_page(&bad_high, &info.generation)
+        monsterft::generation::canonical_generation_page(&[0u8; 123], &info.generation)
             .unwrap_err()
             .code,
-        Some(Code::MonsterCorrupt)
+        Some(Code::MonsterCorrupt),
+        "invalid page size"
     );
     Ok(())
 }

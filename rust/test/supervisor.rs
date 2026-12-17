@@ -83,6 +83,7 @@ struct Run {
     repair: RefCell<Option<RepairSettings>>,
     before_repair: RefCell<Option<BeforeRepair>>,
     proc_b_corrupt_ticks: Cell<usize>,
+    proc_b_late_open_corrupt: Cell<bool>,
     tick_interval: Cell<Duration>,
 }
 
@@ -106,6 +107,27 @@ fn setup(
                 tick_count: None,
                 error: Error::new(Code::SqliteError, "injected close failure"),
             }
+        } else if kind == "open" && to == "procB" && logs.proc_b_late_open_corrupt.get() {
+            logs.proc_b_late_open_corrupt.set(false);
+            if let Some(child) = logs.children.borrow().get(&ChildRole::ProcB).cloned() {
+                tokio::task::spawn_local(async move {
+                    let _ = child.kill().await;
+                });
+            }
+            let receiver = send_to.borrow().as_ref().unwrap().clone();
+            let mut err = Error::new(Code::RepairCorrupt, "late startup corrupt");
+            err.sql_code = Some(11);
+            let frame = wire::encode_frame(&LocalReply::Err {
+                cid,
+                tick_count: None,
+                error: err,
+            })?;
+            let from = to.to_owned();
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = receiver.try_send((frame, Some(from)));
+            });
+            return Ok(());
         } else if kind == "tick" && to == "procB" && logs.proc_b_corrupt_ticks.get() > 0 {
             logs.proc_b_corrupt_ticks
                 .set(logs.proc_b_corrupt_ticks.get() - 1);
@@ -1293,6 +1315,42 @@ fn supervisor_retries_single_proc_runtime_repair_corrupt_locally_once_before_onl
         )?;
         let task = tokio::task::spawn_local(runner.run());
         supervisor.open().await?;
+        until(|| supervisor.is_stopped()).await;
+        assert_eq!(callbacks.get(), 1);
+        supervisor.close(false).await?;
+        task.await.unwrap();
+        Ok(())
+    });
+}
+
+#[test]
+fn supervisor_drains_late_repair_corrupt_when_child_exit_beats_ipc() {
+    run(async {
+        let record = Rc::new(Run::default());
+        record.proc_b_late_open_corrupt.set(true);
+        *record.repair.borrow_mut() = Some(RepairSettings {
+            database_path: std::path::PathBuf::from("/tmp/monsterft-supervisor-late-corrupt"),
+            repair_pages: 4,
+            repair_timeout: 5_000,
+            rpc_timeout: 450,
+            retryms: 50,
+        });
+        let callbacks = Rc::new(Cell::new(0usize));
+        let cb = callbacks.clone();
+        *record.before_repair.borrow_mut() = Some(Rc::new(move |_| {
+            cb.set(cb.get() + 1);
+            Box::pin(async { Ok(false) })
+        }));
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            options(),
+        )?;
+        let task = tokio::task::spawn_local(runner.run());
+        assert!(supervisor.open().await.is_err());
         until(|| supervisor.is_stopped()).await;
         assert_eq!(callbacks.get(), 1);
         supervisor.close(false).await?;

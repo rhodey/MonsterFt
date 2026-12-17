@@ -2260,3 +2260,90 @@ async fn gate_listener_off_removes_protocol_warn_and_error_listeners() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_captures_late_repair_corrupt_after_stop() {
+    use monsterft::{protocol::Execute, rpc::ApplyRequest};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // 1. Late runtime Proc RepairCorrupt arriving after gate.stop() sets repair_needed().
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            h.trigger();
+            let requests = h.next_input().await;
+            let (to, input) = requests.into_iter().next().unwrap();
+            h.gate.stop().unwrap();
+            h.gate.wait_stopped().await;
+            assert!(!h.gate.repair_needed());
+            let mut err = Error::new(Code::RepairCorrupt, "late proc corrupt");
+            err.sql_code = Some(11);
+            h.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: input.cid,
+                        tick_count: None,
+                        error: err,
+                    })
+                    .unwrap(),
+                    Some(&to),
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(h.gate.repair_needed());
+            h.close().await;
+            driver.abort();
+
+            // 2. Late Apply execute RepairCorrupt arriving after gate.stop() sets repair_needed().
+            let mut h2 = Harness::new();
+            let driver2 = h2.start();
+            h2.open().await;
+            h2.trigger();
+            let requests2 = h2.next_input().await;
+            let exec_tick = requests2[0].1.tick_count;
+            let exec_cid = 306u64;
+            let execute = Execute {
+                cid: exec_cid,
+                tick_count: exec_tick,
+                term: 1,
+                seq: 0,
+                entry_hash: [0; 16],
+                match_index: None,
+                items: None,
+                scrub: None,
+                repair_complete: None,
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests2 {
+                h2.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (apply_to, _) = h2.local.recv().await.unwrap();
+            assert_eq!(apply_to, "apply");
+            h2.gate.stop().unwrap();
+            h2.gate.wait_stopped().await;
+            assert!(!h2.gate.repair_needed());
+            let mut db2_err = Error::new(Code::RepairCorrupt, "late db2 corrupt");
+            db2_err.sql_code = Some(11);
+            h2.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: exec_cid,
+                        tick_count: Some(exec_tick),
+                        error: db2_err,
+                    })
+                    .unwrap(),
+                    Some("apply"),
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(h2.gate.repair_needed());
+            h2.close().await;
+            driver2.abort();
+        })
+        .await;
+}

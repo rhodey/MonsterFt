@@ -135,6 +135,7 @@ struct View {
     repair_settings: Option<RepairSettings>,
     repair_reason: Option<Error>,
     local_repair_candidate: bool,
+    pending_corrupt_check: bool,
     before_repair: Option<BeforeRepair>,
 }
 enum Command {
@@ -206,6 +207,7 @@ impl Gate {
             repair_settings: None,
             repair_reason: None,
             local_repair_candidate: false,
+            pending_corrupt_check: false,
             before_repair: options.before_repair.clone(),
         }));
         let listeners = Listeners::default();
@@ -253,6 +255,7 @@ impl Gate {
             captures: Vec::new(),
             reconciled: Vec::new(),
             requests: BTreeMap::new(),
+            stopped_requests: BTreeMap::new(),
             queue: VecDeque::new(),
             current: None,
             clients: BTreeMap::new(),
@@ -286,6 +289,25 @@ impl Gate {
     }
     pub(crate) fn local_repair_candidate(&self) -> bool {
         self.view.borrow().local_repair_candidate
+    }
+    pub(crate) fn has_stopped_requests(&self) -> bool {
+        self.view.borrow().pending_corrupt_check
+    }
+    pub(crate) async fn wait_repair_notice(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notify = {
+                let view = self.view.borrow();
+                if view.repair_reason.is_some() || !view.pending_corrupt_check {
+                    return;
+                }
+                view.notify.clone()
+            };
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep_until(deadline) => return,
+            }
+        }
     }
     pub fn prepare_auto_repair(
         &self,
@@ -554,6 +576,10 @@ struct Pending {
     purpose: Purpose,
     deadline: Instant,
 }
+struct StoppedRequest {
+    purpose: Purpose,
+    was_open: bool,
+}
 struct Flight {
     input: OrderedInput,
     outputs: [Option<Vec<Bytes>>; 3],
@@ -598,6 +624,7 @@ pub struct GateRunner {
     captures: Vec<Capture>,
     reconciled: Vec<Digest>,
     requests: BTreeMap<(Component, u64), Pending>,
+    stopped_requests: BTreeMap<(Component, u64), StoppedRequest>,
     queue: VecDeque<Input>,
     current: Option<Flight>,
     clients: BTreeMap<u64, Client>,
@@ -696,16 +723,10 @@ impl GateRunner {
         if self.stage == Stage::Stopped {
             return;
         }
+        let was_open = self.stage == Stage::Running;
         let error = self.view.borrow().error.clone().unwrap_or(error);
         self.shutdown_error = Some(error.clone());
         self.stage = Stage::Stopped;
-        {
-            let mut v = self.view.borrow_mut();
-            v.open = false;
-            v.stopped = true;
-            v.error = Some(error.clone());
-            v.notify.notify_waiters();
-        }
         self.next_tick = None;
         if let Some(target) = self.repair_target.take()
             && let Some(outgoing) = target.cancel(error.clone())
@@ -718,7 +739,27 @@ impl GateRunner {
         }
         self.repair_installed = None;
         self.db1_prepare.clear();
-        self.requests.clear();
+        let no_repair = self.view.borrow().repair_reason.is_none();
+        for (key, pending) in std::mem::take(&mut self.requests) {
+            if no_repair && !matches!(pending.purpose, Purpose::Close) {
+                self.stopped_requests.insert(
+                    key,
+                    StoppedRequest {
+                        purpose: pending.purpose,
+                        was_open,
+                    },
+                );
+            }
+        }
+        {
+            let mut v = self.view.borrow_mut();
+            v.open = false;
+            v.stopped = true;
+            v.error = Some(error.clone());
+            v.pending_corrupt_check =
+                v.repair_reason.is_none() && !self.stopped_requests.is_empty();
+            v.notify.notify_waiters();
+        }
         self.queue.clear();
         self.current = None;
         for (_, client) in std::mem::take(&mut self.clients) {
@@ -1032,6 +1073,7 @@ impl GateRunner {
         } else {
             self.options.local_timeout
         };
+        let is_close = matches!(purpose, Purpose::Close);
         self.requests.insert(
             key,
             Pending {
@@ -1042,6 +1084,9 @@ impl GateRunner {
         if let Err(error) = guarded(|| (self.local_send)(to.as_str(), frame)) {
             self.requests.remove(&key);
             return Err(error.with_code(Code::SendError).context("localSend "));
+        }
+        if !is_close {
+            self.view.borrow_mut().pending_corrupt_check = true;
         }
         Ok(())
     }
@@ -1167,6 +1212,12 @@ impl GateRunner {
             return Ok(());
         }
         self.closing = true;
+        self.stopped_requests.clear();
+        {
+            let mut v = self.view.borrow_mut();
+            v.pending_corrupt_check = false;
+            v.notify.notify_waiters();
+        }
         // Stop before creating close requests; fatal stop itself never creates them.
         let drain_waiters = std::mem::take(&mut self.drain_waiters);
         self.stop_with(closed());
@@ -1392,16 +1443,73 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn capture_late_repair(&mut self, frame: &[u8], component: Component) -> Result<()> {
+        let payload = wire::verify_frame(frame)?;
+        let envelope: local::LocalEnvelope<'_> = wire::decode_payload(payload)?;
+        if envelope.kind != Some("err") {
+            return Ok(());
+        }
+        let Some(cid) = envelope.cid.filter(|cid| *cid >= 1) else {
+            return Ok(());
+        };
+        let key = (component, cid);
+        let Some(stopped) = self.stopped_requests.get(&key) else {
+            return Ok(());
+        };
+        let error = match &stopped.purpose {
+            Purpose::Apply(request) => {
+                let local::ApplyHeader::Err { tick_count, error } = wire::decode_payload(payload)?
+                else {
+                    return Ok(());
+                };
+                if tick_count != Some(request.tick_count) {
+                    return Ok(());
+                }
+                error
+            }
+            _ => {
+                let LocalReply::Err { error, .. } = wire::decode_payload(payload)? else {
+                    return Ok(());
+                };
+                error
+            }
+        };
+        if error.code != Some(Code::RepairCorrupt) {
+            return Ok(());
+        }
+        let was_open = stopped.was_open;
+        self.stopped_requests.remove(&key);
+        let mut view = self.view.borrow_mut();
+        if view.repair_reason.is_none() {
+            view.repair_reason = Some(error);
+            if was_open && component.is_proc() {
+                view.local_repair_candidate = true;
+            }
+            view.pending_corrupt_check = false;
+            view.notify.notify_waiters();
+        }
+        Ok(())
+    }
     fn receive_local(&mut self, frame: Bytes, from: String) -> Result<()> {
+        if self.stopped() && self.stage != Stage::Stopped {
+            self.observe_stop();
+        }
         let Some(component) = Component::from_name(&from) else {
             return self.warning(Error::new(
                 Code::RpcIllegal,
                 "local reply has invalid sender",
             ));
         };
+        let can_capture_late_repair = self.stopped()
+            && self.view.borrow().repair_reason.is_none()
+            && !self.stopped_requests.is_empty();
         if (self.stage == Stage::Idle && !self.stopped())
-            || (self.stopped() && self.requests.is_empty())
+            || (self.stopped() && self.requests.is_empty() && !can_capture_late_repair)
         {
+            return Ok(());
+        }
+        if can_capture_late_repair && self.requests.is_empty() {
+            let _ = self.capture_late_repair(&frame, component);
             return Ok(());
         }
         let payload = wire::verify_frame(&frame)?;
@@ -1500,6 +1608,10 @@ impl GateRunner {
             return self.enqueue(Input::Repair(input));
         }
         let Some(pending) = self.requests.get(&key) else {
+            if can_capture_late_repair {
+                let _ = self.capture_late_repair(&frame, component);
+                return Ok(());
+            }
             let _: LocalReply = wire::decode_payload(payload)?;
             return Ok(());
         };

@@ -679,8 +679,15 @@ impl SupervisorRunner {
         if !attempt.gate.is_stopped() && attempt.gate.stop().is_ok() {
             attempt.gate.wait_stopped().await;
         }
-        if graceful && let Err(error) = attempt.gate.close().await {
-            gate_error = Some(error);
+        if graceful {
+            if let Err(error) = attempt.gate.close().await {
+                gate_error = Some(error);
+            }
+        } else if !attempt.gate.repair_needed() && attempt.gate.has_stopped_requests() {
+            attempt
+                .gate
+                .wait_repair_notice(Duration::from_millis(25))
+                .await;
         }
         let stop_error =
             attempt
