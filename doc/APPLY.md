@@ -59,10 +59,11 @@ Executes setup, user commands, or internal commands in DB2 and commits their
 outcomes with a durable apply receipt. Before running `readDb2Range` on a scrub
 command, runs `PRAGMA shrink_memory` to drop clean SQLite `PCache` pages (and
 the Rust implementation additionally calls Linux `posix_fadvise(POSIX_FADV_DONTNEED)`
-via SQLite's already-open `/proc/self/fd` descriptors on page 1, the scrubbed `DB2`
-byte slice, and `DB2-wal` to bypass the kernel page cache without opening/closing a
-duplicate fd that would release SQLite's POSIX `fcntl` locks; the Node.js
-implementation omits `posix_fadvise` to stay free of custom native addons).
+via SQLite's already-open `/proc/self/fd` descriptors (cached at `Apply::open` and
+verified by inode on scrub) on page 1, the scrubbed `DB2` byte slice, and `DB2-wal`
+to bypass the kernel page cache without opening/closing a duplicate fd that would
+release SQLite's POSIX `fcntl` locks; the Node.js implementation omits `posix_fadvise`
+to stay free of custom native addons).
 
 ### findings
 
