@@ -228,7 +228,8 @@ test('adoption readback rejects altered pages before commit and preserves recove
         proc.log.append({ term: 1n, entry: Buffer.alloc(0) })
         proc.log.election(index === 0 ? 7n : 5n, 'b')
         proc.db.prepare(`UPDATE monsterft_meta SET applied_seq = 0,
-          applied_entry_hash = ?, applied_local_digest = ?`).run(entryHash, Buffer.alloc(16))
+          applied_entry_hash = ?, receipt_seq = 0, receipt_entry_hash = ?,
+          applied_local_digest = ?`).run(entryHash, entryHash, Buffer.alloc(16))
       }
       const db2 = new DatabaseSync(f.paths.apply)
       try {

@@ -444,7 +444,7 @@ impl Gate {
             Ok(limit) => limit,
             Err(error) => return Operation::failed(error),
         };
-        if protocol::command_bytes(&items, self.nodes.len()) > max_bytes {
+        if protocol::command_bytes(&items, &self.nodes) > max_bytes {
             return Operation::failed(Error::new(
                 Code::ArgumentIllegal,
                 "command items are illegal",
@@ -1035,12 +1035,41 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn evict_droppable(&mut self) -> bool {
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|entry| matches!(entry, Input::ClusterMessage { .. }))
+        {
+            self.queue.remove(index);
+            return true;
+        }
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|entry| matches!(entry, Input::Tick))
+        {
+            self.queue.remove(index);
+            self.tick_queued = false;
+            return true;
+        }
+        false
+    }
     fn enqueue(&mut self, input: Input) -> Result<()> {
         if self.queue.len() >= self.max_inbox {
-            return Err(Error::new(
-                Code::SendError,
-                "Gate ordered input capacity is exhausted",
-            ));
+            if matches!(input, Input::ClusterMessage { .. }) {
+                return Ok(());
+            }
+            if matches!(input, Input::Tick) {
+                self.tick_queued = false;
+                return Ok(());
+            }
+            if !self.evict_droppable() {
+                return Err(Error::new(
+                    Code::SendError,
+                    "Gate ordered input capacity is exhausted",
+                ));
+            }
         }
         self.queue.push_back(input);
         Ok(())
@@ -1186,7 +1215,7 @@ impl GateRunner {
                     .ok_or_else(|| {
                         Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
                     })?;
-                if self.queue.len() >= self.max_inbox {
+                if self.queue.len() >= self.max_inbox && !self.evict_droppable() {
                     return Err(Error::new(
                         Code::SendError,
                         "Gate ordered input capacity is exhausted",

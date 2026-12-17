@@ -349,8 +349,12 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
     log.db()
         .unwrap()
         .execute(
-            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?",
-            params![hash.as_slice(), [0u8; 16].as_slice()],
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
+            params![
+                hash.as_slice(),
+                boundary.receipt.entry_hash.unwrap().as_slice(),
+                [0u8; 16].as_slice()
+            ],
         )
         .unwrap();
     log.close().unwrap();
@@ -468,9 +472,10 @@ async fn preserved_election_enforces_two_of_three_and_restores_across_repair() {
     log.db()
         .unwrap()
         .execute(
-            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?",
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
             params![
                 boundary.hash.as_slice(),
+                boundary.receipt.entry_hash.unwrap().as_slice(),
                 boundary.receipt.local_digest.unwrap().as_slice()
             ],
         )

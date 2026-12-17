@@ -526,9 +526,12 @@ pub fn validate_members(
     }
 }
 
-pub(crate) fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
+pub(crate) fn command_bytes(items: &[Bytes], nodes: &[String]) -> usize {
+    let max_id_bytes = nodes.iter().map(String::len).max().unwrap_or(0);
     items.iter().fold(
-        64usize.saturating_add(9usize.saturating_mul(nodes)),
+        256usize
+            .saturating_add(2usize.saturating_mul(max_id_bytes))
+            .saturating_add(9usize.saturating_mul(nodes.len())),
         |total, item| total.saturating_add(item.len()).saturating_add(5),
     )
 }

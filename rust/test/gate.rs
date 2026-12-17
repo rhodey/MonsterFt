@@ -1903,7 +1903,8 @@ async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_s
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_without_stopping() {
+async fn mailbox_capacity_evicts_pre_open_cluster_messages_for_start_and_rejects_drain_without_stopping()
+ {
     use monsterft::local::StartupRequest;
     LocalSet::new()
         .run_until(async {
@@ -1931,7 +1932,8 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
             h.close().await;
             driver.abort();
 
-            // 2. Saturated pre-open queue fatals startup at Stage::Ready instead of exceeding FT_MAX_INBOX.
+            // 2. Saturated pre-open cluster_message queue evicts the oldest cluster_message
+            //    so startup succeeds at Stage::Ready without exceeding FT_MAX_INBOX.
             let mut h2 = Harness::with_max_inbox(opts, 4);
             let driver2 = h2.start();
             let open = h2.gate.open();
@@ -1941,12 +1943,16 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
                 let req: StartupRequest = wire::decode_frame(&frame).unwrap();
                 hello_cids.push((to, req.cid()));
             }
-            // Queue 4 valid cluster frames while Stage::Hello is active (filling self.queue to 4).
-            let payload =
-                wire::encode_payload(&Value::Map(vec![("type".into(), "ping".into())])).unwrap();
-            let cluster_frame = wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
-            for _ in 0..4 {
-                h2.gate.on_receive(cluster_frame.clone(), None).unwrap();
+            // Queue 4 distinct cluster frames while Stage::Hello is active (filling self.queue to 4).
+            for seq in 1u64..=4 {
+                let payload = wire::encode_payload(&Value::Map(vec![
+                    ("type".into(), "ping".into()),
+                    ("seq".into(), seq.into()),
+                ]))
+                .unwrap();
+                let cluster_frame =
+                    wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
+                h2.gate.on_receive(cluster_frame, None).unwrap();
                 tokio::task::yield_now().await;
             }
             // Complete Hello -> Open -> Capture -> Adopt -> Reconcile -> Ready.
@@ -1990,8 +1996,36 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
                     break;
                 }
             }
-            assert_eq!(open.await.unwrap_err().code, Some(Code::SendError));
-            assert!(h2.gate.is_stopped());
+            // Complete the Start input so open() finishes.
+            let start_reqs = h2.next_input().await;
+            assert!(matches!(start_reqs[0].1.input, Input::Start { .. }));
+            for (to, input) in start_reqs {
+                h2.complete(&to, &input, vec![]);
+            }
+            open.await
+                .expect("saturated pre-open queue must evict cluster_message and open");
+            assert!(h2.gate.is_open());
+            // The oldest pre-open cluster_message (seq=1) was evicted; seq=2,3,4 remain.
+            let mut delivered = Vec::new();
+            for _ in 0..3 {
+                let reqs = h2.next_input().await;
+                let Input::ClusterMessage { frame } = &reqs[0].1.input else {
+                    panic!("expected buffered cluster_message");
+                };
+                let decoded: Value = wire::decode_frame(frame).unwrap();
+                let seq = decoded
+                    .as_map()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some("seq"))
+                    .and_then(|(_, v)| v.as_u64())
+                    .unwrap();
+                delivered.push(seq);
+                for (to, input) in reqs {
+                    h2.complete(&to, &input, vec![]);
+                }
+            }
+            assert_eq!(delivered, vec![2, 3, 4]);
             h2.close().await;
             driver2.abort();
         })
@@ -2344,6 +2378,229 @@ async fn gate_captures_late_repair_corrupt_after_stop() {
             assert!(h2.gate.repair_needed());
             h2.close().await;
             driver2.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_apply_result_evicts_droppable_cluster_message_when_inbox_full() {
+    use monsterft::{protocol::Execute, rpc::ApplyRequest};
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::with_max_inbox(GateOptions::default(), 4);
+            let driver = h.start();
+            h.open().await;
+            // Start an Apply execution and occupy the in-flight slot so cluster_messages queue up.
+            h.trigger();
+            let requests = h.next_input().await;
+            let exec_tick = requests[0].1.tick_count;
+            let exec_cid = 505u64;
+            let execute = Execute {
+                cid: exec_cid,
+                tick_count: exec_tick,
+                term: 1,
+                seq: 0,
+                entry_hash: [0; 16],
+                match_index: None,
+                items: None,
+                scrub: None,
+                repair_complete: None,
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (apply_to, _) = h.local.recv().await.unwrap();
+            assert_eq!(apply_to, "apply");
+
+            // Keep one input in flight and fill all 4 queue slots with cluster_messages.
+            let _a0 = h.gate.append(Bytes::from_static(b"hold"));
+            let held = h.next_input().await;
+            for seq in 10u64..=13 {
+                let msg = wire::encode_payload(&Value::Map(vec![
+                    ("type".into(), "ping".into()),
+                    ("seq".into(), seq.into()),
+                ]))
+                .unwrap();
+                h.gate
+                    .on_receive(
+                        wire::frame_payload(&msg, &wire::checksum(&msg)).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+            // Now deliver Apply's execute completion while the queue is saturated with cluster_messages.
+            let mut apply_reply = LocalReply::ack(exec_cid);
+            if let LocalReply::Ack {
+                tick_count,
+                receipt,
+                patchset_hash,
+                outcomes,
+                ..
+            } = &mut apply_reply
+            {
+                *tick_count = Some(exec_tick);
+                *receipt = Some(monsterft::storage::Receipt {
+                    seq: 0,
+                    entry_hash: Some([0; 16]),
+                    local_digest: Some([0; 16]),
+                });
+                *patchset_hash = Some([0; 16]);
+                *outcomes = Some(vec![]);
+            }
+            h.gate
+                .on_receive(wire::encode_frame(&apply_reply).unwrap(), Some("apply"))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                h.gate.is_open(),
+                "apply_result must evict droppable cluster_message"
+            );
+
+            // Complete the held input and verify remaining cluster_messages + ApplyResult are delivered.
+            for (to, input) in held {
+                h.complete(&to, &input, vec![]);
+            }
+            let mut saw_apply_result = false;
+            for _ in 0..4 {
+                let reqs = h.next_input().await;
+                if matches!(reqs[0].1.input, Input::ApplyResult { .. }) {
+                    saw_apply_result = true;
+                }
+                for (to, input) in reqs {
+                    h.complete(&to, &input, vec![]);
+                }
+            }
+            assert!(
+                saw_apply_result,
+                "ApplyResult was delivered after evicting oldest cluster_message"
+            );
+            assert!(h.gate.is_open());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn command_bytes_boundary_accounts_for_longest_node_id_and_append_rpc_envelope() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{Entry, Execute},
+        rpc::{ApplyRequest, Rpc, RpcEnvelope},
+    };
+    LocalSet::new()
+        .run_until(async {
+            let long_id = format!("node-{}", "x".repeat(80));
+            let nodes = vec!["a".into(), "b".into(), long_id.clone()];
+            let limit = wire::max_frame_bytes().unwrap();
+            // Overhead for a 1-item batch with 3 nodes including an 85-byte ID:
+            // 256 + 2 * 85 + 9 * 3 + 5 = 458 bytes.
+            let max_item_len = limit - (256 + 2 * long_id.len() + 9 * nodes.len() + 5);
+            let at_limit = Bytes::from(vec![7u8; max_item_len]);
+            let over_limit = Bytes::from(vec![7u8; max_item_len + 1]);
+
+            // Verify worst-case wire frames carrying at_limit all encode within max_frame_bytes().
+            let packed_cmd = wire::encode_payload(&Entry::Cmd {
+                items: vec![at_limit.clone()],
+                match_index: vec![1 << 60, 1 << 60, 1 << 60],
+                scrub: None,
+                repair_complete: None,
+            })
+            .unwrap();
+            let append_rpc = wire::encode_payload(&Output {
+                to: long_id.clone(),
+                message: OutputMessage::Cluster(RpcEnvelope {
+                    from: long_id.clone(),
+                    rpc: Rpc::Append {
+                        cid: (1u64 << 63) - 1,
+                        term: (1i64 << 62) - 1,
+                        seq_p: (1i64 << 62) - 1,
+                        term_p: (1i64 << 62) - 1,
+                        commit_seq: (1i64 << 62) - 1,
+                        repl_cancelled: None,
+                        data: Some(vec![LogEntry {
+                            term: (1i64 << 62) - 1,
+                            entry: packed_cmd,
+                        }]),
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(append_rpc.len() + wire::HASH_BYTES <= limit);
+
+            let fwd_rpc = wire::encode_payload(&Output {
+                to: long_id.clone(),
+                message: OutputMessage::Cluster(RpcEnvelope {
+                    from: long_id.clone(),
+                    rpc: Rpc::FwdCmd {
+                        cid: (1u64 << 63) - 1,
+                        term: (1i64 << 62) - 1,
+                        items: vec![at_limit.clone()],
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(fwd_rpc.len() + wire::HASH_BYTES <= limit);
+
+            let exec_frame = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute {
+                    execute: Execute {
+                        cid: (1u64 << 63) - 1,
+                        tick_count: (1i64 << 62) - 1,
+                        term: (1i64 << 62) - 1,
+                        seq: (1i64 << 62) - 1,
+                        entry_hash: [1; 16],
+                        items: Some(vec![at_limit.clone()]),
+                        match_index: Some(vec![1 << 60, 1 << 60, 1 << 60]),
+                        scrub: None,
+                        repair_complete: None,
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(exec_frame.len() + wire::HASH_BYTES <= limit);
+
+            let gate_input = wire::encode_frame(&OrderedInput {
+                cid: (1u64 << 63) - 1,
+                tick_count: (1i64 << 62) - 1,
+                timems: (1u64 << 62) - 1,
+                input: Input::Append {
+                    client_id: (1u64 << 63) - 1,
+                    items: vec![at_limit.clone()],
+                },
+            })
+            .unwrap();
+            assert!(gate_input.len() <= limit);
+
+            // Gate accepts at_limit and rejects over_limit with ArgumentIllegal.
+            let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+            let (gate, runner) = Gate::new(
+                "a",
+                nodes,
+                Box::new(move |_, _| Ok(())),
+                Box::new(move |to, frame| {
+                    let _ = local_tx.send((to.to_owned(), frame));
+                    Ok(())
+                }),
+                GateOptions::default(),
+            )
+            .unwrap();
+            let driver = tokio::task::spawn_local(runner.run());
+            assert_eq!(
+                gate.append(over_limit).await.unwrap_err().code,
+                Some(Code::ArgumentIllegal)
+            );
+            assert!(local_rx.try_recv().is_err());
+            gate.close().await.unwrap();
+            driver.abort();
         })
         .await;
 }

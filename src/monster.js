@@ -456,7 +456,7 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (utilm.commandBytes(items, this.nodes.length) > maxFrameBytes()) {
+      if (utilm.commandBytes(items, this.nodes) > maxFrameBytes()) {
         throw failure('command items are illegal', Err.RPC_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
@@ -508,7 +508,7 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (utilm.commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
+        if (utilm.commandBytes(msg.items, this.nodes) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) { throw failure('node not leader', Err.NOT_LEADER) }

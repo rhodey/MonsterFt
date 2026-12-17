@@ -312,8 +312,8 @@ test('final repair validation checks all DB1 copies, DB2 groups and pairing befo
     log.append({ term: 1n, entry: Buffer.alloc(0) })
     log.append({ term: 1n, entry })
     log.election(1n, 'leader')
-    log.db.prepare('UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?')
-      .run(boundary.hash, boundary.receipt.local_digest)
+    log.db.prepare('UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?')
+      .run(boundary.hash, boundary.receipt.entry_hash, boundary.receipt.local_digest)
     log.close()
     const db1 = f.pin('db1', 'db1')
     const donated = { pageSize: db1.pageSize, pageCount: db1.pageCount, digest: readDb1Image(db1.db).digest }
@@ -372,8 +372,8 @@ test('readPreservedElection enforces strict 2-of-3 local agreement and marker pe
     log.append({ term: 3n, entry: Buffer.alloc(0) })
     log.append({ term: 3n, entry })
     log.election(3n, 'leader')
-    log.db.prepare('UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?')
-      .run(boundary.hash, boundary.receipt.local_digest)
+    log.db.prepare('UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?')
+      .run(boundary.hash, boundary.receipt.entry_hash, boundary.receipt.local_digest)
     log.close()
     const db1 = f.pin('db1', 'db1')
     const donated = { pageSize: db1.pageSize, pageCount: db1.pageCount, digest: readDb1Image(db1.db).digest }

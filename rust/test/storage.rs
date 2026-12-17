@@ -927,3 +927,110 @@ fn db1_and_db2_connections_enforce_defensive_mode_at_runtime() {
         );
     }
 }
+
+#[test]
+fn reconcile_receipt_rejects_post_pruning_seq_and_entry_hash_corruption() {
+    let mut locals = Locals::new();
+    let zero = LogEntry {
+        term: 1,
+        entry: vec![],
+    };
+    let cmd = LogEntry {
+        term: 1,
+        entry: b"cmd".to_vec(),
+    };
+    let tail = LogEntry {
+        term: 2,
+        entry: vec![],
+    };
+    let zero_hash = storage::digest_entry(zero.term, &zero.entry);
+    let cmd_hash = storage::digest_entry(cmd.term, &cmd.entry);
+    let tail_hash = storage::digest_entry(tail.term, &tail.entry);
+    let local_digest = [7u8; 16];
+
+    for store in &mut locals.stores {
+        store.log.append(&zero, None).unwrap();
+    }
+    let zero_receipt = Receipt {
+        seq: 0,
+        entry_hash: Some(zero_hash),
+        local_digest: Some([0; 16]),
+    };
+    locals.apply.execute_batch("BEGIN IMMEDIATE").unwrap();
+    storage::write_receipt(&locals.apply, &zero_receipt).unwrap();
+    locals.apply.execute_batch("COMMIT").unwrap();
+    for store in &mut locals.stores {
+        store.capture().unwrap();
+        store.adopt().unwrap();
+        store.reconcile().unwrap();
+    }
+
+    for store in &mut locals.stores {
+        store
+            .db()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        store
+            .log
+            .append_batch(
+                &[cmd.clone(), tail.clone(), tail.clone(), tail.clone()],
+                None,
+            )
+            .unwrap();
+        store.db().unwrap().execute_batch("COMMIT").unwrap();
+    }
+    let cmd_receipt = Receipt {
+        seq: 1,
+        entry_hash: Some(cmd_hash),
+        local_digest: Some(local_digest),
+    };
+    locals.apply.execute_batch("BEGIN IMMEDIATE").unwrap();
+    storage::write_receipt(&locals.apply, &cmd_receipt).unwrap();
+    locals.apply.execute_batch("COMMIT").unwrap();
+    for store in &mut locals.stores {
+        store.capture().unwrap();
+        store.adopt().unwrap();
+        store.reconcile().unwrap();
+    }
+
+    // Advance applied_seq past pruned receipt_seq=1 and prune raft_log below seq=3.
+    for store in &mut locals.stores {
+        let db = store.db().unwrap();
+        db.execute(
+            "UPDATE monsterft_meta SET applied_seq=4, applied_entry_hash=?, pending_cmd_seq=NULL WHERE id=1",
+            [tail_hash.as_slice()],
+        )
+        .unwrap();
+        db.execute("DELETE FROM raft_log WHERE seq < 3", [])
+            .unwrap();
+        store.log.read_head().unwrap();
+    }
+
+    // 1. Legitimate pruned receipt still passes reconciliation.
+    let db = locals.stores[0].db().unwrap();
+    let meta = storage::reconcile_receipt(db, &cmd_receipt).unwrap();
+    assert_eq!(meta.applied_seq, 4);
+    assert_eq!(meta.receipt_seq, 1);
+    assert_eq!(meta.receipt_entry_hash, Some(cmd_hash));
+
+    // 2. Bit-flip lowering receipt.seq below first.seq (=3) must be caught!
+    let lowered_seq = Receipt {
+        seq: 0,
+        entry_hash: Some(cmd_hash),
+        local_digest: Some(local_digest),
+    };
+    let err = storage::reconcile_receipt(db, &lowered_seq).unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    assert_eq!(err.message, "apply receipt sequence does not match");
+
+    // 3. Bit-flip corrupting receipt.entry_hash while receipt.seq < first.seq must be caught!
+    let bad_hash = Receipt {
+        seq: 1,
+        entry_hash: Some([9u8; 16]),
+        local_digest: Some(local_digest),
+    };
+    let err = storage::reconcile_receipt(db, &bad_hash).unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    assert_eq!(err.message, "apply receipt entry hash does not match");
+}

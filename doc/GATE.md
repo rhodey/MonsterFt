@@ -250,7 +250,11 @@ and Apply.
 ## `open`
 
 Coordinates database startup and local reconciliation before normal protocol
-processing and any repair-installed notification.
+processing and any repair-installed notification. If pre-open cluster traffic
+fills the ordered input queue to `FT_MAX_INBOX`, Gate evicts the oldest
+droppable `cluster_message` (or `tick`) to make room for `start` (and does the
+same at runtime when enqueuing critical internal completions like
+`apply_result` or repair replies).
 
 ### findings
 

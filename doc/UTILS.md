@@ -86,7 +86,12 @@ no findings
 
 ## `reconcileReceipt`
 
-Reconciles DB1's protocol progress with a completed Apply receipt.
+Reconciles DB1's protocol progress with a completed Apply receipt, matching
+`receipt.seq`, `receipt.entry_hash`, and `receipt.local_digest` against the
+persisted receipt fields in `monsterft_meta` (`receipt_seq`,
+`receipt_entry_hash`, `applied_local_digest`) even after log retention has
+pruned the receipt's entry, and also re-verifying the retained `raft_log` row
+whenever `receipt.seq >= first.seq`.
 
 ### findings
 

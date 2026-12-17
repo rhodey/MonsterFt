@@ -260,8 +260,17 @@ const validateOutcomeRequestMsg = (msg) =>
 const validateOutcomeMsg = (msg) =>
   validate(monsterSchemas.outcomeReport, msg, 'outcome')
 
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+function commandBytes(items, nodes) {
+  let maxNodeIdBytes = 0
+  for (const id of nodes) {
+    const bytes = Buffer.byteLength(id, 'utf8')
+    if (bytes > maxNodeIdBytes) { maxNodeIdBytes = bytes }
+  }
+  return items.reduce(
+    (total, item) => total + item.byteLength + 5,
+    256 + 2 * maxNodeIdBytes + 9 * nodes.length,
+  )
+}
 
 function validateCommandResult(message, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(commandResultSchema, message, 'command result')

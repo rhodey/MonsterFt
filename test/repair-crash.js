@@ -51,8 +51,8 @@ function donor(base) {
       const entry = pack({ type: 'repair_begin', repairPages: 2,
         session: { target: 'a', attempt, leader: 'b', term: 1n } })
       current.append({ term: 1n, entry })
-      current.db.prepare(`UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,applied_local_digest=?`)
-        .run(current.seq, digestEntry(1n, entry), Buffer.alloc(16))
+      current.db.prepare(`UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?`)
+        .run(current.seq, digestEntry(1n, entry), digestEntry(1n, Buffer.alloc(0)), Buffer.alloc(16))
       return current.seq
     } finally { current.close() }
   }

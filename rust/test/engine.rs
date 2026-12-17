@@ -40,6 +40,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         store.open(&[1; 16])?;
         store.db()?.execute_batch(
             "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                receipt_seq=1, receipt_entry_hash=zeroblob(16),
                 applied_local_digest=zeroblob(16), pending_cmd_seq=1",
         )?;
         store.db()?.execute_batch(rows)?;
@@ -81,6 +82,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         store.open(&[1; 16])?;
         store.db()?.execute_batch(
             "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                receipt_seq=1, receipt_entry_hash=zeroblob(16),
                 applied_local_digest=zeroblob(16), pending_cmd_seq=1;
              INSERT INTO raft_log VALUES(2,1,x'')",
         )?;
@@ -2036,6 +2038,8 @@ fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
     let base = monsterft::storage::Meta {
         applied_seq: 0,
         applied_entry_hash: Some([1; 16]),
+        receipt_seq: 0,
+        receipt_entry_hash: Some([1; 16]),
         repair_state: 0,
         pending_cmd_seq: None,
         applied_local_digest: Some([0; 16]),

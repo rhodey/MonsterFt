@@ -58,8 +58,12 @@ fn seed(directory: &Path) {
     log.db()
         .unwrap()
         .execute(
-            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?",
-            params![hash.as_slice(), [0u8; 16].as_slice()],
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
+            params![
+                hash.as_slice(),
+                storage::digest_entry(1, &[]).as_slice(),
+                [0u8; 16].as_slice()
+            ],
         )
         .unwrap();
     log.close().unwrap();

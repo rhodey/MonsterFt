@@ -208,13 +208,30 @@ class Gate extends EventEmitter {
     } else { finish() }
   }
 
+  _evictDroppable() {
+    const clusterIndex = this._queue.findIndex((entry) => entry.input.type === 'cluster_message')
+    if (clusterIndex !== -1) {
+      this._queue.splice(clusterIndex, 1)
+      return true
+    }
+    const tickIndex = this._queue.findIndex((entry) => entry.input.type === 'tick')
+    if (tickIndex !== -1) {
+      this._queue.splice(tickIndex, 1)
+      this._tickQueued = false
+      return true
+    }
+    return false
+  }
+
   _enqueue(input) {
     if (this._stopped) { return }
     if (this._queue.length >= this.maxInbox) {
       if (input.type === 'cluster_message') { return }
       if (input.type === 'tick') { this._tickQueued = false; return }
-      this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
-      return
+      if (!this._evictDroppable()) {
+        this._fatal(new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR))
+        return
+      }
     }
     this._queue.push({ input, resolve: noop, reject: noop })
     this._schedulePump()
@@ -250,7 +267,7 @@ class Gate extends EventEmitter {
     if (!this.isOpen) { throw this._shutdownError ?? nodeClosed() }
     if (this._drainWork !== null) { throw new Err.ErrorWithCode('node draining', Err.DRAINING) }
     if (!Buffer.isBuffer(data)) { throw illegal('data must be buffer') }
-    if (utilm.commandBytes([data], this.nodes.length) > wire.maxFrameBytes()) {
+    if (utilm.commandBytes([data], this.nodes) > wire.maxFrameBytes()) {
       throw illegal('command items are illegal')
     }
     const result = await this._clientApiCall('append', { items: [data] })
@@ -270,7 +287,7 @@ class Gate extends EventEmitter {
         throw illegal('data must be non-empty array of buffers')
       }
     }
-    if (utilm.commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
+    if (utilm.commandBytes(items, this.nodes) > wire.maxFrameBytes()) {
       throw illegal('command items are illegal')
     }
     const result = await this._clientApiCall('append', { items })
@@ -771,7 +788,7 @@ class Gate extends EventEmitter {
       }
       const [readyFrame] = await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
-      if (this._queue.length >= this.maxInbox) {
+      if (this._queue.length >= this.maxInbox && !this._evictDroppable()) {
         throw new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR)
       }
       this._open = true

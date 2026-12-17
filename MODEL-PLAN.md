@@ -173,7 +173,28 @@ Both items are **fully completed** in MonsterFt across JavaScript and Rust (`0.9
 
 ---
 
-## 8. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 8. Completed: Tier 2 — `commandBytes` Envelope Margin, Post-Pruning `reconcileReceipt`, & Startup/Runtime Mailbox Eviction
+
+> **`MODEL.md` Tier 2:** `commandBytes vs maxFrameBytes() boundary poison-pill`  
+> **`MODEL.md` Tier 2:** `reconcileReceipt skips check when receipt.seq < first.seq`  
+> **`MODEL.md` Tier 2:** `Startup mailboxCapacity exhaustion`
+
+All three items are **fully completed** across JavaScript and Rust (`0.9.5-model` in MonsterFt, and applicable items 1 & 3 in MonsterXt `0.9.1-model`):
+
+- **`commandBytes` worst-case envelope & node-ID margin (MonsterFt & MonsterXt, JS & Rust):**
+  - **Locations:** MonsterFt [src/utilm.js](src/utilm.js), [src/gate.js](src/gate.js), [src/monster.js](src/monster.js), [rust/src/protocol.rs](rust/src/protocol.rs), [rust/src/gate.rs](rust/src/gate.rs), [rust/src/monster.rs](rust/src/monster.rs); MonsterXt `src/utilm.js`, `src/gate.js`, `src/monster.js`, `rust/src/protocol.rs`, `rust/src/gate.rs`, `rust/src/monster.rs`.
+  - `commandBytes` / `command_bytes` now accepts the full cluster `nodes` list instead of `nodes.length` and reserves `256 + 2 * maxNodeIdBytes + 9 * nodes.length` plus per-item framing (`+5` in MonsterFt MessagePack, `+6` in MonsterXt Protobuf/MessagePack), guaranteeing identical deterministic admission across all members and ensuring every admitted command fits within `maxFrameBytes()` across `Gate → Proc`, `fwd_cmd`, `append` RPC, and `Apply` `execute`.
+- **Unconditional post-pruning `reconcileReceipt` verification (MonsterFt JS & Rust):**
+  - **Locations:** [src/utils.js](src/utils.js), [src/storage.js](src/storage.js), [rust/src/storage.rs](rust/src/storage.rs).
+  - Added `receipt_seq` and `receipt_entry_hash` to `DB1.monsterft_meta` (updated alongside `applied_local_digest` in `copyApplyInto`, hashed in `stateDigest`, copied in `copyDb1Into`, and enforced in SQLite `CHECK` + `readMeta`).
+  - `reconcileReceipt` / `reconcile_receipt` now unconditionally requires `receipt.seq === meta.receipt_seq` and `receipt.entry_hash === meta.receipt_entry_hash` (in addition to `applied_local_digest` and `verifyEntry` whenever `receipt.seq >= first.seq`), closing the post-pruning bit-flip gap.
+- **Startup & runtime droppable mailbox eviction (MonsterFt & MonsterXt, JS & Rust):**
+  - **Locations:** MonsterFt [src/gate.js](src/gate.js), [rust/src/gate.rs](rust/src/gate.rs); MonsterXt `src/gate.js`, `rust/src/gate.rs`.
+  - Added `Gate._evictDroppable` / `GateRunner::evict_droppable`, which evicts the oldest droppable `cluster_message` (or `tick`, clearing `_tickQueued`/`tick_queued`) when `queue.len() >= maxInbox` while inserting `start` during `open()` or critical internal completions (`apply_result`, repair replies) in `_enqueue` / `enqueue`, keeping `queue.len() <= maxInbox` and client `append`/`drainCmd` backpressure intact.
+
+---
+
+## 9. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -201,7 +222,7 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 9. Operational & Deferred Decisions
+## 10. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
 - **Blank-Disk Replacement Public API / Guard:** **Deferred.** Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); replacement nodes joining an already-running cluster must enter `RepairTarget` rather than cold-booting pristine.
@@ -210,8 +231,8 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 10. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 11. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
-- **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).
+- **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, per-chunk repair verification + `repair_cancel` reliability, TCP framing length checksum).

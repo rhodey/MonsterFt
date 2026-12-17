@@ -470,7 +470,18 @@ test('retained digest permits reopening after the receipt entry was pruned', (t)
     t.ok(metas.every((meta) => Buffer.from(meta.applied_local_digest).equals(localDigest)),
       'resolved CMD digest survives SYNC/noops/retention')
     t.ok(f.stores.every((store) => store.log.begin === 3n), 'old receipt entry not recreated')
-    f.apply.prepare('UPDATE monsterft_meta_apply SET local_digest = ?').run(Buffer.alloc(16, 8))
+    f.apply.prepare('UPDATE monsterft_meta_apply SET seq = 0').run()
+    f.capture()
+    f.stores.forEach((store) => store.adopt())
+    t.throws(() => f.stores[0].reconcile(), /apply receipt sequence does not match/,
+      'receipt seq corruption below first.seq is rejected after pruning')
+    f.apply.prepare('UPDATE monsterft_meta_apply SET seq = 1, entry_hash = ?').run(Buffer.alloc(16, 9))
+    f.capture()
+    f.stores.forEach((store) => store.adopt())
+    t.throws(() => f.stores[0].reconcile(), /apply receipt entry hash does not match/,
+      'receipt entry_hash corruption below first.seq is rejected after pruning')
+    f.apply.prepare('UPDATE monsterft_meta_apply SET entry_hash = ?, local_digest = ?')
+      .run(digestEntry(cmd.term, cmd.entry), Buffer.alloc(16, 8))
     f.capture()
     f.stores.forEach((store) => store.adopt())
     t.throws(() => f.stores[0].reconcile(), /apply local digest does not match/,

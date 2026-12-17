@@ -856,7 +856,7 @@ impl Engine {
         };
         let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+            if command_bytes(&request.items, &self.nodes) > max_bytes {
                 Err(Error::new(Code::RpcIllegal, "command items are illegal"))
             } else if self.state != State::Leader && self.leader.is_none() {
                 Err(Error::new(Code::NoLeader, "forward no leader"))
@@ -934,7 +934,7 @@ impl Engine {
                     repair_complete: None,
                 };
                 let max_bytes = wire::max_frame_bytes()?;
-                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                let validation = if command_bytes(&request.items, &self.nodes) > max_bytes {
                     Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
                 } else if self.state != State::Leader {
                     Err(Error::new(Code::NotLeader, "node not leader"))
