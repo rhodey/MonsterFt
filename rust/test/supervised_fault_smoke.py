@@ -249,6 +249,23 @@ class Smoke:
         assert not self.owned.intersection(processes()), "orphaned process"
         self.record("success_no_orphans")
 
+    def dump_diagnostics(self):
+        states = {node: self.state(node) for node in ("1", "2", "3")}
+        live_parents = {node: (parent.pid, parent.poll()) for node, parent in self.parents.items()}
+        live_children = {node: self.children(node) for node in self.parents}
+        print(f"Diagnostics: parents={live_parents} children={live_children} states={states}", flush=True)
+        for logfile in self.logs.values():
+            try:
+                logfile.flush()
+            except OSError:
+                pass
+        for node in ("1", "2", "3"):
+            log_path = self.artifacts / f"node{node}.log"
+            if log_path.is_file():
+                text = log_path.read_text(errors="replace")
+                if text:
+                    print(f"--- node{node}.log ---\n{text}--- end node{node}.log ---", flush=True)
+
     def cleanup(self):
         for parent in self.parents.values():
             if parent.poll() is None:
@@ -292,6 +309,7 @@ def main():
         smoke.run()
     except BaseException as error:
         smoke.record("failure", error=str(error), traceback=traceback.format_exc())
+        smoke.dump_diagnostics()
         raise
     finally:
         smoke.cleanup()

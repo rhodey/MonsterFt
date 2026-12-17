@@ -23,16 +23,62 @@ use std::{
 };
 
 /// Advisory OS page-cache eviction for the scrubbed DB2 byte slice (+ page 1 and WAL).
+/// Reuses SQLite's already-open file descriptors via `/proc/self/fd` rather than
+/// opening and closing a duplicate descriptor to the same inode, because closing any
+/// fd to an open SQLite database releases all POSIX `fcntl` locks held by this process.
 #[cfg(target_os = "linux")]
 fn evict_db2_scrub_cache(apply_path: &Path, page_size: i64, range: &ScrubRange) {
-    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     let Some(page_size) = u64::try_from(page_size).ok().filter(|size| *size >= 512) else {
         return;
     };
-    if let Ok(file) = std::fs::File::open(apply_path) {
-        let fd = file.as_raw_fd();
+    let db_id = std::fs::metadata(apply_path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+    let mut wal = apply_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal_id = std::fs::metadata(&wal)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+    if db_id.is_none() && wal_id.is_none() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let mut db_fd: Option<libc::c_int> = None;
+    let mut wal_fd: Option<libc::c_int> = None;
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::c_int>().ok())
+            .filter(|fd| *fd >= 0)
+        else {
+            continue;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` only writes into `stat` and returns -1 (EBADF) if `fd` is closed.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            continue;
+        }
+        // SAFETY: `fstat` succeeded, so `stat` is fully initialized.
+        let stat = unsafe { stat.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let id = (stat.st_dev as u64, stat.st_ino as u64);
+        if db_fd.is_none() && db_id == Some(id) {
+            db_fd = Some(fd);
+        }
+        if wal_fd.is_none() && wal_id == Some(id) {
+            wal_fd = Some(fd);
+        }
+        if (db_id.is_none() || db_fd.is_some()) && (wal_id.is_none() || wal_fd.is_some()) {
+            break;
+        }
+    }
+    if let Some(fd) = db_fd {
         if let Ok(header_len) = libc::off_t::try_from(page_size) {
-            // SAFETY: `fd` is an open read-only descriptor; advisory DONTNEED only drops clean kernel cache pages.
+            // SAFETY: `fd` is SQLite's open descriptor for `apply_path`; DONTNEED only drops clean cache pages.
             unsafe {
                 libc::posix_fadvise(fd, 0, header_len, libc::POSIX_FADV_DONTNEED);
             }
@@ -42,18 +88,16 @@ fn evict_db2_scrub_cache(apply_path: &Path, page_size: i64, range: &ScrubRange) 
             && let (Ok(offset), Ok(len)) =
                 (libc::off_t::try_from(offset), libc::off_t::try_from(len))
         {
-            // SAFETY: `fd` is an open read-only descriptor; advisory DONTNEED only drops clean kernel cache pages.
+            // SAFETY: `fd` is SQLite's open descriptor for `apply_path`; DONTNEED only drops clean cache pages.
             unsafe {
                 libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_DONTNEED);
             }
         }
     }
-    let mut wal = apply_path.as_os_str().to_os_string();
-    wal.push("-wal");
-    if let Ok(file) = std::fs::File::open(wal) {
-        // SAFETY: `fd` is an open read-only descriptor; (0, 0) drops clean kernel cache pages for the whole WAL file.
+    if let Some(fd) = wal_fd {
+        // SAFETY: `fd` is SQLite's open descriptor for `apply_path-wal`; (0, 0) drops clean cache pages for the whole WAL.
         unsafe {
-            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
         }
     }
 }

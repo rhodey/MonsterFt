@@ -1136,3 +1136,88 @@ async fn scrub_flushes_pcache_to_detect_disk_flip() {
     let after_flip = apply.execute(scrub_req(3, root_page, 1)).await.unwrap();
     assert_ne!(after_flip.outcomes, baseline.outcomes);
 }
+
+#[test]
+#[ignore = "subprocess helper for scrub_preserves_sqlite_wal_locks_across_processes"]
+fn probe_db2_counter_subprocess() {
+    let db_path = std::env::var("MONSTERFT_PROBE_DB2").expect("MONSTERFT_PROBE_DB2");
+    let db = Connection::open(db_path).unwrap();
+    let value: i64 = db
+        .query_row("SELECT value FROM counter", [], |r| r.get(0))
+        .unwrap();
+    let receipt = monsterft::storage::read_apply(&db).unwrap();
+    println!("{value},{}", receipt.seq);
+    db.close().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scrub_preserves_sqlite_wal_locks_across_processes() {
+    use monsterft::{protocol::ScrubRange, storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let mut apply = Apply::new(
+        "one",
+        &path,
+        apply_sync(|db, command, _| {
+            if command.is_none() {
+                return setup(db);
+            }
+            db.execute("UPDATE counter SET value=value+1", [])?;
+            let count: i64 = db.query_row("SELECT value FROM counter", [], |r| r.get(0))?;
+            Ok(count.into())
+        }),
+    )
+    .unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+
+    let paths = storage::database_paths(&path).unwrap();
+    let probe = || -> (i64, i64) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "probe_db2_counter_subprocess",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MONSTERFT_PROBE_DB2", &paths.apply)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "probe subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let line = stdout
+            .lines()
+            .find(|line| line.contains(',') && line.chars().all(|c| c.is_ascii_digit() || c == ','))
+            .unwrap_or_else(|| panic!("unexpected probe output: {stdout}"));
+        let (value, seq) = line.split_once(',').unwrap();
+        (value.parse().unwrap(), seq.parse().unwrap())
+    };
+
+    // Execute a scrub command (which triggers Linux posix_fadvise eviction).
+    let mut scrub = request(1, &[]);
+    scrub.items = Some(vec![]);
+    scrub.scrub = Some(ScrubRange {
+        start: 1,
+        count: 1,
+        cycle_end: 4,
+    });
+    apply.execute(scrub).await.unwrap();
+
+    // Another process opens and closes DB2 right after the scrub. If the scrub
+    // accidentally released SQLite's POSIX fcntl locks on DB2, the probe's close()
+    // would unlink -wal/-shm out from under Apply and hide all subsequent commits.
+    assert_eq!(probe(), (0, 1));
+
+    // Commit a new command after the external probe and verify a fresh subprocess
+    // immediately observes the committed counter and receipt in WAL.
+    apply.execute(request(2, &[b"inc"])).await.unwrap();
+    assert_eq!(probe(), (1, 2));
+}
