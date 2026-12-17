@@ -226,7 +226,7 @@ impl Engine {
         });
         Ok(())
     }
-    fn sync_agrees(&self, entry: &Entry, digest: &Hash) -> bool {
+    fn sync_agrees(&self, entry: &Entry, digest: &Hash) -> Result<bool> {
         let Entry::Sync {
             quorum,
             agree,
@@ -235,11 +235,25 @@ impl Engine {
             ..
         } = entry
         else {
-            return false;
+            return Ok(false);
         };
-        *quorum
-            && (agree.contains(&self.id)
-                || (!disagree.contains(&self.id) && agreed.as_ref() == Some(digest)))
+        if !*quorum {
+            return Ok(false);
+        }
+        let matches = agreed.as_ref() == Some(digest);
+        if agree.contains(&self.id) && !matches {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "SYNC agree contradicts local digest",
+            ));
+        }
+        if disagree.contains(&self.id) && matches {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "SYNC disagree contradicts local digest",
+            ));
+        }
+        Ok(matches)
     }
     fn apply_sync(
         &mut self,
@@ -267,7 +281,7 @@ impl Engine {
                 .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
             if !quorum {
                 REPAIR_NO_QUORUM
-            } else if self.sync_agrees(&entry, &command.digest) {
+            } else if self.sync_agrees(&entry, &command.digest)? {
                 REPAIR_NONE
             } else {
                 REPAIR_OUTSIDE
@@ -432,7 +446,7 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "decision has no pending CMD"))?
             .digest;
-        let agrees = self.sync_agrees(&sync, &local);
+        let agrees = self.sync_agrees(&sync, &local)?;
         let has_quorum = matches!(sync, Entry::Sync { quorum: true, .. });
         let mut command = self.leader_command.take().unwrap();
         if let Some(request) = &mut command.request {

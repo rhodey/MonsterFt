@@ -1226,6 +1226,55 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
     );
 }
 
+#[test]
+fn apply_sync_rejects_agree_or_disagree_contradicting_local_digest() {
+    for (name, agree, disagree, flip_digest, message) in [
+        (
+            "agree contradicts local digest",
+            vec!["a".into(), "b".into()],
+            vec![],
+            true,
+            "SYNC agree contradicts local digest",
+        ),
+        (
+            "disagree contradicts local digest",
+            vec!["b".into(), "c".into()],
+            vec!["a".into()],
+            false,
+            "SYNC disagree contradicts local digest",
+        ),
+    ] {
+        let mut f = Protocol::new(options());
+        f.setup();
+        f.pending();
+        let before = f.snapshot();
+        let mut sync_digest = f.receipt().local_digest.unwrap();
+        if flip_digest {
+            sync_digest[0] ^= 1;
+        }
+        let decision = monsterft::log::LogEntry {
+            term: 1,
+            entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+                cmd_seq: 1,
+                quorum: true,
+                agree,
+                disagree,
+                digest: Some(sync_digest),
+            })
+            .unwrap(),
+        };
+        let input = f.rpc_input("b", append(1, 1, 1, 2, Some(vec![decision])));
+        assert!(f.try_input(input).is_none(), "{name}");
+        for proc in &f.procs {
+            assert!(proc.is_stopped(), "{name}");
+            let error = proc.fatal_error().expect("contradictory SYNC must fail");
+            assert_eq!(error.code, Some(Code::RepairCorrupt), "{name}");
+            assert_eq!(error.message, message, "{name}");
+        }
+        assert_eq!(f.snapshot(), before, "{name}");
+    }
+}
+
 fn rpc_id(value: impl AsRef<str>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in value.as_ref().bytes() {

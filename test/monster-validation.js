@@ -195,10 +195,8 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
   t.end()
 })
 
-test('SYNC membership takes precedence over the unlisted digest comparison', (t) => {
+test('unlisted SYNC members compare their local digest against entry.digest', (t) => {
   for (const [fields, expected] of [
-    [{ agree: ['a', 'b'], disagree: ['c'], digest: Buffer.alloc(16, 9) }, 0],
-    [{ agree: ['b', 'c'], disagree: ['a'] }, Err.REPAIR_OUTSIDE],
     [{ agree: ['b', 'c'], disagree: [] }, 0],
     [{ agree: ['b', 'c'], disagree: [], digest: Buffer.alloc(16, 9) }, Err.REPAIR_OUTSIDE],
   ]) {
@@ -508,5 +506,35 @@ test('applySync rejects SYNC entries with overlapping agree and disagree members
       t.equal(proc._fatalError?.code, Err.REPAIR_CORRUPT, `${proc.role} promotes overlapping SYNC to REPAIR_CORRUPT`)
     }
   } finally { f.close() }
+  t.end()
+})
+
+test('applySync rejects SYNC whose agree or disagree contradicts localDigest', (t) => {
+  const otherDigest = Buffer.from(digest)
+  otherDigest[0] ^= 1
+  for (const [name, entry, message] of [
+    ['agree contradicts local digest',
+      { type: 'sync', cmdSeq: 1n, quorum: true, digest: otherDigest, agree: ['a', 'b'], disagree: [] },
+      'SYNC agree contradicts local digest'],
+    ['disagree contradicts local digest',
+      { type: 'sync', cmdSeq: 1n, quorum: true, digest, agree: ['b', 'c'], disagree: ['a'] },
+      'SYNC disagree contradicts local digest'],
+  ]) {
+    const f = protocol().setup()
+    try {
+      pending(f)
+      const before = f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
+      const reply = f.rpc(append({
+        seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, pack(entry))],
+      }))
+      t.equal(reply, undefined, `${name}: contradictory SYNC is fatal`)
+      for (const proc of f.procs) {
+        t.equal(proc._fatalError?.code, Err.REPAIR_CORRUPT, `${name}: ${proc.role} promotes to REPAIR_CORRUPT`)
+        t.equal(proc._fatalError?.message, message, `${name}: ${proc.role} reports expected message`)
+      }
+      t.deepEqual(f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta), before,
+        `${name}: all DB1 metadata rolls back`)
+    } finally { f.close() }
+  }
   t.end()
 })

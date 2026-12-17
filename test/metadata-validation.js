@@ -187,7 +187,8 @@ test('failed checkpoint and repair updates cannot publish a decision or clear pe
           BEGIN SELECT RAISE(${zeroRows ? 'IGNORE' : "ABORT, 'meta failed'"}); END
         `)
         const data = stage === 'noop' ? record() : record(1n, pack({
-          type: 'sync', cmdSeq: 1n, quorum: true, digest,
+          type: 'sync', cmdSeq: 1n, quorum: true,
+          digest: stage === 'fence' ? Buffer.alloc(16, 9) : digest,
           agree: stage === 'fence' ? ['b', 'c'] : ['a', 'b'],
           disagree: stage === 'fence' ? ['a'] : [],
         }))
