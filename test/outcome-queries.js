@@ -2,9 +2,10 @@ import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import { unpack } from 'msgpackr'
 import { protocol, append, messages, outputs } from './fixtures/protocol.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
-const digest = Buffer.alloc(16)
+const digest = digestWireCmd(1n, 1n, EMPTY_PATCHSET_HASH, [[0, 'ok']])
 const page = (reply) => messages(reply, 'append', 'b').find((msg) => msg.data)
 const ack = (f, message) => f.rpc({
   type: 'ack', cid: message.cid, term: message.term,

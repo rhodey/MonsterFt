@@ -291,6 +291,7 @@ impl Proc {
                         tick_count,
                         receipt,
                         outcomes,
+                        patchset_hash,
                         ..
                     } => {
                         let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
@@ -310,6 +311,9 @@ impl Proc {
                             })?,
                             outcomes: outcomes.ok_or_else(|| {
                                 Error::new(Code::RpcIllegal, "Apply outcomes missing")
+                            })?,
+                            patchset_hash: patchset_hash.ok_or_else(|| {
+                                Error::new(Code::RpcIllegal, "Apply patchsetHash missing")
                             })?,
                         })
                     }
@@ -522,6 +526,7 @@ impl Proc {
             state: None,
             receipt: None,
             outcomes: None,
+            patchset_hash: None,
             page_count: None,
             append_timeout: None,
             repair: None,

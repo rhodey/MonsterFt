@@ -735,11 +735,19 @@ impl Engine {
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply reply has no matching request"))?
             .clone();
         reply.receipt.validate()?;
-        if reply.receipt.seq == 0 && reply.receipt.local_digest != Some([0; 16]) {
-            return Err(Error::new(
-                Code::MonsterCorrupt,
-                "Apply setup receipt digest is not zero",
-            ));
+        if reply.receipt.seq == 0 {
+            if reply.receipt.local_digest != Some([0; 16]) {
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "Apply setup receipt digest is not zero",
+                ));
+            }
+            if reply.patchset_hash != [0; 16] {
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "Apply setup patchset hash is not zero",
+                ));
+            }
         }
         if reply.receipt.seq != pending.seq {
             return Err(Error::new(
@@ -759,9 +767,21 @@ impl Engine {
                 "Apply outcome count does not match execution",
             ));
         }
-        if pending.scrub.is_some() || pending.repair_complete.is_some() {
-            let expected =
-                crate::protocol::digest_cmd(pending.term, reply.receipt.seq, &[], &reply.outcomes)?;
+        if reply.receipt.seq > 0 {
+            if (pending.scrub.is_some() || pending.repair_complete.is_some())
+                && reply.patchset_hash != crate::protocol::empty_patchset_hash()
+            {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "Apply internal command patchset hash is not empty",
+                ));
+            }
+            let expected = crate::protocol::digest_cmd(
+                pending.term,
+                reply.receipt.seq,
+                &reply.patchset_hash,
+                &reply.outcomes,
+            )?;
             if reply.receipt.local_digest != Some(expected) {
                 return Err(Error::new(
                     Code::MonsterIllegal,

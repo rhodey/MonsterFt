@@ -449,6 +449,11 @@ pub struct ApplyCompletion {
     pub tick_count: i64,
     pub receipt: crate::storage::Receipt,
     pub outcomes: Vec<Outcome>,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub patchset_hash: Hash,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -477,7 +482,16 @@ pub struct Envelope<T> {
     pub message: T,
 }
 
-pub fn digest_cmd(term: Term, seq: Seq, patchset: &[u8], outcomes: &[Outcome]) -> Result<Hash> {
+pub fn empty_patchset_hash() -> Hash {
+    wire::checksum(&[])
+}
+
+pub fn digest_cmd(
+    term: Term,
+    seq: Seq,
+    patchset_hash: &Hash,
+    outcomes: &[Outcome],
+) -> Result<Hash> {
     struct Outcomes<'a>(&'a [Outcome]);
     impl Serialize for Outcomes<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -490,7 +504,7 @@ pub fn digest_cmd(term: Term, seq: Seq, patchset: &[u8], outcomes: &[Outcome]) -
     Ok(wire::checksum(&wire::encode_payload(&(
         term,
         seq,
-        serde_bytes::Bytes::new(patchset),
+        serde_bytes::Bytes::new(patchset_hash),
         Outcomes(outcomes),
     ))?))
 }

@@ -325,6 +325,7 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
                 local_digest: Some([1; 16]),
             },
             outcomes: vec![Outcome::Fulfilled("ok".into())],
+            patchset_hash: monsterft::protocol::empty_patchset_hash(),
         });
         let mut reply_value: Value =
             wire::decode_frame(&wire::encode_frame(&reply).unwrap()).unwrap();
@@ -338,6 +339,89 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
         field.1 = outcomes;
         let input = OrderedInput {
             cid: rpc_id("malformed-apply-outcomes"),
+            tick_count: 4,
+            timems: 4,
+            input: Input::ApplyResult {
+                frame: wire::encode_frame(&reply_value).unwrap(),
+            },
+        };
+        let frame = wire::encode_frame(&input).unwrap();
+        for (index, proc) in locals.procs.iter_mut().enumerate() {
+            let before = storage::read_state(proc.store.db().unwrap()).unwrap();
+            let count = locals.replies[index].borrow().len();
+            proc.on_receive(frame.clone(), "gate");
+            assert!(proc.is_stopped());
+            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RpcIllegal));
+            assert_eq!(locals.replies[index].borrow().len(), count + 1);
+            assert!(matches!(
+                locals.replies[index].borrow().last(),
+                Some(LocalReply::Err { error, .. }) if error.code == Some(Code::RpcIllegal)
+            ));
+            assert_eq!(proc.tick_count, 3, "malformed input never executes");
+            assert_eq!(
+                storage::read_database(&proc.store.log.path, storage::read_state).unwrap(),
+                before
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_or_malformed_apply_patchset_hash_fails_all_procs_with_rpc_illegal() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{ApplyCompletion, Outcome, digest_cmd, empty_patchset_hash},
+    };
+    for replacement in [None, Some(Value::Nil), Some(Value::Binary(vec![0; 15]))] {
+        let mut locals = LocalProcs::new();
+        deliver(
+            &mut locals,
+            2,
+            append_input(
+                -1,
+                1,
+                vec![
+                    LogEntry {
+                        term: 1,
+                        entry: Vec::new(),
+                    },
+                    command_entry(),
+                ],
+            ),
+        );
+        let setup = latest_execute(&locals);
+        finish_execute(&mut locals, 3, setup);
+        let command = latest_execute(&locals);
+        let outcomes = vec![Outcome::Fulfilled("ok".into())];
+        let patchset_hash = empty_patchset_hash();
+        let digest = digest_cmd(command.term, command.seq, &patchset_hash, &outcomes).unwrap();
+        let reply = LocalReply::completion(ApplyCompletion {
+            cid: command.cid,
+            tick_count: command.tick_count,
+            receipt: storage::Receipt {
+                seq: command.seq,
+                entry_hash: Some(command.entry_hash),
+                local_digest: Some(digest),
+            },
+            outcomes,
+            patchset_hash,
+        });
+        let mut reply_value: Value =
+            wire::decode_frame(&wire::encode_frame(&reply).unwrap()).unwrap();
+        let Value::Map(fields) = &mut reply_value else {
+            unreachable!()
+        };
+        if let Some(value) = replacement {
+            let field = fields
+                .iter_mut()
+                .find(|(key, _)| key.as_str() == Some("patchsetHash"))
+                .unwrap();
+            field.1 = value;
+        } else {
+            fields.retain(|(key, _)| key.as_str() != Some("patchsetHash"));
+        }
+        let input = OrderedInput {
+            cid: rpc_id("malformed-apply-patchset-hash"),
             tick_count: 4,
             timems: 4,
             input: Input::ApplyResult {
@@ -399,6 +483,7 @@ fn corrupted_apply_result_frame_fails_all_procs_with_frame_corrupt() {
             local_digest: Some([1; 16]),
         },
         outcomes: vec![Outcome::Fulfilled("ok".into())],
+        patchset_hash: monsterft::protocol::empty_patchset_hash(),
     }))
     .unwrap()
     .to_vec();
@@ -831,11 +916,24 @@ fn latest_execute(locals: &LocalProcs) -> monsterft::protocol::Execute {
 }
 
 fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protocol::Execute) {
-    use monsterft::protocol::{ApplyCompletion, Outcome};
+    use monsterft::protocol::{ApplyCompletion, Outcome, digest_cmd, empty_patchset_hash};
+    let outcomes = request.items.map_or_else(Vec::new, |items| {
+        items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
+    });
+    let patchset_hash = if request.seq == 0 {
+        [0; 16]
+    } else {
+        empty_patchset_hash()
+    };
+    let local_digest = if request.seq == 0 {
+        [0; 16]
+    } else {
+        digest_cmd(request.term, request.seq, &patchset_hash, &outcomes).unwrap()
+    };
     let receipt = storage::Receipt {
         seq: request.seq,
         entry_hash: Some(request.entry_hash),
-        local_digest: Some(if request.seq == 0 { [0; 16] } else { [1; 16] }),
+        local_digest: Some(local_digest),
     };
     locals._apply.execute_batch("BEGIN IMMEDIATE").unwrap();
     storage::write_receipt(&locals._apply, &receipt).unwrap();
@@ -848,9 +946,8 @@ fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protoc
                 cid: request.cid,
                 tick_count: request.tick_count,
                 receipt,
-                outcomes: request.items.map_or_else(Vec::new, |items| {
-                    items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
-                }),
+                outcomes,
+                patchset_hash,
             }))
             .unwrap(),
         },

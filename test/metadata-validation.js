@@ -4,9 +4,10 @@ import { pack } from 'msgpackr'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 import { readDatabase } from '../src/storage.js'
 import * as sql from '../src/utils.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
-const digest = Buffer.alloc(16, 7)
+const digest = digestWireCmd(1n, 1n, EMPTY_PATCHSET_HASH, [[0, 'ok']])
 function command(f) {
   const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }))
   f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)

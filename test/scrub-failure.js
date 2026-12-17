@@ -2,7 +2,7 @@ import test from 'tape'
 import { unpack } from 'msgpackr'
 import { protocol, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase, readState } from '../src/storage.js'
-import { digestWireCmd } from '../src/utilm.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
 for (const phase of ['cmd', 'sync']) {
@@ -24,7 +24,7 @@ for (const phase of ['cmd', 'sync']) {
         const outcomes = [[0, {
           pageCount: Number(f.db2.prepare('PRAGMA page_count').get().page_count), digest: Buffer.alloc(16, 7),
         }]]
-        const digest = digestWireCmd(execute.term, execute.seq, Buffer.alloc(0), outcomes)
+        const digest = digestWireCmd(execute.term, execute.seq, EMPTY_PATCHSET_HASH, outcomes)
         f.complete(execute, outcomes, digest)
         f.rpc({ type: 'monster_outcome', cmdSeq: command.cmdSeq, digest }, 'b')
       }
@@ -76,7 +76,7 @@ for (const [name, outcome, code] of [
       const execute = messages(committed, 'execute', 'apply')[0]
       const metadata = () => f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
       const before = metadata()
-      const expectedDigest = digestWireCmd(execute.term, execute.seq, Buffer.alloc(0), [outcome])
+      const expectedDigest = digestWireCmd(execute.term, execute.seq, EMPTY_PATCHSET_HASH, [outcome])
       t.equal(f.complete(execute, [outcome], expectedDigest), undefined,
         'the invalid completion publishes no successful output')
       for (const proc of f.procs) {
@@ -105,12 +105,42 @@ test('scrub completion rejects mismatched local_digest with MONSTER_ILLEGAL', (t
     const outcomes = [[0, {
       pageCount: Number(f.db2.prepare('PRAGMA page_count').get().page_count), digest,
     }]]
-    const tampered = Buffer.from(digestWireCmd(execute.term, execute.seq, Buffer.alloc(0), outcomes))
+    const tampered = Buffer.from(digestWireCmd(execute.term, execute.seq, EMPTY_PATCHSET_HASH, outcomes))
     tampered[0] ^= 1
     t.equal(f.complete(execute, outcomes, tampered), undefined,
       'tampered scrub digest publishes no successful output')
     for (const proc of f.procs) {
       t.equal(proc._fatalError?.code, Err.MONSTER_ILLEGAL, `${proc.role} reports MONSTER_ILLEGAL`)
+    }
+    t.deepEqual(metadata(), before, 'all DB1 metadata writes roll back')
+  } finally { f.close() }
+  t.end()
+})
+
+test('scrub completion rejects non-empty patchsetHash with MONSTER_ILLEGAL even with matching digest', (t) => {
+  const f = protocol({
+    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
+  }).leader()
+  try {
+    const engine = f.proc.engine
+    const replication = engine.replication.get('b')
+    const committed = f.rpc({
+      type: 'ack', cid: replication.cid, term: engine.term, seq: engine.leaderCommand.cmdSeq,
+    }, 'b')
+    const execute = messages(committed, 'execute', 'apply')[0]
+    const metadata = () => f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
+    const before = metadata()
+    const outcomes = [[0, {
+      pageCount: Number(f.db2.prepare('PRAGMA page_count').get().page_count), digest,
+    }]]
+    const nonEmptyPatchsetHash = Buffer.alloc(16, 9)
+    const matchingDigest = digestWireCmd(execute.term, execute.seq, nonEmptyPatchsetHash, outcomes)
+    t.equal(f.complete(execute, outcomes, matchingDigest, nonEmptyPatchsetHash), undefined,
+      'non-empty scrub patchsetHash publishes no successful output')
+    for (const proc of f.procs) {
+      t.equal(proc._fatalError?.code, Err.MONSTER_ILLEGAL, `${proc.role} reports MONSTER_ILLEGAL`)
+      t.equal(proc._fatalError?.message, 'Apply internal command patchset hash is not empty')
     }
     t.deepEqual(metadata(), before, 'all DB1 metadata writes roll back')
   } finally { f.close() }

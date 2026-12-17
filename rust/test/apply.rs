@@ -442,7 +442,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
 async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_the_application() {
     use monsterft::{
         dbpage::read_db2_range,
-        protocol::{ScrubRange, ScrubResult, digest_cmd},
+        protocol::{ScrubRange, ScrubResult, digest_cmd, empty_patchset_hash},
         storage,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -485,9 +485,10 @@ async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_
     let result: ScrubResult = rmpv::ext::from_value(result.clone()).unwrap();
     assert_eq!(result, expected);
     assert_eq!(calls.borrow().as_slice(), &[0]);
+    assert_eq!(completion.patchset_hash, empty_patchset_hash());
     assert_eq!(
         completion.receipt.local_digest,
-        Some(digest_cmd(1, 1, &[], &completion.outcomes).unwrap())
+        Some(digest_cmd(1, 1, &empty_patchset_hash(), &completion.outcomes).unwrap())
     );
     db.execute_batch("ROLLBACK").unwrap();
     assert_eq!(storage::read_apply(&db).unwrap(), completion.receipt);
@@ -619,9 +620,10 @@ fn outcome_encoding_and_digest_exclude_only_shared_stack() {
     if let Outcome::Rejected(e) = &mut b[0] {
         e.stack = Some("second".into());
     }
+    let patchset_hash = wire::checksum(b"patch");
     assert_eq!(
-        digest_cmd(1, 3, b"patch", &a).unwrap(),
-        digest_cmd(1, 3, b"patch", &b).unwrap()
+        digest_cmd(1, 3, &patchset_hash, &a).unwrap(),
+        digest_cmd(1, 3, &patchset_hash, &b).unwrap()
     );
     assert_ne!(
         wire::encode_payload(&a).unwrap(),

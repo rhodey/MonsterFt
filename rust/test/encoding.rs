@@ -43,12 +43,18 @@ fn borrowed_outcome_encoding_preserves_tuple_bytes_and_digest() {
         outcomes
     );
     let without_stacks: Vec<_> = outcomes.iter().map(|o| o.to_value(false)).collect();
+    let patchset_hash = wire::checksum(b"patchset");
     let expected = wire::checksum(
-        &wire::encode_payload(&(2, 10, serde_bytes::Bytes::new(b"patchset"), without_stacks))
-            .unwrap(),
+        &wire::encode_payload(&(
+            2,
+            10,
+            serde_bytes::Bytes::new(&patchset_hash),
+            without_stacks,
+        ))
+        .unwrap(),
     );
     assert_eq!(
-        protocol::digest_cmd(2, 10, b"patchset", &outcomes).unwrap(),
+        protocol::digest_cmd(2, 10, &patchset_hash, &outcomes).unwrap(),
         expected
     );
     assert_eq!(

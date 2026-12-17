@@ -3,11 +3,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
 import { SQLiteLog } from '../src/log.js'
 import { readApply } from '../src/utils.js'
-import { digestEntry } from '../src/utilm.js'
+import { EMPTY_PATCHSET_HASH, digestEntry, digestWireCmd } from '../src/utilm.js'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 import * as Err from '../src/error.js'
 
-const digest = Buffer.alloc(16, 7)
+const digest = digestWireCmd(1n, 1n, EMPTY_PATCHSET_HASH, [[0, 'ok']])
 const options = () => ({ keepTarget: 3, keepTrigger: 6 })
 function noops(f, count, commit = true) {
   const head = f.proc.log.seq
@@ -80,7 +80,8 @@ test('pending batches pin history through no-ops, restart and election until SYN
   const f = protocol(options()).setup()
   try {
     const execute = command(f, 20)
-    f.complete(execute, Array.from({ length: 20 }, () => [0, 'ok']), digest)
+    f.complete(execute, Array.from({ length: 20 }, () => [0, 'ok']))
+    const batchDigest = Buffer.from(f.state().meta.applied_local_digest)
     t.equal(f.proc.log.seq, 1n, 'twenty items occupy a single CMD entry')
     noops(f, 7)
     t.equal(f.proc.log.begin, 0n, 'unresolved CMD protects all retained history')
@@ -91,7 +92,7 @@ test('pending batches pin history through no-ops, restart and election until SYN
     const r = f.rpc({ type: 'ack', cid: page.cid, term: page.term, seq: 9n }, 'b')
     t.equal(messages(r, 'execute').length, 0, 'election no-op does not reexecute the batch')
     t.equal(f.proc.log.begin, 0n)
-    f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest }, 'b')
+    f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: batchDigest }, 'b')
     const state = f.proc.engine.replication.get('b')
     f.rpc({ type: 'ack', cid: state.cid, term: f.proc.engine.term, seq: f.proc.log.seq }, 'b')
     t.equal(f.proc.engine.pendingCommand, null)

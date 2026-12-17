@@ -331,7 +331,7 @@ impl Cluster {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let digest = if execute.seq == 0 {
+                let patchset_hash = if execute.seq == 0 {
                     [0; 16]
                 } else if self.digest_mode == 1 && from == "3" {
                     [3; 16]
@@ -341,6 +341,16 @@ impl Cluster {
                     [1; 16]
                 } else {
                     wire::checksum(&execute.seq.to_le_bytes())
+                };
+                let digest = if execute.seq == 0 {
+                    [0; 16]
+                } else {
+                    monsterft::protocol::digest_cmd(
+                        execute.term,
+                        execute.seq,
+                        &patchset_hash,
+                        &outcomes,
+                    )?
                 };
                 self.input(
                     &from,
@@ -353,6 +363,7 @@ impl Cluster {
                             local_digest: Some(digest),
                         },
                         outcomes,
+                        patchset_hash,
                     }),
                 )?;
             }
@@ -765,6 +776,7 @@ fn apply_identity_is_bound_to_captured_execution_tick() -> Result<()> {
                 local_digest: Some([1; 16]),
             },
             outcomes: vec![Outcome::Fulfilled(Value::Nil)],
+            patchset_hash: monsterft::protocol::empty_patchset_hash(),
         }))
         .unwrap_err();
     assert_eq!(error.code, Some(Code::MonsterIllegal));
@@ -1687,6 +1699,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
             local_digest: Some([0; 16]),
         },
         outcomes: vec![],
+        patchset_hash: [0; 16],
     }))?;
 
     // Cancel replication for c with REPL_FORGOT, then commit 5 commands via b:
@@ -1766,22 +1779,27 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                 _ => None,
             })
             .unwrap();
+        let outcomes = vec![Outcome::Fulfilled(Value::Nil)];
+        let patchset_hash = monsterft::protocol::empty_patchset_hash();
+        let digest =
+            monsterft::protocol::digest_cmd(exec.term, cmd_seq, &patchset_hash, &outcomes)?;
         node.input(Task::Apply(ApplyCompletion {
             cid: exec.cid,
             tick_count: exec.tick_count,
             receipt: Receipt {
                 seq: cmd_seq,
                 entry_hash: Some(exec.entry_hash),
-                local_digest: Some([7; 16]),
+                local_digest: Some(digest),
             },
-            outcomes: vec![Outcome::Fulfilled(Value::Nil)],
+            outcomes,
+            patchset_hash,
         }))?;
         let decided = node.input(Task::Receive {
             from: "b".into(),
             message: Value::Map(vec![
                 ("type".into(), "monster_outcome".into()),
                 ("cmdSeq".into(), cmd_seq.into()),
-                ("digest".into(), Value::Binary(vec![7; 16])),
+                ("digest".into(), Value::Binary(digest.to_vec())),
             ]),
         })?;
         let sync_cid = decided
@@ -1946,6 +1964,7 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
             local_digest: Some([0; 16]),
         },
         outcomes: vec![],
+        patchset_hash: [0; 16],
     }))?;
     // Leader immediately scheduled the initial scrub CMD at seq 1.
     let scrub_append_cid = setup_done
@@ -2122,6 +2141,7 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
                 local_digest: Some([0; 16]),
             },
             outcomes: vec![],
+            patchset_hash: [0; 16],
         }))?;
         let cmd_entry = monsterft::wire::encode_payload(&Entry::Cmd {
             items: vec![Bytes::from_static(b"item")],
@@ -2154,15 +2174,19 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
                 _ => None,
             })
             .unwrap();
+        let outcomes = vec![Outcome::Fulfilled(Value::String("ok".into()))];
+        let patchset_hash = monsterft::protocol::empty_patchset_hash();
+        let digest = monsterft::protocol::digest_cmd(exec1.term, 1, &patchset_hash, &outcomes)?;
         node.input(Task::Apply(ApplyCompletion {
             cid: exec1.cid,
             tick_count: exec1.tick_count,
             receipt: Receipt {
                 seq: 1,
                 entry_hash: Some(exec1.entry_hash),
-                local_digest: Some([7; 16]),
+                local_digest: Some(digest),
             },
-            outcomes: vec![Outcome::Fulfilled(Value::String("ok".into()))],
+            outcomes,
+            patchset_hash,
         }))?;
         let err = node
             .input(Task::Receive {
@@ -2389,6 +2413,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         tick_count: exec0.tick_count,
         receipt: receipt.clone(),
         outcomes: vec![],
+        patchset_hash: [0; 16],
     }))?;
     let encode_msg = |msg: &RepairMessage| {
         monsterft::wire::decode_payload::<Value>(&monsterft::wire::encode_payload(msg).unwrap())

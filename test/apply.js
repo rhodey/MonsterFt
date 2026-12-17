@@ -117,7 +117,9 @@ test('Apply commits setup and CMD receipts without hashing receipt writes', asyn
       patchset = Buffer.from(session.patchset())
       session.close()
     } finally { control.close() }
-    const expected = XXHash128.hash(pack([3n, 5n, patchset, [[0, 14], [0, 18]]]))
+    const patchsetHash = XXHash128.hash(patchset)
+    t.deepEqual(result.patchsetHash, patchsetHash, 'Apply returns XXH3-128 hash of patchset')
+    const expected = XXHash128.hash(pack([3n, 5n, patchsetHash, [[0, 14], [0, 18]]]))
     t.deepEqual(result.receipt.local_digest, expected,
       'XXH3-128 hashes the command tuple and excludes receipt metadata')
     t.deepEqual(f.diagnostics, [], 'success emits no diagnostics')
@@ -176,10 +178,10 @@ test('command digests exclude stacks while rejected result tuples preserve them'
   const outcome = (stack) => [{ status: 'rejected', error: {
     message: 'failure', code: 55, sqlCode: null, stack,
   } }]
-  const patchset = buf('independent patch bytes')
-  const expected = XXHash128.hash(pack([9n, 13n, patchset, [[1, 'failure', 55, null]]]))
-  t.deepEqual(digestCmd(9n, 13n, patchset, outcome('A trace')), expected)
-  t.deepEqual(digestCmd(9n, 13n, patchset, outcome('B trace')), expected)
+  const patchsetHash = XXHash128.hash(buf('independent patch bytes'))
+  const expected = XXHash128.hash(pack([9n, 13n, patchsetHash, [[1, 'failure', 55, null]]]))
+  t.deepEqual(digestCmd(9n, 13n, patchsetHash, outcome('A trace')), expected)
+  t.deepEqual(digestCmd(9n, 13n, patchsetHash, outcome('B trace')), expected)
   t.end()
 })
 

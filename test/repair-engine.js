@@ -859,7 +859,7 @@ test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t)
     const f = protocol({}, ['a', 'b', 'c']).setup()
     try {
       const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }), 'b')
-      f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], hash(7))
+      f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']])
       f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry)], commitSeq: 2n }), 'b')
       const err = f.diagnostics.find(({ type }) => type === 'error')?.error
       t.equal(err?.code, Err.REPAIR_CORRUPT, 'repair_begin while CMD pending promotes to REPAIR_CORRUPT')

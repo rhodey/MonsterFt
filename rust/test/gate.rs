@@ -142,6 +142,7 @@ impl Harness {
             state: None,
             receipt: None,
             outcomes: None,
+            patchset_hash: None,
             page_count: None,
             append_timeout: None,
             repair: None,

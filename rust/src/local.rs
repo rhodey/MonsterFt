@@ -174,6 +174,13 @@ pub enum LocalReply {
         receipt: Option<Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcomes: Option<Vec<crate::protocol::Outcome>>,
+        #[serde(
+            rename = "patchsetHash",
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::storage::optional_digest"
+        )]
+        patchset_hash: Option<crate::protocol::Hash>,
         #[serde(rename = "pageCount", default, skip_serializing_if = "Option::is_none")]
         page_count: Option<u32>,
         #[serde(
@@ -203,6 +210,7 @@ impl LocalReply {
             state: None,
             receipt: None,
             outcomes: None,
+            patchset_hash: None,
             page_count: None,
             append_timeout: None,
             repair: None,
@@ -222,6 +230,7 @@ impl LocalReply {
             state: None,
             receipt: Some(completion.receipt),
             outcomes: Some(completion.outcomes),
+            patchset_hash: Some(completion.patchset_hash),
             page_count: None,
             append_timeout: None,
             repair: None,

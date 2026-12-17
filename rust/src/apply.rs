@@ -299,9 +299,11 @@ impl<C: ApplyCallback> Apply<C> {
         };
         let mut outcomes = Vec::new();
         let local_digest;
+        let patchset_hash;
         if request.seq == 0 {
             self.callback.call(db, None, &context).await?;
             check_transaction(db, &self.stop)?;
+            patchset_hash = [0; 16];
             local_digest = [0; 16];
         } else {
             let mut session = Session::new(db)?;
@@ -376,7 +378,8 @@ impl<C: ApplyCallback> Apply<C> {
             let mut patchset = Vec::new();
             session.patchset_strm(&mut patchset)?;
             drop(session); // Receipt metadata must not enter the application digest.
-            local_digest = digest_cmd(request.term, request.seq, &patchset, &outcomes)?;
+            patchset_hash = crate::wire::checksum(&patchset);
+            local_digest = digest_cmd(request.term, request.seq, &patchset_hash, &outcomes)?;
         }
         check_transaction(db, &self.stop)?;
         let receipt = storage::Receipt {
@@ -392,6 +395,7 @@ impl<C: ApplyCallback> Apply<C> {
             tick_count: request.tick_count,
             receipt,
             outcomes,
+            patchset_hash,
         })
     }
     /// Stops once and retains the first cleanup result. An active runner accepts stop before awaiting work.

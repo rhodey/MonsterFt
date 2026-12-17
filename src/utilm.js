@@ -214,11 +214,12 @@ const digestEntry = (term, buffer) => {
   return buffer === null ? hash(prefix) : hashParts(prefix, buffer)
 }
 
-const digestCmd = (term, seq, patchset, outcomes) =>
-  hash(wire.encodePayload([term, seq, patchset, outcomesWire(outcomes, false)]))
+const EMPTY_PATCHSET_HASH = hash(Buffer.alloc(0))
+const digestCmd = (term, seq, patchsetHash, outcomes) =>
+  hash(wire.encodePayload([term, seq, patchsetHash, outcomesWire(outcomes, false)]))
 
-const digestWireCmd = (term, seq, patchset, outcomes) => hash(wire.encodePayload([
-  term, seq, patchset,
+const digestWireCmd = (term, seq, patchsetHash, outcomes) => hash(wire.encodePayload([
+  term, seq, patchsetHash,
   outcomes.map((item) => item[0] === 0 ? item : item.slice(0, 4)),
 ]))
 
@@ -469,7 +470,7 @@ export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
-  asBuffer, outcomesWire, outcomesPublic, digestCmd, digestWireCmd, assertEncodable,
+  asBuffer, outcomesWire, outcomesPublic, EMPTY_PATCHSET_HASH, digestCmd, digestWireCmd, assertEncodable,
   digestEntry, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,

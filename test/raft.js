@@ -70,7 +70,7 @@ function fixture() {
       db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
         .run(receipt.seq, receipt.entry_hash, receipt.local_digest)
       input('apply_result', { frame: wire.encodeFrame({ type: 'ack', cid: execute.cid,
-        tickCount: execute.tickCount, receipt, outcomes: [] }) })
+        tickCount: execute.tickCount, receipt, outcomes: [], patchsetHash: Buffer.alloc(16) }) })
       return this
     },
     close() {

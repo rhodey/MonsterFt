@@ -321,10 +321,27 @@ impl Protocol {
         out
     }
     pub fn complete(&mut self, execute: Execute) -> Outputs {
+        let outcomes: Vec<_> = execute
+            .items
+            .unwrap_or_default()
+            .iter()
+            .map(|_| Outcome::Fulfilled("ok".into()))
+            .collect();
+        let patchset_hash = if execute.seq == 0 {
+            [0; 16]
+        } else {
+            monsterft::protocol::empty_patchset_hash()
+        };
+        let local_digest = if execute.seq == 0 {
+            [0; 16]
+        } else {
+            monsterft::protocol::digest_cmd(execute.term, execute.seq, &patchset_hash, &outcomes)
+                .unwrap()
+        };
         let receipt = Receipt {
             seq: execute.seq,
             entry_hash: Some(execute.entry_hash),
-            local_digest: Some(if execute.seq == 0 { [0; 16] } else { [7; 16] }),
+            local_digest: Some(local_digest),
         };
         let db = self.apply.as_ref().unwrap();
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -335,12 +352,8 @@ impl Protocol {
                 cid: execute.cid,
                 tick_count: execute.tick_count,
                 receipt,
-                outcomes: execute
-                    .items
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|_| Outcome::Fulfilled("ok".into()))
-                    .collect(),
+                outcomes,
+                patchset_hash,
             }))
             .unwrap(),
         })
@@ -414,6 +427,13 @@ pub fn command() -> LogEntry {
     }
 }
 pub fn sync(seq: i64) -> LogEntry {
+    let digest = monsterft::protocol::digest_cmd(
+        1,
+        seq,
+        &monsterft::protocol::empty_patchset_hash(),
+        &[Outcome::Fulfilled("ok".into())],
+    )
+    .unwrap();
     LogEntry {
         term: 1,
         entry: wire::encode_payload(&Entry::Sync {
@@ -421,7 +441,7 @@ pub fn sync(seq: i64) -> LogEntry {
             quorum: true,
             agree: vec!["a".into(), "b".into(), "c".into()],
             disagree: vec![],
-            digest: Some([7; 16]),
+            digest: Some(digest),
         })
         .unwrap(),
     }

@@ -446,7 +446,7 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
       f.input(0, 'apply_result', { frame: wire.encodeFrame({
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
-        outcomes: [],
+        outcomes: [], patchsetHash: Buffer.alloc(16),
       }) })
       t.equal(proc.engine.appliedSeq, 0n, 'real election no-op and setup completed')
       proc.db.exec(`
@@ -485,7 +485,7 @@ test('Proc independently matches Apply replies to the original execution identit
       const proc = f.procs[0]
       const reply = { type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
-        outcomes: [],
+        outcomes: [], patchsetHash: Buffer.alloc(16),
       }
       if (kind === 'missing tick') { delete reply.tickCount }
       if (kind === 'delivery tick') { reply.tickCount = proc.tickCount + 1n }

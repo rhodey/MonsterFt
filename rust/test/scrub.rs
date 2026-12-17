@@ -34,12 +34,16 @@ fn page_count(f: &Protocol) -> u32 {
 
 fn persist(f: &Protocol, execute: &Execute, outcomes: Vec<Outcome>) -> ApplyCompletion {
     let db = Connection::open(storage::database_paths(&f.base).unwrap().apply).unwrap();
+    let patchset_hash = if execute.seq == 0 {
+        [0; 16]
+    } else {
+        monsterft::protocol::empty_patchset_hash()
+    };
     let local_digest = if execute.seq == 0 {
         [0; 16]
-    } else if execute.scrub.is_some() || execute.repair_complete.is_some() {
-        monsterft::protocol::digest_cmd(execute.term, execute.seq, &[], &outcomes).unwrap()
     } else {
-        [7; 16]
+        monsterft::protocol::digest_cmd(execute.term, execute.seq, &patchset_hash, &outcomes)
+            .unwrap()
     };
     let receipt = Receipt {
         seq: execute.seq,
@@ -54,6 +58,7 @@ fn persist(f: &Protocol, execute: &Execute, outcomes: Vec<Outcome>) -> ApplyComp
         tick_count: execute.tick_count,
         receipt,
         outcomes,
+        patchset_hash,
     }
 }
 
@@ -809,6 +814,50 @@ fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
             "the original CMD and SYNC finish without duplicate entries"
         );
     }
+}
+
+#[test]
+fn scrub_completion_rejects_non_empty_patchset_hash_even_with_matching_digest() {
+    let mut driver = Driver::new(Scrub {
+        pages: 1,
+        interval_cmd: 0,
+        interval_ms: 60_000,
+    });
+    driver.hold_scrub = true;
+    driver.elect();
+    let execute = driver.held.take().unwrap();
+    let before = driver.f.snapshot();
+    let mut reply = driver.completion(&execute);
+    reply.patchset_hash = [9; 16];
+    reply.receipt.local_digest = Some(
+        monsterft::protocol::digest_cmd(
+            execute.term,
+            execute.seq,
+            &reply.patchset_hash,
+            &reply.outcomes,
+        )
+        .unwrap(),
+    );
+    assert!(
+        driver
+            .f
+            .try_input(Input::ApplyResult {
+                frame: wire::encode_frame(&monsterft::local::LocalReply::completion(reply))
+                    .unwrap(),
+            })
+            .is_none()
+    );
+    for proc in &driver.f.procs {
+        let error = proc
+            .fatal_error()
+            .expect("scrub non-empty patchsetHash must fail");
+        assert_eq!(error.code, Some(Code::MonsterIllegal));
+        assert_eq!(
+            error.message,
+            "Apply internal command patchset hash is not empty"
+        );
+    }
+    assert_eq!(driver.f.snapshot(), before);
 }
 
 fn rpc_id(value: impl AsRef<str>) -> u64 {

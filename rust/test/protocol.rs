@@ -61,6 +61,11 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
             "Apply setup receipt digest is not zero",
         ),
         (
+            "setup patchset hash",
+            Code::RepairCorrupt,
+            "Apply setup patchset hash is not zero",
+        ),
+        (
             "sequence",
             Code::MonsterIllegal,
             "Apply receipt sequence does not match execution",
@@ -85,39 +90,78 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
             Code::MonsterIllegal,
             "Apply outcome count does not match execution",
         ),
+        (
+            "tampered fulfilled outcome",
+            Code::MonsterIllegal,
+            "Apply receipt digest does not match execution outcomes",
+        ),
+        (
+            "tampered rejected outcome",
+            Code::MonsterIllegal,
+            "Apply receipt digest does not match execution outcomes",
+        ),
+        (
+            "mismatched patchset hash",
+            Code::MonsterIllegal,
+            "Apply receipt digest does not match execution outcomes",
+        ),
     ] {
         let mut f = Protocol::new(options());
-        let out = if case == "setup digest" {
+        let out = if matches!(case, "setup digest" | "setup patchset hash") {
             f.rpc("b", append(1, -1, -1, 0, Some(vec![noop(1)])))
         } else {
             f.setup();
             f.rpc("b", append(1, 0, 1, 1, Some(vec![command()])))
         };
         let execute = executes(&out).remove(0);
+        let outcomes: Vec<_> = execute
+            .items
+            .unwrap_or_default()
+            .iter()
+            .map(|_| Outcome::Fulfilled("ok".into()))
+            .collect();
+        let patchset_hash = if execute.seq == 0 {
+            [0; 16]
+        } else {
+            monsterft::protocol::empty_patchset_hash()
+        };
+        let local_digest = if execute.seq == 0 {
+            [0; 16]
+        } else {
+            monsterft::protocol::digest_cmd(execute.term, execute.seq, &patchset_hash, &outcomes)
+                .unwrap()
+        };
         let mut reply = ApplyCompletion {
             cid: execute.cid,
             tick_count: execute.tick_count,
             receipt: Receipt {
                 seq: execute.seq,
                 entry_hash: Some(execute.entry_hash),
-                local_digest: Some(if execute.seq == 0 { [0; 16] } else { [7; 16] }),
+                local_digest: Some(local_digest),
             },
-            outcomes: execute
-                .items
-                .unwrap_or_default()
-                .iter()
-                .map(|_| Outcome::Fulfilled("ok".into()))
-                .collect(),
+            outcomes,
+            patchset_hash,
         };
         match case {
             "missing entry hash" => reply.receipt.entry_hash = None,
             "missing local digest" => reply.receipt.local_digest = None,
             "setup digest" => reply.receipt.local_digest = Some([1; 16]),
+            "setup patchset hash" => reply.patchset_hash = [1; 16],
             "sequence" => reply.receipt.seq += 1,
             "initial receipt" => reply.receipt = Receipt::empty(),
             "entry hash" => reply.receipt.entry_hash.as_mut().unwrap()[0] ^= 1,
             "missing outcome" => reply.outcomes.clear(),
             "extra outcome" => reply.outcomes.push(Outcome::Fulfilled("extra".into())),
+            "tampered fulfilled outcome" => {
+                reply.outcomes = vec![Outcome::Fulfilled("tampered".into())];
+            }
+            "tampered rejected outcome" => {
+                reply.outcomes = vec![Outcome::Rejected(monsterft::error::Error::new(
+                    Code::ApplyError,
+                    "tampered",
+                ))];
+            }
+            "mismatched patchset hash" => reply.patchset_hash = [9; 16],
             _ => unreachable!(),
         }
         let before = f.snapshot();
@@ -917,11 +961,12 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
                 items: vec![Bytes::from_static(b"next")],
             });
             f.complete(executes(&committed).remove(0));
+            let first_digest = f.receipt().local_digest.unwrap();
             out = f.rpc(
                 "b",
                 Rpc::MonsterOutcome {
                     cmd_seq: 1,
-                    digest: [7; 16],
+                    digest: first_digest,
                 },
             );
             next_id
@@ -955,11 +1000,12 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
         let cmd_seq = if paired { 3 } else { 1 };
         assert_eq!(execute.seq, cmd_seq);
         f.complete(execute);
+        let cmd_digest = f.receipt().local_digest.unwrap();
         let decision = f.rpc(
             "b",
             Rpc::MonsterOutcome {
                 cmd_seq,
-                digest: [7; 16],
+                digest: cmd_digest,
             },
         );
         assert!(
