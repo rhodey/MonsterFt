@@ -22,6 +22,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+type FileId = (u64, u64);
+
 /// Cached Linux descriptors for advisory OS page-cache eviction during DB2 scrubs.
 /// Reuses SQLite's already-open descriptors (discovered via `/proc/self/fd` at
 /// `Apply::open`) rather than opening and closing a duplicate descriptor to the
@@ -29,8 +32,8 @@ use std::{
 /// POSIX `fcntl` locks held by this process.
 #[cfg(target_os = "linux")]
 struct ScrubFds {
-    db: Option<(libc::c_int, (u64, u64))>,
-    wal: Option<(libc::c_int, (u64, u64))>,
+    db: Option<(libc::c_int, FileId)>,
+    wal: Option<(libc::c_int, FileId)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -41,7 +44,7 @@ impl ScrubFds {
             wal: None,
         }
     }
-    fn fd_matches(fd: libc::c_int, expected: (u64, u64)) -> bool {
+    fn fd_matches(fd: libc::c_int, expected: FileId) -> bool {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `fstat` only writes into `stat` and returns -1 (EBADF) if `fd` is closed.
         if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -54,7 +57,7 @@ impl ScrubFds {
         id == expected
     }
 
-    fn path_ids(apply_path: &Path) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    fn path_ids(apply_path: &Path) -> (Option<FileId>, Option<FileId>) {
         use std::os::unix::fs::MetadataExt;
         let db_id = std::fs::metadata(apply_path)
             .ok()
