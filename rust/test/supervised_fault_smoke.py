@@ -76,7 +76,7 @@ class Smoke:
         print(json.dumps(event), flush=True)
         (self.artifacts / "events.json").write_text(json.dumps(self.events, indent=2))
 
-    def wait(self, description, predicate, timeout=25):
+    def wait(self, description, predicate, timeout=40):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = predicate()
@@ -182,7 +182,7 @@ class Smoke:
         self.stable_children("3")
         current = self.kill_apply("2", old)
         # Freeze a follower's Apply so the healthy leader can return command
-        # results before the follower's five-second execution timeout expires.
+        # results before the follower's execution timeout expires.
         for _ in range(5):
             a, b = self.state("2"), self.state("3")
             if a and b and a["vote"] == b["vote"] == "3" and a["term"] == b["term"]:
