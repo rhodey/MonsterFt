@@ -266,6 +266,7 @@ class Supervisor extends EventEmitter {
 
   async _loop() {
     let repair = null
+    let localRepairRetry = null
     while (!this._stopped) {
       let setup
       try {
@@ -281,6 +282,7 @@ class Supervisor extends EventEmitter {
         setup, children: new Map(), records: new Map(), failed: oneShot(),
         error: null, stopping: false, stopWork: null, reportStopError: false,
         stopReported: false, timer: null, onError: null, repair, repairWork: null,
+        validated: false,
       }
       this._run = run
       if (setup?.failed !== undefined) {
@@ -288,6 +290,7 @@ class Supervisor extends EventEmitter {
       }
       try {
         const entries = this._validate(setup)
+        run.validated = true
         if (this._stopped) { continue }
         this._gate = setup.gate
         run.onError = (err) => {
@@ -334,22 +337,35 @@ class Supervisor extends EventEmitter {
           return
         }
       }
-      if (!this._stopped && setup?.gate instanceof Gate && setup.gate.repairNeeded) {
-        try {
-          repair = await setup.gate.prepareAutoRepair()
-          if (repair === null) {
+      if (!this._stopped && run.validated && setup?.gate?.repairNeeded) {
+        const { gate } = setup
+        if (gate._localRepairCandidate &&
+            (localRepairRetry === null ||
+              localRepairRetry.term !== gate.term ||
+              localRepairRetry.seq !== gate.commitSeq)) {
+          localRepairRetry = { term: gate.term, seq: gate.commitSeq }
+          repair = null
+        } else {
+          localRepairRetry = null
+          try {
+            repair = await gate.prepareAutoRepair()
+            if (repair === null) {
+              this._stopped = true
+              this._openWait.reject(run.error ?? closed())
+              return
+            }
+          } catch (err) {
             this._stopped = true
-            this._openWait.reject(run.error ?? closed())
+            const error = Err.wrapError(err)
+            this._openWait.reject(error)
+            this._emitSafe('error', error)
             return
           }
-        } catch (err) {
-          this._stopped = true
-          const error = Err.wrapError(err)
-          this._openWait.reject(error)
-          this._emitSafe('error', error)
-          return
         }
-      } else if (run.repair === null) { repair = null }
+      } else if (run.repair === null) {
+        localRepairRetry = null
+        repair = null
+      }
       await this._delay()
     }
   }

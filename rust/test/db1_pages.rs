@@ -607,26 +607,35 @@ fn a_failed_capture_releases_readers_opened_before_the_failure() {
 }
 
 #[test]
-fn capture_does_not_bypass_missing_unreadable_or_corrupt_participants() {
+fn capture_heals_one_damaged_participant_and_refuses_directories_or_two_damaged_copies() {
     for damaged in 0..3 {
-        for damage in [
-            "missing",
-            "not a file",
-            "invalid header",
-            "invalid freelist",
-        ] {
+        // Directories must never be replaced or bypassed.
+        {
             let mut locals = Locals::new();
             for store in &mut locals.stores {
                 append(store, 12, 1500);
             }
             locals.stores[damaged].close().unwrap();
             let path = locals.stores[damaged].log.path.clone();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let error = locals.stores[(damaged + 1) % 3].capture().unwrap_err();
+            assert_eq!(error.code, Some(Code::MonsterCorrupt), "{error}");
+            assert!(path.is_dir());
+        }
+
+        // One missing, invalid-header, or invalid-freelist DB1 heals locally from 2 agreeing peers.
+        for damage in ["missing", "invalid header", "invalid freelist"] {
+            let mut locals = Locals::new();
+            for store in &mut locals.stores {
+                append(store, 12, 1500);
+            }
+            for store in &mut locals.stores {
+                store.close().unwrap();
+            }
+            let path = locals.stores[damaged].log.path.clone();
             match damage {
                 "missing" => std::fs::remove_file(&path).unwrap(),
-                "not a file" => {
-                    std::fs::remove_file(&path).unwrap();
-                    std::fs::create_dir(&path).unwrap();
-                }
                 "invalid header" => std::fs::write(&path, [0x55; 512]).unwrap(),
                 "invalid freelist" => {
                     let mut bytes = std::fs::read(&path).unwrap();
@@ -636,26 +645,44 @@ fn capture_does_not_bypass_missing_unreadable_or_corrupt_participants() {
                 }
                 _ => unreachable!(),
             }
-            let before = path.is_file().then(|| std::fs::read(&path).unwrap());
-            let error = locals.stores[(damaged + 1) % 3].capture().unwrap_err();
-            if damage == "invalid header" {
-                assert_eq!(error.code, Some(Code::SqliteError));
-            } else {
-                assert_eq!(error.code, Some(Code::MonsterCorrupt), "{error}");
+            let next_gen = [9; 16];
+            for store in &mut locals.stores {
+                store.open(&next_gen).unwrap();
             }
-            if let Some(before) = before {
-                assert_eq!(std::fs::read(&path).unwrap(), before);
-            } else if damage == "missing" {
-                assert!(!path.exists());
-            } else {
-                assert!(path.is_dir());
+            let _ = storage::open_apply_database(&locals.base, &next_gen).unwrap();
+            locals.reconcile();
+            locals.agree();
+            assert_eq!(locals.stores[damaged].log.seq, 11);
+            for store in &mut locals.stores {
+                append(store, 1, 1500);
+                assert_eq!(checkpoint_busy(store), 0);
             }
-            for (index, store) in locals.stores.iter_mut().enumerate() {
-                if index != damaged {
-                    append(store, 1, 1500);
-                    assert_eq!(checkpoint_busy(store), 0);
+        }
+
+        // Two damaged DB1s fail without rebuilding from 1 remaining copy.
+        for damage in ["missing", "invalid header", "invalid freelist"] {
+            let mut locals = Locals::new();
+            for store in &mut locals.stores {
+                append(store, 12, 1500);
+            }
+            let second = (damaged + 1) % 3;
+            for idx in [damaged, second] {
+                locals.stores[idx].close().unwrap();
+                let path = locals.stores[idx].log.path.clone();
+                match damage {
+                    "missing" => std::fs::remove_file(&path).unwrap(),
+                    "invalid header" => std::fs::write(&path, [0x55; 512]).unwrap(),
+                    "invalid freelist" => {
+                        let mut bytes = std::fs::read(&path).unwrap();
+                        bytes[32..36].copy_from_slice(&1u32.to_be_bytes());
+                        bytes[36..40].copy_from_slice(&1u32.to_be_bytes());
+                        std::fs::write(&path, bytes).unwrap();
+                    }
+                    _ => unreachable!(),
                 }
             }
+            let error = locals.stores[(damaged + 2) % 3].capture().unwrap_err();
+            assert_eq!(error.code, Some(Code::MonsterCorrupt), "{error}");
         }
     }
 }

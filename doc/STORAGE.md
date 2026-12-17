@@ -23,7 +23,8 @@ Checks whether a database file exists, rejecting paths that are not files.
 
 ### findings
 
-no findings
+- **Open: non-file path (`database is not a file`) cannot be cleared by local or online repair.**
+  If a directory or other non-regular file occupies a DB1 or DB2 path, `fileExists` throws `MONSTER_CORRUPT` (`database is not a file`), which startup promotes to `REPAIR_CORRUPT`. Local 2-of-3 DB1 healing intentionally refuses to remove a directory, and `RepairTarget` (`openRepairWriter`) removes only regular files (failing with `EISDIR` rather than recursively deleting a directory). Recovering from a non-file path at a database location requires operator intervention.
 
 ## `receiptDigest`
 
@@ -68,11 +69,21 @@ no findings
 
 ## `checkLocals`
 
-Checks whether the local databases can be opened or initialized.
+Checks whether the local databases can be opened or initialized. Tolerates at
+most one missing, empty, or corrupt DB1 when DB2 exists and the other two DB1s
+pass full canonical page-image validation and agree.
 
 ### findings
 
-no findings
+- **Deferred: blank-disk replacement on an already-running cluster.** When all
+  four local database files (`1a`, `1b`, `1c`, `2`) are absent, `checkLocals`
+  treats startup as a pristine initial bootstrap (`term = 0`, `seq = -1`). If a
+  node whose disk was completely wiped rejoins an already-running 5+ node
+  cluster this way, it bypasses `RepairTarget`'s quorum-committed `repair_begin`
+  log-completeness barrier and can cause Raft split-brain if a partitioned peer
+  still holds a pre-loss vote from that node ID. A replacement node on an active
+  cluster must enter `RepairTarget` rather than cold-booting pristine; adding a
+  public API or guard to enforce this is deferred.
 
 ## `openApplyDatabase`
 
@@ -125,7 +136,8 @@ Opens or initializes the Proc database for the current startup generation.
 
 ## `ProtocolStore.capture`
 
-Selects the local majority DB1 page image and captures the Apply receipt.
+Selects the local 2-of-3 majority canonical DB1 page image (tolerating one
+missing or corrupt participant) and captures the Apply receipt.
 
 ### findings
 

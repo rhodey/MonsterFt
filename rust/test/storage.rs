@@ -555,7 +555,8 @@ fn cancellation_fence_preserves_receipt_identity_gap_and_pending_checks() {
 
 #[test]
 fn an_initial_cancellation_fence_is_not_pristine_partial_initialization() {
-    for damaged in [vec![0], vec![1], vec![2], vec![3], vec![1, 2]] {
+    // Missing DB2 or two missing DB1s with REPAIR_NO_REPL must fail (never treated as pristine).
+    for damaged in [vec![3], vec![1, 2], vec![0, 2]] {
         for empty_schema in [false, true] {
             let mut locals = Locals::new();
             for store in &mut locals.stores {
@@ -597,6 +598,49 @@ fn an_initial_cancellation_fence_is_not_pristine_partial_initialization() {
                     })
                     .unwrap();
                 }
+            }
+        }
+    }
+
+    // One missing or empty DB1 with two fenced peers + DB2 heals locally and preserves REPAIR_NO_REPL.
+    for damaged in 0..3 {
+        for empty_schema in [false, true] {
+            let mut locals = Locals::new();
+            for store in &mut locals.stores {
+                store
+                    .db()
+                    .unwrap()
+                    .execute(
+                        "UPDATE monsterft_meta SET repair_state=?",
+                        [storage::REPAIR_NO_REPL],
+                    )
+                    .unwrap();
+                store.close().unwrap();
+            }
+            locals.apply.close().unwrap();
+            let paths = storage::database_paths(&locals.base).unwrap();
+            let path = paths.proc(ProcRole::ALL[damaged]);
+            std::fs::remove_file(path).unwrap();
+            if empty_schema {
+                let db = Connection::open(path).unwrap();
+                db.execute_batch("PRAGMA user_version=1").unwrap();
+                db.close().unwrap();
+            }
+            let next_gen = [7; 16];
+            for store in &mut locals.stores {
+                store.open(&next_gen).unwrap();
+            }
+            locals.apply = storage::open_apply_database(&locals.base, &next_gen).unwrap();
+            let captures: Vec<_> = locals
+                .stores
+                .iter_mut()
+                .map(|s| s.capture().unwrap())
+                .collect();
+            assert!(captures.iter().all(|c| c == &captures[0]));
+            for store in &mut locals.stores {
+                store.adopt().unwrap();
+                let meta = store.reconcile().unwrap();
+                assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL);
             }
         }
     }

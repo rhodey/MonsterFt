@@ -109,42 +109,102 @@ function readState(db) {
   return { election: { term, votedFor }, meta, head: head ?? null }
 }
 
+function readDb1Format(db) {
+  const pageSize = Number(Object.values(db.prepare('PRAGMA page_size').get())[0])
+  const autoVacuum = Number(Object.values(db.prepare('PRAGMA auto_vacuum').get())[0])
+  return { pageSize, autoVacuum }
+}
+
+function resetDamagedDb1(filename, { pageSize, autoVacuum }) {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    fs.rmSync(filename + suffix, { force: true })
+  }
+  util.createSQLiteDirectory(filename)
+  const fresh = new DatabaseSync(filename, { readBigInts: true })
+  try {
+    fresh.exec(`PRAGMA page_size = ${pageSize}; PRAGMA auto_vacuum = ${autoVacuum};
+      PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
+      CREATE TABLE monsterft_heal_seed(value); DROP TABLE monsterft_heal_seed;`)
+  } finally { fresh.close() }
+}
+
 // Resume interrupted initialization only while all existing local databases
-// are still pristine. Once any contains established state, missing local
-// database files or metadata must cause startup to fail rather than be recreated.
+// are still pristine. Once established, tolerate at most one missing, empty,
+// or corrupt DB1 when DB2 exists and the other two DB1s pass full canonical
+// page-image validation and agree.
 function checkLocals(paths) {
-  let incomplete = false
-  let pristine = true
-  for (const role of [...PROCS, 'apply']) {
-    const path = paths[role]
-    if (!fileExists(path)) {
-      incomplete = true
-      continue
-    }
-    readDatabase(path, (db) => {
+  let applyIncomplete = false
+  let applyPristine = true
+  if (!fileExists(paths.apply)) {
+    applyIncomplete = true
+  } else {
+    readDatabase(paths.apply, (db) => {
       const tables = schema(db)
       if (tables.length === 0) {
-        incomplete = true
+        applyIncomplete = true
         return
       }
-      if (role === 'apply') {
-        const receipt = sql.readApply(db)
-        pristine = pristine && receipt.seq === -1n && tables.every((row) =>
-          row.type === 'table' && ['monsterft_generation', 'monsterft_meta_apply'].includes(row.name))
-      } else {
+      const receipt = sql.readApply(db)
+      applyPristine = receipt.seq === -1n && tables.every((row) =>
+        row.type === 'table' && ['monsterft_generation', 'monsterft_meta_apply'].includes(row.name))
+    })
+  }
+  const healthy = []
+  const missing = []
+  const damaged = []
+  for (const role of PROCS) {
+    const path = paths[role]
+    if (!fileExists(path)) {
+      missing.push(role)
+      continue
+    }
+    try {
+      const info = readDatabase(path, (db) => {
+        const tables = schema(db)
+        if (tables.length === 0) { return { empty: true } }
         const state = readState(db)
-        pristine = pristine && state.head === null &&
+        const pristine = state.head === null &&
           state.election.term === 0n && state.election.votedFor === null &&
           state.meta.applied_seq === -1n && state.meta.repair_state === BigInt(Err.REPAIR_NONE) &&
           state.meta.scrub_next_page === 1n && state.meta.scrub_cycle_end === 0n &&
           state.meta.scrub_cmd_count === 0n && state.meta.scrub_page_count === 0n &&
           tables.every((row) => row.type === 'table' && TABLES.includes(row.name))
+        const generation = asBuffer(db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1').get().generation)
+        return {
+          empty: false, role, pristine, state, generation, digest: stateDigest(state), format: readDb1Format(db),
+        }
+      })
+      if (info.empty) { missing.push(role) }
+      else { healthy.push(info) }
+    } catch (err) {
+      if (!Err.isStartupCorruptionError(Err.wrapError(err))) { throw err }
+      damaged.push({ role, err })
+    }
+  }
+  if (missing.length === 0 && damaged.length === 0) {
+    if (applyIncomplete && !healthy.every((entry) => entry.pristine)) {
+      corrupt('missing database or schema beside established state')
+    }
+    return { heal: null, format: null }
+  }
+  if (damaged.length === 0 && applyPristine && healthy.every((entry) => entry.pristine)) {
+    return { heal: null, format: null }
+  }
+  if (!applyIncomplete && healthy.length === 2 && missing.length + damaged.length === 1) {
+    const [a, b] = healthy
+    if (a.digest.equals(b.digest) &&
+        a.format.pageSize === b.format.pageSize &&
+        a.format.autoVacuum === b.format.autoVacuum) {
+      const imgA = readDatabase(paths[a.role], (db) => readDb1Image(db))
+      const imgB = readDatabase(paths[b.role], (db) => readDb1Image(db))
+      if (!a.generation.equals(b.generation) || imgA.digest.equals(imgB.digest)) {
+        return { heal: damaged[0]?.role ?? missing[0], format: a.format }
       }
-    })
+      corrupt('DB1 states have no majority')
+    }
   }
-  if (incomplete && !pristine) {
-    corrupt('missing database or schema beside established state')
-  }
+  if (damaged.length > 0) { throw damaged[0].err }
+  corrupt('missing database or schema beside established state')
 }
 
 function openApplyDatabase(base, generation) {
@@ -257,10 +317,11 @@ class ProtocolStore {
       this.checkGeneration()
       return
     }
-    checkLocals(this.paths)
+    const local = checkLocals(this.paths)
     // Proc owns teardown if startup fails; only roll back any open transaction here
     // so native db.close() is attempted once and cleanup failures are not swallowed.
     try {
+      if (local.heal === this.role) { resetDamagedDb1(this.paths[this.role], local.format) }
       this.log.open({ initialize: (db1) => sql.createMeta(db1, generation) })
       this.db.exec('BEGIN IMMEDIATE')
       sql.readMeta(this.db)
@@ -283,29 +344,40 @@ class ProtocolStore {
     this._releaseDonor()
     const readers = []
     try {
-      const images = PROCS.map((role) => {
+      const entries = PROCS.map((role) => {
         const path = this.paths[role]
-        if (!fileExists(path)) { corrupt(`database is missing: ${path}`) }
-        const db = new DatabaseSync(path, { readOnly: true, readBigInts: true })
-        readers.push(db)
-        db.exec('BEGIN')
-        sql.checkGeneration(db, 'monsterft_meta', this._generation)
-        readState(db)
-        return readDb1Image(db)
+        if (!fileExists(path)) { return null }
+        let db = null
+        try {
+          db = new DatabaseSync(path, { readOnly: true, readBigInts: true })
+          db.exec('BEGIN')
+          sql.checkGeneration(db, 'monsterft_meta', this._generation)
+          readState(db)
+          const image = readDb1Image(db)
+          readers.push(db)
+          return { db, image }
+        } catch (err) {
+          if (db !== null) { try { db.close() } catch { } }
+          if (!Err.isStartupCorruptionError(Err.wrapError(err))) { throw err }
+          return null
+        }
       })
-      const digests = images.map((image) => image.digest)
-      const winner = digests.findIndex((candidateDigest) =>
-        digests.filter((peerDigest) => candidateDigest.equals(peerDigest)).length >= 2)
+      const winner = entries.findIndex((entry) => entry !== null &&
+        entries.filter((peer) => peer !== null && entry.image.digest.equals(peer.image.digest)).length >= 2)
       if (winner < 0) { corrupt('DB1 states have no majority') }
       const receipt = readDatabase(this.paths.apply, (db2) => {
         sql.checkGeneration(db2, 'monsterft_generation', this._generation)
         return sql.readApply(db2)
       })
-      const selectedDigest = digests[winner]
+      const selectedDigest = entries[winner].image.digest
       const donorRole = PROCS[winner]
-      if (!digests[PROCS.indexOf(this.role)].equals(selectedDigest)) {
+      const own = entries[PROCS.indexOf(this.role)]
+      if (own === null || !own.image.digest.equals(selectedDigest)) {
         // Adoption streams the image already approved by this capture.
-        this._donorSnapshot = { db: readers.splice(winner, 1)[0], image: images[winner] }
+        const donorDb = entries[winner].db
+        const readerIndex = readers.indexOf(donorDb)
+        if (readerIndex >= 0) { readers.splice(readerIndex, 1) }
+        this._donorSnapshot = { db: donorDb, image: entries[winner].image }
       }
       closeReaders(readers)
       this._captured = { selectedDigest, receipt }

@@ -82,6 +82,8 @@ struct Run {
     live_children_at_stop: Cell<usize>,
     repair: RefCell<Option<RepairSettings>>,
     before_repair: RefCell<Option<BeforeRepair>>,
+    proc_b_corrupt_ticks: Cell<usize>,
+    tick_interval: Cell<Duration>,
 }
 
 fn setup(
@@ -103,6 +105,16 @@ fn setup(
                 cid,
                 tick_count: None,
                 error: Error::new(Code::SqliteError, "injected close failure"),
+            }
+        } else if kind == "tick" && to == "procB" && logs.proc_b_corrupt_ticks.get() > 0 {
+            logs.proc_b_corrupt_ticks
+                .set(logs.proc_b_corrupt_ticks.get() - 1);
+            let mut err = Error::new(Code::RepairCorrupt, "single DB1 corrupt");
+            err.sql_code = Some(11);
+            LocalReply::Err {
+                cid,
+                tick_count: None,
+                error: err,
             }
         } else if kind == "capture" {
             LocalReply::Ack {
@@ -231,7 +243,11 @@ fn setup(
         Box::new(|_, _| Ok(())),
         local_send,
         GateOptions {
-            tick_interval: Duration::from_secs(60),
+            tick_interval: if record.tick_interval.get().is_zero() {
+                Duration::from_secs(60)
+            } else {
+                record.tick_interval.get()
+            },
             local_timeout: Duration::from_millis(500),
             before_repair: record.before_repair.borrow().clone(),
             ..Default::default()
@@ -1205,6 +1221,82 @@ fn supervisor_off_removes_open_close_and_error_listeners() {
         task.await.unwrap();
         assert_eq!(close_count.get(), 1);
         assert_eq!(err_count.get(), 0);
+        Ok(())
+    });
+}
+
+#[test]
+fn supervisor_retries_single_proc_runtime_repair_corrupt_locally_once_before_online_repair() {
+    // 1. One transient single-Proc runtime RepairCorrupt recovers via local restart with 0 before_repair calls.
+    run(async {
+        let record = Rc::new(Run::default());
+        record.tick_interval.set(Duration::from_millis(10));
+        record.proc_b_corrupt_ticks.set(1);
+        *record.repair.borrow_mut() = Some(RepairSettings {
+            database_path: std::path::PathBuf::from("/tmp/monsterft-supervisor-local-corrupt"),
+            repair_pages: 4,
+            repair_timeout: 5_000,
+            rpc_timeout: 450,
+            retryms: 50,
+        });
+        let callbacks = Rc::new(Cell::new(0usize));
+        let cb = callbacks.clone();
+        *record.before_repair.borrow_mut() = Some(Rc::new(move |_| {
+            cb.set(cb.get() + 1);
+            Box::pin(async { Ok(false) })
+        }));
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            options(),
+        )?;
+        let opens = Rc::new(Cell::new(0usize));
+        let opened = opens.clone();
+        supervisor.on_open(move |_| opened.set(opened.get() + 1))?;
+        let task = tokio::task::spawn_local(runner.run());
+        supervisor.open().await?;
+        until(|| opens.get() >= 2).await;
+        assert_eq!(callbacks.get(), 0);
+        supervisor.close(false).await?;
+        task.await.unwrap();
+        Ok(())
+    });
+
+    // 2. Repeated runtime Proc RepairCorrupt at the same (term, commit_seq) escalates to before_repair.
+    run(async {
+        let record = Rc::new(Run::default());
+        record.tick_interval.set(Duration::from_millis(10));
+        record.proc_b_corrupt_ticks.set(10);
+        *record.repair.borrow_mut() = Some(RepairSettings {
+            database_path: std::path::PathBuf::from("/tmp/monsterft-supervisor-escalate-corrupt"),
+            repair_pages: 4,
+            repair_timeout: 5_000,
+            rpc_timeout: 450,
+            retryms: 50,
+        });
+        let callbacks = Rc::new(Cell::new(0usize));
+        let cb = callbacks.clone();
+        *record.before_repair.borrow_mut() = Some(Rc::new(move |_| {
+            cb.set(cb.get() + 1);
+            Box::pin(async { Ok(false) })
+        }));
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            options(),
+        )?;
+        let task = tokio::task::spawn_local(runner.run());
+        supervisor.open().await?;
+        until(|| supervisor.is_stopped()).await;
+        assert_eq!(callbacks.get(), 1);
+        supervisor.close(false).await?;
+        task.await.unwrap();
         Ok(())
     });
 }

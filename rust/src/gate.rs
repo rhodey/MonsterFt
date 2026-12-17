@@ -134,6 +134,7 @@ struct View {
     notify: Rc<tokio::sync::Notify>,
     repair_settings: Option<RepairSettings>,
     repair_reason: Option<Error>,
+    local_repair_candidate: bool,
     before_repair: Option<BeforeRepair>,
 }
 enum Command {
@@ -203,6 +204,7 @@ impl Gate {
             notify: Rc::new(tokio::sync::Notify::new()),
             repair_settings: None,
             repair_reason: None,
+            local_repair_candidate: false,
             before_repair: options.before_repair.clone(),
         }));
         let listeners = Listeners::default();
@@ -278,6 +280,9 @@ impl Gate {
     }
     pub fn repair_needed(&self) -> bool {
         self.view.borrow().repair_reason.is_some()
+    }
+    pub(crate) fn local_repair_candidate(&self) -> bool {
+        self.view.borrow().local_repair_candidate
     }
     pub fn prepare_auto_repair(
         &self,
@@ -1511,6 +1516,12 @@ impl GateRunner {
                     self.finish_close();
                     Ok(())
                 } else {
+                    if error.code == Some(Code::RepairCorrupt)
+                        && self.stage == Stage::Running
+                        && component.is_proc()
+                    {
+                        self.view.borrow_mut().local_repair_candidate = true;
+                    }
                     Err(error)
                 }
             }

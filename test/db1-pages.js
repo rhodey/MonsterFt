@@ -350,21 +350,49 @@ test('receipt reconciliation produces matching complete images after physical ad
   t.end()
 })
 
-test('DB1 startup refuses missing, unreadable, and corrupt participants without replacement', (t) => {
-  for (const damage of ['missing', 'not a file', 'invalid header']) for (const role of roles) {
-    const f = fixture().open()
+test('DB1 startup heals one missing or unreadable participant from two agreeing peers and refuses directories or two damaged copies', (t) => {
+  for (const role of roles) {
+    // Directories are never overwritten.
+    const fDir = fixture().open()
     try {
-      for (const store of f.stores) { append(store, 2) }
-      f.close()
-      fs.rmSync(f.paths[role])
-      if (damage === 'not a file') { fs.mkdirSync(f.paths[role]) }
-      if (damage === 'invalid header') { fs.writeFileSync(f.paths[role], Buffer.alloc(512, 0x55)) }
-      t.throws(() => f.stores[0].open(Buffer.alloc(16, 2)),
-        `${role}/${damage}: established startup fails rather than choosing only readable copies`)
-      if (damage === 'missing') { t.notOk(fs.existsSync(f.paths[role]), 'missing file is not recreated') }
-      else if (damage === 'not a file') { t.ok(fs.statSync(f.paths[role]).isDirectory(), 'unreadable path preserved') }
-      else { t.deepEqual(fs.readFileSync(f.paths[role]), Buffer.alloc(512, 0x55), 'damaged file preserved') }
-    } finally { f.cleanup() }
+      for (const store of fDir.stores) { append(store, 2) }
+      fDir.close()
+      fs.rmSync(fDir.paths[role])
+      fs.mkdirSync(fDir.paths[role])
+      t.throws(() => fDir.stores[0].open(Buffer.alloc(16, 2)),
+        `${role}/not a file: directory path fails startup`)
+      t.ok(fs.statSync(fDir.paths[role]).isDirectory(), 'directory path preserved')
+    } finally { fDir.cleanup() }
+
+    // One missing or invalid-header DB1 heals locally when the other two agree.
+    for (const damage of ['missing', 'invalid header']) {
+      const f = fixture().open()
+      try {
+        for (const store of f.stores) { append(store, 2) }
+        f.close()
+        fs.rmSync(f.paths[role])
+        if (damage === 'invalid header') { fs.writeFileSync(f.paths[role], Buffer.alloc(512, 0x55)) }
+        f.open(Buffer.alloc(16, 2))
+        f.reconcile()
+        agreement(t, f.images(), `${role}/${damage}: healed locally from 2-of-3 DB1 majority`)
+      } finally { f.cleanup() }
+
+      // One damaged DB1 when the other two disagree on interior pages must fail without modifying files.
+      const fDiv = fixture().open()
+      try {
+        for (const store of fDiv.stores) { append(store, 8) }
+        const other = roles.find((peer) => peer !== role)
+        fDiv.stores[roles.indexOf(other)].db.prepare('UPDATE raft_log SET entry = ? WHERE seq = 2')
+          .run(Buffer.alloc(1500, 99))
+        fDiv.close()
+        fs.rmSync(fDiv.paths[role])
+        if (damage === 'invalid header') { fs.writeFileSync(fDiv.paths[role], Buffer.alloc(512, 0x55)) }
+        t.throws(() => fDiv.stores[0].open(Buffer.alloc(16, 2)),
+          `${role}/${damage}: diverging peers refuse local rebuild`)
+        if (damage === 'missing') { t.notOk(fs.existsSync(fDiv.paths[role]), 'missing file stays absent') }
+        else { t.deepEqual(fs.readFileSync(fDiv.paths[role]), Buffer.alloc(512, 0x55), 'damaged file preserved') }
+      } finally { fDiv.cleanup() }
+    }
   }
   t.end()
 })
@@ -386,7 +414,7 @@ test('full DB1 image agreement rejects three different interior histories', (t) 
   t.end()
 })
 
-test('DB1 startup does not bypass a participant with unreadable freelist metadata', (t) => {
+test('DB1 startup heals one participant with invalid freelist metadata from two healthy peers and fails on two', (t) => {
   for (const role of roles) {
     const f = fixture().open()
     try {
@@ -396,15 +424,31 @@ test('DB1 startup does not bypass a participant with unreadable freelist metadat
       file.writeUInt32BE(1, 32) // Page 1 cannot be a freelist trunk.
       file.writeUInt32BE(1, 36)
       fs.writeFileSync(f.paths[role], file)
+      f.open(Buffer.alloc(16, 2))
+      f.reconcile()
+      agreement(t, f.images(), `${role}: invalid freelist healed locally from 2-of-3 DB1 majority`)
+    } finally { f.cleanup() }
+
+    const f2 = fixture().open()
+    try {
+      for (const store of f2.stores) { append(store, 12) }
+      f2.close()
+      const peers = [role, roles[(roles.indexOf(role) + 1) % 3]]
+      for (const damaged of peers) {
+        const file = fs.readFileSync(f2.paths[damaged])
+        file.writeUInt32BE(1, 32)
+        file.writeUInt32BE(1, 36)
+        fs.writeFileSync(f2.paths[damaged], file)
+      }
       t.throws(() => {
-        f.open(Buffer.alloc(16, 2))
-        f.reconcile()
+        f2.open(Buffer.alloc(16, 2))
+        f2.reconcile()
       }, (error) => error.code === Err.MONSTER_CORRUPT,
-      `${role}: two readable peers do not bypass invalid page classification`)
-      const header = readDatabase(f.paths[role], (db) =>
+      `${role}: two invalid-freelist DB1s fail startup without replacement`)
+      const header = readDatabase(f2.paths[role], (db) =>
         Buffer.from(db.prepare('SELECT data FROM sqlite_dbpage WHERE pgno = 1').get().data))
       t.equal(header.readUInt32BE(32), 1, 'failed startup does not replace the damaged file')
-    } finally { f.cleanup() }
+    } finally { f2.cleanup() }
   }
   t.end()
 })

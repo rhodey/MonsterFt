@@ -101,7 +101,10 @@ no findings
 ## `_loop`
 
 Supervises node startup and runtime, arranging ordinary restarts or approved
-automatic repair after owner shutdown.
+automatic repair after owner shutdown. On a runtime `REPAIR_CORRUPT` reported
+by a `Proc`, attempts one ordinary local restart at the current `(term, commitSeq)`
+so local 2-of-3 DB1 self-healing can recover a single damaged DB1 before
+escalating to online cluster repair.
 
 ### findings
 

@@ -1459,3 +1459,63 @@ test('Supervisor retries invalid setup, handles drain/close ordering, avoids dup
   }
   t.end()
 })
+
+test('Supervisor retries single-Proc runtime REPAIR_CORRUPT locally once before escalating to online repair', async (t) => {
+  const repairSettings = {
+    databasePath: '/tmp/monsterft-supervisor-local-corrupt',
+    repairPages: 4, repairTimeout: 5_000, rpcTimeout: 450, retryms: 50,
+  }
+  // 1. One transient single-Proc runtime REPAIR_CORRUPT heals via local restart with 0 beforeRepair calls.
+  {
+    let injected = false
+    let callbacks = 0
+    const h = harness({
+      gateOptions: { tickInterval: 10, beforeRepair() { callbacks += 1; return false } },
+      local(run, to, message, reply) {
+        if (message.type === 'hello' && to !== 'apply') {
+          reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings })
+          return true
+        }
+        if (injected || run.number !== 0 || to !== 'procB' || message.type !== 'tick') { return false }
+        injected = true
+        reply(to, {
+          type: 'err', cid: message.cid,
+          error: wire.errorToWire(new Err.ErrorWithCode('single DB1 corrupt', Err.REPAIR_CORRUPT, 11)),
+        })
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      await until(() => h.opens.length === 2, 'local restart after single-Proc runtime REPAIR_CORRUPT')
+      t.equal(callbacks, 0, 'single-Proc runtime REPAIR_CORRUPT tries local restart before online repair')
+    } finally { await h.supervisor.close() }
+  }
+
+  // 2. Repeated runtime Proc REPAIR_CORRUPT at the same (term, commitSeq) escalates to beforeRepair.
+  {
+    let callbacks = 0
+    const h = harness({
+      gateOptions: { tickInterval: 10, beforeRepair() { callbacks += 1; return false } },
+      local(run, to, message, reply) {
+        if (message.type === 'hello' && to !== 'apply') {
+          reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings })
+          return true
+        }
+        if (to !== 'procB' || message.type !== 'tick') { return false }
+        reply(to, {
+          type: 'err', cid: message.cid,
+          error: wire.errorToWire(new Err.ErrorWithCode('persistent corrupt', Err.REPAIR_CORRUPT, 11)),
+        })
+        return true
+      },
+    })
+    try {
+      await h.supervisor.open()
+      await until(() => h.supervisor.isStopped, 'escalation to beforeRepair on repeated runtime REPAIR_CORRUPT')
+      t.equal(h.runs.length, 2, 'one local restart attempted before escalating')
+      t.equal(callbacks, 1, 'second runtime REPAIR_CORRUPT at same (term, commitSeq) escalates to online repair')
+    } finally { await h.supervisor.close() }
+  }
+  t.end()
+})

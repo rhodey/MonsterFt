@@ -102,14 +102,27 @@ no findings
 
 ## `RepairTarget.install`
 
-Diffs the target's local DB2 inventory against the donor's packed group hashes
+Captures any strict 2-of-3 agreed local `raft_election` (or carries it forward
+from an existing `.repair` marker), records it durably in the repair marker,
+diffs the target's local DB2 inventory against the donor's packed group hashes
 (or selects all groups for full replacement), installs the donated DB1 and
-required DB2 groups, validates the committed result, and clears the
+required DB2 groups, validates the committed result (restoring higher or
+same-term voted local election state across all three DB1s), and clears the
 incomplete-installation marker.
 
 ### findings
 
-no findings
+- **Safety invariant (`repair_begin` log-completeness barrier):** When fewer
+  than 2 of 3 local DB1s agree (total local amnesia), online repair still
+  preserves Raft Election Safety and Leader Completeness under majority quorum
+  alone because the donor commits a fresh `repair_begin` entry at `(T, S)` on a
+  quorum excluding the target after all target `Proc`s have stopped, making
+  every peer in that quorum strictly more up-to-date than any candidate holding
+  a pre-repair vote from this node. This relies on two preconditions: (1) all
+  target `Proc`s are stopped before `repair_request` is sent (enforced by
+  `Supervisor` and generation guards), and (2) blank-disk replacements on an
+  active cluster must enter `RepairTarget` rather than cold-booting pristine
+  (see [STORAGE.md](../STORAGE.md#checklocals)).
 
 ## `RepairTarget.run`
 

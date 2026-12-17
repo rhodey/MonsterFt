@@ -92,6 +92,7 @@ class Gate extends EventEmitter {
     this._seed = null
     this._repairSettings = null
     this._repairReason = null
+    this._localRepairCandidate = false
     this._repairTarget = null
     this._repairWork = null
     this._repairInstalled = null
@@ -635,6 +636,9 @@ class Gate extends EventEmitter {
       const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
       if (error?.code === Err.REPAIR_CORRUPT) {
         this._repairReason = error
+        if (this._open && !this._opening && PROCS.includes(from)) {
+          this._localRepairCandidate = true
+        }
       }
       request.finish(error, message)
     } catch (err) {

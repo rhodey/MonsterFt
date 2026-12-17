@@ -400,3 +400,48 @@ test('retention can overtake repair and any resulting fence requires a fresh rep
   finally { await c.close() }
   t.end()
 })
+
+test('online repair preserves a higher 2-of-3 local election across donation from a lower-term leader', async (t) => {
+  const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000, electionTimeout: 600 } })
+  try {
+    await c.open()
+    await c.leader().append(command('before term preservation'))
+    await c.settled()
+    const leaderId = c.leader().id
+    const leaderTerm = c.leader().term
+    const id = c.ids.find((peer) => peer !== leaderId)
+    const old = c.nodes.get(id)
+    old.gate._fatal(new Err.ErrorWithCode('test repair fence', Err.REPAIR_OUTSIDE))
+    await stopOwners(old)
+    const paths = databasePaths(path.join(c.directory, id))
+    const preservedTerm = leaderTerm + 1n
+    // Two agreeing DB1s hold a higher election vote while the third DB1 is damaged.
+    for (const role of ['procA', 'procB']) {
+      const db = new DatabaseSync(paths[role])
+      db.prepare('UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1')
+        .run(preservedTerm, 'other-peer')
+      db.close()
+    }
+    fs.writeFileSync(paths.procC, 'corrupt third DB1')
+    const context = await old.gate.prepareAutoRepair()
+    const repaired = c.makeNode(id)
+    await repaired.gate.repair(context)
+    for (const role of roles) {
+      const db = new DatabaseSync(paths[role], { readBigInts: true })
+      try {
+        const row = db.prepare('SELECT current_term AS term, voted_for AS votedFor FROM raft_election WHERE id = 1').get()
+        t.equal(row.term, preservedTerm, `${role}: preserved higher term survives online repair`)
+        t.equal(row.votedFor, 'other-peer', `${role}: preserved vote survives online repair`)
+      } finally { db.close() }
+    }
+    await repaired.gate.open()
+    t.ok(repaired.gate.term >= preservedTerm, 'repaired node activates without rolling back its term')
+    await until(() => c.leader() && c.leader().term >= preservedTerm, 'cluster advances past preserved term', 10_000)
+    await c.leader().append(command('after term preservation'))
+    await c.settled()
+    t.equal(repaired.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
+      'repaired node continues ordinary replication after term preservation')
+  } catch (error) { t.fail(error.stack) }
+  finally { await c.close() }
+  t.end()
+})

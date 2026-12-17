@@ -32,7 +32,7 @@ Validates and exposes a canonical DB1 or DB2 image from a pinned transaction.
   A separate validation reader without those registrations can reject a healthy
   database during integrity checking. Ordinary CHECK constraints and built-in
   functions are unaffected. The DB1 schema does not require custom functions;
-  support on DB2 repair readers is not planned. See also `validateRepair` in
+  support on DB2 repair readers is not planned. See also `finalizeRepair` in
   [repair/PAGES.md](repair/PAGES.md).
 
 ## `readDb1Image` / `readDb2Image`

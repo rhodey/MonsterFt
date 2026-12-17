@@ -738,7 +738,22 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
             cluster.settled(seq).await;
             cluster.stop_node(&target).await;
             let paths = storage::database_paths(cluster.base(&target)).unwrap();
+            // One unreadable DB1 heals locally without invoking online repair.
             std::fs::write(&paths.proc_b, b"unreadable DB1").unwrap();
+            let healed_node = cluster.make_node(&target);
+            let healed_gate = healed_node.gate.clone();
+            cluster.nodes.insert(target.clone(), healed_node);
+            timeout(Duration::from_secs(10), healed_gate.open())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!healed_gate.repair_needed());
+            assert!(cluster.repair_checks.borrow().is_empty());
+
+            // Two unreadable DB1s fail startup and enter online repair while preserving partial DB2 copy.
+            cluster.stop_node(&target).await;
+            std::fs::write(&paths.proc_b, b"unreadable DB1").unwrap();
+            std::fs::write(&paths.proc_c, b"unreadable DB1").unwrap();
             let node = cluster.make_node(&target);
             let gate = node.gate.clone();
             cluster.nodes.insert(target.clone(), node);
@@ -869,6 +884,82 @@ async fn interrupted_install_leaves_marker_and_retry_replaces_the_partial_pair()
             let leader = cluster.leader();
             let (seq, _) = leader
                 .append(Bytes::from_static(b"after retry"))
+                .await
+                .unwrap();
+            cluster.settled(seq).await;
+            assert_eq!(cluster.rows(&target), cluster.rows(leader.id()));
+            cluster.close().await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn online_repair_preserves_higher_local_two_of_three_election() {
+    LocalSet::new()
+        .run_until(async {
+            let temp = tempfile::tempdir().unwrap();
+            let mut cluster = Cluster::new(temp.path(), 3, 2);
+            cluster.open().await;
+            let leader = cluster.leader();
+            let leader_term = leader.status().term;
+            let target = cluster
+                .ids
+                .iter()
+                .find(|id| id.as_str() != leader.id())
+                .unwrap()
+                .clone();
+            let (seq, _) = leader
+                .append(Bytes::from_static(b"before term preservation"))
+                .await
+                .unwrap();
+            cluster.settled(seq).await;
+
+            let base = cluster.base(&target).to_path_buf();
+            let paths = storage::database_paths(&base).unwrap();
+            cluster.stop_node(&target).await;
+            let preserved_term = leader_term + 1;
+            for role in [ProcRole::A, ProcRole::B] {
+                let db = Connection::open(paths.proc(role)).unwrap();
+                db.execute(
+                    "UPDATE raft_election SET current_term=?, voted_for='other-peer' WHERE id=1",
+                    [preserved_term],
+                )
+                .unwrap();
+            }
+            std::fs::write(&paths.proc_c, b"corrupt third DB1").unwrap();
+            std::fs::write(&paths.apply, b"unreadable DB2").unwrap();
+            let failed = cluster.make_node(&target);
+            let failed_gate = failed.gate.clone();
+            cluster.nodes.insert(target.clone(), failed);
+            let err = failed_gate.open().await.unwrap_err();
+            assert_eq!(err.code, Some(Code::RepairCorrupt));
+            let prepared = cluster.retire(&target).await;
+            let repaired = cluster.repair(&target, prepared).await;
+            for role in ProcRole::ALL {
+                let state = storage::read_database(paths.proc(role), storage::read_state).unwrap();
+                assert_eq!(state.election.term, preserved_term);
+                assert_eq!(state.election.voted_for.as_deref(), Some("other-peer"));
+            }
+            repaired.open().await.unwrap();
+            assert!(repaired.status().term >= preserved_term);
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    if cluster.ids.iter().any(|id| {
+                        cluster.nodes.get(id).is_some_and(|n| {
+                            n.gate.status().state == State::Leader
+                                && n.gate.status().term >= preserved_term
+                        })
+                    }) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let leader = cluster.leader();
+            let (seq, _) = leader
+                .append(Bytes::from_static(b"after term preservation"))
                 .await
                 .unwrap();
             cluster.settled(seq).await;

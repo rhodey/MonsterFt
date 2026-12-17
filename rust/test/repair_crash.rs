@@ -141,7 +141,7 @@ impl Donation {
             }
             Ok(())
         };
-        validate_repair(base, &self.one, &self.two, &self.boundary, &check)
+        finalize_repair(base, &self.one, &self.two, &self.boundary, &check)
             .await
             .unwrap();
         signal("validated");
@@ -332,7 +332,7 @@ async fn a_checksummed_bad_page_commits_then_fails_final_install_validation() {
     assert!(changed);
     writer.finish(donation.two.page_count).unwrap();
     integrity(&Connection::open(&paths.apply).unwrap()).unwrap();
-    let error = validate_repair(
+    let error = finalize_repair(
         &base,
         &donation.one,
         &donation.two,

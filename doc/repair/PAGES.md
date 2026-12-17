@@ -124,6 +124,16 @@ Durably clears the completed installation marker.
 
 no findings
 
+## `readPreservedElection`
+
+Reads a previously preserved `raft_election` from an existing `.repair` marker,
+or otherwise requires strict 2-of-3 agreement across readable local DB1 files
+(returning `null` when fewer than two agree).
+
+### findings
+
+no findings
+
 ## `integrity`
 
 Requires a database to pass SQLite's integrity check.
@@ -147,16 +157,20 @@ no findings
 
 ## `claim`
 
-Durably assigns the installation's new local generation to a database.
+Durably assigns the installation's new local generation to a database and,
+when supplied for DB1, restores a preserved `raft_election` row in the same
+transaction.
 
 ### findings
 
 no findings
 
-## `validateRepair`
+## `finalizeRepair`
 
 Validates the committed DB1 and DB2 images against the donated boundary and
-hashes, assigns a fresh local generation, and checks their compatibility.
+hashes, assigns a fresh local generation, restores any higher-term or
+same-term-voted preserved `raft_election` identically across all three DB1s,
+and verifies final 3-way DB1 agreement and DB2 receipt compatibility.
 
 ### findings
 

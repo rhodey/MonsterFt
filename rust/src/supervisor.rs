@@ -803,6 +803,7 @@ impl SupervisorRunner {
             self.control(command);
         }
         let mut repair: Option<PreparedRepair> = None;
+        let mut local_repair_retry: Option<(i64, i64)> = None;
         loop {
             if self.requested.is_some() {
                 self.explicit_shutdown(None).await;
@@ -876,29 +877,40 @@ impl SupervisorRunner {
                 return;
             }
             if self.requested.is_none() && attempt.gate.repair_needed() {
-                match self.prepare_auto_repair(&attempt.gate).await {
-                    Ok(Some(prepared)) => repair = Some(prepared),
-                    Ok(None) => {
-                        let reason = if active_repair.is_some() {
-                            attempt_error
-                        } else {
-                            attempt.gate.wait_stopped().await
-                        };
-                        self.repair_stopped(reason).await;
-                        return;
-                    }
-                    Err(error) => {
-                        if self.requested.is_some() {
-                            continue;
+                let status = attempt.gate.status();
+                let key = (status.term, status.commit_seq);
+                if attempt.gate.local_repair_candidate() && local_repair_retry != Some(key) {
+                    local_repair_retry = Some(key);
+                    repair = None;
+                } else {
+                    local_repair_retry = None;
+                    match self.prepare_auto_repair(&attempt.gate).await {
+                        Ok(Some(prepared)) => repair = Some(prepared),
+                        Ok(None) => {
+                            let reason = if active_repair.is_some() {
+                                attempt_error
+                            } else {
+                                attempt.gate.wait_stopped().await
+                            };
+                            self.repair_stopped(reason).await;
+                            return;
                         }
-                        self.view.borrow_mut().stopped = true;
-                        self.report(error.clone());
-                        self.repair_stopped(error).await;
-                        return;
+                        Err(error) => {
+                            if self.requested.is_some() {
+                                continue;
+                            }
+                            self.view.borrow_mut().stopped = true;
+                            self.report(error.clone());
+                            self.repair_stopped(error).await;
+                            return;
+                        }
                     }
                 }
             } else if let Some(prepared) = active_repair {
+                local_repair_retry = None;
                 repair = Some(prepared);
+            } else {
+                local_repair_retry = None;
             }
             self.delay().await;
         }

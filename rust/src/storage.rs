@@ -480,57 +480,186 @@ pub fn digest_entry(term: i64, entry: &[u8]) -> Digest {
     hash.digest128().to_be_bytes()
 }
 
-pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
-    let mut incomplete = false;
-    let mut pristine = true;
-    for role in ProcRole::ALL
-        .into_iter()
-        .map(Some)
-        .chain(std::iter::once(None))
-    {
-        let path = role.map_or(paths.apply.as_path(), |role| paths.proc(role));
-        if !file_exists(path)? {
-            incomplete = true;
-            continue;
-        }
-        read_database(path, |db| {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Db1Format {
+    page_size: u32,
+    auto_vacuum: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalCheck {
+    heal: Option<(ProcRole, Db1Format)>,
+}
+
+fn read_db1_format(db: &Connection) -> Result<Db1Format> {
+    let page_size: u32 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let auto_vacuum: u8 = db.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    Ok(Db1Format {
+        page_size,
+        auto_vacuum,
+    })
+}
+
+fn remove_optional_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn reset_damaged_db1(path: &Path, format: Db1Format) -> Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        remove_optional_file(&suffixed_path(path, suffix))?;
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let fresh = Connection::open(path)?;
+    fresh.busy_timeout(std::time::Duration::ZERO)?;
+    fresh.execute_batch(&format!(
+        "PRAGMA page_size={}; PRAGMA auto_vacuum={}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        CREATE TABLE monsterft_heal_seed(value); DROP TABLE monsterft_heal_seed;",
+        format.page_size, format.auto_vacuum
+    ))?;
+    fresh.close().map_err(|(_, error)| Error::from(error))?;
+    Ok(())
+}
+
+struct HealthyDb1 {
+    role: ProcRole,
+    pristine: bool,
+    generation: Digest,
+    digest: Digest,
+    format: Db1Format,
+}
+
+enum Db1Inspect {
+    Empty,
+    Healthy(HealthyDb1),
+}
+
+fn inspect_locals(paths: &DatabasePaths) -> Result<LocalCheck> {
+    let mut apply_incomplete = false;
+    let mut apply_pristine = true;
+    if !file_exists(&paths.apply)? {
+        apply_incomplete = true;
+    } else {
+        read_database(&paths.apply, |db| {
             let tables = schema(db)?;
             if tables.is_empty() {
-                incomplete = true;
+                apply_incomplete = true;
                 return Ok(());
             }
-            if role.is_some() {
-                let state = read_state(db)?;
-                pristine &= state.head.is_none()
-                    && state.election.term == 0
-                    && state.election.voted_for.is_none()
-                    && state.meta.applied_seq == -1
-                    && state.meta.repair_state == REPAIR_NONE
-                    && state.meta.scrub_next_page == 1
-                    && state.meta.scrub_cycle_end == 0
-                    && state.meta.scrub_cmd_count == 0
-                    && state.meta.scrub_page_count == 0
-                    && tables
-                        .iter()
-                        .all(|(name, kind)| kind == "table" && TABLES.contains(&name.as_str()));
-            } else {
-                let receipt = read_apply(db)?;
-                pristine &= receipt.seq == -1
-                    && tables.iter().all(|(name, kind)| {
-                        kind == "table"
-                            && ["monsterft_generation", "monsterft_meta_apply"]
-                                .contains(&name.as_str())
-                    });
-            }
+            let receipt = read_apply(db)?;
+            apply_pristine = receipt.seq == -1
+                && tables.iter().all(|(name, kind)| {
+                    kind == "table"
+                        && ["monsterft_generation", "monsterft_meta_apply"].contains(&name.as_str())
+                });
             Ok(())
         })?;
     }
-    if incomplete && !pristine {
-        return Err(corrupt(
-            "missing database or schema beside established state",
-        ));
+    let mut healthy = Vec::with_capacity(3);
+    let mut missing = Vec::new();
+    let mut damaged: Vec<(ProcRole, Error)> = Vec::new();
+    for role in ProcRole::ALL {
+        let path = paths.proc(role);
+        if !file_exists(path)? {
+            missing.push(role);
+            continue;
+        }
+        let inspected = read_database(path, |db| {
+            let tables = schema(db)?;
+            if tables.is_empty() {
+                return Ok(Db1Inspect::Empty);
+            }
+            let state = read_state(db)?;
+            let pristine = state.head.is_none()
+                && state.election.term == 0
+                && state.election.voted_for.is_none()
+                && state.meta.applied_seq == -1
+                && state.meta.repair_state == REPAIR_NONE
+                && state.meta.scrub_next_page == 1
+                && state.meta.scrub_cycle_end == 0
+                && state.meta.scrub_cmd_count == 0
+                && state.meta.scrub_page_count == 0
+                && tables
+                    .iter()
+                    .all(|(name, kind)| kind == "table" && TABLES.contains(&name.as_str()));
+            let gen_bytes: Vec<u8> = db
+                .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?
+                .query_row([], |r| r.get(0))
+                .optional()
+                .map_err(|e| row_error(e, Code::MonsterCorrupt, "stored generation"))?
+                .ok_or_else(|| corrupt("DB1 generation is missing"))?;
+            let generation = stored_generation(gen_bytes, "DB1")?;
+            let digest = state_digest(&state)?;
+            let format = read_db1_format(db)?;
+            Ok(Db1Inspect::Healthy(HealthyDb1 {
+                role,
+                pristine,
+                generation,
+                digest,
+                format,
+            }))
+        });
+        match inspected {
+            Ok(Db1Inspect::Empty) => missing.push(role),
+            Ok(Db1Inspect::Healthy(entry)) => healthy.push(entry),
+            Err(error) => {
+                if !error.is_startup_corruption() {
+                    return Err(error);
+                }
+                damaged.push((role, error));
+            }
+        }
     }
-    Ok(())
+    if missing.is_empty() && damaged.is_empty() {
+        if apply_incomplete && !healthy.iter().all(|entry| entry.pristine) {
+            return Err(corrupt(
+                "missing database or schema beside established state",
+            ));
+        }
+        return Ok(LocalCheck { heal: None });
+    }
+    if damaged.is_empty() && apply_pristine && healthy.iter().all(|entry| entry.pristine) {
+        return Ok(LocalCheck { heal: None });
+    }
+    if !apply_incomplete && healthy.len() == 2 && missing.len() + damaged.len() == 1 {
+        let a = &healthy[0];
+        let b = &healthy[1];
+        if a.digest == b.digest && a.format == b.format {
+            let img_a = read_database(paths.proc(a.role), |db| read_db1_image(db, "main"))?;
+            let img_b = read_database(paths.proc(b.role), |db| read_db1_image(db, "main"))?;
+            if a.generation != b.generation || img_a.digest == img_b.digest {
+                let target = damaged
+                    .first()
+                    .map(|(role, _)| *role)
+                    .unwrap_or_else(|| missing[0]);
+                return Ok(LocalCheck {
+                    heal: Some((target, a.format)),
+                });
+            }
+            return Err(corrupt("DB1 states have no majority"));
+        }
+    }
+    if let Some((_, error)) = damaged.into_iter().next() {
+        return Err(error);
+    }
+    Err(corrupt(
+        "missing database or schema beside established state",
+    ))
+}
+
+pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
+    inspect_locals(paths).map(|_| ())
 }
 
 pub fn create_apply(db: &Connection, generation: &Digest) -> Result<()> {
@@ -853,8 +982,13 @@ impl ProtocolStore {
             }
             return self.check_generation();
         }
-        check_locals(&self.paths)?;
+        let local = inspect_locals(&self.paths)?;
         let result = (|| {
+            if let Some((target, format)) = local.heal
+                && target == self.role
+            {
+                reset_damaged_db1(self.paths.proc(self.role), format)?;
+            }
             self.log.open(|db| create_meta(db, generation))?;
             self.db()?.execute_batch("BEGIN IMMEDIATE")?;
             read_meta(self.db()?)?;
@@ -883,43 +1017,59 @@ impl ProtocolStore {
             .generation
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "generation has not been claimed"))?;
         let result = (|| {
-            let mut readers = Vec::with_capacity(3);
+            let mut entries: Vec<Option<DonorSnapshot>> = Vec::with_capacity(3);
             for role in ProcRole::ALL {
                 let path = self.paths.proc(role);
                 if !file_exists(path)? {
-                    return Err(corrupt(format!("database is missing: {}", path.display())));
+                    entries.push(None);
+                    continue;
                 }
-                let db = Connection::open_with_flags(
-                    path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )?;
-                db.busy_timeout(std::time::Duration::ZERO)?;
-                db.execute_batch("BEGIN")?;
-                check_generation(&db, "monsterft_meta", &generation)?;
-                read_state(&db)?;
-                let image = read_db1_image(&db, "main")?;
-                readers.push(DonorSnapshot { db, image });
+                let opened = (|| -> Result<DonorSnapshot> {
+                    let db = Connection::open_with_flags(
+                        path,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )?;
+                    db.busy_timeout(std::time::Duration::ZERO)?;
+                    db.execute_batch("BEGIN")?;
+                    check_generation(&db, "monsterft_meta", &generation)?;
+                    read_state(&db)?;
+                    let image = read_db1_image(&db, "main")?;
+                    Ok(DonorSnapshot { db, image })
+                })();
+                match opened {
+                    Ok(snapshot) => entries.push(Some(snapshot)),
+                    Err(error) if error.is_startup_corruption() => entries.push(None),
+                    Err(error) => return Err(error),
+                }
             }
             let winner = (0..3)
-                .find(|i| {
-                    readers
-                        .iter()
-                        .filter(|reader| reader.image.digest == readers[*i].image.digest)
-                        .count()
-                        >= 2
+                .find(|&i| {
+                    entries[i].as_ref().is_some_and(|candidate| {
+                        entries
+                            .iter()
+                            .filter(|peer| {
+                                peer.as_ref()
+                                    .is_some_and(|p| p.image.digest == candidate.image.digest)
+                            })
+                            .count()
+                            >= 2
+                    })
                 })
                 .ok_or_else(|| corrupt("DB1 states have no majority"))?;
             let receipt = read_database(&self.paths.apply, |db| {
                 check_generation(db, "monsterft_generation", &generation)?;
                 read_apply(db)
             })?;
-            let selected_digest = readers[winner].image.digest;
-            if readers[self.role.index()].image.digest != selected_digest {
+            let selected_digest = entries[winner].as_ref().unwrap().image.digest;
+            let needs_adopt = entries[self.role.index()]
+                .as_ref()
+                .is_none_or(|own| own.image.digest != selected_digest);
+            if needs_adopt {
                 // Adoption streams the image already approved by this capture.
-                self.donor_snapshot = Some(readers.remove(winner));
+                self.donor_snapshot = entries[winner].take();
             }
             let mut cleanup = Ok(());
-            for reader in readers {
+            for reader in entries.into_iter().flatten() {
                 let closed = reader.db.close().map_err(|(_, error)| Error::from(error));
                 cleanup = cleanup.and(closed);
             }

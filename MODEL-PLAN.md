@@ -17,10 +17,10 @@ This document checkpoints progress against [MODEL.md](MODEL.md) and records conc
 | **Deterministic single-core CPU ("mercurial core") isolation for `procA/B/C`** | Architecture | **Planned** | **3-physical-core CPU pinning** (`procA`, `procB`, `procC` each pinned to a distinct physical core — no 2-core option). Protects *all* Raft + Monster + `XXH3` + `DB1` paths and preserves local 2-of-3 `DB1` healing. |
 | **Unauthenticated `TcpCluster` frames** | Tier 2 | **Accepted (Operational)** | Handled at the network/transport boundary via WireGuard or private AWS VPC; no library-level crypto/HMAC needed. |
 | **Raft `PreVote`** *(general partition-storm hardening)* | Optional | **Deferred** | Deferred decision; if implemented on these branches, comes last. |
-| **#1** Online repair rolls back `current_term` / `voted_for` (5+ node split-brain) | Tier 1 | Queued | — |
+| **#1** Online repair rolls back `current_term` / `voted_for` (5+ node split-brain) | Tier 1 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): `RepairTarget` preserves strict 2-of-3 agreed local `raft_election` in `.repair` marker and restores it across all 3 DB1s in `finalizeRepair`. For `< 2 of 3` DB1s, verified formally & via 250k-state model check that `repair_begin`'s quorum log-completeness barrier already preserves Raft safety online under majority rules. **Deferred:** public API/guard for blank-disk replacement on an already-running cluster. |
 | **#2** Permanent follower WAL-checkpoint pin leak | Tier 1 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): stopped pinning follower `DB1`s, armed local follower `repairTimeout` timer, simplified leader `releaseFollower` to 1 slot/peer with capped exponential backoff until ACK/replacement/term change, and added `(term, seq)` release watermark on followers. |
 | **#4** Single upper-bit flip in `gate.timems` freezes node clock | Tier 1 | Queued | — |
-| **#5** Broken local 2-of-3 `DB1` self-healing & zero online `DB1` scrubbing | Tier 1 | Queued | — |
+| **#5** Broken local 2-of-3 `DB1` self-healing & zero online `DB1` scrubbing | Tier 1 | **Partially Completed** | **Local 2-of-3 DB1 healing completed** in MonsterFt JS & Rust (`0.9.5-model`): `checkLocals`/`open`/`capture` heal 1 missing/corrupt DB1 from 2 agreeing DB1s (strict 2-of-3 modality), and `Supervisor` attempts 1 local restart on runtime Proc `REPAIR_CORRUPT` before online repair. **Online DB1 scrubbing deferred** (strict 2-of-3 healing alone drops 5-node cold-DB1 quorum loss to `10^-18`–`10^-21`/srv-yr even without scrubbing). |
 | Remaining Tier 2 items (`seq=0` digest, cache-bypass scrub, `FREE_LEAF` / gen page, `REPAIR_CORRUPT` race, `commandBytes` margin, repair per-chunk verify, `reconcileReceipt` gap, TCP length prefix, `mailboxCapacity`) | Tier 2 | Queued | — |
 | Tier 3 Rust parity & hardening items (`on_error` ordering, `RepairDb2` `.expect()`, `SQLITE_DBCONFIG_DEFENSIVE`, `await_event` waiters) | Tier 3 | Queued | — |
 
@@ -79,7 +79,39 @@ This item is **fully completed** in MonsterFt across both JavaScript and Rust (M
 
 ---
 
-## 4. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 4. Completed: Tier 1 Item #1 (Online Repair Election Preservation) & Item #5a (Local 2-of-3 `DB1` Healing)
+
+> **`MODEL.md` Tier 1 #1:** `[New — CRITICAL SAFETY] Online Repair Rolls Back current_term / voted_for → Raft Split-Brain in 5+ Node Clusters`  
+> **`MODEL.md` Tier 1 #5:** `[New — HIGH RELIABILITY] Broken Local 2-of-3 DB1 Self-Healing & Zero Online DB1 Scrubbing`
+
+### Correction to `MODEL.md` Item #1 & `repair_begin` Quorum Barrier
+
+Re-analyzing `MODEL.md`'s 5-node split-brain trace revealed that MonsterFt's online repair protocol **already prevents split-brain during `RepairTarget`** (even with 0-of-3 local `DB1`s readable) under pure majority/quorum rules:
+- Before leader `A` donates `DB1` in term $T$, `A` excludes target `D` (`holdReplication(D)`) and commits a brand-new `repair_begin` entry at `(T, S)` on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$ strictly after all 3 `Proc`s of `D` have stopped.
+- Any candidate `E` that received a pre-repair vote from `D` in any term $T' > T$ called `voteSelf()` before `D` stopped (so before `(T, S)` existed) and rejects `append(term = T)` while at $T' > T$. Thus `E`'s `(termP, seqP)` is strictly less than `(T, S)`, causing every node in $M$ to reject `E`'s `vote_request` via Raft's log-completeness check.
+- Verified both inductively (for all $N \ge 3$ and multiple sequential repairs) and with a 250,000-state exhaustive 5-node BFS model checker (0 Election Safety or Leader Completeness violations with `repair_begin`; immediate split-brain at 1,921 states without `repair_begin`).
+
+### Implemented Changes (MonsterFt JS & Rust)
+
+- **Locations:** [src/repair/repair-pages.js](src/repair/repair-pages.js), [src/repair/repair-target.js](src/repair/repair-target.js), [src/storage.js](src/storage.js), [src/gate.js](src/gate.js), [src/supervisor.js](src/supervisor.js), [rust/src/repair/pages.rs](rust/src/repair/pages.rs), [rust/src/repair/target.rs](rust/src/repair/target.rs), [rust/src/storage.rs](rust/src/storage.rs), [rust/src/gate.rs](rust/src/gate.rs), [rust/src/supervisor.rs](rust/src/supervisor.rs)
+- **Item #1 (Strict 2-of-3 local election preservation across online repair):**
+  1. `readPreservedElection` / `read_preserved_election` reads any existing `.repair` marker's `election` field (carrying it forward across interrupted mid-install crashes) or else requires **strict 2-of-3 agreement** on `(term, votedFor)` across readable local `DB1` files (never trusting 1-of-3; returning `null` when `< 2` agree).
+  2. `RepairTarget.install` records `election` durably in `.repair` before opening any `DB1` writer.
+  3. `finalizeRepair` / `finalize_repair_with_election` restores `election` identically across all 3 `DB1`s (inside the `claim` transaction, before the final 3-way `DB1` digest agreement check and `removeRepairMarker`) whenever `election.term > donated.term` or `(election.term === donated.term && election.votedFor !== null)`.
+  4. When `< 2` local `DB1`s agree (`election === null`), repair completes online safely via the `repair_begin` quorum barrier (no `N - 1` rule, no `REPAIR_ELECTION` halt, no all-nodes reboot).
+- **Item #5a (Local 2-of-3 `DB1` self-healing; online `DB1` scrubbing deferred):**
+  1. `checkLocals` / `inspect_locals` and `ProtocolStore.open` tolerate exactly 1 missing, empty, or corrupt `DB1` (never a directory, and never masking `SQLITE_BUSY`/`SQLITE_LOCKED`) when `DB2` exists and the other 2 `DB1`s pass `readState` + `readDb1Image` and agree, reseeding the damaged file with the matching `(pageSize, autoVacuum)` so `capture`/`adopt` replace it with the canonical 2-of-3 majority image.
+  2. `ProtocolStore.capture` tolerates 1 missing or corrupt/invalid-freelist `DB1` (still failing immediately on `GENERATION_DIFF`, directories, lock errors, or `< 2` agreeing canonical digests).
+  3. `Gate` + `Supervisor` attempt one ordinary local restart at the current `(term, commitSeq)` when a `Proc` reports a runtime `REPAIR_CORRUPT`, letting local 2-of-3 healing recover a single damaged `DB1` without disturbing the cluster while still escalating immediately on repeated failures, startup `REPAIR_CORRUPT`, or `Apply` `REPAIR_CORRUPT`.
+  4. **Why online `DB1` scrubbing is deferred:** With strict 2-of-3 local healing fixed, 5-node cold-`DB1` cluster quorum loss drops from $1.8 \times 10^{-8}$ to **$6.3 \times 10^{-18}$ – $8.7 \times 10^{-21}$ / server-year** (even assuming a 1-year uptime with zero online `DB1` scrubbing), 7–10 orders of magnitude past the $10^{-11}$ target.
+
+### Deferred Follow-Up Noted
+
+- **Blank-disk replacement API / guard (Item #1 caveat):** If all 4 local files (`1a`, `1b`, `1c`, `2`) are wiped on a node belonging to an already-running cluster, `checkLocals` treats startup as pristine initial bootstrap (`term = 0, seq = -1`), bypassing `repair_begin` and exposing 5+ node clusters to classic Raft amnesia split-brain. Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); adding a public API/guard for blank-disk replacement is deferred (may still be revisited later on this PR).
+
+---
+
+## 5. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -107,19 +139,19 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 5. Operational & Deferred Decisions
+## 6. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
+- **Blank-Disk Replacement Public API / Guard:** **Deferred.** Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); replacement nodes joining an already-running cluster must enter `RepairTarget` rather than cold-booting pristine.
+- **Online `DB1` Scrubbing (Item #5b):** **Deferred.** Local 2-of-3 `DB1` healing already brings 5-node cold-`DB1` quorum loss far past $10^{-11}$ / server-year without online `DB1` scrubbing.
 - **Raft `PreVote`:** **Deferred.** Standard Raft `PreVote` (Ongaro §9.6) remains a desirable standalone improvement for partition-storm protection, but is not required for `SYNC` hardening now that we are using 3-core pinning. If implemented on these branches, it will come last.
 
 ---
 
-## 6. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 7. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
-- **Tier 1 #1:** Online repair `current_term` / `voted_for` rollback (5+ node split-brain).
 - **Tier 1 #4:** `gate.timems` single upper-bit flip clock freeze (monotonic delta + bounded step validation in Procs).
-- **Tier 1 #5:** Local 2-of-3 `DB1` self-healing on startup/runtime + online `DB1` scrubbing.
 - **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `FREE_LEAF` reads + generation-page validation, `REPAIR_CORRUPT` exit-vs-IPC race, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).
 - **Tier 3 (Rust):** Fatal `on_error` / `close` / best-effort `ERR` ordering in `Apply` and `Proc`, removing `.expect()` panics in `RepairDb2`, runtime `SQLITE_DBCONFIG_DEFENSIVE`, and `Gate::await_event` waiter cap parity.

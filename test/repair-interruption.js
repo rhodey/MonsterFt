@@ -36,8 +36,35 @@ const inventory = async (filename) => {
   try { return await image.inventory(2) } finally { image.close() }
 }
 
-for (const damaged of ['procB', 'apply']) {
-  test(`startup with unreadable ${damaged === 'apply' ? 'DB2' : 'one DB1'} enters repair and rejoins`, async (t) => {
+test('startup with one unreadable DB1 heals locally without entering online repair', async (t) => {
+  let callbacks = 0
+  const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000,
+    beforeRepair() { callbacks++; return true },
+  } })
+  try {
+    await c.open()
+    await appendOnLeader(c, Buffer.alloc(16 * 1024, 17))
+    await c.settled()
+    const id = c.ids.find((id) => id !== c.leader().id)
+    await stopOwners(c.nodes.get(id))
+    const paths = databasePaths(path.join(c.directory, id))
+    fs.writeFileSync(paths.procB, 'unreadable SQLite database')
+    const reopened = c.makeNode(id)
+    await reopened.gate.open()
+    t.equal(callbacks, 0, 'single unreadable DB1 heals locally without online repair')
+    t.notOk(reopened.gate.repairNeeded, 'local 2-of-3 healing clears startup cleanly')
+    await appendOnLeader(c, Buffer.from('after local DB1 heal'))
+    await c.settled()
+    t.equal(reopened.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
+      'locally healed node resumes ordinary replication and Apply')
+    t.ok(roles.every((role) => reopened[role].isOpen), 'all three DB1 owners open after local healing')
+  } catch (error) { diagnose(t, c, error) }
+  finally { await c.close() }
+  t.end()
+})
+
+for (const damaged of [['procB', 'procC'], ['apply']]) {
+  test(`startup with unreadable ${damaged[0] === 'apply' ? 'DB2' : 'two DB1s'} enters repair and rejoins`, async (t) => {
     let callbacks = 0
     const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000,
       beforeRepair() { callbacks++; return true },
@@ -49,7 +76,7 @@ for (const damaged of ['procB', 'apply']) {
       const id = c.ids.find((id) => id !== c.leader().id)
       await stopOwners(c.nodes.get(id))
       const paths = databasePaths(path.join(c.directory, id))
-      fs.writeFileSync(paths[damaged], 'unreadable SQLite database')
+      for (const role of damaged) { fs.writeFileSync(paths[role], 'unreadable SQLite database') }
       const failed = c.makeNode(id)
       const failure = await failed.gate.open().catch((error) => error)
       t.equal(failure.code, Err.REPAIR_CORRUPT, 'startup reports the unreadable file')
@@ -64,7 +91,7 @@ for (const damaged of ['procB', 'apply']) {
       const status = traffic.find(({ to, message }) => to === id && message.db2)?.message
       const groupCount = status.db2.hashes.byteLength / 16
       const reads = traffic.filter(({ from, message }) => from === id && message.type === 'repair_read_db2')
-      if (damaged === 'apply') {
+      if (damaged[0] === 'apply') {
         t.equal(reads.length, groupCount, 'unreadable DB2 replaces every DB2 group')
       } else {
         t.ok(reads.length < groupCount, 'DB1 failure preserves readable DB2 for partial repair')

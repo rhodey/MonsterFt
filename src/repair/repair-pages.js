@@ -4,8 +4,9 @@ import { randomBytes } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import xxhash from 'xxhash-addon'
 import * as Err from '../error.js'
+import * as util from '../util.js'
 import { readGeneration, canonicalGenerationPage } from '../generation.js'
-import { databasePaths, readState } from '../storage.js'
+import { databasePaths, readDatabase, readState } from '../storage.js'
 import { claimGeneration, readApply, reconcileReceipt } from '../utils.js'
 import { digestEntry } from '../utilm.js'
 import { encodeFrame, decodeFrame } from '../wire.js'
@@ -339,6 +340,39 @@ function removeRepairMarker(base) {
   syncDirectory(filename)
 }
 
+function parseElection(value) {
+  if (value === null || value === undefined) { return null }
+  const parsed = util.logSchemas.election.safeParse(value)
+  if (!parsed.success) { return null }
+  return { term: parsed.data.term, votedFor: parsed.data.votedFor }
+}
+function sameElection(a, b) {
+  return a.term === b.term && a.votedFor === b.votedFor
+}
+function readPreservedElection(base) {
+  let marker = null
+  try { marker = readRepairMarker(base) }
+  catch { marker = null }
+  if (marker !== null && typeof marker === 'object' && !Array.isArray(marker) &&
+      Object.hasOwn(marker, 'election')) {
+    return parseElection(marker.election)
+  }
+  const paths = databasePaths(base)
+  const elections = []
+  for (const role of ['procA', 'procB', 'procC']) {
+    try {
+      const state = readDatabase(paths[role], readState)
+      elections.push(state.election)
+    } catch { }
+  }
+  for (const candidate of elections) {
+    if (elections.filter((peer) => sameElection(candidate, peer)).length >= 2) {
+      return { term: candidate.term, votedFor: candidate.votedFor }
+    }
+  }
+  return null
+}
+
 function integrity(db) {
   const checks = db.prepare('PRAGMA integrity_check').all()
   if (checks.length !== 1 || Object.values(checks[0])[0] !== 'ok') {
@@ -356,18 +390,28 @@ async function db1Digest(image, options) {
   return hash.digest()
 }
 function same(left, right) { return Buffer.from(left).equals(Buffer.from(right)) }
-function claim(filename, table, generation) {
+function claim(filename, table, generation, election=null) {
   const db = new DatabaseSync(filename, { readBigInts: true })
   try {
     db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
     claimGeneration(db, table, generation)
+    if (election !== null) {
+      const result = db.prepare(
+        'UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1',
+      ).run(election.term, election.votedFor)
+      if (result.changes !== 1n) { repairFailed('election row is missing') }
+    }
     db.exec('COMMIT')
   } finally { db.close() }
 }
 
-async function validateRepair(base, { db1, db2, generation=randomBytes(16), boundary }, options={}) {
+async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boundary, election=null }, options={}) {
+  if (election !== null) {
+    util.validate(util.logSchemas.election, election, 'preserved election', Err.REPAIR_FAILED)
+  }
   const paths = databasePaths(base)
   const roles = ['procA', 'procB', 'procC']
+  let donatedElection = null
   for (const role of roles) {
     active(options)
     const image = pinRepairImage(paths[role], 'db1')
@@ -382,11 +426,16 @@ async function validateRepair(base, { db1, db2, generation=randomBytes(16), boun
           !same(digestEntry(state.head.term, state.head.entry), boundary.hash)) {
         repairFailed(`${role} does not contain the donated repair boundary`)
       }
+      donatedElection = state.election
     } finally { image.close() }
   }
+  const restoredElection = election !== null && donatedElection !== null && (
+    election.term > donatedElection.term ||
+    (election.term === donatedElection.term && election.votedFor !== null)
+  ) ? election : null
   for (const role of roles) {
     active(options)
-    claim(paths[role], 'monsterft_meta', generation)
+    claim(paths[role], 'monsterft_meta', generation, restoredElection)
   }
   active(options)
   claim(paths.apply, 'monsterft_generation', generation)
@@ -426,5 +475,5 @@ export {
   pinRepairImage, readRepairImage, repairPageFormat,
   createRepairGroupDigest, repairGroupDigest, createDb1Digest,
   openRepairWriter, repairMarkerPath, writeRepairMarker, readRepairMarker,
-  removeRepairMarker, validateRepair,
+  removeRepairMarker, readPreservedElection, finalizeRepair,
 }
