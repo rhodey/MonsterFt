@@ -27,7 +27,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -258,6 +258,7 @@ impl Gate {
             next_client_id: 1,
             tick_count: 0,
             timems: 0,
+            clock_start: None,
             tick_queued: false,
             next_tick: None,
             open_waiters: Vec::new(),
@@ -596,6 +597,7 @@ pub struct GateRunner {
     next_client_id: u64,
     tick_count: i64,
     timems: u64,
+    clock_start: Option<Instant>,
     tick_queued: bool,
     next_tick: Option<Instant>,
     open_waiters: Vec<Reply<()>>,
@@ -1278,6 +1280,48 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn next_timems(&mut self) -> Result<u64> {
+        self.next_timems_at(Instant::now())
+    }
+    fn next_timems_at(&mut self, now_instant: Instant) -> Result<u64> {
+        let clock_start = match self.clock_start {
+            Some(start) => start,
+            None => {
+                if self.tick_count != 1 {
+                    return Err(Error::new(
+                        Code::MonsterIllegal,
+                        "Gate monotonic clock start is missing",
+                    ));
+                }
+                self.clock_start = Some(now_instant);
+                now_instant
+            }
+        };
+        let elapsed = now_instant
+            .checked_duration_since(clock_start)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Gate monotonic clock regressed"))?;
+        let now = u64::try_from(elapsed.as_millis())
+            .ok()
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
+        if now < self.timems {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Gate monotonic clock regressed",
+            ));
+        }
+        let append_ms = u64::try_from(self.append_timeout.as_millis()).unwrap_or(u64::MAX);
+        let local_ms = u64::try_from(self.options.local_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max_step = append_ms.saturating_mul(10).max(local_ms.saturating_mul(2));
+        if self.tick_count > 1 && now - self.timems > max_step {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Gate clock step exceeded bound",
+            ));
+        }
+        self.timems = now;
+        Ok(now)
+    }
     fn pump(&mut self) -> Result<()> {
         if self.stopped() || !self.view.borrow().open || self.current.is_some() {
             return Ok(());
@@ -1292,19 +1336,11 @@ impl GateRunner {
             .tick_count
             .checked_add(1)
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "tick count exhausted"))?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let now = u64::try_from(now)
-            .ok()
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
-        self.timems = self.timems.max(now);
+        let timems = self.next_timems()?;
         let input = OrderedInput {
             cid: self.next_local_cid(),
             tick_count: self.tick_count,
-            timems: self.timems,
+            timems,
             input,
         };
         let frame = wire::encode_frame(&input)?;
@@ -1890,5 +1926,60 @@ impl Drop for GateRunner {
     fn drop(&mut self) {
         // An aborted owner task must not leave its public handle looking alive.
         self.stop_with(closed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_timems_rejects_regression_and_oversized_step() {
+        let (_gate, mut runner) = Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions {
+                local_timeout: Duration::from_millis(200),
+                ..GateOptions::default()
+            },
+        )
+        .unwrap();
+        runner.append_timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        runner.tick_count = 1;
+        assert_eq!(runner.next_timems_at(start).unwrap(), 0);
+        runner.tick_count = 2;
+        assert_eq!(
+            runner
+                .next_timems_at(start + Duration::from_millis(50))
+                .unwrap(),
+            50
+        );
+
+        // Upper-bit SEU in timems must fail immediately on the next input rather than sticking.
+        runner.timems |= 1u64 << 40;
+        runner.tick_count = 3;
+        let err = runner
+            .next_timems_at(start + Duration::from_millis(60))
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Corrupt clock_start ahead of now must fail via checked_duration_since.
+        runner.timems = 50;
+        runner.clock_start = Some(start + Duration::from_millis(100));
+        runner.tick_count = 4;
+        let err = runner.next_timems_at(start).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Oversized forward step (> max(10 * append_timeout, 2 * local_timeout) = 1000ms) fails.
+        runner.clock_start = Some(start);
+        runner.timems = 50;
+        runner.tick_count = 5;
+        let err = runner
+            .next_timems_at(start + Duration::from_millis(1051))
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
     }
 }

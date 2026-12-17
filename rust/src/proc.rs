@@ -45,6 +45,7 @@ pub struct Proc {
     pub store: ProtocolStore,
     pub diagnostics: Diagnostics,
     options: Options,
+    max_time_step: u64,
     local_send: SendFrame,
     startup: Option<Startup>,
     engine: Option<Engine>,
@@ -89,6 +90,12 @@ impl Proc {
         let store = ProtocolStore::new(role, base.as_ref(), options.iter_step)?;
         let repair1 = RepairDb1::new(store.paths.proc(role));
         let startup = Startup::new(base.as_ref(), &options.protocol);
+        let local_ms = u64::try_from(options.local_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max_time_step = options
+            .protocol
+            .election_timeout
+            .saturating_mul(10)
+            .max(local_ms.saturating_mul(2));
         Ok(Self {
             role,
             id,
@@ -97,6 +104,7 @@ impl Proc {
             store,
             diagnostics: Diagnostics::default(),
             options,
+            max_time_step,
             local_send,
             startup: Some(startup),
             engine: None,
@@ -403,6 +411,12 @@ impl Proc {
             return Err(Error::new(
                 Code::MonsterIllegal,
                 "Proc input order is illegal",
+            ));
+        }
+        if self.tick_count >= 1 && input.timems - self.executor.timems() > self.max_time_step {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Proc clock step exceeded bound",
             ));
         }
         self.tick_count = input.tick_count;

@@ -61,6 +61,7 @@ class Gate extends EventEmitter {
     }
     this.tickCount = 0n
     this.timems = 0
+    this._clockStart = null
     this.state = FOLLOWER
     this.leader = null
     this.term = 0n
@@ -542,6 +543,27 @@ class Gate extends EventEmitter {
     }
   }
 
+  _nextTimems() {
+    const nowNs = process.hrtime.bigint()
+    if (this._clockStart === null) {
+      if (this.tickCount !== 1n) { throw monsterIllegal('Gate monotonic clock start is missing') }
+      this._clockStart = nowNs
+    }
+    const elapsedNs = nowNs - this._clockStart
+    if (elapsedNs < 0n) { throw monsterIllegal('Gate monotonic clock regressed') }
+    const now = Number(elapsedNs / 1_000_000n)
+    if (!Number.isSafeInteger(this.timems) || this.timems < 0 ||
+        !Number.isSafeInteger(now) || now < this.timems) {
+      throw monsterIllegal('Gate monotonic clock regressed')
+    }
+    const maxStep = Math.max(10 * this._appendTimeout, 2 * this.localTimeout)
+    if (this.tickCount > 1n && !(now - this.timems <= maxStep)) {
+      throw monsterIllegal('Gate clock step exceeded bound')
+    }
+    this.timems = now
+    return now
+  }
+
   _schedulePump() {
     if (!this.isOpen || this._current !== null || this._pumpQueued) { return }
     this._pumpQueued = true
@@ -554,10 +576,18 @@ class Gate extends EventEmitter {
       this._current = work
       if (work.input.type === 'tick') { this._tickQueued = false }
       this.tickCount += 1n
-      this.timems = Math.max(this.timems, Date.now())
+      let timems
+      try {
+        timems = this._nextTimems()
+      } catch (err) {
+        work.reject(err)
+        this._current = null
+        this._fatal(err)
+        return
+      }
       const input = {
         cid: this._nextLocalCid(), tickCount: this.tickCount,
-        timems: this.timems, ...work.input,
+        timems, ...work.input,
       }
       this._runInput(input).then(() => {
         work.resolve()

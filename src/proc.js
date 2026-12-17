@@ -42,6 +42,7 @@ class MonsterProc extends EventEmitter {
     this.random = null
     this._localSend = localSend
     this._startup = new ProcStartup(this, databasePath, opts)
+    this._maxTimeStep = Math.max(10 * this._startup.opts.electionTimeout, 2 * this.localTimeout)
     this._outputs = null
     this._localEvents = null
     this._watchdog = null
@@ -163,8 +164,11 @@ class MonsterProc extends EventEmitter {
   }
 
   _input(message, parsed) {
-    if (message.tickCount !== this.tickCount + 1n || message.timems < this.executor.timems) {
+    if (message.tickCount !== this.tickCount + 1n || !(message.timems >= this.executor.timems)) {
       throw new Err.ErrorWithCode('Proc input order is illegal', Err.MONSTER_ILLEGAL)
+    }
+    if (this.tickCount >= 1n && !(message.timems - this.executor.timems <= this._maxTimeStep)) {
+      throw new Err.ErrorWithCode('Proc clock step exceeded bound', Err.MONSTER_ILLEGAL)
     }
     this.tickCount = message.tickCount
     this.engine.tickCount = message.tickCount

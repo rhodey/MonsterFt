@@ -19,7 +19,7 @@ This document checkpoints progress against [MODEL.md](MODEL.md) and records conc
 | **Raft `PreVote`** *(general partition-storm hardening)* | Optional | **Deferred** | Deferred decision; if implemented on these branches, comes last. |
 | **#1** Online repair rolls back `current_term` / `voted_for` (5+ node split-brain) | Tier 1 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): `RepairTarget` preserves strict 2-of-3 agreed local `raft_election` in `.repair` marker and restores it across all 3 DB1s in `finalizeRepair`. For `< 2 of 3` DB1s, verified formally & via 250k-state model check that `repair_begin`'s quorum log-completeness barrier already preserves Raft safety online under majority rules. **Deferred:** public API/guard for blank-disk replacement on an already-running cluster. |
 | **#2** Permanent follower WAL-checkpoint pin leak | Tier 1 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): stopped pinning follower `DB1`s, armed local follower `repairTimeout` timer, simplified leader `releaseFollower` to 1 slot/peer with capped exponential backoff until ACK/replacement/term change, and added `(term, seq)` release watermark on followers. |
-| **#4** Single upper-bit flip in `gate.timems` freezes node clock | Tier 1 | Queued | — |
+| **#4** Single upper-bit flip in `gate.timems` freezes node clock | Tier 1 | **Completed** | Done in JS & Rust across both MonsterFt (`0.9.5-model`) and MonsterXt (`0.9.1-model`): switched `Gate` from wall-clock `Date.now()`/`SystemTime::now()` + sticky `max()` to monotonic elapsed ms (`process.hrtime.bigint()`/`tokio::time::Instant`) with fail-fast regression & forward-step checks, plus independent `Proc` post-start step bound `max(10 * electionTimeout, 2 * localTimeout)`. |
 | **#5** Broken local 2-of-3 `DB1` self-healing & zero online `DB1` scrubbing | Tier 1 | **Partially Completed** | **Local 2-of-3 DB1 healing completed** in MonsterFt JS & Rust (`0.9.5-model`): `checkLocals`/`open`/`capture` heal 1 missing/corrupt DB1 from 2 agreeing DB1s (strict 2-of-3 modality), and `Supervisor` attempts 1 local restart on runtime Proc `REPAIR_CORRUPT` before online repair. **Online DB1 scrubbing deferred** (strict 2-of-3 healing alone drops 5-node cold-DB1 quorum loss to `10^-18`–`10^-21`/srv-yr even without scrubbing). |
 | Remaining Tier 2 items (`seq=0` digest, cache-bypass scrub, `FREE_LEAF` / gen page, `REPAIR_CORRUPT` race, `commandBytes` margin, repair per-chunk verify, `reconcileReceipt` gap, TCP length prefix, `mailboxCapacity`) | Tier 2 | Queued | — |
 | Tier 3 Rust parity & hardening items (`on_error` ordering, `RepairDb2` `.expect()`, `SQLITE_DBCONFIG_DEFENSIVE`, `await_event` waiters) | Tier 3 | Queued | — |
@@ -111,7 +111,23 @@ Re-analyzing `MODEL.md`'s 5-node split-brain trace revealed that MonsterFt's onl
 
 ---
 
-## 5. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 5. Completed: Tier 1 Item #4 (`gate.timems` Monotonic Clock & Bounded Step)
+
+> **`MODEL.md` Tier 1 #4:** `[New — HIGH LIVENESS] Single Upper-Bit Flip in gate.timems Permanently Freezes the Node Clock`
+
+This item is **fully completed** in both JavaScript and Rust across MonsterFt (`0.9.5-model`) and MonsterXt (`0.9.1-model`):
+
+- **Locations:**
+  - **MonsterFt:** [src/gate.js](src/gate.js), [src/proc.js](src/proc.js), [rust/src/gate.rs](rust/src/gate.rs), [rust/src/proc.rs](rust/src/proc.rs)
+  - **MonsterXt:** `src/gate.js`, `src/proc.js`, `rust/src/gate.rs`, `rust/src/proc.rs`
+- **Changes:**
+  1. **Monotonic elapsed `Gate` clock (no sticky `Math.max` / `.max()`):** Replaced wall-clock `Date.now()` / `SystemTime::now()` + sticky `max()` with monotonic elapsed milliseconds anchored on the first ordered input (`start`, `tickCount === 1`) via `process.hrtime.bigint()` (JS) and `tokio::time::Instant::now()` (Rust), eliminating both NTP step artifacts and permanent sticky clock pinning.
+  2. **Fail-fast `Gate` clock sanity checks (`_nextTimems` / `next_timems`):** On every ordered input, `Gate` fails fatally with `MONSTER_ILLEGAL` if the monotonic delta underflows (`elapsedNs < 0n` / `checked_duration_since == None`), if `timems` is corrupted or regresses (`now < timems` — catching even small upward bit-flips on the next 10ms tick), or if any post-start step (`tickCount > 1`) exceeds `max(10 * appendTimeout, 2 * localTimeout)`.
+  3. **Independent `Proc` forward-step defense-in-depth:** On every ordered input after `start` (`tickCount >= 1`), all Procs independently enforce `timems - executor.timems <= max(10 * electionTimeout, 2 * localTimeout)` (default `15,000 ms` in MonsterFt), failing fatally with `MONSTER_ILLEGAL` so a corrupted `Gate` timestamp cannot freeze protocol timers across the Procs.
+
+---
+
+## 6. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -139,7 +155,7 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 6. Operational & Deferred Decisions
+## 7. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
 - **Blank-Disk Replacement Public API / Guard:** **Deferred.** Documented in [doc/STORAGE.md](doc/STORAGE.md#checklocals) and [doc/repair/TARGET.md](doc/repair/TARGET.md#repairtargetinstall); replacement nodes joining an already-running cluster must enter `RepairTarget` rather than cold-booting pristine.
@@ -148,10 +164,9 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 7. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 8. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
-- **Tier 1 #4:** `gate.timems` single upper-bit flip clock freeze (monotonic delta + bounded step validation in Procs).
 - **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `FREE_LEAF` reads + generation-page validation, `REPAIR_CORRUPT` exit-vs-IPC race, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).
 - **Tier 3 (Rust):** Fatal `on_error` / `close` / best-effort `ERR` ordering in `Apply` and `Proc`, removing `.expect()` panics in `RepairDb2`, runtime `SQLITE_DBCONFIG_DEFENSIVE`, and `Gate::await_event` waiter cap parity.

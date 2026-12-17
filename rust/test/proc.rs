@@ -1294,6 +1294,43 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     ));
 }
 
+#[test]
+fn proc_enforces_bounded_clock_steps_after_start() {
+    let mut locals = LocalProcs::new();
+    // Default Options: election_timeout = 1500, local_timeout = 1000 -> max_time_step = 15_000.
+    // LocalProcs::new starts at tick_count = 1, timems = 1.
+    locals.procs[0].on_receive(
+        wire::encode_frame(&OrderedInput {
+            cid: rpc_id("step-ok"),
+            tick_count: 2,
+            timems: 15_001,
+            input: Input::Tick,
+        })
+        .unwrap(),
+        "gate",
+    );
+    assert!(
+        locals.procs[0].is_open(),
+        "{:?}",
+        locals.procs[0].fatal_error()
+    );
+    locals.procs[0].on_receive(
+        wire::encode_frame(&OrderedInput {
+            cid: rpc_id("step-too-large"),
+            tick_count: 3,
+            timems: 30_002,
+            input: Input::Tick,
+        })
+        .unwrap(),
+        "gate",
+    );
+    assert!(locals.procs[0].is_stopped());
+    assert_eq!(
+        locals.procs[0].fatal_error().unwrap().code,
+        Some(Code::MonsterIllegal)
+    );
+}
+
 fn rpc_id(value: impl AsRef<str>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in value.as_ref().bytes() {

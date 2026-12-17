@@ -788,25 +788,66 @@ test('Gate rejects different output counts and preserves received error stacks',
 })
 
 test('Gate assigns monotonic timestamps and counts every ordered input', async (t) => {
-  const now = Date.now
+  const hrtime = process.hrtime.bigint
+  let clock = 10_000_000_000n
   const h = harness({ outputs: (input) => input.type === 'append' ? [client(input)] : [] })
   try {
-    Date.now = () => 2_000
+    process.hrtime.bigint = () => clock
     await h.gate.open()
-    Date.now = () => 1_000
+    clock += 50_000_000n
     await h.gate.append(Buffer.from('second'))
-    Date.now = () => 3_000
+    clock += 100_000_000n
     await h.gate.appendBatch([Buffer.from('third'), Buffer.from('fourth')])
     const a = h.requests.filter((r) => r.to === 'procA' && isInputType(r.message.type))
     t.deepEqual(a.map((r) => r.message.tickCount), [1n, 2n, 3n])
-    t.deepEqual(a.map((r) => r.message.timems), [2_000, 2_000, 3_000])
+    t.deepEqual(a.map((r) => r.message.timems), [0, 50, 150])
     for (const input of a) {
       t.equal(h.requests.filter((r) => r.message.cid === input.message.cid &&
         r.message.timems === input.message.timems).length, 3, 'fanout shares timestamp')
     }
   } finally {
-    Date.now = now
+    process.hrtime.bigint = hrtime
     await h.gate.close()
+  }
+  t.end()
+})
+
+test('Gate fails fatally on monotonic clock regression or upper-bit timems corruption', async (t) => {
+  const hrtime = process.hrtime.bigint
+  let clock = 20_000_000_000n
+  const h1 = harness({ outputs: (input) => input.type === 'append' ? [client(input)] : [] })
+  try {
+    process.hrtime.bigint = () => clock
+    await h1.gate.open()
+    clock += 50_000_000n
+    await h1.gate.append(Buffer.from('ok'))
+    h1.gate.timems += 2 ** 40
+    clock += 10_000_000n
+    const err = await h1.gate.append(Buffer.from('after-flip')).catch((e) => e)
+    t.equal(err.code, Err.MONSTER_ILLEGAL, 'corrupted high timems fails fast instead of freezing')
+    t.equal(h1.errors[0].code, Err.MONSTER_ILLEGAL)
+    t.notOk(h1.gate.isOpen)
+  } finally {
+    process.hrtime.bigint = hrtime
+    await h1.gate.close()
+  }
+
+  const h2 = harness({
+    opts: { localTimeout: 200 },
+    outputs: (input) => input.type === 'append' ? [client(input)] : [],
+  })
+  try {
+    clock = 30_000_000_000n
+    process.hrtime.bigint = () => clock
+    await h2.gate.open()
+    clock += BigInt(Math.max(10 * h2.gate._appendTimeout, 2 * h2.gate.localTimeout) + 1) * 1_000_000n
+    const err = await h2.gate.append(Buffer.from('huge-step')).catch((e) => e)
+    t.equal(err.code, Err.MONSTER_ILLEGAL, 'oversized forward step fails fast')
+    t.equal(h2.errors[0].code, Err.MONSTER_ILLEGAL)
+    t.notOk(h2.gate.isOpen)
+  } finally {
+    process.hrtime.bigint = hrtime
+    await h2.gate.close()
   }
   t.end()
 })
@@ -827,7 +868,7 @@ test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
   await delay(15)
   t.equal(h.gate._queue.filter((work) => work.input.type === 'tick').length, 1,
     'only one clock input waits')
-  const sentBefore = Date.now()
+  const sentBefore = Number((process.hrtime.bigint() - h.gate._clockStart) / 1_000_000n)
   releaseC()
   await pending
   await immediate()

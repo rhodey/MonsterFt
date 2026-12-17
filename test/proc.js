@@ -857,6 +857,7 @@ test('Proc rejects malformed inputs, input reordering, and clock regressions', (
     [{ tickCount: 1n, timems: 5 }, Err.MONSTER_ILLEGAL],
     [{ tickCount: 3n, timems: 5 }, Err.MONSTER_ILLEGAL],
     [{ tickCount: 2n, timems: 4 }, Err.MONSTER_ILLEGAL],
+    [{ tickCount: 2n, timems: 5 + 15_001 }, Err.MONSTER_ILLEGAL],
   ]) {
     const f = fixture().startup()
     try {
@@ -873,6 +874,15 @@ test('Proc rejects malformed inputs, input reordering, and clock regressions', (
       t.equal(f.procs[0].tickCount, 1n, 'rejected input cannot advance the clock')
     } finally { f.cleanup() }
   }
+  const f = fixture({ electionTimeout: 100, localTimeout: 200 }).startup()
+  try {
+    f.input(0, 'start', { timems: 50_000 })
+    t.equal(f.input(0, 'tick', { timems: 51_000 }).type, 'ack', 'step at max(10*electionTimeout, 2*localTimeout) succeeds')
+    const reply = f.input(0, 'tick', { timems: 52_001 })
+    t.equal(reply?.type, 'err')
+    t.equal(reply?.code, Err.MONSTER_ILLEGAL, 'step above bound fails fatally')
+    t.notOk(f.procs[0].isOpen)
+  } finally { f.cleanup() }
   t.end()
 })
 
