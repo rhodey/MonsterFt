@@ -968,53 +968,129 @@ test('repair_request and repair_read_db1 reject group sizes exceeding local repa
   t.end()
 })
 
-test('follower release retries are bounded by deadline, attempt cap, and per-follower limit', (t) => {
-  // 1. Timeout retries stop once the 2 * electionTimeout deadline is reached.
+test('follower release retries back off up to electionTimeout until ACK, replacement, or term change', (t) => {
+  // 1. Retries do not stop after 2 * electionTimeout or 8 attempts; they back off up to electionTimeout.
   const f = fixture(undefined, { electionTimeout: 1_000, appendTimeout: 20, repairTimeout: 80 })
   try {
     f.begin()
     const deadline = f.proc.executor.timers.get(f.proc.engine.donor.timer).due
     let out = f.tick(deadline)
-    let count = messages(out, 'repair_release', 'b').length
-    t.equal(count, 1)
-    const end = deadline + 3_000
-    while (f.proc.executor.timems < end) {
-      for (const peer of ['c', 'd']) {
-        for (const item of messages(out, 'append', peer)) {
-          f.rpc({ type: 'ack', cid: item.cid, term: f.proc.engine.term, seq: item.seqP + 1n }, peer)
+    let rel = envelope(out, 'repair_release', 'b')
+    t.ok(rel, 'initial repair_release sent on repair end')
+    t.ok(rel.session.seq !== undefined, 'repair_release carries boundary seq')
+    const delays = []
+    for (let i = 0; i < 10; i++) {
+      f.rpc({ type: 'err', cid: rel.cid, term: rel.session.term, code: Err.SEND_ERROR, message: 'offline' }, 'b')
+      const timer = f.proc.engine.repairReleases.get('b')?.timer
+      t.ok(timer, `attempt ${i + 1}: release timer remains armed past old caps`)
+      const due = f.proc.executor.timers.get(timer).due
+      delays.push(due - f.proc.executor.timems)
+      rel = null
+      while (f.proc.executor.timems < due) {
+        const next = Math.min(due, f.proc.executor.timems + 250)
+        out = f.tick(next)
+        for (const peer of ['c', 'd']) {
+          for (const item of messages(out, 'append', peer)) {
+            f.rpc({ type: 'ack', cid: item.cid, term: f.proc.engine.term, seq: item.seqP + 1n }, peer)
+          }
         }
+        rel = rel ?? envelope(out, 'repair_release', 'b')
       }
-      out = f.tick(f.proc.executor.timems + 100)
-      count += messages(out, 'repair_release', 'b').length
+      t.ok(rel, `attempt ${i + 2}: release retries until acknowledged`)
     }
-    t.ok(count >= 2 && count <= 8, `bounded timeout retries (${count})`)
-    t.equal([...f.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 0,
-      'expired follower release is removed')
+    t.deepEqual(delays.slice(0, 6), [100, 200, 400, 800, 1000, 1000],
+      'release retry delay doubles from retryms and caps at electionTimeout')
+    f.rpc({ type: 'ack', cid: rel.cid, term: rel.session.term }, 'b')
+    t.equal(f.proc.engine.repairReleases.has('b'), false, 'ACK clears the follower release')
   } finally { f.close() }
 
-  // 2. Rapid SEND_ERROR retries stop at 8 attempts and rapid repairs cap per-follower entries at 4.
+  // 2. Cancelling in PHASE_DRAINING emits no repair_release, and newer repairs replace the 1 slot per peer.
   const f2 = fixture(undefined, { electionTimeout: 5_000, appendTimeout: 20, repairTimeout: 80 })
   try {
-    f2.begin()
-    const session = f2.getSession()
-    let out = f2.rpcRepair('repair_cancel', { session })
-    let attempts = 0
-    for (let i = 0; i < 15; i++) {
-      const rel = envelope(out, 'repair_release', 'b')
-      if (!rel) { break }
-      attempts += 1
-      f2.rpc({ type: 'err', cid: rel.cid, term: session.term, code: Err.SEND_ERROR, message: 'offline' }, 'b')
-      out = f2.tick(f2.proc.executor.timems + f2.proc.engine.retryms)
-    }
-    t.equal(attempts, 8, 'rapid SEND_ERROR retries stop at 8 attempts')
+    const attempt1 = attemptId('draining-cancel')
+    f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt: attempt1, repairPages: 2 })
+    // Queue a pending CMD before cancelling? Even without one, pumpLeader appended repair_begin already;
+    // cancel right after a repair that did NOT append repair_begin by blocking with a pending CMD.
+    const draining = fixture(undefined, { electionTimeout: 5_000, appendTimeout: 20, repairTimeout: 80 })
+    try {
+      draining.input('append', { clientId: rpcId('busy'), items: [Buffer.from('item')] })
+      const attempt = attemptId('blocked-in-draining')
+      draining.rpcRepair('repair_request', { term: draining.proc.engine.term, attempt, repairPages: 2 })
+      t.equal(draining.proc.engine.donor.phase, 'draining')
+      const cancelled = draining.rpcRepair('repair_cancel', {
+        session: { target: 'e', attempt, leader: 'a', term: draining.proc.engine.term },
+      })
+      t.equal(messages(cancelled, 'repair_release', 'b').length, 0,
+        'cancelling before repair_begin is appended sends no repair_release')
+      t.equal(draining.proc.engine.repairReleases.size, 0)
+    } finally { draining.close() }
 
-    for (let i = 0; i < 6; i++) {
-      const attempt = attemptId(`rapid-${i}`)
-      f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt, repairPages: 2 })
-      f2.rpcRepair('repair_cancel', { session: { target: 'e', attempt, leader: 'a', term: f2.proc.engine.term } })
-    }
-    t.equal([...f2.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 4,
-      'pending releases per follower are capped at 4')
+    // Two appended repairs in the same term keep only 1 pending release per follower (the latest seq).
+    f2.rpcRepair('repair_cancel', {
+      session: { target: 'e', attempt: attempt1, leader: 'a', term: f2.proc.engine.term },
+    })
+    const firstSeq = f2.proc.engine.repairReleases.get('b').session.seq
+    const attempt2 = attemptId('second-appended')
+    f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt: attempt2, repairPages: 2 })
+    f2.rpcRepair('repair_cancel', {
+      session: { target: 'e', attempt: attempt2, leader: 'a', term: f2.proc.engine.term },
+    })
+    const secondSeq = f2.proc.engine.repairReleases.get('b').session.seq
+    t.ok(secondSeq > firstSeq, 'newer repair replaces the earlier pending release for the follower')
+    t.equal(f2.proc.engine.repairReleases.size, 3, 'at most one pending release per non-target follower')
   } finally { f2.close() }
+  t.end()
+})
+
+test('followers do not pin DB1, auto-release DB2 on repairTimeout, and apply (term, seq) release watermarks', (t) => {
+  const f = protocol({ repairPages: 2, repairTimeout: 500, electionTimeout: 5_000 }, ['a', 'b', 'c', 'd', 'e'], 'd').setup()
+  try {
+    const beginEntry = (attempt) => pack({
+      type: 'repair_begin',
+      session: { target: 'e', attempt: attemptId(attempt), leader: 'a', term: 1n },
+      repairPages: 2,
+    })
+    // 1. Applying repair_begin on follower pins DB2 (not DB1) and arms local repairTimeout.
+    const r1 = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, beginEntry('first'))], commitSeq: 1n }), 'a')
+    t.equal(messages(r1, 'repair_db2_pin', 'apply').length, 1, 'follower requests DB2 pin')
+    t.equal(messages(r1, 'repair_db1_prepare', 'gate').length, 0, 'follower never prepares DB1')
+    t.ok(f.procs.every((proc) => proc._repair1.active === null), 'follower never pins DB1 readers')
+    const timer = f.proc.engine.localRepair.timer
+    t.ok(timer, 'follower arms local repairTimeout timer')
+    const due = f.proc.executor.timers.get(timer).due
+    t.equal(due, f.proc.executor.timems + 500)
+    const expired = f.tick(due)
+    t.equal(f.proc.engine.localRepair, null, 'local repairTimeout clears follower localRepair')
+    t.equal(messages(expired, 'repair_db2_release', 'apply').length, 1, 'local repairTimeout releases DB2 pin')
+
+    // 2. A higher-seq repair_release releases an older active localRepair and skips intermediate repair_begins.
+    const r2 = f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry('second'))], commitSeq: 2n }), 'a')
+    const secondSession = messages(r2, 'repair_db2_pin', 'apply')[0].session
+    t.equal(secondSession.seq, 2n)
+    const higherSession = {
+      target: 'e', attempt: attemptId('fourth'), leader: 'a', term: 1n,
+      seq: 4n, hash: Buffer.alloc(16, 4),
+    }
+    const rel = f.rpc({ type: 'repair_release', cid: 99n, session: higherSession }, 'a')
+    const db2Rel = messages(rel, 'repair_db2_release', 'apply')[0]
+    t.equal(db2Rel.session.attempt, secondSession.attempt,
+      'higher-seq repair_release releases the active lower-seq Apply DB2 pin')
+    t.equal(f.proc.engine.localRepair, null)
+    // Catching up on an intermediate repair_begin at seq 3 (<= watermark 4) skips pinning completely.
+    const r3 = f.rpc(append({ seqP: 2n, termP: 1n, data: [record(1n, beginEntry('third'))], commitSeq: 3n }), 'a')
+    t.equal(messages(r3, 'repair_db2_pin', 'apply').length, 0,
+      'historical repair_begin at or below retiredRepair watermark is skipped')
+
+    // 3. Stale lower-seq repair_release does NOT disturb a newer active localRepair.
+    const r4 = f.rpc(append({
+      seqP: 3n, termP: 1n,
+      data: [record(1n, beginEntry('fourth')), record(1n, beginEntry('fifth'))],
+      commitSeq: 5n,
+    }), 'a')
+    t.equal(messages(r4, 'repair_db2_pin', 'apply').length, 1, 'only seq 5 (> watermark 4) pins')
+    t.equal(f.proc.engine.localRepair.session.seq, 5n)
+    f.rpc({ type: 'repair_release', cid: 100n, session: higherSession }, 'a')
+    t.equal(f.proc.engine.localRepair?.session.seq, 5n, 'stale lower-seq repair_release leaves newer localRepair active')
+  } finally { f.close() }
   t.end()
 })

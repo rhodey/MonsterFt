@@ -18,7 +18,7 @@ This document checkpoints progress against [MODEL.md](MODEL.md) and records conc
 | **Unauthenticated `TcpCluster` frames** | Tier 2 | **Accepted (Operational)** | Handled at the network/transport boundary via WireGuard or private AWS VPC; no library-level crypto/HMAC needed. |
 | **Raft `PreVote`** *(general partition-storm hardening)* | Optional | **Deferred** | Deferred decision; if implemented on these branches, comes last. |
 | **#1** Online repair rolls back `current_term` / `voted_for` (5+ node split-brain) | Tier 1 | Queued | — |
-| **#2** Permanent follower WAL-checkpoint pin leak | Tier 1 | Queued | — |
+| **#2** Permanent follower WAL-checkpoint pin leak | Tier 1 | **Completed** | Done in MonsterFt JS & Rust (`0.9.5-model`): stopped pinning follower `DB1`s, armed local follower `repairTimeout` timer, simplified leader `releaseFollower` to 1 slot/peer with capped exponential backoff until ACK/replacement/term change, and added `(term, seq)` release watermark on followers. |
 | **#4** Single upper-bit flip in `gate.timems` freezes node clock | Tier 1 | Queued | — |
 | **#5** Broken local 2-of-3 `DB1` self-healing & zero online `DB1` scrubbing | Tier 1 | Queued | — |
 | Remaining Tier 2 items (`seq=0` digest, cache-bypass scrub, `FREE_LEAF` / gen page, `REPAIR_CORRUPT` race, `commandBytes` margin, repair per-chunk verify, `reconcileReceipt` gap, TCP length prefix, `mailboxCapacity`) | Tier 2 | Queued | — |
@@ -61,7 +61,25 @@ This item is **fully completed** in both JavaScript and Rust (and in MonsterXt w
 
 ---
 
-## 3. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
+## 3. Completed: Tier 1 Item #2 (Permanent Follower WAL-Checkpoint Pin Leak)
+
+> **`MODEL.md` Tier 1 #2:** `[New — CRITICAL AVAILABILITY] Permanent Follower WAL-Checkpoint Pin Leak`
+
+This item is **fully completed** in MonsterFt across both JavaScript and Rust (MonsterXt does not pin follower snapshots and is unaffected):
+
+- **Locations:** [src/repair/repair-engine.js](src/repair/repair-engine.js), [rust/src/repair/engine.rs](rust/src/repair/engine.rs)
+- **Changes:**
+  1. **Stopped pinning follower `DB1`s:** `pinAfterCommit` is now only set when `session.leader === this.id` (matching `requestRepairDb1Prepare`), eliminating 3 unused SQLite read transactions on every follower during online repair.
+  2. **Local follower `repairTimeout` backstop:** When a follower pins `DB2` on `repair_begin`, it arms a deterministic `Executor` timer for `repairTimeout` (cancelled on `releaseLocal`) so a follower `DB2` WAL pin can never leak past `repairTimeout` even if `repair_release` is never delivered.
+  3. **Simplified `O(N)` leader `releaseFollower` (removed hardcoded caps/deadlines):**
+     - Deleted `MAX_RELEASE_ATTEMPTS = 8`, `MAX_FOLLOWER_RELEASES = 4`, and the `2 × electionTimeout` (3-second) wall-clock cutoff.
+     - Leader records `(seq, hash)` on `donor.session` immediately when `repair_begin` is appended, skips sending `repair_release` if a repair ends during `PHASE_DRAINING` before `repair_begin` was appended, and keeps at most **1 pending release per follower** (keyed by peer ID; newer repairs supersede earlier ones).
+     - Retries `repair_release` on transient errors (`RPC_TIMEOUT` / `SEND_ERROR`) with capped exponential backoff (`retryms` doubling up to `electionTimeout`) until ACK, non-transient error (`TERM_DIFF`), replacement by a higher-`seq` release, or leadership/term change.
+  4. **Follower `(term, seq)` release watermark:** Followers track the highest released `seq` for the current `(term, leader)` (`retiredRepair` / `retired_watermark`, reset on `leaderChanged()`). A higher-`seq` `repair_release` releases any active lower-`seq` `localRepair` (closing its `Apply` `DB2` pin) and skips pinning intermediate already-finished `repair_begin` entries during catch-up, while stale lower-`seq` releases leave newer active repairs untouched.
+
+---
+
+## 4. Planned Architecture: 3-Physical-Core CPU Pinning for `procA/B/C`
 
 ### Why CPU Pinning (Instead of `SYNC.reports` + Pairwise MACs)
 
@@ -89,19 +107,18 @@ Adding pairwise keyed BLAKE3 + `SYNC.reports` would only protect `SYNC` aggregat
 
 ---
 
-## 4. Operational & Deferred Decisions
+## 5. Operational & Deferred Decisions
 
 - **Cluster Transport Authentication (`TcpCluster`):** **Accepted as an operational boundary.** Production clusters run over WireGuard or an isolated private AWS VPC; no library-level transport MAC/HMAC layer is planned.
 - **Raft `PreVote`:** **Deferred.** Standard Raft `PreVote` (Ongaro §9.6) remains a desirable standalone improvement for partition-storm protection, but is not required for `SYNC` hardening now that we are using 3-core pinning. If implemented on these branches, it will come last.
 
 ---
 
-## 5. Queued Items from `MODEL.md` (Pending Detailed Design)
+## 6. Queued Items from `MODEL.md` (Pending Detailed Design)
 
 The following items from [MODEL.md](MODEL.md) remain queued for subsequent planning passes:
 
 - **Tier 1 #1:** Online repair `current_term` / `voted_for` rollback (5+ node split-brain).
-- **Tier 1 #2:** Permanent follower WAL-checkpoint pin leak (`localRepair` deadline + stop pinning follower `DB1`s).
 - **Tier 1 #4:** `gate.timems` single upper-bit flip clock freeze (monotonic delta + bounded step validation in Procs).
 - **Tier 1 #5:** Local 2-of-3 `DB1` self-healing on startup/runtime + online `DB1` scrubbing.
 - **Tier 2:** Remaining SEU & protocol hardening gaps (`seq=0` canonical digest + `SYNC`, cache-bypassing `DB2` scrub, `FREE_LEAF` reads + generation-page validation, `REPAIR_CORRUPT` exit-vs-IPC race, `commandBytes` envelope margin, per-chunk repair verification + `repair_cancel` reliability, `reconcileReceipt` post-pruning gap, TCP framing length checksum, startup `mailboxCapacity` eviction).

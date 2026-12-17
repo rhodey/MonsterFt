@@ -430,7 +430,9 @@ fn release_before_boundary_replay_prevents_reopening_retired_snapshot() {
 
 #[test]
 fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
-    let mut f = Protocol::new(options());
+    let mut opts = options();
+    opts.repair.timeout = 2_000;
+    let mut f = Protocol::new(opts);
     f.setup();
     let session = RepairSession {
         target: "c".into(),
@@ -1081,88 +1083,110 @@ fn repair_request_rejects_group_size_exceeding_local_limit() {
 }
 
 #[test]
-fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower_limit() {
-    // 1. Timeout retries stop once the 2 * election_timeout (3000ms) deadline is reached.
-    // Default options(): election_timeout=1500, rpc_timeout=450, retry=150 (600ms/cycle -> 5 attempts).
+fn follower_release_retries_back_off_until_ack_replacement_or_term_change() {
+    // 1. Retries do not stop after 2 * election_timeout or 8 attempts; they back off up to election_timeout.
     let mut f = leader();
     let term = f.status.as_ref().unwrap().term;
     let (_session, _) = boundary(&mut f);
     let mut out = f.tick(f.clock + 201);
-    let mut releases = named(&out, "b", "repair_release").len();
-    assert_eq!(releases, 1);
-    let end = f.clock + 3_600;
-    while f.clock < end {
-        for msg in named(&out, "c", "append") {
-            let cid = rpc::field(&msg, "cid").unwrap().as_u64().unwrap();
-            let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
-            f.rpc(
-                "c",
-                Rpc::Ack {
-                    cid,
-                    term,
-                    seq: Some(seq_p + 1),
-                    cmd_seq: None,
-                    results: None,
-                },
-            );
-        }
-        out = f.tick(f.clock + 50);
-        releases += named(&out, "b", "repair_release").len();
-    }
-    assert_eq!(f.status.as_ref().unwrap().state, State::Leader);
-    assert_eq!(releases, 5);
-    // No more retries after the deadline window has elapsed.
-    let later = f.tick(f.clock + 1_000);
-    assert!(named(&later, "b", "repair_release").is_empty());
-
-    // 2. Rapid synchronous SEND_ERROR retries stop at 8 attempts.
-    let mut f2 = leader();
-    let term2 = f2.status.as_ref().unwrap().term;
-    let (session2, _) = boundary(&mut f2);
-    let mut out2 = send(
-        &mut f2,
-        "c",
-        RepairMessage::RepairCancel {
-            cid: rcid("cancel-cap"),
-            session: session2,
-        },
+    let mut rel = named(&out, "b", "repair_release").remove(0);
+    assert!(
+        rpc::field(rpc::field(&rel, "session").unwrap(), "seq")
+            .and_then(Value::as_i64)
+            .is_some(),
+        "repair_release carries boundary seq"
     );
-    let mut attempts = 0;
-    for _ in 0..20 {
-        for msg in named(&out2, "c", "append") {
-            let cid = rpc::field(&msg, "cid").unwrap().as_u64().unwrap();
-            let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
-            f2.rpc(
-                "c",
-                Rpc::Ack {
-                    cid,
-                    term: term2,
-                    seq: Some(seq_p + 1),
-                    cmd_seq: None,
-                    results: None,
-                },
-            );
-        }
-        let rels = named(&out2, "b", "repair_release");
-        if rels.is_empty() {
-            break;
-        }
-        attempts += rels.len();
-        let rel_cid = rpc::field(&rels[0], "cid").unwrap().as_u64().unwrap();
-        f2.rpc(
+    let expected_delays = [150u64, 300, 600, 1200, 1500, 1500, 1500, 1500, 1500, 1500];
+    for delay in expected_delays {
+        let rel_cid = rpc::field(&rel, "cid").unwrap().as_u64().unwrap();
+        f.rpc(
             "b",
             Rpc::Err {
                 cid: rel_cid,
-                term: term2,
+                term,
                 error: Error::new(Code::SendError, "offline"),
                 log_seq: None,
             },
         );
-        out2 = f2.tick(f2.clock + 150);
+        let target = f.clock + delay;
+        let mut next_rel = None;
+        while f.clock < target {
+            let step = (f.clock + 250).min(target);
+            out = f.tick(step);
+            for msg in named(&out, "c", "append") {
+                let cid = rpc::field(&msg, "cid").unwrap().as_u64().unwrap();
+                let seq_p = rpc::field(&msg, "seqP").unwrap().as_i64().unwrap();
+                f.rpc(
+                    "c",
+                    Rpc::Ack {
+                        cid,
+                        term,
+                        seq: Some(seq_p + 1),
+                        cmd_seq: None,
+                        results: None,
+                    },
+                );
+            }
+            if f.clock < target {
+                assert!(
+                    named(&out, "b", "repair_release").is_empty(),
+                    "release waits for backoff delay {delay}"
+                );
+            } else {
+                next_rel = named(&out, "b", "repair_release").pop();
+            }
+        }
+        rel = next_rel.expect("release retries at backoff deadline");
     }
-    assert_eq!(attempts, 8);
+    let final_cid = rpc::field(&rel, "cid").unwrap().as_u64().unwrap();
+    f.rpc(
+        "b",
+        Rpc::Ack {
+            cid: final_cid,
+            term,
+            seq: None,
+            cmd_seq: None,
+            results: None,
+        },
+    );
+    let later = f.tick(f.clock + 2_000);
+    assert!(named(&later, "b", "repair_release").is_empty());
 
-    // 3. Rapid repeated repairs cap pending releases per offline follower at 4 (evicting oldest).
+    // 2. Cancelling in Phase::Draining emits no repair_release, and repeated appended repairs keep 1 slot per follower.
+    let mut f2 = leader();
+    let term2 = f2.status.as_ref().unwrap().term;
+    f2.input(Input::Append {
+        client_id: rcid("busy"),
+        items: vec![bytes::Bytes::from_static(b"item")],
+    });
+    let draining_attempt = cid("draining-cancel");
+    send(
+        &mut f2,
+        "c",
+        RepairMessage::RepairRequest {
+            cid: rcid("req-draining"),
+            term: term2,
+            attempt: draining_attempt.clone(),
+            repair_pages: 4,
+        },
+    );
+    let draining_cancel = send(
+        &mut f2,
+        "c",
+        RepairMessage::RepairCancel {
+            cid: rcid("can-draining"),
+            session: RepairSession {
+                target: "c".into(),
+                attempt: draining_attempt,
+                leader: "a".into(),
+                term: term2,
+                seq: None,
+                hash: None,
+            },
+        },
+    );
+    assert!(named(&draining_cancel, "b", "repair_release").is_empty());
+
     let mut f3 = leader();
     let term3 = f3.status.as_ref().unwrap().term;
     for i in 0..6 {
@@ -1183,7 +1207,7 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
             "c",
             RepairMessage::RepairCancel {
                 cid: rcid(&format!("can-{i}")),
-                session: monsterft::repair::types::RepairSession {
+                session: RepairSession {
                     target: "c".into(),
                     attempt,
                     leader: "a".into(),
@@ -1195,10 +1219,117 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
         );
         assert_eq!(named(&cancel_out, "b", "repair_release").len(), 1);
     }
-    // Advance past one rpc_timeout (450ms) + retry (150ms) to trigger one retry wave; at most 4 attempts remain active for b.
+    // Only the latest release (1 slot per follower) retries after rpc_timeout (450ms) + retry (150ms).
     f3.tick(f3.clock + 450);
     let retry_wave = f3.tick(f3.clock + 150);
-    assert_eq!(named(&retry_wave, "b", "repair_release").len(), 4);
+    assert_eq!(named(&retry_wave, "b", "repair_release").len(), 1);
+}
+
+#[test]
+fn follower_auto_releases_db2_on_repair_timeout_and_enforces_seq_watermark() {
+    let mut opts = options();
+    opts.repair.timeout = 500;
+    opts.election_timeout = 5_000;
+    let mut f = Protocol::new(opts);
+    f.setup();
+    let make_begin = |attempt: &str| LogEntry {
+        term: 1,
+        entry: wire::encode_payload(&Entry::RepairBegin {
+            session: RepairSession {
+                target: "c".into(),
+                attempt: cid(attempt),
+                leader: "b".into(),
+                term: 1,
+                seq: None,
+                hash: None,
+            },
+            repair_pages: 4,
+        })
+        .unwrap(),
+    };
+
+    // 1. Applying repair_begin on follower pins DB2 (never DB1) and auto-releases at repairTimeout.
+    let r1 = f.rpc("b", append(1, 0, 1, 1, Some(vec![make_begin("first")])));
+    assert_eq!(named(&r1, "apply", "repair_db2_pin").len(), 1);
+    assert!(named(&r1, "gate", "repair_db1_prepare").is_empty());
+    let now = f.clock;
+    assert!(
+        named(&f.tick(now + 499), "apply", "repair_db2_release").is_empty(),
+        "DB2 pin stays open before repairTimeout"
+    );
+    let expired = f.tick(now + 500);
+    assert_eq!(
+        named(&expired, "apply", "repair_db2_release").len(),
+        1,
+        "follower local repairTimeout releases DB2 pin without repair_release"
+    );
+
+    // 2. Higher-seq repair_release releases an active lower-seq pin and skips intermediate repair_begins.
+    let r2 = f.rpc("b", append(1, 1, 1, 2, Some(vec![make_begin("second")])));
+    let second_pin = named(&r2, "apply", "repair_db2_pin").remove(0);
+    let second_session: RepairSession =
+        rmpv::ext::from_value(rpc::field(&second_pin, "session").unwrap().clone()).unwrap();
+    assert_eq!(second_session.seq, Some(2));
+    let higher_session = RepairSession {
+        target: "c".into(),
+        attempt: cid("fourth"),
+        leader: "b".into(),
+        term: 1,
+        seq: Some(4),
+        hash: Some([4; 16]),
+    };
+    let rel = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairRelease {
+            cid: rcid("rel-4"),
+            session: higher_session.clone(),
+        },
+    );
+    let db2_rel = named(&rel, "apply", "repair_db2_release").remove(0);
+    let rel_session: RepairSession =
+        rmpv::ext::from_value(rpc::field(&db2_rel, "session").unwrap().clone()).unwrap();
+    assert_eq!(
+        rel_session.attempt, second_session.attempt,
+        "higher-seq repair_release closes the active lower-seq Apply DB2 pin"
+    );
+    let r3 = f.rpc("b", append(1, 2, 1, 3, Some(vec![make_begin("third")])));
+    assert!(
+        named(&r3, "apply", "repair_db2_pin").is_empty(),
+        "intermediate repair_begin at or below watermark is skipped"
+    );
+
+    // 3. Stale lower-seq repair_release does not disturb a newer active localRepair.
+    let r4 = f.rpc(
+        "b",
+        append(
+            1,
+            3,
+            1,
+            5,
+            Some(vec![make_begin("fourth"), make_begin("fifth")]),
+        ),
+    );
+    assert_eq!(named(&r4, "apply", "repair_db2_pin").len(), 1);
+    let fifth_pin = named(&r4, "apply", "repair_db2_pin").remove(0);
+    let fifth_session: RepairSession =
+        rmpv::ext::from_value(rpc::field(&fifth_pin, "session").unwrap().clone()).unwrap();
+    assert_eq!(fifth_session.seq, Some(5));
+    let stale_rel = send(
+        &mut f,
+        "b",
+        RepairMessage::RepairRelease {
+            cid: rcid("rel-4-stale"),
+            session: higher_session,
+        },
+    );
+    let stale_db2_rel = named(&stale_rel, "apply", "repair_db2_release").remove(0);
+    let stale_rel_session: RepairSession =
+        rmpv::ext::from_value(rpc::field(&stale_db2_rel, "session").unwrap().clone()).unwrap();
+    assert_ne!(
+        stale_rel_session.attempt, fifth_session.attempt,
+        "stale lower-seq repair_release leaves newer active localRepair intact"
+    );
 }
 
 #[test]

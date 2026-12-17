@@ -1,9 +1,10 @@
 import { MonsterEngine } from '../monster.js'
-import { LEADER } from '../raft.js'
+import { CANDIDATE, LEADER } from '../raft.js'
 import * as Err from '../error.js'
 import * as util from '../util.js'
 import { pack } from 'msgpackr'
 import { errorFromWire, errorToWire } from '../wire.js'
+import * as utilm from '../utilm.js'
 import * as utilr from './utilr.js'
 
 const PHASE_DRAINING = 'draining'
@@ -11,8 +12,6 @@ const PHASE_COMMITTING = 'committing'
 const PHASE_PINNING = 'pinning'
 const PHASE_VOTING = 'voting'
 const PHASE_READY = 'ready'
-const MAX_RELEASE_ATTEMPTS = 8
-const MAX_FOLLOWER_RELEASES = 4
 
 const failed = (message, code=Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
 const contextKey = (report) => pack([
@@ -49,6 +48,7 @@ class RepairEngine extends MonsterEngine {
     this.db2Reads = new Map()
     this.db2Releases = new Map()
     this.repairRetired = new Set()
+    this.retiredRepair = null
     this.repairReleases = new Map()
     this.readyRepair = null
     this.nextRepair = null
@@ -133,14 +133,18 @@ class RepairEngine extends MonsterEngine {
       this.endRepair(false)
     }
     if (this.localRepair && (this.localRepair.session.term !== this.term ||
-        this.state === 'candidate' || this.leader !== this.localRepair.session.leader)) {
+        this.state === CANDIDATE || this.leader !== this.localRepair.session.leader)) {
       this.releaseLocal(this.localRepair.session)
     }
+    if (this.retiredRepair && (this.retiredRepair.term !== this.term ||
+        this.state === CANDIDATE || this.leader !== this.retiredRepair.leader)) {
+      this.retiredRepair = null
+    }
     if (this.state !== LEADER) { this.nextRepair = null }
-    for (const [key, release] of this.repairReleases) {
+    for (const [to, release] of this.repairReleases) {
       if (this.state !== LEADER || release.session.term !== this.term) {
         this.executor.cancel(release.timer)
-        this.repairReleases.delete(key)
+        this.repairReleases.delete(to)
       }
     }
     this.executor.cancel(this.scrubTimer)
@@ -176,6 +180,24 @@ class RepairEngine extends MonsterEngine {
 
   applyBlocked() { return this.localRepair?.blocked === true }
 
+  isRepairRetired(session) {
+    if (this.repairRetired.has(utilr.attemptKey(session))) { return true }
+    return this.retiredRepair !== null &&
+      this.retiredRepair.term === session.term &&
+      this.retiredRepair.leader === session.leader &&
+      session.seq !== undefined && session.seq <= this.retiredRepair.seq
+  }
+
+  retireRepair(session) {
+    this.repairRetired.add(utilr.attemptKey(session))
+    if (session.seq !== undefined) {
+      if (!this.retiredRepair || this.retiredRepair.term !== session.term ||
+          this.retiredRepair.leader !== session.leader || session.seq > this.retiredRepair.seq) {
+        this.retiredRepair = { term: session.term, leader: session.leader, seq: session.seq }
+      }
+    }
+  }
+
   applyControl(record, seq, hash, entry) {
     if (entry.type !== 'repair_begin') { return false }
     utilr.validateRepairBegin(entry, this.nodes, record.term)
@@ -188,16 +210,22 @@ class RepairEngine extends MonsterEngine {
     this.advanceApplied(seq, hash)
     const session = { ...entry.session, seq, hash }
     if (session.target === this.id || session.term !== this.term ||
-        session.leader !== this.leader || this.repairRetired.has(utilr.attemptKey(session))) {
+        session.leader !== this.leader || this.isRepairRetired(session)) {
       this.executor.enqueue(() => this.applyNextReady())
       return true
     }
     if (this.localRepair) { this.releaseLocal(this.localRepair.session) }
     const local = { session, pages: entry.repairPages, receipt: this.lastReceipt, blocked: true,
       info: null, db1: null, report: null, failed: false,
-      db2PinCid: null, db2InventoryCid: null, db1PrepareCid: null }
+      db2PinCid: null, db2InventoryCid: null, db1PrepareCid: null, timer: null }
     this.localRepair = local
-    this.pinAfterCommit = session
+    if (session.leader === this.id) {
+      this.pinAfterCommit = session
+    } else {
+      local.timer = this.executor.after(this.repair.repairTimeout, () => {
+        if (this.localRepair === local) { this.releaseLocal(local.session) }
+      })
+    }
     if (this.donor && utilr.sameAttempt(this.donor.session, session)) {
       this.donor.session = session
       this.donor.phase = PHASE_PINNING
@@ -412,10 +440,12 @@ class RepairEngine extends MonsterEngine {
           !donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
           this.pendingCommand || this.leaderCommand || this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
       donor.phase = PHASE_COMMITTING
-      this.appendEntry(pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages }), (error) => {
+      const payload = pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages })
+      const seq = this.appendEntry(payload, (error) => {
         if (this.donor !== donor) { return }
         if (error) { this.warn(error) }
       })
+      donor.session = { ...donor.session, seq, hash: utilm.digestEntry(this.term, payload) }
       return
     }
     if (this.donor && [PHASE_COMMITTING, PHASE_PINNING].includes(this.donor.phase)) { return }
@@ -477,7 +507,10 @@ class RepairEngine extends MonsterEngine {
     this.repairRetired.add(utilr.attemptKey(session))
     this.proc._repair1.release(session)
     if (this.pinAfterCommit && utilr.sameAttempt(this.pinAfterCommit, session)) { this.pinAfterCommit = null }
-    if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) { this.localRepair = null }
+    if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) {
+      this.executor.cancel(this.localRepair.timer)
+      this.localRepair = null
+    }
     for (const [cid, read] of this.db2Reads) {
       if (utilr.sameAttempt(read.session, session)) { this.db2Reads.delete(cid) }
     }
@@ -489,32 +522,24 @@ class RepairEngine extends MonsterEngine {
   }
 
   releaseFollower(to, session) {
-    const key = `${utilr.attemptKey(session)}:${to}`
-    if (this.repairReleases.has(key)) { return }
-    const pending = [...this.repairReleases.entries()].filter(([, r]) => r.to === to)
-    while (pending.length >= MAX_FOLLOWER_RELEASES) {
-      const [oldKey, old] = pending.shift()
-      this.executor.cancel(old.timer)
-      this.repairReleases.delete(oldKey)
+    const existing = this.repairReleases.get(to)
+    if (existing) {
+      if (existing.session.seq >= session.seq) { return }
+      this.executor.cancel(existing.timer)
     }
-    const release = {
-      to,
-      session,
-      timer: null,
-      attempts: 0,
-      deadline: this.now + this.opts.electionTimeout * 2,
-    }
-    this.repairReleases.set(key, release)
+    const release = { to, session, timer: null, delay: this.retryms }
+    this.repairReleases.set(to, release)
     const send = () => {
-      if (this.repairReleases.get(key) !== release || this.state !== LEADER || this.term !== session.term) { return }
+      if (this.repairReleases.get(to) !== release || this.state !== LEADER || this.term !== session.term) { return }
       release.timer = null
-      release.attempts += 1
       this.request(to, { type: 'repair_release', session }, this.rpcTimeout, (error) => {
-        if (this.repairReleases.get(key) !== release) { return }
-        if (!error || release.attempts >= MAX_RELEASE_ATTEMPTS || this.now + this.retryms >= release.deadline) {
-          this.repairReleases.delete(key)
+        if (this.repairReleases.get(to) !== release) { return }
+        if (!error || (error.code !== Err.RPC_TIMEOUT && error.code !== Err.SEND_ERROR)) {
+          this.repairReleases.delete(to)
         } else {
-          release.timer = this.executor.after(this.retryms, send)
+          const delay = release.delay
+          release.delay = Math.min(this.opts.electionTimeout, delay * 2)
+          release.timer = this.executor.after(delay, send)
         }
       })
     }
@@ -530,8 +555,10 @@ class RepairEngine extends MonsterEngine {
     this.releaseLocal(donor.session)
     if (this.state === LEADER && this.term === donor.session.term) {
       this.restoreReplication(donor.session.target)
-      for (const to of this.nodes) {
-        if (to !== this.id && to !== donor.session.target) { this.releaseFollower(to, donor.session) }
+      if (donor.phase !== PHASE_DRAINING) {
+        for (const to of this.nodes) {
+          if (to !== this.id && to !== donor.session.target) { this.releaseFollower(to, donor.session) }
+        }
       }
       if (success && donor.nominee) { this.nextRepair = { target: donor.session.target, next: donor.nominee, due: false } }
       this.executor.enqueue(() => this.pumpLeader())
@@ -634,7 +661,11 @@ class RepairEngine extends MonsterEngine {
         if (session.leader !== from || session.term !== this.term || this.leader !== from) {
           throw failed('repair leader changed', Err.TERM_DIFF)
         }
-        this.releaseLocal(session, (error) => error ? this.rpcError(from, cid, error) : this.repairAck(from, cid))
+        this.retireRepair(session)
+        const target = this.localRepair && session.seq !== undefined &&
+            this.localRepair.session.seq <= session.seq
+          ? this.localRepair.session : session
+        this.releaseLocal(target, (error) => error ? this.rpcError(from, cid, error) : this.repairAck(from, cid))
         return
       }
       if (message.type === 'repair_pinned' || message.type === 'repair_report') {

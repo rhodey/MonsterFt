@@ -102,10 +102,14 @@ test('lost installed notifications can elect a new leader and release every repa
     const target = c.makeNode(targetId)
     await target.gate.repair(context)
     const donors = [...c.nodes.values()].filter((node) => node.gate.id !== targetId)
-    const readers = donors.flatMap((node) => [
-      ...roles.map((role) => node[role]._repair1.active.image), node.apply._repair.snapshot.image,
-    ])
-    t.equal(readers.length, 8, 'the donor and verifier each hold three DB1 readers and one DB2 reader')
+    const followers = donors.filter((node) => node.gate.id !== leader.id)
+    t.ok(followers.every((node) => roles.every((role) => node[role]._repair1.active === null)),
+      'followers do not pin DB1 readers during online repair')
+    const readers = [
+      ...roles.map((role) => c.nodes.get(leader.id)[role]._repair1.active.image),
+      ...donors.map((node) => node.apply._repair.snapshot.image),
+    ]
+    t.equal(readers.length, 5, 'leader holds three DB1 readers and each donor/verifier holds one DB2 reader')
     t.ok(readers.every((image) => image.db.isOpen), 'repair readers remain open until completion is learned')
     await target.gate.open()
     t.equal(notifications, 1, 'the first installed request is lost before reaching the donor')
