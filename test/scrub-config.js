@@ -121,13 +121,18 @@ test('startup carries a bounded page count from Apply ready to ordered Proc star
   const ready = { type: 'ready', cid: rpcId('ready') }
   const reply = { type: 'ack', cid: rpcId('ready'), pageCount: 4 }
   t.equal(utilm.validateLocalAckErr(reply, ready, 'apply'), reply, 'ready returns the initial DB2 size')
-  const start = { type: 'start', cid: rpcId('start'), tickCount: 1n, timems: 0, pageCount: reply.pageCount }
-  t.equal(utilm.parseProcRequest(start, 'a', nodes).message, start,
-    'the same size travels in the existing ordered start input')
+  const start = { type: 'start', cid: rpcId('start'), tickCount: 1n, timems: 0, frame: wire.encodeFrame(reply) }
+  const parsed = utilm.parseProcRequest(start, 'a', nodes)
+  t.equal(parsed.message, start, 'the raw ready frame travels in the existing ordered start input')
+  t.equal(parsed.pageCount, reply.pageCount, 'Proc verifies and extracts the initial DB2 size directly')
+  const tampered = Buffer.from(start.frame)
+  tampered[tampered.length - 1] ^= 0xff
+  t.throws(() => utilm.parseProcRequest({ ...start, frame: tampered }, 'a', nodes),
+    illegal(Err.FRAME_CORRUPT), 'a corrupted start ready frame fails checksum verification')
   for (const pageCount of [undefined, 0, -1, 1.5, 0xffffffff, 4n]) {
     t.throws(() => utilm.validateLocalAckErr({ ...reply, pageCount }, ready, 'apply'),
       illegal(Err.RPC_ILLEGAL), 'invalid ready size is rejected')
-    t.throws(() => utilm.parseProcRequest({ ...start, pageCount }, 'a', nodes),
+    t.throws(() => utilm.parseProcRequest({ ...start, frame: wire.encodeFrame({ ...reply, pageCount }) }, 'a', nodes),
       illegal(Err.RPC_ILLEGAL), 'invalid size cannot enter ordered protocol state')
   }
   t.end()

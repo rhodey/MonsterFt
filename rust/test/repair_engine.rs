@@ -96,6 +96,48 @@ fn boundary(f: &mut Protocol) -> (RepairSession, Value) {
     (session, pin)
 }
 
+fn repair_ack_frame<T: serde::Serialize>(
+    cid: u64,
+    session: &RepairSession,
+    body: &T,
+) -> bytes::Bytes {
+    let Value::Map(mut fields) =
+        wire::decode_payload(&wire::encode_payload(body).unwrap()).unwrap()
+    else {
+        panic!("expected map")
+    };
+    fields.push(("type".into(), "ack".into()));
+    fields.push(("cid".into(), cid.into()));
+    fields.push((
+        "session".into(),
+        wire::decode_payload(&wire::encode_payload(session).unwrap()).unwrap(),
+    ));
+    wire::encode_frame(&Value::Map(fields)).unwrap()
+}
+
+fn repair_err_frame(cid: u64, session: &RepairSession, error: &Error) -> bytes::Bytes {
+    let Value::Map(mut fields) =
+        wire::decode_payload(&wire::encode_payload(error).unwrap()).unwrap()
+    else {
+        panic!("expected map")
+    };
+    fields.push(("type".into(), "err".into()));
+    fields.push(("cid".into(), cid.into()));
+    fields.push((
+        "session".into(),
+        wire::decode_payload(&wire::encode_payload(session).unwrap()).unwrap(),
+    ));
+    wire::encode_frame(&Value::Map(fields)).unwrap()
+}
+
+fn inventory_result_frame(reply: RepairResult) -> bytes::Bytes {
+    wire::encode_frame(&monsterft::repair::types::RepairInventoryNotice {
+        kind: "repair_db2_inventory_result".into(),
+        reply,
+    })
+    .unwrap()
+}
+
 #[test]
 fn local_append_failure_during_repair_pinned_stops_all_three_procs() {
     use monsterft::repair::{pages::ImageInfo, types::PinInfo};
@@ -111,12 +153,11 @@ fn local_append_failure_during_repair_pinned_stops_all_three_procs() {
         receipt: f.receipt(),
     };
     f.input(Input::Repair(RepairInput::RepairDb2PinResult {
-        reply: RepairResult {
-            cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
-            session: session.clone(),
-            result: Some(wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap()),
-            error: None,
-        },
+        frame: repair_ack_frame(
+            rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
+            &session,
+            &result,
+        ),
     }));
     let queued = f.input(Input::Append {
         client_id: rcid("queued-command"),
@@ -329,12 +370,11 @@ fn committed_boundary_pins_both_databases_and_pin_failure_makes_quorum_impossibl
     assert!(session.seq.is_some());
     assert!(session.hash.is_some());
     let out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
-        reply: RepairResult {
-            cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
-            session: session.clone(),
-            result: None,
-            error: Some(Error::new(Code::SqliteError, "unreadable donor snapshot")),
-        },
+        frame: repair_err_frame(
+            rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
+            &session,
+            &Error::new(Code::SqliteError, "unreadable donor snapshot"),
+        ),
     }));
     // With a three-member cluster and c excluded, a failed a report leaves no
     // possible quorum even if b eventually supplies a complete good inventory.
@@ -421,12 +461,11 @@ fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
         receipt: f.receipt(),
     };
     let out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
-        reply: RepairResult {
-            cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
-            session: session.clone(),
-            result: Some(wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap()),
-            error: None,
-        },
+        frame: repair_ack_frame(
+            rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
+            &session,
+            &result,
+        ),
     }));
     let report = named(&out, "b", "repair_pinned").remove(0);
     let now = f.clock;
@@ -617,14 +656,11 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
             receipt: receipt.clone(),
         };
         let out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
-            reply: RepairResult {
-                cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
-                session: session.clone(),
-                result: Some(
-                    wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap(),
-                ),
-                error: None,
-            },
+            frame: repair_ack_frame(
+                rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
+                &session,
+                &result,
+            ),
         }));
         let inventory = named(&out, "apply", "repair_db2_inventory").remove(0);
         let result = Inventory {
@@ -632,14 +668,14 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
             hashes: vec![[7; 16]],
         };
         f.input(Input::Repair(RepairInput::RepairDb2InventoryResult {
-            reply: RepairResult {
+            frame: inventory_result_frame(RepairResult {
                 cid: rpc::field(&inventory, "cid").unwrap().as_u64().unwrap(),
                 session: session.clone(),
                 result: Some(
                     wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap(),
                 ),
                 error: None,
-            },
+            }),
         }));
         send(
             &mut f,
@@ -751,14 +787,11 @@ fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repe
             receipt: donor.receipt(),
         };
         donor.input(Input::Repair(RepairInput::RepairDb2PinResult {
-            reply: RepairResult {
-                cid: rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
-                session: session.clone(),
-                result: Some(
-                    wire::decode_payload(&wire::encode_payload(&result).unwrap()).unwrap(),
-                ),
-                error: None,
-            },
+            frame: repair_ack_frame(
+                rpc::field(&pin, "cid").unwrap().as_u64().unwrap(),
+                &session,
+                &result,
+            ),
         }));
         session
     }
@@ -1171,19 +1204,18 @@ fn follower_release_retries_are_bounded_by_deadline_attempt_cap_and_per_follower
 #[test]
 fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
     use monsterft::local::Input;
-    use monsterft::repair::types::{RepairInput, RepairResult};
+    use monsterft::repair::types::RepairInput;
 
     // 1. Non-corruption SqliteError (no corruption sql_code) aborts only the target's repair; donor stays healthy.
     let mut f = leader();
     let (session, pin_msg) = boundary(&mut f);
     let pin_cid = rpc::field(&pin_msg, "cid").unwrap().as_u64().unwrap();
     let abort_out = f.input(Input::Repair(RepairInput::RepairDb2PinResult {
-        reply: RepairResult {
-            cid: pin_cid,
-            session: session.clone(),
-            result: None,
-            error: Some(Error::new(Code::SqliteError, "transient busy")),
-        },
+        frame: repair_err_frame(
+            pin_cid,
+            &session,
+            &Error::new(Code::SqliteError, "transient busy"),
+        ),
     }));
     assert!(
         f.procs
@@ -1204,12 +1236,7 @@ fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
     corrupt.sql_code = Some(11);
     assert!(
         f2.try_input(Input::Repair(RepairInput::RepairDb2PinResult {
-            reply: RepairResult {
-                cid: pin_cid2,
-                session: session2,
-                result: None,
-                error: Some(corrupt),
-            },
+            frame: repair_err_frame(pin_cid2, &session2, &corrupt),
         }))
         .is_none()
     );

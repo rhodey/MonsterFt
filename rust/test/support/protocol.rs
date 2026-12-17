@@ -162,7 +162,16 @@ impl Protocol {
             .unwrap()
             .query_row("PRAGMA page_count", [], |row| row.get(0))
             .unwrap();
-        let out = self.try_input(Input::Start { page_count });
+        let mut ready = LocalReply::ack(rpc_id("ready"));
+        if let LocalReply::Ack {
+            page_count: count, ..
+        } = &mut ready
+        {
+            *count = Some(page_count);
+        }
+        let out = self.try_input(Input::Start {
+            frame: wire::encode_frame(&ready).unwrap(),
+        });
         if let Some(out) = &out {
             assert!(
                 executes(out).is_empty(),

@@ -48,7 +48,9 @@ function fixture() {
     timems, frame: wire.encodeFrame({ to: 'a', message: { from, ...message } }),
   })
   const outputs = (reply) => (reply.outputs ?? []).map(wire.decodePayload)
-  input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
+  input('start', { frame: wire.encodeFrame({
+    type: 'ack', cid: rpcId('ready'), pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count),
+  }) })
   return {
     proc, input, rpc, outputs,
     state: () => readDatabase(databasePaths(base).procA, readState),

@@ -482,10 +482,11 @@ test('Gate routes operation-local Apply repair failures without stopping healthy
   ]) {
     const inputs = []
     const errors = []
-    const reply = { type: 'err', cid: rpcId('release'), ...fields }
+    const reply = { type: 'err', cid: rpcId('release'), session: session(), ...fields }
+    const replyFrame = wire.encodeFrame(reply)
     let gate
     gate = new Gate('a', ['a', 'b', 'c'], () => {}, () => {
-      gate.onReceive(wire.encodeFrame(reply), 'apply')
+      gate.onReceive(replyFrame, 'apply')
     })
     gate._open = true
     gate._enqueue = (input) => inputs.push(input)
@@ -496,9 +497,9 @@ test('Gate routes operation-local Apply repair failures without stopping healthy
       } })
       gate._release(payload, wire.checksum(payload))
       await pause(0)
-      t.deepEqual(inputs, [{ type: 'repair_db2_release_result', reply: {
-        cid: reply.cid, session: session(), error: wire.errorToWire(fields.error ?? fields, false),
-      } }], 'the explicit release outcome reaches Proc')
+      t.equal(inputs.length, 1, 'the explicit release outcome reaches Proc')
+      t.equal(inputs[0].type, 'repair_db2_release_result')
+      t.ok(inputs[0].frame.equals(replyFrame), 'Gate forwards Apply release frame unchanged')
       t.ok(gate.isOpen)
       t.deepEqual(errors, [])
     } finally { gate.stop() }
@@ -510,13 +511,16 @@ test('Gate consumes inventory acceptance and orders only the explicit inventory 
   const inputs = []
   const errors = []
   let rejection = false
+  let lastRejectFrame = null
   let gate
   gate = new Gate('a', ['a', 'b', 'c'], () => {}, (_, frame) => {
     const { message } = wire.decodeFrame(frame)
     const reply = rejection
-      ? { type: 'err', cid: message.cid, code: Err.REPAIR_FAILED, message: 'snapshot unavailable' }
+      ? { type: 'err', cid: message.cid, session: message.session, code: Err.REPAIR_FAILED, message: 'snapshot unavailable' }
       : { type: 'ack', cid: message.cid, accepted: true }
-    gate.onReceive(wire.encodeFrame(reply), 'apply')
+    const encoded = wire.encodeFrame(reply)
+    if (rejection) { lastRejectFrame = encoded }
+    gate.onReceive(encoded, 'apply')
   }, { localTimeout: 20 })
   gate._open = true
   gate._enqueue = (input) => inputs.push(input)
@@ -535,16 +539,18 @@ test('Gate consumes inventory acceptance and orders only the explicit inventory 
     const outcome = { type: 'repair_db2_inventory_result', reply: {
       cid: request.cid, session: request.session, result: { pageCount: 1, hashes: Buffer.alloc(16) },
     } }
-    gate.onReceive(wire.encodeFrame(outcome), 'apply')
-    t.deepEqual(inputs, [outcome], 'asynchronous completion becomes the ordered input unchanged')
+    const outcomeFrame = wire.encodeFrame(outcome)
+    gate.onReceive(outcomeFrame, 'apply')
+    t.equal(inputs.length, 1)
+    t.equal(inputs[0].type, 'repair_db2_inventory_result')
+    t.ok(inputs[0].frame.equals(outcomeFrame), 'asynchronous completion forwards Apply frame unchanged')
     rejection = true
     request.cid = rpcId('rejected-inventory')
     release()
     await pause(0)
-    t.deepEqual(inputs[1], { type: 'repair_db2_inventory_result', reply: {
-      cid: request.cid, session: request.session,
-      error: wire.errorToWire({ code: Err.REPAIR_FAILED, message: 'snapshot unavailable' }, false),
-    } }, 'an admission error uses the same inventory outcome path')
+    t.equal(inputs.length, 2)
+    t.equal(inputs[1].type, 'repair_db2_inventory_result')
+    t.ok(inputs[1].frame.equals(lastRejectFrame), 'an admission error forwards Apply frame unchanged')
     t.ok(gate.isOpen)
   } finally { gate.stop() }
   t.end()

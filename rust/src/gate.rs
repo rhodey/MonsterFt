@@ -1070,6 +1070,7 @@ impl GateRunner {
         selection: Option<Capture>,
         state: Option<Digest>,
         page_count: Option<u32>,
+        frame: Bytes,
     ) -> Result<()> {
         if matches!(self.stage, Stage::Capture(_)) {
             self.captures
@@ -1120,7 +1121,7 @@ impl GateRunner {
                 self.startup(Stage::Ready, &["apply"])
             }
             Stage::Ready => {
-                let page_count = page_count
+                page_count
                     .filter(|count| (1..=0xffff_fffe).contains(count))
                     .ok_or_else(|| {
                         Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
@@ -1133,7 +1134,7 @@ impl GateRunner {
                 }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
-                self.queue.push_front(Input::Start { page_count });
+                self.queue.push_front(Input::Start { frame });
                 Ok(())
             }
             _ => Err(Error::new(
@@ -1398,10 +1399,12 @@ impl GateRunner {
                     "DB2 inventory sender is illegal",
                 ));
             }
-            let input: RepairInput =
+            let notice: RepairInventoryNotice =
                 wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
-            input.validate()?;
-            return self.enqueue(Input::Repair(input));
+            notice.validate()?;
+            return self.enqueue(Input::Repair(RepairInput::RepairDb2InventoryResult {
+                frame,
+            }));
         }
         let cid = envelope
             .cid
@@ -1414,40 +1417,15 @@ impl GateRunner {
         }) = self.requests.get(&key)
         {
             let request = request.clone();
-            let identity = request.identity();
-            let message: Value = wire::decode_payload(payload)?;
-            let outcome = match kind {
+            match kind {
                 "ack" => {
                     self.requests.remove(&key);
                     if matches!(request, RepairApplyRequest::RepairDb2Inventory { .. }) {
                         return Ok(());
                     }
-                    let Value::Map(fields) = message else {
-                        unreachable!()
-                    };
-                    RepairResult {
-                        cid: identity.cid,
-                        session: identity.session,
-                        error: None,
-                        result: Some(Value::Map(
-                            fields
-                                .into_iter()
-                                .filter(|(k, _)| !matches!(k.as_str(), Some("type" | "cid")))
-                                .collect(),
-                        )),
-                    }
                 }
                 "err" => {
-                    let error = local::decode_value(
-                        local::field(&message, "error").unwrap_or(&message).clone(),
-                    )?;
                     self.requests.remove(&key);
-                    RepairResult {
-                        cid: identity.cid,
-                        session: identity.session,
-                        error: Some(error),
-                        result: None,
-                    }
                 }
                 _ => {
                     return Err(Error::new(
@@ -1455,19 +1433,19 @@ impl GateRunner {
                         "Apply repair response is illegal",
                     ));
                 }
-            };
+            }
             let input = match request {
                 RepairApplyRequest::RepairDb2Pin { .. } => {
-                    RepairInput::RepairDb2PinResult { reply: outcome }
+                    RepairInput::RepairDb2PinResult { frame }
                 }
                 RepairApplyRequest::RepairDb2Inventory { .. } => {
-                    RepairInput::RepairDb2InventoryResult { reply: outcome }
+                    RepairInput::RepairDb2InventoryResult { frame }
                 }
                 RepairApplyRequest::RepairDb2Read { .. } => {
-                    RepairInput::RepairDb2ReadResult { reply: outcome }
+                    RepairInput::RepairDb2ReadResult { frame }
                 }
                 RepairApplyRequest::RepairDb2Release { .. } => {
-                    RepairInput::RepairDb2ReleaseResult { reply: outcome }
+                    RepairInput::RepairDb2ReleaseResult { frame }
                 }
             };
             return self.enqueue(Input::Repair(input));
@@ -1587,7 +1565,7 @@ impl GateRunner {
                     }
                     Ok(())
                 }
-                Purpose::Startup => self.startup_reply(&from, selection, state, page_count),
+                Purpose::Startup => self.startup_reply(&from, selection, state, page_count, frame),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
                 Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::RepairPrepare => Ok(()),

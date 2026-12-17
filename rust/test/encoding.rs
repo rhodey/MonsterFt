@@ -337,24 +337,56 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
 
 #[test]
 fn ordered_start_requires_a_supported_page_count() {
+    let make_ready = |page_count: u32| {
+        let mut ready = LocalReply::ack(rpc_id("ready"));
+        if let LocalReply::Ack {
+            page_count: count, ..
+        } = &mut ready
+        {
+            *count = Some(page_count);
+        }
+        wire::encode_frame(&ready).unwrap()
+    };
     for page_count in [1, 4, 0xffff_fffe] {
+        let frame = make_ready(page_count);
         let start = OrderedInput {
             cid: rpc_id("start"),
             tick_count: 1,
             timems: 0,
-            input: Input::Start { page_count },
+            input: Input::Start {
+                frame: frame.clone(),
+            },
         };
         let decoded: OrderedInput =
             wire::decode_frame(&wire::encode_frame(&start).unwrap()).unwrap();
         decoded.validate().unwrap();
-        assert!(matches!(decoded.input, Input::Start { page_count: count } if count == page_count));
+        assert!(
+            matches!(decoded.input, Input::Start { frame: ref got } if got == &frame
+                && monsterft::local::decode_start_frame(got).unwrap() == page_count)
+        );
     }
+    let mut tampered = make_ready(4).to_vec();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    let bad_checksum = OrderedInput {
+        cid: rpc_id("start"),
+        tick_count: 1,
+        timems: 0,
+        input: Input::Start {
+            frame: tampered.into(),
+        },
+    };
+    assert_eq!(
+        bad_checksum.validate().unwrap_err().code,
+        Some(Code::FrameCorrupt)
+    );
     for page_count in [0, u32::MAX] {
         let start = OrderedInput {
             cid: rpc_id("start"),
             tick_count: 1,
             timems: 0,
-            input: Input::Start { page_count },
+            input: Input::Start {
+                frame: make_ready(page_count),
+            },
         };
         assert_eq!(start.validate().unwrap_err().code, Some(Code::RpcIllegal));
     }

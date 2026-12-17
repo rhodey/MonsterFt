@@ -159,7 +159,7 @@ struct FollowerRelease {
 }
 #[derive(Clone, Debug)]
 pub enum RepairTask {
-    Input(RepairInput),
+    Input(DecodedRepairInput),
     Timeout(u64),
     Expire(RepairSession),
     Report {
@@ -394,9 +394,9 @@ impl Engine {
             RepairTask::Release(key) => self.send_release(ctx, &key),
         }
     }
-    fn repair_input(&mut self, ctx: &mut Context<'_>, input: RepairInput) -> Result<()> {
+    fn repair_input(&mut self, ctx: &mut Context<'_>, input: DecodedRepairInput) -> Result<()> {
         match input {
-            RepairInput::RepairDb2PinResult { reply } => {
+            DecodedRepairInput::RepairDb2PinResult { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
                     l.pin_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
@@ -441,7 +441,7 @@ impl Engine {
                 }
                 self.apply_ready(ctx)
             }
-            RepairInput::RepairDb2InventoryResult { reply } => {
+            DecodedRepairInput::RepairDb2InventoryResult { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
                     l.inventory_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
@@ -479,7 +479,7 @@ impl Engine {
                     )
                 }
             }
-            RepairInput::RepairDb1PrepareFinish { reply } => {
+            DecodedRepairInput::RepairDb1PrepareFinish { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
                     l.prepare_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
@@ -501,7 +501,7 @@ impl Engine {
                     }
                 }
             }
-            RepairInput::RepairDb2ReadResult { reply } => {
+            DecodedRepairInput::RepairDb2ReadResult { reply } => {
                 let Some(read) = self
                     .repair
                     .reads
@@ -539,7 +539,7 @@ impl Engine {
                     }
                 }
             }
-            RepairInput::RepairDb2ReleaseResult { reply } => {
+            DecodedRepairInput::RepairDb2ReleaseResult { reply } => {
                 let Some(release) = self
                     .repair
                     .releases

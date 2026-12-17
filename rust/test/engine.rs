@@ -2206,9 +2206,31 @@ fn repair_input_validates_result_payloads() -> Result<()> {
         result: Some(result),
         error: None,
     };
-    // Non-map read result must fail with RpcIllegal instead of panicking later.
+    let make_ack_frame = |extra: Vec<(Value, Value)>| {
+        let mut fields = vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), 1.into()),
+            (
+                "session".into(),
+                monsterft::wire::decode_payload(
+                    &monsterft::wire::encode_payload(&session).unwrap(),
+                )
+                .unwrap(),
+            ),
+        ];
+        fields.extend(extra);
+        monsterft::wire::encode_frame(&Value::Map(fields)).unwrap()
+    };
+    let make_inv_frame = |result: Value| {
+        monsterft::wire::encode_frame(&monsterft::repair::types::RepairInventoryNotice {
+            kind: "repair_db2_inventory_result".into(),
+            reply: make(result),
+        })
+        .unwrap()
+    };
+    // Non-map read result / missing pages must fail with RpcIllegal instead of panicking later.
     let bad_read = RepairInput::RepairDb2ReadResult {
-        reply: make(Value::Integer(1.into())),
+        frame: make_ack_frame(vec![("pages".into(), Value::Integer(1.into()))]),
     };
     assert_eq!(
         bad_read.validate().unwrap_err().code,
@@ -2216,14 +2238,14 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     );
     // Read result with illegal page number / kind.
     let bad_page = RepairInput::RepairDb2ReadResult {
-        reply: make(Value::Map(vec![(
+        frame: make_ack_frame(vec![(
             "pages".into(),
             Value::Array(vec![Value::Map(vec![
                 ("pgno".into(), 0.into()),
                 ("type".into(), 0.into()),
                 ("canonical".into(), Value::Binary(vec![0; 4])),
             ])]),
-        )])),
+        )]),
     };
     assert_eq!(
         bad_page.validate().unwrap_err().code,
@@ -2231,7 +2253,7 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     );
     // Pin result with zero pageCount or negative receipt seq.
     let bad_pin = RepairInput::RepairDb2PinResult {
-        reply: make(Value::Map(vec![
+        frame: make_ack_frame(vec![
             ("pageSize".into(), 4096.into()),
             ("pageCount".into(), 0.into()),
             ("autoVacuum".into(), 0.into()),
@@ -2243,17 +2265,27 @@ fn repair_input_validates_result_payloads() -> Result<()> {
                     ("local_digest".into(), Value::Binary(vec![2; 16])),
                 ]),
             ),
-        ])),
+        ]),
     };
     assert_eq!(bad_pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
     // Inventory result with zero pageCount.
     let bad_inv = RepairInput::RepairDb2InventoryResult {
-        reply: make(Value::Map(vec![
+        frame: make_inv_frame(Value::Map(vec![
             ("pageCount".into(), 0.into()),
             ("hashes".into(), Value::Binary(vec![])),
         ])),
     };
     assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    // Tampered frame checksum must fail with FrameCorrupt.
+    let mut tampered = make_ack_frame(vec![]).to_vec();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    let bad_checksum = RepairInput::RepairDb2ReleaseResult {
+        frame: tampered.into(),
+    };
+    assert_eq!(
+        bad_checksum.validate().unwrap_err().code,
+        Some(Code::FrameCorrupt)
+    );
     Ok(())
 }
 
@@ -2263,8 +2295,8 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         RepairTask,
         pages::ImageInfo,
         types::{
-            PinInfo, RepairIdentity, RepairInput, RepairMessage, RepairOptions, RepairReport,
-            RepairResult, RepairSession,
+            DecodedRepairInput, PinInfo, RepairIdentity, RepairMessage, RepairOptions,
+            RepairReport, RepairResult, RepairSession,
         },
     };
     let nodes: Vec<String> = ["a", "b", "c", "d", "e"]
@@ -2440,7 +2472,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         auto_vacuum: 0,
     };
     let pinned = node.input(Task::Repair(RepairTask::Input(
-        RepairInput::RepairDb2PinResult {
+        DecodedRepairInput::RepairDb2PinResult {
             reply: RepairResult {
                 cid: pin_cid,
                 session: session.clone(),
@@ -2472,7 +2504,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         })
         .unwrap();
     node.input(Task::Repair(RepairTask::Input(
-        RepairInput::RepairDb2InventoryResult {
+        DecodedRepairInput::RepairDb2InventoryResult {
             reply: RepairResult {
                 cid: inv_cid,
                 session: session.clone(),
@@ -2485,7 +2517,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         },
     )))?;
     node.input(Task::Repair(RepairTask::Input(
-        RepairInput::RepairDb1PrepareFinish {
+        DecodedRepairInput::RepairDb1PrepareFinish {
             reply: RepairIdentity {
                 cid: db1_cid,
                 session: session.clone(),

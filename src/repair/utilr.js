@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import * as Err from '../error.js'
 import { schemas, validate } from '../util.js'
+import { errorFromWire, errorToWire } from '../wire.js'
 
 const page = z.number().int().min(1).max(0xfffffffe)
 const scrubSchema = z.object({
@@ -101,20 +102,23 @@ const repairStatusSchema = z.looseObject({
     hashes: hashesSchema,
   }),
 })
+const repairReplySchemas = {
+  repair_db2_pin_result: resultReply(sessionRequest, format.extend({ receipt: receiptSchema })),
+  repair_db2_inventory_result: inventoryResult,
+  repair_db2_read_result: resultReply(sessionRequest, z.object({ pages: repairPagesSchema })),
+  repair_db2_release_result: resultReply(releaseRequest, z.object({})),
+}
 const repairInputSchemas = {
   repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
-  repair_db2_pin_result: z.object({
-    reply: resultReply(sessionRequest, format.extend({ receipt: receiptSchema })),
-  }),
-  repair_db2_inventory_result: z.object({ reply: inventoryResult }),
-  repair_db2_read_result: z.object({
-    reply: resultReply(sessionRequest, z.object({ pages: repairPagesSchema })),
-  }),
-  repair_db2_release_result: z.object({ reply: resultReply(releaseRequest, z.object({})) }),
+  repair_db2_pin_result: z.object({ frame: schemas.buffer }),
+  repair_db2_inventory_result: z.object({ frame: schemas.buffer }),
+  repair_db2_read_result: z.object({ frame: schemas.buffer }),
+  repair_db2_release_result: z.object({ frame: schemas.buffer }),
 }
 const procResultSchema = sessionRequest.extend({ type: z.literal('repair_db1_prepare_result') })
-const inventoryResultSchema = repairInputSchemas.repair_db2_inventory_result.extend({
+const inventoryResultSchema = z.object({
   type: z.literal('repair_db2_inventory_result'),
+  reply: inventoryResult,
 })
 
 const normalizeScrubOptions = (opts) => {
@@ -176,6 +180,25 @@ const validateRepairProcResult = (message) =>
   validate(procResultSchema, message, 'DB1 repair preparation result')
 const validateRepairInventoryResult = (message) =>
   validate(inventoryResultSchema, message, 'DB2 repair inventory result')
+function parseRepairApplyReply(type, message) {
+  if (type === 'repair_db2_inventory_result' && message?.type === 'repair_db2_inventory_result') {
+    return validate(inventoryResultSchema, message, 'Proc repair_db2_inventory_result').reply
+  }
+  if (message?.type !== 'ack' && message?.type !== 'err') {
+    throw new Err.ErrorWithCode(`Proc ${type} is illegal`, Err.RPC_ILLEGAL)
+  }
+  if (type === 'repair_db2_inventory_result' && message.type === 'ack') {
+    throw new Err.ErrorWithCode('Proc repair_db2_inventory_result ack is illegal', Err.RPC_ILLEGAL)
+  }
+  const reply = { cid: message.cid, session: message.session }
+  if (message.type === 'err') {
+    reply.error = errorToWire(errorFromWire(message.error ?? message), false)
+  } else {
+    const { type: _type, cid: _cid, session: _session, ...result } = message
+    reply.result = result
+  }
+  return validate(repairReplySchemas[type], reply, `Proc ${type}`)
+}
 const validateRepairBegin = (entry, nodes, term) => {
   validate(repairBeginSchema, entry, 'repair boundary', Err.MONSTER_CORRUPT)
   if (!nodes.includes(entry.session.target) || !nodes.includes(entry.session.leader) ||
@@ -190,5 +213,5 @@ export {
   hashesSchema, hashCount, hashSlice, hashHexAt, hashEqualsAt, hashesEqual, copyHash,
   validateRepairMessage, validateRepairBegin, sessionSchema, reportSchema,
   validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
-  validateRepairInventoryResult, repairInputSchemas, repairPagesSchema, repairStatusSchema,
+  validateRepairInventoryResult, parseRepairApplyReply, repairInputSchemas, repairPagesSchema, repairStatusSchema,
 }

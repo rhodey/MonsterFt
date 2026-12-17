@@ -458,16 +458,9 @@ class Gate extends EventEmitter {
           }
         }
         this._request('apply', message, this.localTimeout,
-          wire.framePayload(payload, hash)).then((reply) => {
-          if (this._stopped || (message.type === 'repair_db2_inventory' && reply.type === 'ack')) { return }
-          const outcome = { cid: message.cid, session: message.session }
-          if (reply.type === 'err') {
-            outcome.error = wire.errorToWire(wire.errorFromWire(reply.error ?? reply), false)
-          } else {
-            const { type, cid, ...result } = reply
-            outcome.result = result
-          }
-          this._enqueue({ type: `${message.type}_result`, reply: outcome })
+          wire.framePayload(payload, hash)).then((replyFrame) => {
+          if (this._stopped || replyFrame === null) { return }
+          this._enqueue({ type: `${message.type}_result`, frame: replyFrame })
         }, (err) => this._fatal(err))
         return
       }
@@ -609,7 +602,7 @@ class Gate extends EventEmitter {
       if (from === 'apply' && message.type === 'repair_db2_inventory_result') {
         if (this._stopped) { return }
         utilr.validateRepairInventoryResult(message)
-        this._enqueue(message)
+        this._enqueue({ type: 'repair_db2_inventory_result', frame: utilm.asBuffer(frame) })
         return
       }
       utilm.validateAckErr(message)
@@ -617,6 +610,11 @@ class Gate extends EventEmitter {
       if (!request) { return }
       utilm.validateLocalAckErr(message, request.message, from)
       if (request.message.type === 'hello' && message.type === 'ack') { this._helloDone.add(from) }
+      if (from === 'apply' && request.message.type === 'ready' && message.type === 'ack') {
+        // Ready ACK forwards Apply's raw checksummed frame so Procs verify pageCount directly.
+        request.finish(null, utilm.asBuffer(frame))
+        return
+      }
       if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
         if (request.message.type === 'execute' && message.type === 'err') {
           const error = wire.errorFromWire(message.error ?? message)
@@ -626,13 +624,12 @@ class Gate extends EventEmitter {
             return
           }
         }
-        // Execution ACK and scrub REPAIR_OUTSIDE forward Apply's raw checksummed frame so Procs verify it directly.
-        if (request.message.type === 'execute') {
-          request.finish(null, utilm.asBuffer(frame))
+        if (request.message.type === 'repair_db2_inventory' && message.type === 'ack') {
+          request.finish(null, null)
           return
         }
-        // Repair ACK/ERR are replies for the ordered Proc input.
-        request.finish(null, message)
+        // Execution and repair replies forward Apply's raw checksummed frame so Procs verify it directly.
+        request.finish(null, utilm.asBuffer(frame))
         return
       }
       const error = message.type === 'err' ? wire.errorFromWire(message.error ?? message) : null
@@ -691,14 +688,14 @@ class Gate extends EventEmitter {
       if (!reconciled.every((reply) => reply.state.equals(reconciled[0].state))) {
         throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DISAGREE)
       }
-      const [ready] = await this._startupRequest('ready', ['apply'])
+      const [readyFrame] = await this._startupRequest('ready', ['apply'])
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
       if (this._queue.length >= this.maxInbox) {
         throw new Err.ErrorWithCode('Gate ordered input capacity is exhausted', Err.SEND_ERROR)
       }
       this._open = true
       await new Promise((resolve, reject) => {
-        this._queue.unshift({ input: { type: 'start', pageCount: ready.pageCount }, resolve, reject })
+        this._queue.unshift({ input: { type: 'start', frame: readyFrame }, resolve, reject })
         this._schedulePump()
       })
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }

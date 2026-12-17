@@ -66,7 +66,7 @@ function fixture(opts={}) {
     input(i, type, fields={}) {
       return this.request(i, {
         type, tickCount: procs[i].tickCount + 1n,
-        ...(type === 'start' ? { pageCount: 3 } : {}),
+        ...(type === 'start' ? { frame: wire.encodeFrame({ type: 'ack', cid: rpcId('ready'), pageCount: 3 }) } : {}),
         timems: procs[i].executor.timems, ...fields,
       })
     },

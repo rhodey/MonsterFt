@@ -166,71 +166,207 @@ pub(crate) struct InventoryResult {
     pub hashes: Vec<Hash>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RepairInput {
+pub struct RepairInventoryNotice {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub reply: RepairResult,
+}
+impl RepairInventoryNotice {
+    pub fn validate(&self) -> Result<()> {
+        if self.kind != "repair_db2_inventory_result" {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "DB2 repair inventory result type is illegal",
+            ));
+        }
+        validate_repair_result(&self.reply, RepairKind::Inventory)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepairKind {
+    Pin,
+    Inventory,
+    Read,
+    Release,
+}
+
+fn validate_repair_result(reply: &RepairResult, kind: RepairKind) -> Result<()> {
+    let full = kind != RepairKind::Release;
+    if reply.cid < 1 || reply.result.is_some() == reply.error.is_some() {
+        return Err(Error::new(Code::RpcIllegal, "repair completion is illegal"));
+    }
+    reply.session.validate(full)?;
+    if let Some(value) = &reply.result {
+        if !value.is_map() {
+            return Err(Error::new(Code::RpcIllegal, "repair result is illegal"));
+        }
+        match kind {
+            RepairKind::Pin => {
+                let info: PinInfo = crate::local::decode_value(value.clone())?;
+                validate_info(&info.info)?;
+                if info.receipt.seq < 0 {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "repair pin receipt is illegal",
+                    ));
+                }
+                info.receipt
+                    .validate()
+                    .map_err(|e| e.with_code(Code::RpcIllegal))?;
+            }
+            RepairKind::Inventory => {
+                let result: InventoryResult = crate::local::decode_value(value.clone())?;
+                if !(1..=0xffff_fffe).contains(&result.page_count) {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "repair inventory pageCount is illegal",
+                    ));
+                }
+            }
+            RepairKind::Read => {
+                let pages = crate::local::field(value, "pages")
+                    .ok_or_else(|| Error::new(Code::RpcIllegal, "repair read pages are illegal"))?;
+                validate_repair_pages(pages)?;
+            }
+            RepairKind::Release => {}
+        }
+    }
+    Ok(())
+}
+
+fn decode_repair_apply_frame(frame: &[u8], kind: RepairKind) -> Result<RepairResult> {
+    let payload = crate::wire::verify_frame(frame)?;
+    let message: Value =
+        crate::wire::decode_payload(payload).map_err(|e| e.with_code(Code::RpcIllegal))?;
+    let msg_kind = crate::local::kind(&message)?;
+    let reply = if kind == RepairKind::Inventory && msg_kind == "repair_db2_inventory_result" {
+        let notice: RepairInventoryNotice = crate::local::decode_value(message)?;
+        notice.reply
+    } else {
+        let cid = crate::local::field(&message, "cid")
+            .and_then(Value::as_u64)
+            .filter(|cid| *cid >= 1)
+            .ok_or_else(|| Error::new(Code::RpcIllegal, "repair completion cid is illegal"))?;
+        let session: RepairSession = crate::local::decode_value(
+            crate::local::field(&message, "session")
+                .ok_or_else(|| Error::new(Code::RpcIllegal, "repair completion session missing"))?
+                .clone(),
+        )?;
+        match msg_kind {
+            "ack" => {
+                if kind == RepairKind::Inventory {
+                    return Err(Error::new(
+                        Code::RpcIllegal,
+                        "repair inventory ack cannot complete inventory",
+                    ));
+                }
+                let Value::Map(fields) = message else {
+                    return Err(Error::new(Code::RpcIllegal, "repair ack is illegal"));
+                };
+                RepairResult {
+                    cid,
+                    session,
+                    error: None,
+                    result: Some(Value::Map(
+                        fields
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                !matches!(k.as_str(), Some("type" | "cid" | "session"))
+                            })
+                            .collect(),
+                    )),
+                }
+            }
+            "err" => {
+                let error = crate::local::decode_value(
+                    crate::local::field(&message, "error")
+                        .unwrap_or(&message)
+                        .clone(),
+                )?;
+                RepairResult {
+                    cid,
+                    session,
+                    error: Some(error),
+                    result: None,
+                }
+            }
+            _ => {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "Apply repair response is illegal",
+                ));
+            }
+        }
+    };
+    validate_repair_result(&reply, kind)?;
+    Ok(reply)
+}
+
+#[derive(Clone, Debug)]
+pub enum DecodedRepairInput {
     RepairDb1PrepareFinish { reply: RepairIdentity },
     RepairDb2PinResult { reply: RepairResult },
     RepairDb2InventoryResult { reply: RepairResult },
     RepairDb2ReadResult { reply: RepairResult },
     RepairDb2ReleaseResult { reply: RepairResult },
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RepairInput {
+    RepairDb1PrepareFinish {
+        reply: RepairIdentity,
+    },
+    RepairDb2PinResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairDb2InventoryResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairDb2ReadResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+    RepairDb2ReleaseResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: bytes::Bytes,
+    },
+}
 impl RepairInput {
+    pub fn decode(&self) -> Result<DecodedRepairInput> {
+        match self {
+            Self::RepairDb1PrepareFinish { reply } => {
+                if reply.cid < 1 {
+                    return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
+                }
+                reply.session.validate(true)?;
+                Ok(DecodedRepairInput::RepairDb1PrepareFinish {
+                    reply: reply.clone(),
+                })
+            }
+            Self::RepairDb2PinResult { frame } => Ok(DecodedRepairInput::RepairDb2PinResult {
+                reply: decode_repair_apply_frame(frame, RepairKind::Pin)?,
+            }),
+            Self::RepairDb2InventoryResult { frame } => {
+                Ok(DecodedRepairInput::RepairDb2InventoryResult {
+                    reply: decode_repair_apply_frame(frame, RepairKind::Inventory)?,
+                })
+            }
+            Self::RepairDb2ReadResult { frame } => Ok(DecodedRepairInput::RepairDb2ReadResult {
+                reply: decode_repair_apply_frame(frame, RepairKind::Read)?,
+            }),
+            Self::RepairDb2ReleaseResult { frame } => {
+                Ok(DecodedRepairInput::RepairDb2ReleaseResult {
+                    reply: decode_repair_apply_frame(frame, RepairKind::Release)?,
+                })
+            }
+        }
+    }
     pub fn validate(&self) -> Result<()> {
-        if let Self::RepairDb1PrepareFinish { reply } = self {
-            if reply.cid < 1 {
-                return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
-            }
-            return reply.session.validate(true);
-        }
-        let (reply, full) = match self {
-            Self::RepairDb2PinResult { reply }
-            | Self::RepairDb2InventoryResult { reply }
-            | Self::RepairDb2ReadResult { reply } => (reply, true),
-            Self::RepairDb2ReleaseResult { reply } => (reply, false),
-            _ => unreachable!(),
-        };
-        if reply.cid < 1 || reply.result.is_some() == reply.error.is_some() {
-            return Err(Error::new(Code::RpcIllegal, "repair completion is illegal"));
-        }
-        reply.session.validate(full)?;
-        if let Some(value) = &reply.result {
-            if !value.is_map() {
-                return Err(Error::new(Code::RpcIllegal, "repair result is illegal"));
-            }
-            match self {
-                Self::RepairDb2PinResult { .. } => {
-                    let info: PinInfo = crate::local::decode_value(value.clone())?;
-                    validate_info(&info.info)?;
-                    if info.receipt.seq < 0 {
-                        return Err(Error::new(
-                            Code::RpcIllegal,
-                            "repair pin receipt is illegal",
-                        ));
-                    }
-                    info.receipt
-                        .validate()
-                        .map_err(|e| e.with_code(Code::RpcIllegal))?;
-                }
-                Self::RepairDb2InventoryResult { .. } => {
-                    let result: InventoryResult = crate::local::decode_value(value.clone())?;
-                    if !(1..=0xffff_fffe).contains(&result.page_count) {
-                        return Err(Error::new(
-                            Code::RpcIllegal,
-                            "repair inventory pageCount is illegal",
-                        ));
-                    }
-                }
-                Self::RepairDb2ReadResult { .. } => {
-                    let pages = crate::local::field(value, "pages").ok_or_else(|| {
-                        Error::new(Code::RpcIllegal, "repair read pages are illegal")
-                    })?;
-                    validate_repair_pages(pages)?;
-                }
-                Self::RepairDb2ReleaseResult { .. } => {}
-                Self::RepairDb1PrepareFinish { .. } => unreachable!(),
-            }
-        }
-        Ok(())
+        self.decode().map(|_| ())
     }
 }
 

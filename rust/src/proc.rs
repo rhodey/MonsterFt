@@ -269,8 +269,8 @@ impl Proc {
     fn prepare_input(&self, input: &OrderedInput) -> Result<(Task, Option<Error>)> {
         input.validate()?;
         let task = match &input.input {
-            Input::Start { page_count } => Task::Start {
-                page_count: *page_count,
+            Input::Start { frame } => Task::Start {
+                page_count: local::decode_start_frame(frame)?,
             },
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
@@ -335,7 +335,7 @@ impl Proc {
                     }
                 }
             }
-            Input::Repair(input) => Task::Repair(RepairTask::Input(input.clone())),
+            Input::Repair(input) => Task::Repair(RepairTask::Input(input.decode()?)),
             Input::ClusterMessage { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.
                 let payload = wire::verify_frame(frame)?;

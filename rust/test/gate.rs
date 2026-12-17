@@ -1461,7 +1461,11 @@ async fn apply_ready_page_count_is_forwarded_to_all_ordered_starts() {
             let opening = h.gate.open();
             let requests = h.start_requests().await;
             for (to, input) in requests {
-                assert!(matches!(input.input, Input::Start { page_count: 4 }));
+                assert!(matches!(
+                    input.input,
+                    Input::Start { ref frame }
+                        if monsterft::local::decode_start_frame(frame).unwrap() == 4
+                ));
                 h.complete(&to, &input, vec![]);
             }
             opening.await.unwrap();
@@ -1802,7 +1806,8 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
                 .unwrap();
             tokio::task::yield_now().await;
             assert!(h.local.try_recv().is_err());
-            let result = RepairInput::RepairDb2InventoryResult {
+            let notice = monsterft::repair::types::RepairInventoryNotice {
+                kind: "repair_db2_inventory_result".into(),
                 reply: RepairResult {
                     cid: identity.cid,
                     session: identity.session,
@@ -1813,13 +1818,15 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
                     error: None,
                 },
             };
+            let notice_frame = wire::encode_frame(&notice).unwrap();
             h.gate
-                .on_receive(wire::encode_frame(&result).unwrap(), Some("apply"))
+                .on_receive(notice_frame.clone(), Some("apply"))
                 .unwrap();
             for (to, input) in h.next_input().await {
                 assert!(matches!(
                     input.input,
-                    Input::Repair(RepairInput::RepairDb2InventoryResult { .. })
+                    Input::Repair(RepairInput::RepairDb2InventoryResult { ref frame })
+                        if frame == &notice_frame
                 ));
                 h.complete(&to, &input, vec![]);
             }

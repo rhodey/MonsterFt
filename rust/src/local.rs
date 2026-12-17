@@ -67,8 +67,8 @@ impl StartupRequest {
 #[allow(clippy::large_enum_variant)]
 pub enum Input {
     Start {
-        #[serde(rename = "pageCount")]
-        page_count: u32,
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
     },
     Tick,
     ClusterMessage {
@@ -111,9 +111,7 @@ impl OrderedInput {
         }
         match &self.input {
             Input::Repair(input) => input.validate(),
-            Input::Start { page_count } if !(1..=0xffff_fffe).contains(page_count) => Err(
-                Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"),
-            ),
+            Input::Start { frame } => decode_start_frame(frame).map(|_| ()),
             Input::Append { client_id, items } if *client_id < 1 || items.is_empty() => Err(
                 Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
             ),
@@ -123,6 +121,31 @@ impl OrderedInput {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+pub fn decode_start_frame(frame: &[u8]) -> Result<u32> {
+    let payload = crate::wire::verify_frame(frame)?;
+    let reply: LocalReply =
+        crate::wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
+    match reply {
+        LocalReply::Ack {
+            cid, page_count, ..
+        } => {
+            if cid < 1 {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "Proc start ready cid is illegal",
+                ));
+            }
+            page_count
+                .filter(|count| (1..=0xffff_fffe).contains(count))
+                .ok_or_else(|| Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"))
+        }
+        LocalReply::Err { .. } => Err(Error::new(
+            Code::RpcIllegal,
+            "Proc start ready reply is illegal",
+        )),
     }
 }
 

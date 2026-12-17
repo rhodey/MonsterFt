@@ -51,7 +51,7 @@ class ProcStartup {
       proc._ack(message, { state })
     } else if (isInputType(message.type) && this.step === 'reconciled') {
       if (message.type !== 'start') { throw illegal('Proc runtime has not started') }
-      proc._input(message, parsed.clusterMessage, parsed.warning)
+      proc._input(message, parsed)
     } else {
       throw illegal('Proc startup step is illegal')
     }

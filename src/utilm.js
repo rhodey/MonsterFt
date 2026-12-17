@@ -18,6 +18,9 @@ const clientAckErrSchema = z.looseObject({
 const applyReplySchema = requestSchema.extend({
   type: z.enum(['ack', 'err']), tickCount: schemas.tickCount,
 })
+const readyAckSchema = requestSchema.extend({
+  type: z.literal('ack'), pageCount: z.number().int().min(1).max(0xfffffffe),
+})
 const completionSchema = z.looseObject({ tickCount: schemas.tickCount })
 const outcomeCode = z.number().int().nullable()
 const outcomeSchema = z.union([
@@ -73,7 +76,7 @@ const inputSchema = requestSchema.extend({
   tickCount: schemas.tickCount, timems: schemas.timems,
 })
 const inputSchemas = {
-  start: inputSchema.extend({ pageCount: pageCountSchema }), tick: inputSchema,
+  start: inputSchema.extend({ frame: schemas.buffer }), tick: inputSchema,
   cluster_message: inputSchema.extend({ frame: schemas.buffer }),
   append: inputSchema.extend({
     clientId: schemas.cid, items: z.array(schemas.buffer).min(1),
@@ -419,16 +422,31 @@ function validateEvent(message, nodes, id) {
 }
 
 function parseProcRequest(message, id, nodes) {
-  const parsed = { message, clusterMessage: null, applyReply: null, warning: null }
+  const parsed = {
+    message, clusterMessage: null, applyReply: null, repairReply: null, pageCount: null, warning: null,
+  }
   if (!isInputType(message?.type)) {
     validateRequest(message, 'Proc')
     return parsed
   }
   validate(inputSchemas[message.type], message, 'Proc input')
+  if (message.type === 'start') {
+    // Gate has checked this frame already; a later checksum failure is local.
+    const payload = wire.verifyFrame(message.frame)
+    const reply = validate(readyAckSchema, wire.decodePayload(payload), 'Proc start ready')
+    parsed.pageCount = reply.pageCount
+    return parsed
+  }
   if (message.type === 'apply_result') {
     // Gate has checked this frame already; a later checksum failure is local.
     const payload = wire.verifyFrame(message.frame)
     parsed.applyReply = validate(applyReplySchema, wire.decodePayload(payload), 'Proc apply_result')
+    return parsed
+  }
+  if (message.type.startsWith('repair_db2_') && message.type.endsWith('_result')) {
+    // Gate has checked this frame already; a later checksum failure is local.
+    const payload = wire.verifyFrame(message.frame)
+    parsed.repairReply = utilr.parseRepairApplyReply(message.type, wire.decodePayload(payload))
     return parsed
   }
   if (message.type !== 'cluster_message') { return parsed }

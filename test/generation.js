@@ -103,7 +103,7 @@ function fixture(callback = null) {
         async finish() {
           for (const phase of ['capture', 'adopt', 'reconcile']) { await this.phase(phase) }
           const ready = await this.ack('apply', { type: 'ready' })
-          await this.inputAll('start', { pageCount: ready.pageCount })
+          await this.inputAll('start', { frame: encodeFrame(ready) })
         },
         async elect() {
           const started = await this.inputAll('tick', { timems: 10_000 })

@@ -106,14 +106,22 @@ impl LocalProcs {
                 assert!(!proc.is_stopped());
             }
         }
+        let page_count = apply
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let mut ready = LocalReply::ack(rpc_id("ready"));
+        if let LocalReply::Ack {
+            page_count: count, ..
+        } = &mut ready
+        {
+            *count = Some(page_count);
+        }
         let input = OrderedInput {
             cid: rpc_id("start"),
             tick_count: 1,
             timems: 1,
             input: Input::Start {
-                page_count: apply
-                    .query_row("PRAGMA page_count", [], |row| row.get(0))
-                    .unwrap(),
+                frame: wire::encode_frame(&ready).unwrap(),
             },
         };
         for proc in &mut procs {

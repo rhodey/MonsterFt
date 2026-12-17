@@ -21,9 +21,11 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   const receipt = f.proc.engine.lastReceipt
   const report = (fields={}) => ({ receipt, pageSize: 4096, pageCount: 4, autoVacuum: 0,
     hashes: packHashes(1, 2), ...fields })
-  const local = (request, result) => f.input(`${request.type}_result`, { reply: {
-    cid: request.cid, session: request.session, result,
-  } })
+  const local = (request, result) => f.input(`${request.type}_result`, {
+    frame: wire.encodeFrame(request.type === 'repair_db2_inventory'
+      ? { type: 'repair_db2_inventory_result', reply: { cid: request.cid, session: request.session, result } }
+      : { type: 'ack', cid: request.cid, session: request.session, ...result }),
+  })
   const pin = (request, image=report()) => local(request, {
     receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
   })
@@ -372,12 +374,16 @@ test('a late D reader replaces unavailable C after the initial A/B/C pin quorum'
     const pin = envelope(committed, 'repair_db2_pin', 'apply')
     t.deepEqual(pin.session, session, 'D pins the same boundary when its delayed log reaches repair_begin')
     const image = f.report()
-    const pinned = d.input('repair_db2_pin_result', { reply: { cid: pin.cid, session, result: {
-      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum } } })
+    const pinned = d.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: pin.cid, session,
+      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+    }) })
     f.rpc(envelope(pinned, 'repair_pinned', 'a'), 'd')
     const inventory = envelope(pinned, 'repair_db2_inventory', 'apply')
-    const reported = d.input('repair_db2_inventory_result', { reply: { cid: inventory.cid, session,
-      result: { pageCount: image.pageCount, hashes: image.hashes } } })
+    const reported = d.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result', reply: { cid: inventory.cid, session,
+        result: { pageCount: image.pageCount, hashes: image.hashes } },
+    }) })
     f.rpc(envelope(reported, 'repair_report', 'a'), 'd')
     t.equal(f.proc.engine.donor.phase, 'ready', 'A/B/D complete voting while C and E are unavailable')
     t.deepEqual(f.proc.engine.donor.sources, [['a', 'b', 'd'], ['a', 'b', 'd']])
@@ -419,7 +425,9 @@ test('release before delayed repair_begin application retires reader creation', 
     const release = d.rpc({ type: 'repair_release', cid: 104n, session }, 'a')
     const local = envelope(release, 'repair_db2_release', 'apply')
     t.notOk(envelope(release, 'ack', 'a'), 'release waits for Apply reader cleanup')
-    const released = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
+    const released = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: local.cid, session,
+    }) })
     t.equal(envelope(released, 'ack', 'a').cid, 104n)
     const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
     t.notOk(envelope(committed, 'repair_db2_pin', 'apply'), 'the late boundary cannot ask Apply to pin')
@@ -438,7 +446,9 @@ test('release before a snapshot is assigned completes using the attempt identity
     const cid = 105n
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
-    const reply = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
+    const reply = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: local.cid, session,
+    }) })
     t.equal(envelope(reply, 'ack', 'a').cid, cid, 'reader release does not require a committed boundary')
     t.ok(d.procs.every((proc) => proc.engine.db2Releases.size === 0))
   } finally { f.close(); d.close() }
@@ -455,7 +465,9 @@ test('nested Apply repair errors preserve their details through Proc coordinatio
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
     const error = { code: Err.SQLITE_ERROR, sqlCode: 10, message: 'reader close failed' }
-    const reply = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, error } })
+    const reply = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'err', cid: local.cid, session, ...error,
+    }) })
     const reported = envelope(reply, 'err', 'a')
     t.equal(reported.cid, cid)
     t.equal(reported.code, error.code)
@@ -477,7 +489,9 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     const release = envelope(cancelled, 'repair_release', 'd')
     const requested = d.rpc(release, 'a')
     const local = envelope(requested, 'repair_db2_release', 'apply')
-    const released = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
+    const released = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: local.cid, session,
+    }) })
     f.rpc(envelope(released, 'ack', 'a'), 'd')
     t.notOk([...f.proc.engine.repairReleases.keys()].some((key) => key.endsWith(':d')),
       'the leader no longer retries D after its completed release ACK')
@@ -486,8 +500,10 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     const pin = envelope(committed, 'repair_db2_pin', 'apply')
     t.ok(pin, 'the new process can briefly pin a replayed boundary without its old in-memory retirement')
     const image = f.report()
-    const pinned = d.input('repair_db2_pin_result', { reply: { cid: pin.cid, session, result: {
-      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum } } })
+    const pinned = d.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: pin.cid, session,
+      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+    }) })
     const inventory = envelope(pinned, 'repair_db2_inventory', 'apply')
     const rejection = f.rpc(envelope(pinned, 'repair_pinned', 'a'), 'd')
     const error = envelope(rejection, 'err', 'd')
@@ -497,9 +513,11 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     t.ok(close, 'terminal inactive-attempt rejection requests Apply reader closure')
     t.equal(d.proc.engine.localRepair, null)
     t.equal(d.proc._repair1.active, null, 'the restarted DB1 reader also closes')
-    d.input('repair_db2_release_result', { reply: { cid: close.cid, session, result: {} } })
-    const late = d.input('repair_db2_inventory_result', { reply: { cid: inventory.cid, session,
-      result: { pageCount: image.pageCount, hashes: image.hashes } } })
+    d.input('repair_db2_release_result', { frame: wire.encodeFrame({ type: 'ack', cid: close.cid, session }) })
+    const late = d.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result', reply: { cid: inventory.cid, session,
+        result: { pageCount: image.pageCount, hashes: image.hashes } },
+    }) })
     t.notOk(envelope(late, 'repair_report', 'a'), 'a late inventory completion cannot restart reporting')
     t.equal(d.proc.engine.state, 'follower', 'cleanup leaves normal replication available')
   } finally { f.close(); d.close() }
@@ -516,8 +534,10 @@ test('repair reports retry only transient failures and use a new request CID', (
       const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
       const pin = envelope(committed, 'repair_db2_pin', 'apply')
       const image = f.report()
-      const pinned = d.input('repair_db2_pin_result', { reply: { cid: pin.cid, session, result: {
-        receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum } } })
+      const pinned = d.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+        type: 'ack', cid: pin.cid, session,
+        receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+      }) })
       const original = envelope(pinned, 'repair_pinned', 'a')
       const failed = d.rpc({ type: 'err', cid: original.cid, term: session.term,
         code, message: 'transient delivery failure' }, 'a')
@@ -696,8 +716,10 @@ test('winning groups may use different quorums and failed byte providers are ski
     const next = f.rpcRepair('repair_read_db2', { session: donor.session, group: 1 })
     const local = envelope(next, 'repair_db2_read', 'apply')
     t.equal(local.group, 1, 'the leader first tries its own agreeing group')
-    const unavailable = f.input('repair_db2_read_result', { reply: { cid: local.cid, session: donor.session,
-      error: { code: Err.REPAIR_FAILED, message: 'leader reader closed' } } })
+    const unavailable = f.input('repair_db2_read_result', { frame: wire.encodeFrame({
+      type: 'err', cid: local.cid, session: donor.session,
+      code: Err.REPAIR_FAILED, message: 'leader reader closed',
+    }) })
     t.ok(envelope(unavailable, 'repair_fetch', 'd'), 'later groups skip the previously unavailable winner')
     t.notOk(envelope(unavailable, 'repair_fetch', 'b'), 'a closed provider does not cost another request')
   } finally { f.close() }
@@ -795,8 +817,10 @@ test('leader DB2 read failures may use follower quorum but DB1 donation must rem
       const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
       if (owner === 'db1') { f.finishDb1(request, f.procs.map(() => ({ error }))) }
       else {
-        f.input('repair_db2_inventory_result', { reply: { cid: request.cid, session,
-          error: wire.errorToWire(error, false) } })
+        f.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+          type: 'repair_db2_inventory_result',
+          reply: { cid: request.cid, session, error: wire.errorToWire(error, false) },
+        }) })
       }
       if (owner === 'db1') {
         t.equal(f.proc.engine.donor, null, 'DB1 has no alternate donor and aborts the attempt')

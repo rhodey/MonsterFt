@@ -68,7 +68,9 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
           if (f.request(proc, { type })?.type !== 'ack') throw proc._fatalError ?? new Error(type)
         }
       }
-      f.input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
+      f.input('start', { frame: encodeFrame({
+        type: 'ack', cid: rpcId('ready'), pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count),
+      }) })
       return f
     },
     input(type, fields={}) {

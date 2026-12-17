@@ -223,6 +223,7 @@ impl RepairDb2 {
     }
     pub fn receive(&self, request: RepairApplyRequest, seed: &Seed, busy: bool) -> Dispatch {
         let identity = request.identity();
+        let is_inventory = matches!(request, RepairApplyRequest::RepairDb2Inventory { .. });
         let mut completion = None;
         let result = (|| -> Result<Value> {
             match request {
@@ -276,10 +277,14 @@ impl RepairDb2 {
                 }
             }
         })();
+        let session_value = value(&identity.session).expect("repair session encodes");
         let reply = match result {
             Ok(Value::Map(mut fields)) => {
                 fields.push(("type".into(), "ack".into()));
                 fields.push(("cid".into(), identity.cid.into()));
+                if !is_inventory {
+                    fields.push(("session".into(), session_value));
+                }
                 Value::Map(fields)
             }
             Ok(_) => unreachable!(),
@@ -291,6 +296,7 @@ impl RepairDb2 {
                     .clone();
                 reply.push(("type".into(), "err".into()));
                 reply.push(("cid".into(), identity.cid.into()));
+                reply.push(("session".into(), session_value));
                 Value::Map(reply)
             }
         };

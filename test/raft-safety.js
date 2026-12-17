@@ -6,6 +6,7 @@ import { protocol, append, record, cmd, messages, outputs } from './fixtures/pro
 import { stateDigest } from '../src/storage.js'
 import { readDb1Image, writeDb1Image } from '../src/dbpage.js'
 import * as Err from '../src/error.js'
+import * as wire from '../src/wire.js'
 
 const max = 9_223_372_036_854_775_807n
 const reply = (r, cid=1n) => outputs(r).find(({ message }) => message.cid === cid)?.message
@@ -167,9 +168,11 @@ test('successive donor DB1 replacements cannot revive a delayed grant when a num
       let committed
       for (const from of ['d', 'e']) { committed = ack(c, page(proposed, from), from) }
       const pin = messages(committed, 'repair_db2_pin', 'apply')[0]
-      c.input('repair_db2_pin_result', { reply: { cid: pin.cid, session: pin.session, result: {
+      c.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+        type: 'ack', cid: pin.cid, session: pin.session,
         receipt: c.proc.engine.lastReceipt, pageCount: Number(c.db2.prepare('PRAGMA page_count').get().page_count),
-        pageSize: 4096, autoVacuum: 0 } } })
+        pageSize: 4096, autoVacuum: 0,
+      }) })
       return entry
     }
     const replace = (target) => {
