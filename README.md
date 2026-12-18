@@ -204,19 +204,19 @@ users in mind: space, aerospace, defense, fintech, ai (autonomy).
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.811ms | 1.443ms |
-| 256 | 1.867ms | 2.570ms |
-| 512 | 2.895ms | 3.496ms |
-| 1024 | 5.060ms | 5.642ms |
+| 1 | 0.896ms | 1.550ms |
+| 256 | 1.843ms | 2.617ms |
+| 512 | 2.927ms | 3.664ms |
+| 1024 | 5.080ms | 5.737ms |
 
 #### Throughput (rust)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,839/s | 1,026/s |
-| 256 | 157,758/s | 123,155/s |
-| 512 | 192,602/s | 164,429/s |
-| 1024 | 213,638/s | 195,453/s |
+| 1 | 1,920/s | 1,000/s |
+| 256 | 159,991/s | 123,083/s |
+| 512 | 193,691/s | 163,983/s |
+| 1024 | 214,390/s | 196,798/s |
 
 ### Collaborations
 
@@ -229,7 +229,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 ### Install
 
 
-The software is on NPM with version `0.9.4`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.5`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 
