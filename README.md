@@ -9,7 +9,11 @@ and the return value.
 
 [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 reveals that even ECC RAM has an error rate of 1 error per 100 server-years
-(Earth). Thus a 100 server fleet is 1 error per 1 year. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
+(Earth). Thus a 100 server fleet is 1 error per 1 year. [Our modeling](MODEL.md)
+puts Ft at 1 error per 100 Billion server-years 🚨!!
+
+
+See also [MonsterXt](https://github.com/rhodey/MonsterXt)
 and watch live!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
@@ -193,12 +197,16 @@ Nix.
 
 ### Roadmap
 
-A thorough reading of [DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
+A thorough reading of [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
-What we're aiming for is on the order of 1 error per 100 Billion server-years
-and we think our current direction can get us there. MonsterFt has these
-users in mind: space, aerospace, defense, fintech, ai (autonomy).
+Our original goal for MonsterFt was 1 in 100 Billion server-years and [Our Modeling](MODEL.md)
+says we've unlocked this 🚨!!
+
+The next frontier for MonsterFT is to expand on roughly 15k test cases and
+to include the best of new testing methodologies, especially deterministic
+simulation testing. MonsterFt has these users in mind: space, aerospace,
+defense, fintech, ai (autonomy).
 
 #### Latency (rust (p95))
 
