@@ -113,9 +113,6 @@ Solved via an exact Continuous-Time Markov Chain over states $(l, r)$ ($l$ laten
 
 ## 4. Online Repair Safety Proof: Why `repair_begin` Prevents 5+ Node Split-Brain
 
-> [!NOTE]
-> An earlier version of this analysis (`MODEL.md`) flagged a potential 5+ node Raft split-brain trace during online repair if a repaired target `D`'s local `raft_election` (`current_term`, `voted_for`) was overwritten by a lower-term leader `A`. Subsequent formal analysis and exhaustive model checking proved that **MonsterFt's `repair_begin` protocol already prevents this split-brain** under standard majority rules — even when 0 of 3 local `DB1`s are readable.
-
 ### Why the Split-Brain Trace Cannot Occur
 
 Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader $A$ is in term $T$, and candidate $E$ in term $T' > T$ obtains $D$'s vote before $D$ enters `RepairTarget`:
@@ -131,42 +128,41 @@ Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader $A$ is in ter
 - **Exhaustive 5-node BFS model checker** (250,000 reachable states): **0** Election Safety or Leader Completeness violations with `repair_begin` enabled (whereas removing `repair_begin` immediately produces a split-brain counterexample in 1,921 states).
 - **Defense-in-depth preserved in code:** When $\ge 2$ of $D$'s 3 local `DB1`s agree on `(current_term, voted_for)`, `RepairTarget` still records that election state in `.repair` and restores it across all 3 `DB1`s during `finalizeRepair` if it is ahead of the donated `DB1`. When $< 2$ agree, online repair still completes safely via the `repair_begin` quorum barrier without requiring `N - 1` replies or an all-nodes reboot.
 
-> [!WARNING]
-> **Critical Boundary Condition (Blank-Disk Replacement — see §5.2):** This proof relies on the repaired node going through `RepairTarget` (which forces the `repair_begin` quorum barrier). If all 4 local files (`1a`, `1b`, `1c`, `2`) are wiped on an existing cluster member and it is allowed to cold-bootstrap pristine (`term = 0, seq = -1`), it bypasses `repair_begin` and *is* vulnerable to classic Raft amnesia split-brain on 5+ node clusters.
+> **Critical Boundary Condition (Blank-Disk Replacement — see [doc/STORAGE.md](doc/STORAGE.md) and [doc/repair/TARGET.md](doc/repair/TARGET.md)):** This proof relies on the repaired node going through `RepairTarget` (which forces the `repair_begin` quorum barrier). If all 4 local files (`1a`, `1b`, `1c`, `2`) are wiped on an existing cluster member and it is allowed to cold-bootstrap pristine (`term = 0, seq = -1`), it bypasses `repair_begin` and *is* vulnerable to classic Raft amnesia split-brain on 5+ node clusters.
 
 ---
 
-## 5. Planned & Deferred Items Carried Forward
+## 5. 3-Physical-Core CPU Pinning (Linux)
 
-### 5.1 Planned: 3-Physical-Core CPU Pinning for `procA` / `procB` / `procC`
-- **Why it is required for Full-Hardware $10^{-11}$:** Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA`, `procB`, and `procC` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 3-Proc TMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes).
-- **Design requirements (3 physical cores only — no 2-core option):**
-  - Pin `procA`, `procB`, and `procC` to **3 distinct physical cores** (distinct `(package_id, core_id)` via Linux `/sys/devices/system/cpu/cpu*/topology/`, never SMT/Hyper-Threading siblings of the same core).
-  - Guarantees at most 1 Proc runs on any defective core — preserving **both** 100% runtime fail-stop detection at `Gate` (3-of-3 split checksum) **and** 100% safe local 2-of-3 `DB1` healing on restart.
-  - Because `procA/B/C` span 3 distinct physical cores, any single defective core also overlaps at most 1 Proc with `Gate` or `Apply`, keeping `Apply`/`Proc`/`Gate` cross-checks independent.
-  - **API & platform posture:** Linux production deployments enforce hard core affinity (`sched_setaffinity`, either via a library API or managed directly by the supervising host/launcher); macOS and non-Linux dev environments gracefully omit pinning.
+### Why It Is Required for Full-Hardware $10^{-11}$
+- Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA`, `procB`, and `procC` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 3-Proc TMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes).
+- Pinning `procA`, `procB`, and `procC` onto **3 distinct physical cores** (3 physical cores only — never 2 cores, and never SMT/Hyper-Threading siblings sharing a physical core) guarantees:
+  - At most **1** `Proc` runs on any defective core — preserving **100%** runtime fail-stop detection at `Gate` (3-of-3 split checksum) and **100%** safe local 2-of-3 `DB1` healing on restart.
+  - Any single defective core also overlaps at most 1 `Proc` with `Gate` or `Apply`, keeping `Apply`/`Proc`/`Gate` cross-checks independent.
 
-### 5.2 Deferred: Blank-Disk Replacement Guard / API
-- **Gap:** If a node belonging to an already-running cluster loses **all 4** local files (`1a`, `1b`, `1c`, `2`) — e.g., fresh disk or new empty VM reused for an existing node ID — `checkLocals` sees no files and treats startup as a pristine initial bootstrap (`term = 0, voted_for = null, seq = -1`). That bypasses `RepairTarget` and its `repair_begin` quorum barrier, exposing 5+ node clusters to classic Raft amnesia split-brain. *(Losing 1 `DB1` heals locally; losing 2–3 `DB1`s while `DB2` still exists triggers `REPAIR_CORRUPT` → `RepairTarget` safely.)*
-- **Documented in:** [doc/STORAGE.md](doc/STORAGE.md) and [doc/repair/TARGET.md](doc/repair/TARGET.md).
-- **Future fix:** Expose a public flag/API (e.g., "join/repair existing cluster — refuse pristine cold bootstrap and enter `RepairTarget` immediately") for operators replacing a wiped node in an established cluster.
-
-### 5.3 Deferred: Online `DB1` Scrubbing
-- **Why deferred:** With strict local 2-of-3 `DB1` self-healing in place, 5-node cold-`DB1` quorum loss is already $6.3 \times 10^{-18}$ – $8.7 \times 10^{-21}$ / server-year over a 1-year uptime without online `DB1` scrubbing — far beyond the $10^{-11}$ target.
-- **When to revisit:** Only if deploying 3-node clusters with multi-year uptimes and strict cold-`DB1` availability targets.
-
-### 5.4 Deferred / Mitigated: `Apply` `PCache` / Post-`patchset()` / `seq = 0` Blind Spots
-- **`seq = 0` (`SETUP`):** Uses a hardcoded all-zero digest and skips `SYNC`. Because `seq = 0` executes once in a cluster's lifetime at bootstrap and the election scrub at `seq = 1` hashes `DB2` pages across the quorum seconds later, its steady-state $/ \text{server-year}$ impact is negligible.
-- **Post-`patchset()` & non-row physical pages (index, freelist, overflow, DDL):** Inherent to SQLite's `sqlite3session` logical hook (`preupdate_hook`), and mitigated by tuned cache-bypassing `DB2` scrubbing (`PRAGMA shrink_memory` + Linux `posix_fadvise(POSIX_FADV_DONTNEED)`). Keep $T_{\text{scrub}} \le 2\text{–}4\text{ hours}$ for multi-GiB databases.
-
-### 5.5 Deferred: Per-Chunk Repair Hash Verification & `repair_cancel` Reliability
-- **Locations:** [src/repair/repair-engine.js](src/repair/repair-engine.js), [src/repair/repair-target.js](src/repair/repair-target.js), [rust/src/repair/engine.rs](rust/src/repair/engine.rs), [rust/src/repair/target.rs](rust/src/repair/target.rs).
-- **Impact (Availability / Efficiency only — not Safety):**
-  - `fetchGroup` / `install` do not verify per-group hashes during transfer, so a transient donor read glitch aborts the full repair at final validation instead of retrying one chunk. (Whole-DB canonical verification still catches any corruption before `finalizeRepair`.)
-  - `repair_cancel` is fire-and-forget; if dropped on the wire, the leader can return `REPAIR_BUSY` until `repairTimeout` expires.
-
-### 5.6 Deferred (Optional): Raft `PreVote`
-- Standard Raft `PreVote` (Ongaro §9.6) remains a nice-to-have standalone hardening against partitioned nodes incrementing cluster terms upon reconnect, though not required to meet $10^{-11}$ / server-year.
+### Operator Configuration (Outside the Library)
+- Because MonsterFt runs `Gate`, `procA`/`procB`/`procC`, and `Apply` as separate OS processes launched by the operator or supervisor, Linux scheduler controls handle CPU affinity cleanly outside the library (avoiding platform-specific topology code and container cgroup conflicts; macOS and non-Linux dev setups simply skip pinning).
+- **1. Pick 3 distinct physical cores (`(SOCKET, CORE)` pairs):**
+  ```sh
+  lscpu -e=CPU,SOCKET,CORE,ONLINE
+  # Or inspect sysfs directly:
+  grep -H . /sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}
+  ```
+  - On non-SMT hosts (e.g., AWS Graviton / `c8g` ARM64), each logical CPU is a distinct physical core (e.g., `0`, `1`, `2`).
+  - On x86_64 hosts with SMT/Hyper-Threading enabled, two logical CPUs share one `(SOCKET, CORE)` — pick one CPU from each of 3 **different** physical `CORE`s (never sibling threads of the same core).
+- **2. Pin each `Proc` process at launch (or via `sched_setaffinity`):**
+  - Wrap `procA`, `procB`, and `procC` with `taskset -c <cpu>` in your `Supervisor` `ChildSpec` or service launcher:
+    ```sh
+    taskset -c 0 /path/to/procA ...
+    taskset -c 1 /path/to/procB ...
+    taskset -c 2 /path/to/procC ...
+    ```
+  - Alternatively, call `sched_setaffinity(0, ...)` (e.g., via `libc` or the `core_affinity` crate) early in `procA` / `procB` / `procC` `main()`, or combine container/cgroup `cpuset.cpus` (or systemd `CPUAffinity=`) with per-child `taskset`.
+- **3. Verify live affinity:**
+  ```sh
+  taskset -pc <proc_pid>
+  ps -eo pid,psr,comm
+  ```
 
 ---
 
@@ -181,16 +177,3 @@ Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader $A$ is in ter
 | **Wire Decoding** | `msgpackr` lacks `MAX_DEPTH` & pre-allocates `array32` ([doc/WIRE.md](doc/WIRE.md)) | `rmp_serde` enforces `MAX_DEPTH = 128`, caps pre-alloc, incremental encode bound | **Rust** |
 | **Fatal Error & Storage Close Ordering** | Clean (`close` → best-effort `ERR` → `on_error`) | Full parity (`close` → best-effort `ERR` → `on_error`) | Tie |
 | **Repair Deadlines & Clock** | Monotonic `Gate` clock (`hrtime.bigint()`); wall-clock `Date.now()` in repair deadlines | Monotonic `tokio::time::Instant` everywhere + checked integer math | **Rust** |
-
----
-
-## 7. Documented `doc/` Notes Relevant to Operations
-
-These existing notes in [doc/](doc/) remain relevant operational constraints:
-- **Duplicate `fwd_cmd` executes twice** ([doc/MONSTER.md](doc/MONSTER.md)) → handled by application-level idempotency in §2.
-- **Caught auto-rollback SQL autocommit** ([doc/APPLY.md](doc/APPLY.md)) → callbacks must check `db.isTransaction` / `!db.is_autocommit()` before issuing further SQL after catching an error.
-- **Mismatched `quorum` config** ([doc/UTILM.md](doc/UTILM.md)) → all nodes must run identical quorum settings.
-- **Non-file path at DB1 location (`database is not a file`)** ([doc/STORAGE.md](doc/STORAGE.md)) → open finding: if a directory or non-regular file replaces a DB1 path, `fileExists` surfaces `MONSTER_CORRUPT` rather than auto-removing it.
-- **Retention overtaking slow/repairing followers** ([doc/RAFT.md](doc/RAFT.md), [doc/repair/ENGINE.md](doc/repair/ENGINE.md)) → safe; increases repair frequency/time ($T_{\text{repair}}$).
-- **Target doesn't vote in `DB2` repair** ([doc/repair/ENGINE.md](doc/repair/ENGINE.md)) → prevents corrupt installs on $N = 3$ and requires $N = 5$ to survive 1 latent corrupt donor during repair.
-- **Unbounded `repairRetired` / `retired` sets** ([doc/repair/ENGINE.md](doc/repair/ENGINE.md)) → minor long-uptime memory growth.

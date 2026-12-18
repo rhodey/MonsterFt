@@ -123,6 +123,12 @@ incomplete-installation marker.
   `Supervisor` and generation guards), and (2) blank-disk replacements on an
   active cluster must enter `RepairTarget` rather than cold-booting pristine
   (see [STORAGE.md](../STORAGE.md#checklocals)).
+- **Deferred: per-group hash verification during transfer.** `install` does not
+  verify each DB2 group against its agreed group hash during transfer, so a
+  transient donor read glitch fails at final whole-DB canonical verification
+  instead of retrying a single group (availability/efficiency only — whole-DB
+  canonical verification still rejects corruption before `finalizeRepair`; see
+  [ENGINE.md](ENGINE.md#fetchgroup)).
 
 ## `RepairTarget.run`
 
@@ -132,7 +138,10 @@ repair fails.
 
 ### findings
 
-no findings
+- **Deferred: `repair_cancel` has no ACK or retry.** Cancellation is
+  fire-and-forget; if `repair_cancel` is dropped on the wire, the leader can
+  continue returning `REPAIR_BUSY` until donor `repairTimeout` expires or
+  leadership changes.
 
 ## `RepairInstalled.constructor`
 

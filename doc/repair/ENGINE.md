@@ -334,7 +334,13 @@ and send failures leave that provider eligible for later requests.
 
 ### findings
 
-no findings
+- **Deferred: per-group hash verification during transfer.** `fetchGroup` does
+  not verify each received DB2 page group against the agreed group hash before
+  returning it to the target (and `RepairTarget.install` does not verify
+  per-group hashes during transfer). A transient donor read glitch therefore
+  fails at final whole-DB canonical verification instead of retrying a single
+  group. Impact is availability/efficiency only — whole-DB canonical
+  verification still rejects any corruption before `finalizeRepair`.
 
 ## `readRepairDb2`
 
