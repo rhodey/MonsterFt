@@ -224,7 +224,7 @@ const digestWireCmd = (term, seq, patchsetHash, outcomes) => hash(wire.encodePay
 ]))
 
 const normalizeKeepOptions = (opts) => {
-  const { keepTarget = 100_000, keepTrigger = 102_000 } = opts
+  const { keepTarget = 200_000, keepTrigger = 210_000 } = opts
   if (keepTarget === 0) { return null }
   for (const [name, value] of Object.entries({ keepTarget, keepTrigger })) {
     if (!Number.isSafeInteger(value)) {

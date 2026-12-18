@@ -153,25 +153,25 @@ in the background can also queue repair:
 ```js
 // library defaults
 const opts = {
-  keepTarget: 100_000,
-  keepTrigger: 102_000,
+  keepTarget: 200_000,
+  keepTrigger: 210_000,
   scrubPages: 4_096,
   scrubIntervalCmd: 0,
   scrubIntervalMs: 5_000,
-  repairPages: 256,
-  repairTimeout: 600_000,
+  repairPages: 1_024,
+  repairTimeout: 900_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
 )
 ```
 
-At Raft log entry `102,000` nodes will shrink the logs so only `100,000`
-entries remain, and then again after the next `2,000`. Also every `5s`
+At Raft log entry `210,000` nodes will shrink the logs so only `200,000`
+entries remain, and then again after the next `10,000`. Also every `5s`
 the next `4,096` SQLite pages will be scrubbed (and setting a positive
 `scrubIntervalCmd` can additionally trigger scrubs by command count). Also at
-repair time SQLite pages will be compared in groups of `256` and a total repair
-budget of `10min` is allowed.
+repair time SQLite pages will be compared in groups of `1,024` and a total repair
+budget of `15min` is allowed.
 
 Repair is an online protocol and commands don't stop being accepted or
 applied. SQLite `WAL` mode allows a reader to keep a read-only view of

@@ -38,7 +38,7 @@ test('default options enable scrubbing and retention through normal cluster star
         t.deepEqual(node[role].engine.scrub,
           { pages: 4_096, intervalCmd: null, intervalMs: 5_000 }, 'Proc uses the default scrub schedule')
         t.deepEqual(node[role].engine.keep,
-          { target: 100_000n, trigger: 102_000n }, 'Proc enables default retention')
+          { target: 200_000n, trigger: 210_000n }, 'Proc enables default retention')
       }
       t.equal(c.calls.filter((call) => call.id === node.gate.id && call.seq > 0n).length, 0,
         'the initial internal scrub does not call the application')

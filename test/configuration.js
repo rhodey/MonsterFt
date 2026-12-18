@@ -42,10 +42,10 @@ test('component membership and protocol configuration retain supported boundarie
 
 test('hello supplies repair settings before database opens with the same timing as Raft', (t) => {
   for (const [options, appendTimeout, rpcTimeout, retryms, repairPages, repairTimeout] of [
-    [{}, 1_500, 450, 150, 256, 600_000],
+    [{}, 3_000, 450, 150, 1_024, 900_000],
     [{ appendTimeout: 83, electionTimeout: 730, repairPages: 17, repairTimeout: 32_000 },
       83, 219, 73, 17, 32_000],
-    [{ electionTimeout: 10, repairPages: 0, repairTimeout: 0 }, 1_500, 3, 2, 0, 0],
+    [{ electionTimeout: 10, repairPages: 0, repairTimeout: 0 }, 3_000, 3, 2, 0, 0],
   ]) {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-repair-settings-'))
     const databasePath = path.join(directory, 'node')

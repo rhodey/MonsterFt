@@ -17,8 +17,8 @@ pub struct RepairOptions {
 impl Default for RepairOptions {
     fn default() -> Self {
         Self {
-            pages: 256,
-            timeout: 600_000,
+            pages: 1_024,
+            timeout: 900_000,
         }
     }
 }

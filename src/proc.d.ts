@@ -8,7 +8,7 @@ export interface ProcOptions {
   localTimeout?: number
   /** Milliseconds; defaults to 1,500. */
   electionTimeout?: number
-  /** Total public append deadline in milliseconds; also bounds Raft appends and defaults to 1,500. */
+  /** Total public append deadline in milliseconds; also bounds Raft appends and defaults to 3,000. */
   appendTimeout?: number
   quorum?: number
   /** Maximum entries per replication request; defaults to 1,024. */
@@ -17,9 +17,9 @@ export interface ProcOptions {
   rpcMaxBytes?: number
   /** Entries per SQLite iteration step; defaults to 1,024. */
   iterStepSize?: number
-  /** Retained entries after pruning; defaults to 100,000. Zero disables retention and ignores keepTrigger. */
+  /** Retained entries after pruning; defaults to 200,000. Zero disables retention and ignores keepTrigger. */
   keepTarget?: number
-  /** Prune at this entry count; defaults to 102,000. Must exceed an enabled keepTarget, which must be >= 2. */
+  /** Prune at this entry count; defaults to 210,000. Must exceed an enabled keepTarget, which must be >= 2. */
   keepTrigger?: number
   /** Pages per DB2 scrub; defaults to 4,096. Zero disables scrubbing and ignores both intervals. */
   scrubPages?: number
@@ -27,9 +27,9 @@ export interface ProcOptions {
   scrubIntervalCmd?: number
   /** Milliseconds between scrubs; defaults to 5,000. Zero disables this trigger. A new leader may scrub earlier. */
   scrubIntervalMs?: number
-  /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 256. Both repair settings must be zero to disable. */
+  /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 1,024. Both repair settings must be zero to disable. */
   repairPages?: number
-  /** Total milliseconds per repair attempt; defaults to 600,000. Retries do not extend this deadline. */
+  /** Total milliseconds per repair attempt; defaults to 900,000. Retries do not extend this deadline. */
   repairTimeout?: number
 }
 

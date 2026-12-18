@@ -211,15 +211,15 @@ test('wrapError preserves a native SQLite exception stack and numeric codes', (t
 })
 
 test('normalizeKeepOptions disables or normalizes automatic retention', (t) => {
-  t.deepEqual(normalizeKeepOptions({}), { target: 100_000n, trigger: 102_000n },
+  t.deepEqual(normalizeKeepOptions({}), { target: 200_000n, trigger: 210_000n },
     'omitted options enable the default retention window')
   t.deepEqual(normalizeKeepOptions({ keepTarget: undefined, keepTrigger: undefined }),
-    { target: 100_000n, trigger: 102_000n }, 'explicit undefined options use defaults')
-  t.deepEqual(normalizeKeepOptions({ keepTarget: 2 }), { target: 2n, trigger: 102_000n },
+    { target: 200_000n, trigger: 210_000n }, 'explicit undefined options use defaults')
+  t.deepEqual(normalizeKeepOptions({ keepTarget: 2 }), { target: 2n, trigger: 210_000n },
     'an omitted trigger keeps its default')
-  t.deepEqual(normalizeKeepOptions({ keepTrigger: 200_000 }), { target: 100_000n, trigger: 200_000n },
+  t.deepEqual(normalizeKeepOptions({ keepTrigger: 300_000 }), { target: 200_000n, trigger: 300_000n },
     'an omitted target keeps its default')
-  for (const keepTrigger of [undefined, 0, 102_000, -1, null]) {
+  for (const keepTrigger of [undefined, 0, 210_000, -1, null]) {
     t.equal(normalizeKeepOptions({ keepTarget: 0, keepTrigger }), null,
       'zero target disables retention regardless of the trigger')
   }
@@ -236,7 +236,7 @@ test('normalizeKeepOptions disables or normalizes automatic retention', (t) => {
 
 test('normalizeKeepOptions validates both retention boundaries', (t) => {
   const invalid = [
-    [{ keepTarget: 102_000 }, /keepTarget must be < keepTrigger/,
+    [{ keepTarget: 210_000 }, /keepTarget must be < keepTrigger/,
       'target must remain below the default trigger'],
     [{ keepTrigger: 3 }, /keepTarget must be < keepTrigger/,
       'trigger must exceed the default target'],

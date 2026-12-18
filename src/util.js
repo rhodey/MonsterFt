@@ -81,7 +81,7 @@ function normalizeRaftOptions(opts = {}) {
   const options = {
     ...opts,
     electionTimeout: opts.electionTimeout === undefined ? 1500 : opts.electionTimeout,
-    appendTimeout: opts.appendTimeout === undefined ? 1500 : opts.appendTimeout,
+    appendTimeout: opts.appendTimeout === undefined ? 3000 : opts.appendTimeout,
     rpcMax: opts.rpcMax === undefined ? DEFAULT_RPL_MAX : opts.rpcMax,
     rpcMaxBytes: opts.rpcMaxBytes === undefined ? DEFAULT_RPL_MAX_BYTES : opts.rpcMaxBytes,
   }
