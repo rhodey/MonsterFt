@@ -171,9 +171,14 @@ class MonsterEngine extends RaftEngine {
 
   syncAgrees(entry, digest) {
     if (!entry.quorum) { return false }
-    if (entry.agree.includes(this.id)) { return true }
-    if (entry.disagree.includes(this.id)) { return false }
-    return utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+    const matches = utilm.asBuffer(digest).equals(utilm.asBuffer(entry.digest))
+    if (entry.agree.includes(this.id) && !matches) {
+      throw failure('SYNC agree contradicts local digest', Err.MONSTER_CORRUPT)
+    }
+    if (entry.disagree.includes(this.id) && matches) {
+      throw failure('SYNC disagree contradicts local digest', Err.MONSTER_CORRUPT)
+    }
+    return matches
   }
 
   writeCommandDecision(entry, seq, hash, repair) {
@@ -399,8 +404,15 @@ class MonsterEngine extends RaftEngine {
       return
     }
     const receipt = sql.validateReceipt(reply.receipt)
-    if (receipt.seq === 0n && !utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES))) {
-      throw failure('Apply setup receipt digest is not zero', Err.MONSTER_CORRUPT)
+    util.validate(util.schemas.digest, reply.patchsetHash, 'Apply patchsetHash', Err.RPC_ILLEGAL)
+    const patchsetHash = utilm.asBuffer(reply.patchsetHash)
+    if (receipt.seq === 0n) {
+      if (!utilm.asBuffer(receipt.local_digest).equals(Buffer.alloc(util.HASH_BYTES))) {
+        throw failure('Apply setup receipt digest is not zero', Err.MONSTER_CORRUPT)
+      }
+      if (!patchsetHash.equals(Buffer.alloc(util.HASH_BYTES))) {
+        throw failure('Apply setup patchset hash is not zero', Err.MONSTER_CORRUPT)
+      }
     }
     if (receipt.seq !== pending.seq) {
       throw failure('Apply receipt sequence does not match execution', Err.MONSTER_ILLEGAL)
@@ -412,8 +424,12 @@ class MonsterEngine extends RaftEngine {
     if (reply.outcomes.length !== pending.count) {
       throw failure('Apply outcome count does not match execution', Err.MONSTER_ILLEGAL)
     }
-    if (pending.scrub || pending.repairComplete !== null) {
-      const expected = utilm.digestWireCmd(pending.term, receipt.seq, Buffer.alloc(0), reply.outcomes)
+    if (receipt.seq > 0n) {
+      if ((pending.scrub || pending.repairComplete !== null) &&
+          !patchsetHash.equals(utilm.EMPTY_PATCHSET_HASH)) {
+        throw failure('Apply internal command patchset hash is not empty', Err.MONSTER_ILLEGAL)
+      }
+      const expected = utilm.digestWireCmd(pending.term, receipt.seq, patchsetHash, reply.outcomes)
       if (!utilm.asBuffer(receipt.local_digest).equals(expected)) {
         throw failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_ILLEGAL)
       }
@@ -440,7 +456,7 @@ class MonsterEngine extends RaftEngine {
     const request = { to: 'gate', clientId, items, replied: false }
     try {
       this.available()
-      if (utilm.commandBytes(items, this.nodes.length) > maxFrameBytes()) {
+      if (utilm.commandBytes(items, this.nodes) > maxFrameBytes()) {
         throw failure('command items are illegal', Err.RPC_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
@@ -492,7 +508,7 @@ class MonsterEngine extends RaftEngine {
       const request = { to: from, cid: msg.cid, items: msg.items, replied: false }
       try {
         util.validate(utilm.monsterSchemas.forwarded, msg, 'forward CMD')
-        if (utilm.commandBytes(msg.items, this.nodes.length) > maxFrameBytes()) {
+        if (utilm.commandBytes(msg.items, this.nodes) > maxFrameBytes()) {
           throw failure('forward CMD illegal', Err.RPC_ILLEGAL)
         }
         if (this.state !== LEADER) { throw failure('node not leader', Err.NOT_LEADER) }

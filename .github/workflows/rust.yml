@@ -50,4 +50,6 @@ jobs:
           ./example3/entry.sh
           ./example3/entry.sh
       - name: Supervised crash and hung-Apply recovery
+        env:
+          MONSTERFT_CI: '1'
         run: python3 test/supervised_fault_smoke.py --no-build

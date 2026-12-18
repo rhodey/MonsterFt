@@ -9,7 +9,7 @@ import { RepairDb2 } from '../src/repair/repair-db2.js'
 import * as utilr from '../src/repair/utilr.js'
 import { ProtocolStore, databasePaths } from '../src/storage.js'
 import { createApply, readApply } from '../src/utils.js'
-import { digestCmd, digestEntry } from '../src/utilm.js'
+import { EMPTY_PATCHSET_HASH, digestCmd, digestEntry } from '../src/utilm.js'
 import { pinRepairImage, repairGroupDigest } from '../src/repair/repair-pages.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -343,7 +343,8 @@ for (const nominee of ['node', 'peer']) {
       t.equal(result.type, 'ack')
       t.deepEqual(result.outcomes, [[0, outcome]])
       t.equal(calls, 1, 'only setup invokes the callback')
-      t.deepEqual(result.receipt.local_digest, digestCmd(3n, 1n, Buffer.alloc(0), [
+      t.deepEqual(result.patchsetHash, EMPTY_PATCHSET_HASH, 'internal repair_complete emits empty patchsetHash')
+      t.deepEqual(result.receipt.local_digest, digestCmd(3n, 1n, EMPTY_PATCHSET_HASH, [
         { status: 'fulfilled', result: outcome },
       ]), 'the ordinary durable receipt includes the internal outcome')
     } finally { await f.close() }

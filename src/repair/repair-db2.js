@@ -96,16 +96,16 @@ class RepairDb2 {
     try {
       if (message.type === 'repair_db2_release') {
         this.release(message.session)
-        this.owner._ack(message)
+        this.owner._ack(message, { session: message.session })
         return
       }
       if (message.type === 'repair_db2_pin') {
-        this.owner._ack(message, this.pin(message))
+        this.owner._ack(message, { session: message.session, ...this.pin(message) })
         return
       }
       if (message.type === 'repair_db2_read') {
         const snapshot = this.find(message.session)
-        this.owner._ack(message, this.read(snapshot, message.group))
+        this.owner._ack(message, { session: message.session, ...this.read(snapshot, message.group) })
         return
       }
       if (message.type === 'repair_db2_inventory') {
@@ -129,7 +129,11 @@ class RepairDb2 {
       }
       throw new Err.ErrorWithCode('unknown Apply repair request', Err.RPC_ILLEGAL)
     } catch (err) {
-      this.owner._send({ type: 'err', cid: message.cid, ...errorToWire(err, false) })
+      this.owner._send({
+        type: 'err', cid: message.cid,
+        ...(message.session !== undefined ? { session: message.session } : {}),
+        ...errorToWire(err, false),
+      })
     }
   }
 }

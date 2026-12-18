@@ -87,6 +87,7 @@ async function processCluster(options = {}) {
         }, {
           tickInterval: 5, localTimeout: 1_500, applyTimeout: 400,
           beforeRepair: options.beforeRepair,
+          firstEver: options.firstEver !== undefined ? options.firstEver(id) : true,
         })
         gate.on('error', (error) => {
           errors.push({ id, role: 'gate', error })
@@ -571,6 +572,69 @@ test('a fatal Apply diagnostic exits its child and Supervisor replaces the group
     await until(() => supervisor.gate.leader !== null, 'replacement learns its leader')
     t.equal((await supervisor.gate.append(Buffer.from('after fatal')))[1], 'after fatal',
       'Supervisor parent continues serving after child replacement')
+  } finally { await c.close() }
+  t.end()
+})
+
+test('blank-disk replacement without FT_FIRST_EVER repairs automatically instead of cold bootstrapping', async (t) => {
+  const errors = []
+  const c = await processCluster({ router: true })
+  try {
+    await c.open()
+    t.equal((await c.leader().append(Buffer.from('before wipe')))[1], 'before wipe')
+    await c.settled()
+    const target = c.ids.find((id) => id !== c.leader().id)
+    const base = path.join(c.directory, target)
+    await c.supervisors.get(target).close()
+    for (const suffix of ['1a', '1b', '1c', '2']) {
+      for (const sidecar of ['', '-wal', '-shm']) {
+        fs.rmSync(`${base}${suffix}${sidecar}`, { force: true })
+      }
+    }
+    const replacement = new Supervisor(async () => {
+      const attempt = fs.mkdtempSync(path.join(c.directory, `${target}-`))
+      const local = new UdxRouter(allRoles, { directory: attempt })
+      let gate
+      const cleanup = async () => {
+        await local.close()
+        fs.rmSync(attempt, { recursive: true, force: true })
+      }
+      try {
+        local.on('error', (error) => errors.push(error))
+        await local.open()
+        gate = new Gate(target, c.ids, (to, frame) => {
+          c.supervisors.get(to)?.gate?.onReceive(frame)
+        }, (to, frame) => local.send(to, frame), {
+          tickInterval: 5, localTimeout: 1_500, applyTimeout: 400, firstEver: false,
+        })
+        gate.on('error', (error) => errors.push(error))
+        local.on('message', (role, frame) => gate.onReceive(frame, role))
+        return {
+          gate,
+          children: Object.fromEntries(allRoles.map((role) => [role, {
+            file: owner, args: [target, base, local.paths[role]],
+          }])),
+          ready: () => local.ready(),
+          failed: local.failed,
+          stop: () => local.stop(),
+          cleanup,
+        }
+      } catch (err) {
+        await cleanup()
+        throw err
+      }
+    }, { restartDelay: 10, startupTimeout: 5_000 })
+    replacement.on('error', (error) => errors.push(error))
+    c.supervisors.set(target, replacement)
+    await replacement.open()
+    t.ok(replacement.gate?.isOpen, 'blank-disk replacement finishes online repair and opens')
+    t.equal((await c.leader().append(Buffer.from('after wipe')))[1], 'after wipe')
+    await c.settled()
+    const rows = read(`${base}2`, (db) => db.prepare('SELECT value FROM items ORDER BY id').all()
+      .map((r) => Buffer.from(r.value).toString()))
+    t.deepEqual(rows, ['before wipe', 'after wipe'], 'wiped replacement recovers cluster history via online repair')
+    t.ok(errors.some((error) => error.code === Err.REPAIR_OUTSIDE),
+      'blank-disk replacement entered online repair')
   } finally { await c.close() }
   t.end()
 })

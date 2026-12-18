@@ -85,12 +85,7 @@ database size.
 
 ### findings
 
-- **Accepted: recipient format must match the donation.** Full replacements
-  recreate the recipient with the donated page size and auto-vacuum mode;
-  partial replacement requires matching settings. Page-1 replacement alone
-  cannot change a connection's cached auto-vacuum behavior. The accepted local
-  reconciliation case remains documented under
-  [writeDb1Image](../DBPAGE.md#writedb1image).
+no findings
 
 ## `syncDirectory`
 
@@ -124,6 +119,14 @@ Durably clears the completed installation marker.
 
 no findings
 
+## `readPreservedElection`
+
+Reads preserved local election state from a repair marker or agreeing DB1 copies.
+
+### findings
+
+no findings
+
 ## `integrity`
 
 Requires a database to pass SQLite's integrity check.
@@ -147,16 +150,17 @@ no findings
 
 ## `claim`
 
-Durably assigns the installation's new local generation to a database.
+Durably assigns the installation's new local generation and restores any preserved
+election row for DB1.
 
 ### findings
 
 no findings
 
-## `validateRepair`
+## `finalizeRepair`
 
-Validates the committed DB1 and DB2 images against the donated boundary and
-hashes, assigns a fresh local generation, and checks their compatibility.
+Validates committed DB1 and DB2 images, assigns a fresh local generation,
+restores preserved election state, and checks compatibility.
 
 ### findings
 

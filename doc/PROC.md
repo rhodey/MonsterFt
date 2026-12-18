@@ -70,8 +70,8 @@ no findings
 
 ## `_input`
 
-Applies an ordered protocol input and publishes its committed DB1 results,
-including repair fences.
+Applies an ordered protocol input, validating sequence and monotonic clock
+bounds, and publishes committed DB1 results.
 
 ### findings
 

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { TcpCluster } from '../src/net/tcpcluster.js'
 import { UdxRouter } from '../src/net/udxrouter.js'
 import { udxClient } from '../src/net/udx.js'
+import { FRAME_HEADER_BYTES, encodeFrameHeader } from '../src/net/stream.js'
 import * as Err from '../src/error.js'
 import { until, pause } from './helper.js'
 
@@ -17,11 +18,7 @@ const timeout = (promise, ms = 3_000) => new Promise((resolve, reject) => {
   promise.then((value) => { clearTimeout(timer); resolve(value) },
     (err) => { clearTimeout(timer); reject(err) })
 })
-const frame = (payload) => {
-  const header = Buffer.alloc(4)
-  header.writeUInt32BE(payload.length)
-  return Buffer.concat([header, payload])
-}
+const frame = (payload) => Buffer.concat([encodeFrameHeader(payload.length), payload])
 const watch = (router) => {
   const warnings = []
   const errors = []
@@ -75,7 +72,7 @@ test('router constructors validate endpoints and limits', (t) => {
   illegal(() => new TcpCluster('alpha', peers, { maxFrameBytes: -1 }))
   illegal(() => new UdxRouter([]))
   illegal(() => new UdxRouter(['same', 'same']))
-  illegal(() => new UdxRouter(['a'], { maxQueuedBytes: 3 }))
+  illegal(() => new UdxRouter(['a'], { maxQueuedBytes: 7 }))
   t.end()
 })
 
@@ -138,7 +135,7 @@ test('TcpCluster sends no greeting and reads overlapping incoming connections in
     t.deepEqual(outgoingBytes, [], 'initiating a connection sends no greeting either')
     const payload = Buffer.from([0xc1, 0, 255])
     t.equal(router.send('a', payload), true)
-    await until(() => Buffer.concat(outgoingBytes).length === payload.length + 4, 'plain outgoing frame')
+    await until(() => Buffer.concat(outgoingBytes).length === payload.length + FRAME_HEADER_BYTES, 'plain outgoing frame')
     t.deepEqual(Buffer.concat(outgoingBytes), frame(payload), 'wire starts directly with a length and payload')
     t.deepEqual(bytes, [], 'accepted connections never carry outgoing messages')
     const originalOutgoing = router._outgoing.get('a')
@@ -273,7 +270,7 @@ test('TcpCluster drops queue overflow and rejects bad framing without stopping i
   const server = await listen(peers.a.port)
   const connection = event(server, 'connection')
   const router = new TcpCluster('b', peers, {
-    bindHost: '127.0.0.1', maxFrameBytes: 8, maxQueuedBytes: 12,
+    bindHost: '127.0.0.1', maxFrameBytes: 8, maxQueuedBytes: 16,
   })
   const seen = watch(router)
   let socket
@@ -291,7 +288,7 @@ test('TcpCluster drops queue overflow and rejects bad framing without stopping i
     t.equal(router.send('a', Buffer.alloc(8)), false, 'pending bytes enforce the queue limit')
     t.ok(router.isOpen, 'a dropped outgoing frame does not stop TCP')
     const closed = event(socket, 'close')
-    socket.write(Buffer.from([0, 0, 0, 9]))
+    socket.write(encodeFrameHeader(9))
     await timeout(closed)
     await until(() => seen.warnings.some((err) => err.code === Err.FRAME_CORRUPT), 'framing warning')
     t.ok(router.isOpen, 'malformed peer closes only its own connection')
@@ -462,7 +459,7 @@ test('UdxRouter rejects duplicate owners and makes established disconnect termin
 })
 
 test('UdxRouter overload fails its attempt while invalid arguments remain caller errors', async (t) => {
-  const router = new UdxRouter(['worker'], { maxFrameBytes: 8, maxQueuedBytes: 12 })
+  const router = new UdxRouter(['worker'], { maxFrameBytes: 8, maxQueuedBytes: 16 })
   const seen = watch(router)
   let client
   try {
@@ -643,9 +640,7 @@ test('TcpCluster recovers when peer immediately closes on accept and times out s
     stalled = await rawConnect(peers.b.port)
     stalled.resume()
     const stalledClosed = event(stalled, 'close')
-    const header = Buffer.alloc(4)
-    header.writeUInt32BE(100)
-    stalled.write(header)
+    stalled.write(encodeFrameHeader(100))
     await timeout(stalledClosed)
     await until(() => seen.warnings.some((err) => /body read timed out/.test(err.message)),
       'stalled mid-frame body triggers timeout warning')

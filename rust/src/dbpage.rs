@@ -361,6 +361,7 @@ pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Resu
         } else if pgno == root {
             (GENERATION, template.as_slice())
         } else if leaves[((pgno - 1) >> 3) as usize] & (1 << ((pgno - 1) & 7)) != 0 {
+            let _ = read_page(&mut read, schema, pgno, page_size)?;
             (FREE_LEAF, zero.as_slice())
         } else {
             raw = read_page(&mut read, schema, pgno, page_size)?;

@@ -60,15 +60,12 @@ outcomes with a durable apply receipt.
 
 ### findings
 
-- **Open: the apply contract does not cover SQL after a caught automatic
-  rollback.** The callback receives the raw DB2 connection. If it catches a
-  SQLite error that ended the transaction, later SQL can autocommit before the
-  library detects the lost transaction. Those writes survive failure and can
-  be repeated on replay. This applies to setup and command callbacks. The
-  README should say that after a caught database error, if `db.isTransaction`
-  is false, the callback must rethrow and issue no further SQL. That guidance
-  has not yet been added. Such autocommit writes also bypass the generation
-  check protecting the original transaction.
+- **Accepted (JS vs. Rust scrub cache bypass):** Both runtimes run
+  `PRAGMA shrink_memory` before `readDb2Range` on scrub; Rust additionally
+  calls Linux `posix_fadvise(POSIX_FADV_DONTNEED)` via startup-cached
+  `/proc/self/fd` descriptors (verified by inode so SQLite POSIX `fcntl` locks
+  are never dropped), while Node.js omits `posix_fadvise` to stay free of
+  custom native addons.
 
 ## `onReceive`
 

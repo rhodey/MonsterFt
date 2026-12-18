@@ -208,7 +208,7 @@ Delivers a local pin or inventory report to the active repair leader, retrying
   Rejection by the donor retires it again; leadership or term changes also
   invalidate the attempt.
 - **Deferred: DB2 group hashes are exchanged in a single RPC and share `rpcTimeout`.**
-  Packing hashes as a flat `16 × G` byte buffer and dropping `RepairRequest.inventory` / `RepairStatus.groups` keeps single-frame repair under the default 64 MiB frame limit up to ~4 TiB (at 4 KiB pages, `repairPages = 256`). Multi-message hash splitting (for multi-TiB databases) and a configurable or repair-specific `rpcTimeout` are deferred; see [RepairTarget.request](TARGET.md#repairtargetrequest).
+  Packing hashes as a flat `16 × G` byte buffer and dropping `RepairRequest.inventory` / `RepairStatus.groups` keeps single-frame repair under the default 64 MiB frame limit up to ~16 TiB (at 4 KiB pages, `repairPages = 1024`). Multi-message hash splitting (for multi-TiB databases) and a configurable or repair-specific `rpcTimeout` are deferred; see [RepairTarget.request](TARGET.md#repairtargetrequest).
 
 ## `recordPinned`
 
@@ -293,9 +293,8 @@ Retires a local repair attempt and releases its snapshots and pending work.
 
 ## `releaseFollower`
 
-Requests follower snapshot release until acknowledged, leadership invalidates
-the attempt, or the bounded retry window (`2 × electionTimeout` / 8 attempts /
-4 pending entries per follower) expires.
+Requests follower snapshot release with backoff until acknowledged, superseded,
+or leadership changes.
 
 ### findings
 
@@ -334,7 +333,13 @@ and send failures leave that provider eligible for later requests.
 
 ### findings
 
-no findings
+- **Deferred: per-group hash verification during transfer.** `fetchGroup` does
+  not verify each received DB2 page group against the agreed group hash before
+  returning it to the target (and `RepairTarget.install` does not verify
+  per-group hashes during transfer). A transient donor read glitch therefore
+  fails at final whole-DB canonical verification instead of retrying a single
+  group. Impact is availability/efficiency only — whole-DB canonical
+  verification still rejects any corruption before `finalizeRepair`.
 
 ## `readRepairDb2`
 

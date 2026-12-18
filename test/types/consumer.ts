@@ -163,7 +163,7 @@ const procOptions: ProcOptions = {
   repairPages: 256, repairTimeout: 600_000,
 }
 const disabledMaintenance: ProcOptions = { keepTarget: 0, scrubPages: 0, repairPages: 0, repairTimeout: 0 }
-const commandOnlyScrub: ProcOptions = { scrubIntervalMs: 0 }
+const commandOnlyScrub: ProcOptions = { scrubIntervalCmd: 100, scrubIntervalMs: 0 }
 const timerOnlyScrub: ProcOptions = { scrubIntervalCmd: 0 }
 expect<ProcOptions>(disabledMaintenance)
 expect<ProcOptions>(commandOnlyScrub)

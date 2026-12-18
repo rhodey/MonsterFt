@@ -2,6 +2,7 @@ import { rpcId } from './fixtures/rpc-id.js'
 import test from 'tape'
 import net from 'node:net'
 import { tcpServer, tcpClient } from '../src/net/tcp.js'
+import { encodeFrameHeader } from '../src/net/stream.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
@@ -13,11 +14,7 @@ const closeServer = (server) => !server.listening ? Promise.resolve() :
 const immediate = () => new Promise((resolve) => setImmediate(resolve))
 
 function framed(frames) {
-  return Buffer.concat(frames.flatMap((frame) => {
-    const header = Buffer.alloc(4)
-    header.writeUInt32BE(frame.length)
-    return [header, frame]
-  }))
+  return Buffer.concat(frames.flatMap((frame) => [encodeFrameHeader(frame.length), frame]))
 }
 
 function timeout(work, ms = 3000) {

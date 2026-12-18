@@ -205,6 +205,15 @@ Coordinates three-Proc execution and output agreement for one input.
 
 no findings
 
+## `_nextTimems`
+
+Computes monotonic elapsed milliseconds for ordered inputs, rejecting clock
+regressions and oversized steps.
+
+### findings
+
+no findings
+
 ## `_schedulePump`
 
 Schedules ordered processing of queued inputs.
@@ -236,8 +245,8 @@ and Apply.
 
 ## `open`
 
-Coordinates database startup and local reconciliation before normal protocol
-processing and any repair-installed notification.
+Coordinates database startup, blank-disk guard checks, and local reconciliation
+before normal protocol processing and any repair-installed notification.
 
 ### findings
 

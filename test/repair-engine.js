@@ -21,9 +21,11 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   const receipt = f.proc.engine.lastReceipt
   const report = (fields={}) => ({ receipt, pageSize: 4096, pageCount: 4, autoVacuum: 0,
     hashes: packHashes(1, 2), ...fields })
-  const local = (request, result) => f.input(`${request.type}_result`, { reply: {
-    cid: request.cid, session: request.session, result,
-  } })
+  const local = (request, result) => f.input(`${request.type}_result`, {
+    frame: wire.encodeFrame(request.type === 'repair_db2_inventory'
+      ? { type: 'repair_db2_inventory_result', reply: { cid: request.cid, session: request.session, result } }
+      : { type: 'ack', cid: request.cid, session: request.session, ...result }),
+  })
   const pin = (request, image=report()) => local(request, {
     receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
   })
@@ -372,12 +374,16 @@ test('a late D reader replaces unavailable C after the initial A/B/C pin quorum'
     const pin = envelope(committed, 'repair_db2_pin', 'apply')
     t.deepEqual(pin.session, session, 'D pins the same boundary when its delayed log reaches repair_begin')
     const image = f.report()
-    const pinned = d.input('repair_db2_pin_result', { reply: { cid: pin.cid, session, result: {
-      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum } } })
+    const pinned = d.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: pin.cid, session,
+      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+    }) })
     f.rpc(envelope(pinned, 'repair_pinned', 'a'), 'd')
     const inventory = envelope(pinned, 'repair_db2_inventory', 'apply')
-    const reported = d.input('repair_db2_inventory_result', { reply: { cid: inventory.cid, session,
-      result: { pageCount: image.pageCount, hashes: image.hashes } } })
+    const reported = d.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result', reply: { cid: inventory.cid, session,
+        result: { pageCount: image.pageCount, hashes: image.hashes } },
+    }) })
     f.rpc(envelope(reported, 'repair_report', 'a'), 'd')
     t.equal(f.proc.engine.donor.phase, 'ready', 'A/B/D complete voting while C and E are unavailable')
     t.deepEqual(f.proc.engine.donor.sources, [['a', 'b', 'd'], ['a', 'b', 'd']])
@@ -419,7 +425,9 @@ test('release before delayed repair_begin application retires reader creation', 
     const release = d.rpc({ type: 'repair_release', cid: 104n, session }, 'a')
     const local = envelope(release, 'repair_db2_release', 'apply')
     t.notOk(envelope(release, 'ack', 'a'), 'release waits for Apply reader cleanup')
-    const released = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
+    const released = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: local.cid, session,
+    }) })
     t.equal(envelope(released, 'ack', 'a').cid, 104n)
     const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
     t.notOk(envelope(committed, 'repair_db2_pin', 'apply'), 'the late boundary cannot ask Apply to pin')
@@ -438,7 +446,9 @@ test('release before a snapshot is assigned completes using the attempt identity
     const cid = 105n
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
-    const reply = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
+    const reply = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: local.cid, session,
+    }) })
     t.equal(envelope(reply, 'ack', 'a').cid, cid, 'reader release does not require a committed boundary')
     t.ok(d.procs.every((proc) => proc.engine.db2Releases.size === 0))
   } finally { f.close(); d.close() }
@@ -455,7 +465,9 @@ test('nested Apply repair errors preserve their details through Proc coordinatio
     const request = d.rpc({ type: 'repair_release', cid, session }, 'a')
     const local = envelope(request, 'repair_db2_release', 'apply')
     const error = { code: Err.SQLITE_ERROR, sqlCode: 10, message: 'reader close failed' }
-    const reply = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, error } })
+    const reply = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'err', cid: local.cid, session, ...error,
+    }) })
     const reported = envelope(reply, 'err', 'a')
     t.equal(reported.cid, cid)
     t.equal(reported.code, error.code)
@@ -477,7 +489,9 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     const release = envelope(cancelled, 'repair_release', 'd')
     const requested = d.rpc(release, 'a')
     const local = envelope(requested, 'repair_db2_release', 'apply')
-    const released = d.input('repair_db2_release_result', { reply: { cid: local.cid, session, result: {} } })
+    const released = d.input('repair_db2_release_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: local.cid, session,
+    }) })
     f.rpc(envelope(released, 'ack', 'a'), 'd')
     t.notOk([...f.proc.engine.repairReleases.keys()].some((key) => key.endsWith(':d')),
       'the leader no longer retries D after its completed release ACK')
@@ -486,8 +500,10 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     const pin = envelope(committed, 'repair_db2_pin', 'apply')
     t.ok(pin, 'the new process can briefly pin a replayed boundary without its old in-memory retirement')
     const image = f.report()
-    const pinned = d.input('repair_db2_pin_result', { reply: { cid: pin.cid, session, result: {
-      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum } } })
+    const pinned = d.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: pin.cid, session,
+      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+    }) })
     const inventory = envelope(pinned, 'repair_db2_inventory', 'apply')
     const rejection = f.rpc(envelope(pinned, 'repair_pinned', 'a'), 'd')
     const error = envelope(rejection, 'err', 'd')
@@ -497,9 +513,11 @@ test('restart before a retired boundary cannot leave a reader held after the lea
     t.ok(close, 'terminal inactive-attempt rejection requests Apply reader closure')
     t.equal(d.proc.engine.localRepair, null)
     t.equal(d.proc._repair1.active, null, 'the restarted DB1 reader also closes')
-    d.input('repair_db2_release_result', { reply: { cid: close.cid, session, result: {} } })
-    const late = d.input('repair_db2_inventory_result', { reply: { cid: inventory.cid, session,
-      result: { pageCount: image.pageCount, hashes: image.hashes } } })
+    d.input('repair_db2_release_result', { frame: wire.encodeFrame({ type: 'ack', cid: close.cid, session }) })
+    const late = d.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result', reply: { cid: inventory.cid, session,
+        result: { pageCount: image.pageCount, hashes: image.hashes } },
+    }) })
     t.notOk(envelope(late, 'repair_report', 'a'), 'a late inventory completion cannot restart reporting')
     t.equal(d.proc.engine.state, 'follower', 'cleanup leaves normal replication available')
   } finally { f.close(); d.close() }
@@ -516,8 +534,10 @@ test('repair reports retry only transient failures and use a new request CID', (
       const committed = d.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
       const pin = envelope(committed, 'repair_db2_pin', 'apply')
       const image = f.report()
-      const pinned = d.input('repair_db2_pin_result', { reply: { cid: pin.cid, session, result: {
-        receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum } } })
+      const pinned = d.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+        type: 'ack', cid: pin.cid, session,
+        receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+      }) })
       const original = envelope(pinned, 'repair_pinned', 'a')
       const failed = d.rpc({ type: 'err', cid: original.cid, term: session.term,
         code, message: 'transient delivery failure' }, 'a')
@@ -599,7 +619,7 @@ test('a restarted and reelected donor rejects admission from its previous term',
 })
 
 test('repair defaults enable bounded attempts and both options must be disabled together', (t) => {
-  t.deepEqual(utilr.normalizeRepairOptions({}), { repairPages: 256, repairTimeout: 600_000 })
+  t.deepEqual(utilr.normalizeRepairOptions({}), { repairPages: 1_024, repairTimeout: 1_800_000 })
   t.deepEqual(utilr.normalizeRepairOptions({ repairPages: 0, repairTimeout: 0 }), { repairPages: 0, repairTimeout: 0 })
   for (const options of [{ repairPages: 0 }, { repairTimeout: 0 }, { repairPages: -1 },
     { repairPages: 1.5 }, { repairPages: 0xffffffff }, { repairTimeout: Infinity }]) {
@@ -696,8 +716,10 @@ test('winning groups may use different quorums and failed byte providers are ski
     const next = f.rpcRepair('repair_read_db2', { session: donor.session, group: 1 })
     const local = envelope(next, 'repair_db2_read', 'apply')
     t.equal(local.group, 1, 'the leader first tries its own agreeing group')
-    const unavailable = f.input('repair_db2_read_result', { reply: { cid: local.cid, session: donor.session,
-      error: { code: Err.REPAIR_FAILED, message: 'leader reader closed' } } })
+    const unavailable = f.input('repair_db2_read_result', { frame: wire.encodeFrame({
+      type: 'err', cid: local.cid, session: donor.session,
+      code: Err.REPAIR_FAILED, message: 'leader reader closed',
+    }) })
     t.ok(envelope(unavailable, 'repair_fetch', 'd'), 'later groups skip the previously unavailable winner')
     t.notOk(envelope(unavailable, 'repair_fetch', 'b'), 'a closed provider does not cost another request')
   } finally { f.close() }
@@ -795,8 +817,10 @@ test('leader DB2 read failures may use follower quorum but DB1 donation must rem
       const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
       if (owner === 'db1') { f.finishDb1(request, f.procs.map(() => ({ error }))) }
       else {
-        f.input('repair_db2_inventory_result', { reply: { cid: request.cid, session,
-          error: wire.errorToWire(error, false) } })
+        f.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+          type: 'repair_db2_inventory_result',
+          reply: { cid: request.cid, session, error: wire.errorToWire(error, false) },
+        }) })
       }
       if (owner === 'db1') {
         t.equal(f.proc.engine.donor, null, 'DB1 has no alternate donor and aborts the attempt')
@@ -835,7 +859,7 @@ test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t)
     const f = protocol({}, ['a', 'b', 'c']).setup()
     try {
       const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }), 'b')
-      f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], hash(7))
+      f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']])
       f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry)], commitSeq: 2n }), 'b')
       const err = f.diagnostics.find(({ type }) => type === 'error')?.error
       t.equal(err?.code, Err.REPAIR_CORRUPT, 'repair_begin while CMD pending promotes to REPAIR_CORRUPT')
@@ -944,53 +968,129 @@ test('repair_request and repair_read_db1 reject group sizes exceeding local repa
   t.end()
 })
 
-test('follower release retries are bounded by deadline, attempt cap, and per-follower limit', (t) => {
-  // 1. Timeout retries stop once the 2 * electionTimeout deadline is reached.
+test('follower release retries back off up to electionTimeout until ACK, replacement, or term change', (t) => {
+  // 1. Retries do not stop after 2 * electionTimeout or 8 attempts; they back off up to electionTimeout.
   const f = fixture(undefined, { electionTimeout: 1_000, appendTimeout: 20, repairTimeout: 80 })
   try {
     f.begin()
     const deadline = f.proc.executor.timers.get(f.proc.engine.donor.timer).due
     let out = f.tick(deadline)
-    let count = messages(out, 'repair_release', 'b').length
-    t.equal(count, 1)
-    const end = deadline + 3_000
-    while (f.proc.executor.timems < end) {
-      for (const peer of ['c', 'd']) {
-        for (const item of messages(out, 'append', peer)) {
-          f.rpc({ type: 'ack', cid: item.cid, term: f.proc.engine.term, seq: item.seqP + 1n }, peer)
+    let rel = envelope(out, 'repair_release', 'b')
+    t.ok(rel, 'initial repair_release sent on repair end')
+    t.ok(rel.session.seq !== undefined, 'repair_release carries boundary seq')
+    const delays = []
+    for (let i = 0; i < 10; i++) {
+      f.rpc({ type: 'err', cid: rel.cid, term: rel.session.term, code: Err.SEND_ERROR, message: 'offline' }, 'b')
+      const timer = f.proc.engine.repairReleases.get('b')?.timer
+      t.ok(timer, `attempt ${i + 1}: release timer remains armed past old caps`)
+      const due = f.proc.executor.timers.get(timer).due
+      delays.push(due - f.proc.executor.timems)
+      rel = null
+      while (f.proc.executor.timems < due) {
+        const next = Math.min(due, f.proc.executor.timems + 250)
+        out = f.tick(next)
+        for (const peer of ['c', 'd']) {
+          for (const item of messages(out, 'append', peer)) {
+            f.rpc({ type: 'ack', cid: item.cid, term: f.proc.engine.term, seq: item.seqP + 1n }, peer)
+          }
         }
+        rel = rel ?? envelope(out, 'repair_release', 'b')
       }
-      out = f.tick(f.proc.executor.timems + 100)
-      count += messages(out, 'repair_release', 'b').length
+      t.ok(rel, `attempt ${i + 2}: release retries until acknowledged`)
     }
-    t.ok(count >= 2 && count <= 8, `bounded timeout retries (${count})`)
-    t.equal([...f.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 0,
-      'expired follower release is removed')
+    t.deepEqual(delays.slice(0, 6), [100, 200, 400, 800, 1000, 1000],
+      'release retry delay doubles from retryms and caps at electionTimeout')
+    f.rpc({ type: 'ack', cid: rel.cid, term: rel.session.term }, 'b')
+    t.equal(f.proc.engine.repairReleases.has('b'), false, 'ACK clears the follower release')
   } finally { f.close() }
 
-  // 2. Rapid SEND_ERROR retries stop at 8 attempts and rapid repairs cap per-follower entries at 4.
+  // 2. Cancelling in PHASE_DRAINING emits no repair_release, and newer repairs replace the 1 slot per peer.
   const f2 = fixture(undefined, { electionTimeout: 5_000, appendTimeout: 20, repairTimeout: 80 })
   try {
-    f2.begin()
-    const session = f2.getSession()
-    let out = f2.rpcRepair('repair_cancel', { session })
-    let attempts = 0
-    for (let i = 0; i < 15; i++) {
-      const rel = envelope(out, 'repair_release', 'b')
-      if (!rel) { break }
-      attempts += 1
-      f2.rpc({ type: 'err', cid: rel.cid, term: session.term, code: Err.SEND_ERROR, message: 'offline' }, 'b')
-      out = f2.tick(f2.proc.executor.timems + f2.proc.engine.retryms)
-    }
-    t.equal(attempts, 8, 'rapid SEND_ERROR retries stop at 8 attempts')
+    const attempt1 = attemptId('draining-cancel')
+    f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt: attempt1, repairPages: 2 })
+    // Queue a pending CMD before cancelling? Even without one, pumpLeader appended repair_begin already;
+    // cancel right after a repair that did NOT append repair_begin by blocking with a pending CMD.
+    const draining = fixture(undefined, { electionTimeout: 5_000, appendTimeout: 20, repairTimeout: 80 })
+    try {
+      draining.input('append', { clientId: rpcId('busy'), items: [Buffer.from('item')] })
+      const attempt = attemptId('blocked-in-draining')
+      draining.rpcRepair('repair_request', { term: draining.proc.engine.term, attempt, repairPages: 2 })
+      t.equal(draining.proc.engine.donor.phase, 'draining')
+      const cancelled = draining.rpcRepair('repair_cancel', {
+        session: { target: 'e', attempt, leader: 'a', term: draining.proc.engine.term },
+      })
+      t.equal(messages(cancelled, 'repair_release', 'b').length, 0,
+        'cancelling before repair_begin is appended sends no repair_release')
+      t.equal(draining.proc.engine.repairReleases.size, 0)
+    } finally { draining.close() }
 
-    for (let i = 0; i < 6; i++) {
-      const attempt = attemptId(`rapid-${i}`)
-      f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt, repairPages: 2 })
-      f2.rpcRepair('repair_cancel', { session: { target: 'e', attempt, leader: 'a', term: f2.proc.engine.term } })
-    }
-    t.equal([...f2.proc.engine.repairReleases.keys()].filter((k) => k.endsWith(':b')).length, 4,
-      'pending releases per follower are capped at 4')
+    // Two appended repairs in the same term keep only 1 pending release per follower (the latest seq).
+    f2.rpcRepair('repair_cancel', {
+      session: { target: 'e', attempt: attempt1, leader: 'a', term: f2.proc.engine.term },
+    })
+    const firstSeq = f2.proc.engine.repairReleases.get('b').session.seq
+    const attempt2 = attemptId('second-appended')
+    f2.rpcRepair('repair_request', { term: f2.proc.engine.term, attempt: attempt2, repairPages: 2 })
+    f2.rpcRepair('repair_cancel', {
+      session: { target: 'e', attempt: attempt2, leader: 'a', term: f2.proc.engine.term },
+    })
+    const secondSeq = f2.proc.engine.repairReleases.get('b').session.seq
+    t.ok(secondSeq > firstSeq, 'newer repair replaces the earlier pending release for the follower')
+    t.equal(f2.proc.engine.repairReleases.size, 3, 'at most one pending release per non-target follower')
   } finally { f2.close() }
+  t.end()
+})
+
+test('followers do not pin DB1, auto-release DB2 on repairTimeout, and apply (term, seq) release watermarks', (t) => {
+  const f = protocol({ repairPages: 2, repairTimeout: 500, electionTimeout: 5_000 }, ['a', 'b', 'c', 'd', 'e'], 'd').setup()
+  try {
+    const beginEntry = (attempt) => pack({
+      type: 'repair_begin',
+      session: { target: 'e', attempt: attemptId(attempt), leader: 'a', term: 1n },
+      repairPages: 2,
+    })
+    // 1. Applying repair_begin on follower pins DB2 (not DB1) and arms local repairTimeout.
+    const r1 = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, beginEntry('first'))], commitSeq: 1n }), 'a')
+    t.equal(messages(r1, 'repair_db2_pin', 'apply').length, 1, 'follower requests DB2 pin')
+    t.equal(messages(r1, 'repair_db1_prepare', 'gate').length, 0, 'follower never prepares DB1')
+    t.ok(f.procs.every((proc) => proc._repair1.active === null), 'follower never pins DB1 readers')
+    const timer = f.proc.engine.localRepair.timer
+    t.ok(timer, 'follower arms local repairTimeout timer')
+    const due = f.proc.executor.timers.get(timer).due
+    t.equal(due, f.proc.executor.timems + 500)
+    const expired = f.tick(due)
+    t.equal(f.proc.engine.localRepair, null, 'local repairTimeout clears follower localRepair')
+    t.equal(messages(expired, 'repair_db2_release', 'apply').length, 1, 'local repairTimeout releases DB2 pin')
+
+    // 2. A higher-seq repair_release releases an older active localRepair and skips intermediate repair_begins.
+    const r2 = f.rpc(append({ seqP: 1n, termP: 1n, data: [record(1n, beginEntry('second'))], commitSeq: 2n }), 'a')
+    const secondSession = messages(r2, 'repair_db2_pin', 'apply')[0].session
+    t.equal(secondSession.seq, 2n)
+    const higherSession = {
+      target: 'e', attempt: attemptId('fourth'), leader: 'a', term: 1n,
+      seq: 4n, hash: Buffer.alloc(16, 4),
+    }
+    const rel = f.rpc({ type: 'repair_release', cid: 99n, session: higherSession }, 'a')
+    const db2Rel = messages(rel, 'repair_db2_release', 'apply')[0]
+    t.equal(db2Rel.session.attempt, secondSession.attempt,
+      'higher-seq repair_release releases the active lower-seq Apply DB2 pin')
+    t.equal(f.proc.engine.localRepair, null)
+    // Catching up on an intermediate repair_begin at seq 3 (<= watermark 4) skips pinning completely.
+    const r3 = f.rpc(append({ seqP: 2n, termP: 1n, data: [record(1n, beginEntry('third'))], commitSeq: 3n }), 'a')
+    t.equal(messages(r3, 'repair_db2_pin', 'apply').length, 0,
+      'historical repair_begin at or below retiredRepair watermark is skipped')
+
+    // 3. Stale lower-seq repair_release does NOT disturb a newer active localRepair.
+    const r4 = f.rpc(append({
+      seqP: 3n, termP: 1n,
+      data: [record(1n, beginEntry('fourth')), record(1n, beginEntry('fifth'))],
+      commitSeq: 5n,
+    }), 'a')
+    t.equal(messages(r4, 'repair_db2_pin', 'apply').length, 1, 'only seq 5 (> watermark 4) pins')
+    t.equal(f.proc.engine.localRepair.session.seq, 5n)
+    f.rpc({ type: 'repair_release', cid: 100n, session: higherSession }, 'a')
+    t.equal(f.proc.engine.localRepair?.session.seq, 5n, 'stale lower-seq repair_release leaves newer localRepair active')
+  } finally { f.close() }
   t.end()
 })

@@ -4,31 +4,32 @@ import { pack, unpack } from 'msgpackr'
 import { readApply, readMeta } from '../src/utils.js'
 import { readDatabase, readState, stateDigest } from '../src/storage.js'
 import { decodeFrame } from '../src/wire.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 import { cluster, until, roles } from './helper.js'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 
-const digest = Buffer.alloc(16, 7)
+const digest = (seq=1n, value='ok') => digestWireCmd(1n, seq, EMPTY_PATCHSET_HASH, [[0, value]])
 const page = (reply) => messages(reply, 'append', 'b').find((message) => message.data)
 const ack = (f, message) => f.rpc({
   type: 'ack', cid: message.cid, term: message.term, seq: message.seqP + 1n,
 })
 const sync = (cmdSeq) => pack({
-  type: 'sync', cmdSeq, quorum: true, digest, agree: ['a', 'b'], disagree: [],
+  type: 'sync', cmdSeq, quorum: true, digest: digest(cmdSeq), agree: ['a', 'b'], disagree: [],
 })
 
 function pending(f) {
   const reply = f.rpc(append({
     seqP: 0n, termP: 1n, commitSeq: 1n, data: [record(1n, cmd())],
   }))
-  f.complete(messages(reply, 'execute', 'apply')[0], [[0, 'ok']], digest)
+  f.complete(messages(reply, 'execute', 'apply')[0], [[0, 'ok']])
 }
 
 test('a failed second paired insert rolls back SYNC and releases no outputs', (t) => {
   const f = protocol().leader()
   try {
     const first = f.input('append', { clientId: rpcId('first'), items: [Buffer.from('one')] })
-    f.complete(messages(ack(f, page(first)), 'execute', 'apply')[0], [[0, 'one']], digest)
+    f.complete(messages(ack(f, page(first)), 'execute', 'apply')[0], [[0, 'one']])
     f.input('append', { clientId: rpcId('second'), items: [Buffer.from('two')] })
     const before = f.state()
     const rows = f.rows()
@@ -38,7 +39,7 @@ test('a failed second paired insert rolls back SYNC and releases no outputs', (t
     }
     const sent = []
     f.onSend = (proc, reply) => sent.push({ role: proc.role, reply })
-    t.equal(f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest }), undefined,
+    t.equal(f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: digest(1n, 'one') }), undefined,
       'failed input sends no completion')
     t.equal(sent.length, 3, 'each Proc sends only its best-effort fatal ERR')
     t.ok(sent.every(({ reply }) => reply.type === 'err' && reply.code === Err.SQLITE_ERROR),
@@ -228,7 +229,7 @@ test('drain between paired records leaves a complete SYNC checkpoint and restart
     const execute = messages(committed, 'execute', 'apply')[0]
     t.equal(execute.seq, 3n, 'reaffirmed commitment resumes at the paired CMD')
     t.deepEqual(execute.items, [Buffer.from('next')])
-    f.complete(execute, [[0, 'next']], digest)
+    f.complete(execute, [[0, 'next']])
     t.equal(readApply(f.db2).seq, 3n)
   } finally { f.close() }
   t.end()
@@ -247,7 +248,7 @@ test('sustained paired records retain bounded history and preserve receipt recov
       const execute = messages(reply, 'execute', 'apply')[0]
       t.equal(execute.seq, head + 2n)
       t.equal(f.state().meta.applied_seq, head + 1n, 'each SYNC advances before Apply')
-      f.complete(execute, [[0, 'ok']], digest)
+      f.complete(execute, [[0, 'ok']])
       t.ok(f.rows().length <= 6, 'continuous pairing still permits pruning')
     }
     t.ok(f.proc.log.begin > 0n, 'completed history was removed')

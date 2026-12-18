@@ -76,7 +76,7 @@ class Smoke:
         print(json.dumps(event), flush=True)
         (self.artifacts / "events.json").write_text(json.dumps(self.events, indent=2))
 
-    def wait(self, description, predicate, timeout=25):
+    def wait(self, description, predicate, timeout=40):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = predicate()
@@ -92,7 +92,7 @@ class Smoke:
         logfile = open(self.artifacts / f"node{node}.log", "wb")
         self.logs[node] = logfile
         env = dict(os.environ, MONSTERFT_BASE_PORT=str(self.base),
-                   MONSTERFT_DATA_DIR=str(self.data))
+                   MONSTERFT_DATA_DIR=str(self.data), FT_FIRST_EVER="1")
         parent = subprocess.Popen(
             [str(self.binaries / "example2-entry"), node], env=env,
             stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True,
@@ -180,16 +180,35 @@ class Smoke:
         self.start("2")
         old = self.stable_children("2")
         self.stable_children("3")
+        pre_kill = self.state("2")
         current = self.kill_apply("2", old)
         # Freeze a follower's Apply so the healthy leader can return command
-        # results before the follower's five-second execution timeout expires.
-        for _ in range(5):
-            a, b = self.state("2"), self.state("3")
-            if a and b and a["vote"] == b["vote"] == "3" and a["term"] == b["term"]:
+        # results before the follower's execution timeout expires.
+        for _ in range(6):
+            # Wait for an election to settle after node 2 restarts (under
+            # MONSTERFT_CI=1 election_timeout is 2s, longer than the 0.8s
+            # stable_children window).
+            def settled():
+                a, b = self.state("2"), self.state("3")
+                if not (a and b and a["term"] == b["term"] and a["vote"] == b["vote"]):
+                    return None
+                if a["vote"] == "3":
+                    return (a, b)
+                if pre_kill is None or a["term"] > pre_kill["term"]:
+                    return (a, b)
+                return None
+
+            a, b = self.wait("leader election after node 2 restart", settled, timeout=20)
+            if a["vote"] == "3":
                 break
-            current = self.kill_apply("2", self.children("2"))
+            pre_kill = a
+            current = self.kill_apply("2", current)
         else:
-            raise AssertionError("could not establish node3 leadership")
+            a, b = self.state("2"), self.state("3")
+            if not (a and b and a["vote"] == b["vote"] == "3" and a["term"] == b["term"]):
+                raise AssertionError(
+                    f"could not establish node3 leadership: node2={a} node3={b}"
+                )
         assert self.state("2")["n"] == self.state("3")["n"] == 0
         os.kill(current["apply"], signal.SIGSTOP)
         self.record("apply_sigstop", node="2", pid=current["apply"])
@@ -229,6 +248,23 @@ class Smoke:
         time.sleep(.2)
         assert not self.owned.intersection(processes()), "orphaned process"
         self.record("success_no_orphans")
+
+    def dump_diagnostics(self):
+        states = {node: self.state(node) for node in ("1", "2", "3")}
+        live_parents = {node: (parent.pid, parent.poll()) for node, parent in self.parents.items()}
+        live_children = {node: self.children(node) for node in self.parents}
+        print(f"Diagnostics: parents={live_parents} children={live_children} states={states}", flush=True)
+        for logfile in self.logs.values():
+            try:
+                logfile.flush()
+            except OSError:
+                pass
+        for node in ("1", "2", "3"):
+            log_path = self.artifacts / f"node{node}.log"
+            if log_path.is_file():
+                text = log_path.read_text(errors="replace")
+                if text:
+                    print(f"--- node{node}.log ---\n{text}--- end node{node}.log ---", flush=True)
 
     def cleanup(self):
         for parent in self.parents.values():
@@ -273,6 +309,7 @@ def main():
         smoke.run()
     except BaseException as error:
         smoke.record("failure", error=str(error), traceback=traceback.format_exc())
+        smoke.dump_diagnostics()
         raise
     finally:
         smoke.cleanup()

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import * as Err from './error.js'
-import { isCid, HASH_BYTES } from './util.js'
+import { isCid, HASH_BYTES, hash } from './util.js'
 import {
   asBuffer, assertEncodable, digestCmd, outcomesWire, validateApplyRequest,
 } from './utilm.js'
@@ -190,6 +190,7 @@ class MonsterApply extends EventEmitter {
       local_digest: null,
     }
     const outcomes = []
+    let patchsetHash = Buffer.alloc(HASH_BYTES)
     if (msg.seq === 0n) {
       await this._apply(db, null, msg.term, 0n, 0, null)
       this._throwIfStopped()
@@ -204,6 +205,8 @@ class MonsterApply extends EventEmitter {
         if (msg.scrub) {
           let result
           try {
+            // Drop clean SQLite PCache pages so scrub reads through to OS/storage.
+            db.exec('PRAGMA shrink_memory')
             result = readDb2Range(db, msg.scrub)
           } catch (err) {
             err = Err.wrapError(err)
@@ -252,13 +255,14 @@ class MonsterApply extends EventEmitter {
       } finally {
         session.close()
       }
-      receipt.local_digest = digestCmd(msg.term, msg.seq, patchset, outcomes)
+      patchsetHash = hash(patchset)
+      receipt.local_digest = digestCmd(msg.term, msg.seq, patchsetHash, outcomes)
     }
     this._throwIfStopped()
     this._writeReceipt(receipt)
     this._throwIfStopped()
     db.exec('COMMIT')
-    return { receipt, outcomes: outcomesWire(outcomes) }
+    return { receipt, outcomes: outcomesWire(outcomes), patchsetHash }
   }
 
   async onReceive(frame, from) {
@@ -300,7 +304,7 @@ class MonsterApply extends EventEmitter {
         if (this.db !== null) {
           throw new Err.ErrorWithCode('Apply is already open', Err.MONSTER_ILLEGAL)
         }
-        this.db = openApplyDatabase(this._databasePath, this._seed)
+        this.db = openApplyDatabase(this._databasePath, this._seed, msg.firstEver ?? true)
         this._ack(msg)
         return
       }

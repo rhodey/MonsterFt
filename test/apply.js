@@ -117,7 +117,9 @@ test('Apply commits setup and CMD receipts without hashing receipt writes', asyn
       patchset = Buffer.from(session.patchset())
       session.close()
     } finally { control.close() }
-    const expected = XXHash128.hash(pack([3n, 5n, patchset, [[0, 14], [0, 18]]]))
+    const patchsetHash = XXHash128.hash(patchset)
+    t.deepEqual(result.patchsetHash, patchsetHash, 'Apply returns XXH3-128 hash of patchset')
+    const expected = XXHash128.hash(pack([3n, 5n, patchsetHash, [[0, 14], [0, 18]]]))
     t.deepEqual(result.receipt.local_digest, expected,
       'XXH3-128 hashes the command tuple and excludes receipt metadata')
     t.deepEqual(f.diagnostics, [], 'success emits no diagnostics')
@@ -176,10 +178,10 @@ test('command digests exclude stacks while rejected result tuples preserve them'
   const outcome = (stack) => [{ status: 'rejected', error: {
     message: 'failure', code: 55, sqlCode: null, stack,
   } }]
-  const patchset = buf('independent patch bytes')
-  const expected = XXHash128.hash(pack([9n, 13n, patchset, [[1, 'failure', 55, null]]]))
-  t.deepEqual(digestCmd(9n, 13n, patchset, outcome('A trace')), expected)
-  t.deepEqual(digestCmd(9n, 13n, patchset, outcome('B trace')), expected)
+  const patchsetHash = XXHash128.hash(buf('independent patch bytes'))
+  const expected = XXHash128.hash(pack([9n, 13n, patchsetHash, [[1, 'failure', 55, null]]]))
+  t.deepEqual(digestCmd(9n, 13n, patchsetHash, outcome('A trace')), expected)
+  t.deepEqual(digestCmd(9n, 13n, patchsetHash, outcome('B trace')), expected)
   t.end()
 })
 
@@ -951,5 +953,54 @@ test('Apply promotes runtime SQLITE_CORRUPT/NOTADB/IOERR during callback to REPA
       try { t.equal(readApply(db).seq, 0n, `sqlCode ${sqlCode}: receipt stays at setup`) } finally { db.close() }
     } finally { await f.close() }
   }
+  t.end()
+})
+
+test('Apply scrub flushes PCache so out-of-band on-disk bit-flips are observed', async (t) => {
+  const f = fixture((db, data, term, seq) => {
+    if (seq === 0n) {
+      db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT) STRICT')
+      return
+    }
+    db.prepare('INSERT INTO blobs VALUES (1, ?)').run('A'.repeat(200))
+    return db.prepare('SELECT body FROM blobs WHERE id = 1').get().body.length
+  })
+  try {
+    await f.start()
+    await f.execute(0n, null)
+    await f.execute(1n, [buf('insert')])
+    f.component.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+    const pageSize = Number(f.component.db.prepare('PRAGMA page_size').get().page_size)
+    const rootPage = Number(
+      f.component.db.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'blobs'").get().rootpage,
+    )
+    const pageCount = Number(f.component.db.prepare('PRAGMA page_count').get().page_count)
+    const baseline = await f.execute(2n, [], {
+      scrub: { start: rootPage, count: 1, cycleEnd: pageCount },
+    })
+    t.equal(baseline.type, 'ack', 'single-page baseline scrub succeeds')
+    // Read blobs row so rootPage is definitely warm in Apply SQLite PCache.
+    t.equal(f.component.db.prepare('SELECT length(body) AS n FROM blobs WHERE id = 1').get().n, 200n)
+
+    // Mutate the payload byte directly in DB2 on disk (bypassing SQLite PCache).
+    const db2Path = `${f.base}2`
+    const file = fs.readFileSync(db2Path)
+    const pageStart = (rootPage - 1) * pageSize
+    const markerOffset = file.indexOf(Buffer.from('A'.repeat(100)), pageStart)
+    t.ok(markerOffset >= pageStart && markerOffset < pageStart + pageSize,
+      'blobs page is present in main DB2 file')
+    const fd = fs.openSync(db2Path, 'r+')
+    try {
+      fs.writeSync(fd, Buffer.from('B'), 0, 1, markerOffset)
+    } finally { fs.closeSync(fd) }
+
+    // Next scrub must drop SQLite PCache via PRAGMA shrink_memory and observe the on-disk flip.
+    const afterFlip = await f.execute(3n, [], {
+      scrub: { start: rootPage, count: 1, cycleEnd: pageCount },
+    })
+    t.equal(afterFlip.type, 'ack', 'post-flip scrub returns digest')
+    t.notDeepEqual(afterFlip.outcomes[0][1].digest, baseline.outcomes[0][1].digest,
+      'scrub flushes PCache and detects out-of-band on-disk page bit-flip')
+  } finally { await f.close() }
   t.end()
 })

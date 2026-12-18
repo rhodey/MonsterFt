@@ -358,6 +358,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
             },
             StartupRequest::Open {
                 cid: rpc_id("open"),
+                first_ever: None,
             },
             StartupRequest::Ready {
                 cid: rpc_id("ready"),
@@ -442,7 +443,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
 async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_the_application() {
     use monsterft::{
         dbpage::read_db2_range,
-        protocol::{ScrubRange, ScrubResult, digest_cmd},
+        protocol::{ScrubRange, ScrubResult, digest_cmd, empty_patchset_hash},
         storage,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -485,9 +486,10 @@ async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_
     let result: ScrubResult = rmpv::ext::from_value(result.clone()).unwrap();
     assert_eq!(result, expected);
     assert_eq!(calls.borrow().as_slice(), &[0]);
+    assert_eq!(completion.patchset_hash, empty_patchset_hash());
     assert_eq!(
         completion.receipt.local_digest,
-        Some(digest_cmd(1, 1, &[], &completion.outcomes).unwrap())
+        Some(digest_cmd(1, 1, &empty_patchset_hash(), &completion.outcomes).unwrap())
     );
     db.execute_batch("ROLLBACK").unwrap();
     assert_eq!(storage::read_apply(&db).unwrap(), completion.receipt);
@@ -619,9 +621,10 @@ fn outcome_encoding_and_digest_exclude_only_shared_stack() {
     if let Outcome::Rejected(e) = &mut b[0] {
         e.stack = Some("second".into());
     }
+    let patchset_hash = wire::checksum(b"patch");
     assert_eq!(
-        digest_cmd(1, 3, b"patch", &a).unwrap(),
-        digest_cmd(1, 3, b"patch", &b).unwrap()
+        digest_cmd(1, 3, &patchset_hash, &a).unwrap(),
+        digest_cmd(1, 3, &patchset_hash, &b).unwrap()
     );
     assert_ne!(
         wire::encode_payload(&a).unwrap(),
@@ -794,7 +797,11 @@ async fn startup_sqlite_busy_replies_with_sqlite_error_and_stopped_run_skips_que
     .unwrap();
     tx.send(Received {
         from: "gate".into(),
-        frame: wire::encode_frame(&StartupRequest::Open { cid: rpc_id("o") }).unwrap(),
+        frame: wire::encode_frame(&StartupRequest::Open {
+            cid: rpc_id("o"),
+            first_ever: None,
+        })
+        .unwrap(),
     })
     .await
     .unwrap();
@@ -926,4 +933,300 @@ async fn runtime_sqlite_corruption_during_callback_promotes_to_repair_corrupt_wi
         );
         assert_eq!(monsterft::storage::read_apply(&db).unwrap().seq, 0);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fatal_err_reply_and_db2_close_precede_error_listeners() {
+    use monsterft::{
+        local::{LocalReply, Received, SendFrame, StartupRequest},
+        rpc::ApplyRequest,
+        wire,
+    };
+    use tokio::sync::mpsc;
+
+    // 1. Runtime execution failure (RepairCorrupt): DB2 closes & ERR reply sends before on_error.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut apply = Apply::new(
+        "node",
+        &path,
+        apply_sync(move |db, command, _| {
+            if command.is_none() {
+                return setup(db);
+            }
+            db.execute("UPDATE counter SET value=value+1", [])?;
+            let mut err = Error::new(Code::SqliteError, "corrupt page");
+            err.sql_code = Some(11);
+            Err(err)
+        }),
+    )
+    .unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let db2_path = format!("{}2", path.display());
+    let seen = order.clone();
+    apply.diagnostics().on_error(move |error| {
+        assert_eq!(error.code, Some(Code::RepairCorrupt));
+        // DB2 write transaction & connection must already be closed before on_error runs.
+        let check = Connection::open(&db2_path).unwrap();
+        check.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
+        seen.borrow_mut().push("error");
+    });
+    let seen = order.clone();
+    apply
+        .diagnostics()
+        .on_close(move || seen.borrow_mut().push("close"));
+    let seen = order.clone();
+    let send: SendFrame = Box::new(move |_to, frame| {
+        let reply: LocalReply = wire::decode_frame(&frame)?;
+        assert!(matches!(
+            reply,
+            LocalReply::Err {
+                error: Error {
+                    code: Some(Code::RepairCorrupt),
+                    ..
+                },
+                ..
+            }
+        ));
+        seen.borrow_mut().push("reply");
+        Ok(())
+    });
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(Received {
+        from: "gate".into(),
+        frame: wire::encode_frame(&ApplyRequest::Execute {
+            execute: request(1, &[b"boom"]),
+        })
+        .unwrap(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        apply.run(rx, send).await.unwrap_err().code,
+        Some(Code::RepairCorrupt)
+    );
+    assert_eq!(*order.borrow(), vec!["reply", "error", "close"]);
+
+    // 2. Startup failure (Open before Hello): ERR reply sends before on_error.
+    let path2 = dir.path().join("db2");
+    let apply = Apply::new("node", &path2, apply_sync(|_, _, _| Ok(Value::Nil))).unwrap();
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let seen = order.clone();
+    apply.diagnostics().on_error(move |error| {
+        assert_eq!(error.code, Some(Code::MonsterIllegal));
+        seen.borrow_mut().push("error");
+    });
+    let seen = order.clone();
+    apply
+        .diagnostics()
+        .on_close(move || seen.borrow_mut().push("close"));
+    let seen = order.clone();
+    let send: SendFrame = Box::new(move |_to, frame| {
+        let reply: LocalReply = wire::decode_frame(&frame)?;
+        assert!(matches!(
+            reply,
+            LocalReply::Err {
+                error: Error {
+                    code: Some(Code::MonsterIllegal),
+                    ..
+                },
+                ..
+            }
+        ));
+        seen.borrow_mut().push("reply");
+        Ok(())
+    });
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(Received {
+        from: "gate".into(),
+        frame: wire::encode_frame(&StartupRequest::Open {
+            cid: rpc_id("o"),
+            first_ever: None,
+        })
+        .unwrap(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        apply.run(rx, send).await.unwrap_err().code,
+        Some(Code::MonsterIllegal)
+    );
+    assert_eq!(*order.borrow(), vec!["reply", "error", "close"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scrub_flushes_pcache_to_detect_disk_flip() {
+    use monsterft::{protocol::ScrubRange, storage};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let callback = apply_sync(|db, command, _| {
+        if command.is_none() {
+            db.execute_batch("CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT) STRICT")?;
+            return Ok(Value::Nil);
+        }
+        let body = "A".repeat(200);
+        db.execute("INSERT INTO blobs VALUES (1, ?)", [body])?;
+        let len: i64 = db.query_row("SELECT length(body) FROM blobs WHERE id = 1", [], |r| {
+            r.get(0)
+        })?;
+        Ok(len.into())
+    });
+    let mut apply = Apply::new("one", &path, callback).unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+    apply.execute(request(1, &[b"insert"])).await.unwrap();
+
+    let paths = storage::database_paths(&path).unwrap();
+    let (page_size, root_page, page_count): (usize, u32, u32) = {
+        let helper = rusqlite::Connection::open(&paths.apply).unwrap();
+        let _: (i64, i64, i64) = helper
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        let page_size: i64 = helper
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        let root_page: u32 = helper
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'blobs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let page_count: u32 = helper
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        (page_size as usize, root_page, page_count)
+    };
+
+    let scrub_req = |seq: i64, start: u32, count: u32| {
+        let mut req = request(seq, &[]);
+        req.items = Some(vec![]);
+        req.scrub = Some(ScrubRange {
+            start,
+            count,
+            cycle_end: page_count,
+        });
+        req
+    };
+
+    let baseline = apply.execute(scrub_req(2, root_page, 1)).await.unwrap();
+
+    // Mutate one byte of the blobs row directly on disk in DB2 (bypassing SQLite PCache).
+    let raw = std::fs::read(&paths.apply).unwrap();
+    let page_start = (root_page as usize - 1) * page_size;
+    let needle = vec![b'A'; 100];
+    let rel = raw[page_start..page_start + page_size]
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .expect("blobs page must be present in main DB2 file");
+    let offset = (page_start + rel) as u64;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&paths.apply)
+        .unwrap();
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(b"B").unwrap();
+    file.sync_all().unwrap();
+
+    // Post-flip scrub must flush PCache via PRAGMA shrink_memory and observe the on-disk byte flip.
+    let after_flip = apply.execute(scrub_req(3, root_page, 1)).await.unwrap();
+    assert_ne!(after_flip.outcomes, baseline.outcomes);
+}
+
+#[test]
+#[ignore = "subprocess helper for scrub_preserves_sqlite_wal_locks_across_processes"]
+fn probe_db2_counter_subprocess() {
+    let db_path = std::env::var("MONSTERFT_PROBE_DB2").expect("MONSTERFT_PROBE_DB2");
+    let db = Connection::open(db_path).unwrap();
+    let value: i64 = db
+        .query_row("SELECT value FROM counter", [], |r| r.get(0))
+        .unwrap();
+    let receipt = monsterft::storage::read_apply(&db).unwrap();
+    println!("{value},{}", receipt.seq);
+    db.close().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scrub_preserves_sqlite_wal_locks_across_processes() {
+    use monsterft::{protocol::ScrubRange, storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    initialize_locals(&path);
+    let mut apply = Apply::new(
+        "one",
+        &path,
+        apply_sync(|db, command, _| {
+            if command.is_none() {
+                return setup(db);
+            }
+            db.execute("UPDATE counter SET value=value+1", [])?;
+            let count: i64 = db.query_row("SELECT value FROM counter", [], |r| r.get(0))?;
+            Ok(count.into())
+        }),
+    )
+    .unwrap();
+    apply.hello([1; 16]).unwrap();
+    apply.open().unwrap();
+    apply.ready().unwrap();
+    apply.execute(request(0, &[])).await.unwrap();
+
+    let paths = storage::database_paths(&path).unwrap();
+    let probe = || -> (i64, i64) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "probe_db2_counter_subprocess",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MONSTERFT_PROBE_DB2", &paths.apply)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "probe subprocess failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let line = stdout
+            .lines()
+            .find(|line| line.contains(',') && line.chars().all(|c| c.is_ascii_digit() || c == ','))
+            .unwrap_or_else(|| panic!("unexpected probe output: {stdout}"));
+        let (value, seq) = line.split_once(',').unwrap();
+        (value.parse().unwrap(), seq.parse().unwrap())
+    };
+
+    // Execute a scrub command (which triggers Linux posix_fadvise eviction).
+    let mut scrub = request(1, &[]);
+    scrub.items = Some(vec![]);
+    scrub.scrub = Some(ScrubRange {
+        start: 1,
+        count: 1,
+        cycle_end: 4,
+    });
+    apply.execute(scrub).await.unwrap();
+
+    // Another process opens and closes DB2 right after the scrub. If the scrub
+    // accidentally released SQLite's POSIX fcntl locks on DB2, the probe's close()
+    // would unlink -wal/-shm out from under Apply and hide all subsequent commits.
+    assert_eq!(probe(), (0, 1));
+
+    // Commit a new command after the external probe and verify a fresh subprocess
+    // immediately observes the committed counter and receipt in WAL.
+    apply.execute(request(2, &[b"inc"])).await.unwrap();
+    assert_eq!(probe(), (1, 2));
 }

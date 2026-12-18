@@ -40,6 +40,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         store.open(&[1; 16])?;
         store.db()?.execute_batch(
             "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                receipt_seq=1, receipt_entry_hash=zeroblob(16),
                 applied_local_digest=zeroblob(16), pending_cmd_seq=1",
         )?;
         store.db()?.execute_batch(rows)?;
@@ -81,6 +82,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         store.open(&[1; 16])?;
         store.db()?.execute_batch(
             "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
+                receipt_seq=1, receipt_entry_hash=zeroblob(16),
                 applied_local_digest=zeroblob(16), pending_cmd_seq=1;
              INSERT INTO raft_log VALUES(2,1,x'')",
         )?;
@@ -331,7 +333,7 @@ impl Cluster {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let digest = if execute.seq == 0 {
+                let patchset_hash = if execute.seq == 0 {
                     [0; 16]
                 } else if self.digest_mode == 1 && from == "3" {
                     [3; 16]
@@ -341,6 +343,16 @@ impl Cluster {
                     [1; 16]
                 } else {
                     wire::checksum(&execute.seq.to_le_bytes())
+                };
+                let digest = if execute.seq == 0 {
+                    [0; 16]
+                } else {
+                    monsterft::protocol::digest_cmd(
+                        execute.term,
+                        execute.seq,
+                        &patchset_hash,
+                        &outcomes,
+                    )?
                 };
                 self.input(
                     &from,
@@ -353,6 +365,7 @@ impl Cluster {
                             local_digest: Some(digest),
                         },
                         outcomes,
+                        patchset_hash,
                     }),
                 )?;
             }
@@ -765,6 +778,7 @@ fn apply_identity_is_bound_to_captured_execution_tick() -> Result<()> {
                 local_digest: Some([1; 16]),
             },
             outcomes: vec![Outcome::Fulfilled(Value::Nil)],
+            patchset_hash: monsterft::protocol::empty_patchset_hash(),
         }))
         .unwrap_err();
     assert_eq!(error.code, Some(Code::MonsterIllegal));
@@ -1687,6 +1701,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
             local_digest: Some([0; 16]),
         },
         outcomes: vec![],
+        patchset_hash: [0; 16],
     }))?;
 
     // Cancel replication for c with REPL_FORGOT, then commit 5 commands via b:
@@ -1766,22 +1781,27 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                 _ => None,
             })
             .unwrap();
+        let outcomes = vec![Outcome::Fulfilled(Value::Nil)];
+        let patchset_hash = monsterft::protocol::empty_patchset_hash();
+        let digest =
+            monsterft::protocol::digest_cmd(exec.term, cmd_seq, &patchset_hash, &outcomes)?;
         node.input(Task::Apply(ApplyCompletion {
             cid: exec.cid,
             tick_count: exec.tick_count,
             receipt: Receipt {
                 seq: cmd_seq,
                 entry_hash: Some(exec.entry_hash),
-                local_digest: Some([7; 16]),
+                local_digest: Some(digest),
             },
-            outcomes: vec![Outcome::Fulfilled(Value::Nil)],
+            outcomes,
+            patchset_hash,
         }))?;
         let decided = node.input(Task::Receive {
             from: "b".into(),
             message: Value::Map(vec![
                 ("type".into(), "monster_outcome".into()),
                 ("cmdSeq".into(), cmd_seq.into()),
-                ("digest".into(), Value::Binary(vec![7; 16])),
+                ("digest".into(), Value::Binary(digest.to_vec())),
             ]),
         })?;
         let sync_cid = decided
@@ -1946,6 +1966,7 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
             local_digest: Some([0; 16]),
         },
         outcomes: vec![],
+        patchset_hash: [0; 16],
     }))?;
     // Leader immediately scheduled the initial scrub CMD at seq 1.
     let scrub_append_cid = setup_done
@@ -2017,6 +2038,8 @@ fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
     let base = monsterft::storage::Meta {
         applied_seq: 0,
         applied_entry_hash: Some([1; 16]),
+        receipt_seq: 0,
+        receipt_entry_hash: Some([1; 16]),
         repair_state: 0,
         pending_cmd_seq: None,
         applied_local_digest: Some([0; 16]),
@@ -2122,6 +2145,7 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
                 local_digest: Some([0; 16]),
             },
             outcomes: vec![],
+            patchset_hash: [0; 16],
         }))?;
         let cmd_entry = monsterft::wire::encode_payload(&Entry::Cmd {
             items: vec![Bytes::from_static(b"item")],
@@ -2154,15 +2178,19 @@ fn repair_begin_rejects_seq_zero_and_pending_cmd() -> Result<()> {
                 _ => None,
             })
             .unwrap();
+        let outcomes = vec![Outcome::Fulfilled(Value::String("ok".into()))];
+        let patchset_hash = monsterft::protocol::empty_patchset_hash();
+        let digest = monsterft::protocol::digest_cmd(exec1.term, 1, &patchset_hash, &outcomes)?;
         node.input(Task::Apply(ApplyCompletion {
             cid: exec1.cid,
             tick_count: exec1.tick_count,
             receipt: Receipt {
                 seq: 1,
                 entry_hash: Some(exec1.entry_hash),
-                local_digest: Some([7; 16]),
+                local_digest: Some(digest),
             },
-            outcomes: vec![Outcome::Fulfilled(Value::String("ok".into()))],
+            outcomes,
+            patchset_hash,
         }))?;
         let err = node
             .input(Task::Receive {
@@ -2206,9 +2234,31 @@ fn repair_input_validates_result_payloads() -> Result<()> {
         result: Some(result),
         error: None,
     };
-    // Non-map read result must fail with RpcIllegal instead of panicking later.
+    let make_ack_frame = |extra: Vec<(Value, Value)>| {
+        let mut fields = vec![
+            ("type".into(), "ack".into()),
+            ("cid".into(), 1.into()),
+            (
+                "session".into(),
+                monsterft::wire::decode_payload(
+                    &monsterft::wire::encode_payload(&session).unwrap(),
+                )
+                .unwrap(),
+            ),
+        ];
+        fields.extend(extra);
+        monsterft::wire::encode_frame(&Value::Map(fields)).unwrap()
+    };
+    let make_inv_frame = |result: Value| {
+        monsterft::wire::encode_frame(&monsterft::repair::types::RepairInventoryNotice {
+            kind: "repair_db2_inventory_result".into(),
+            reply: make(result),
+        })
+        .unwrap()
+    };
+    // Non-map read result / missing pages must fail with RpcIllegal instead of panicking later.
     let bad_read = RepairInput::RepairDb2ReadResult {
-        reply: make(Value::Integer(1.into())),
+        frame: make_ack_frame(vec![("pages".into(), Value::Integer(1.into()))]),
     };
     assert_eq!(
         bad_read.validate().unwrap_err().code,
@@ -2216,14 +2266,14 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     );
     // Read result with illegal page number / kind.
     let bad_page = RepairInput::RepairDb2ReadResult {
-        reply: make(Value::Map(vec![(
+        frame: make_ack_frame(vec![(
             "pages".into(),
             Value::Array(vec![Value::Map(vec![
                 ("pgno".into(), 0.into()),
                 ("type".into(), 0.into()),
                 ("canonical".into(), Value::Binary(vec![0; 4])),
             ])]),
-        )])),
+        )]),
     };
     assert_eq!(
         bad_page.validate().unwrap_err().code,
@@ -2231,7 +2281,7 @@ fn repair_input_validates_result_payloads() -> Result<()> {
     );
     // Pin result with zero pageCount or negative receipt seq.
     let bad_pin = RepairInput::RepairDb2PinResult {
-        reply: make(Value::Map(vec![
+        frame: make_ack_frame(vec![
             ("pageSize".into(), 4096.into()),
             ("pageCount".into(), 0.into()),
             ("autoVacuum".into(), 0.into()),
@@ -2243,17 +2293,27 @@ fn repair_input_validates_result_payloads() -> Result<()> {
                     ("local_digest".into(), Value::Binary(vec![2; 16])),
                 ]),
             ),
-        ])),
+        ]),
     };
     assert_eq!(bad_pin.validate().unwrap_err().code, Some(Code::RpcIllegal));
     // Inventory result with zero pageCount.
     let bad_inv = RepairInput::RepairDb2InventoryResult {
-        reply: make(Value::Map(vec![
+        frame: make_inv_frame(Value::Map(vec![
             ("pageCount".into(), 0.into()),
             ("hashes".into(), Value::Binary(vec![])),
         ])),
     };
     assert_eq!(bad_inv.validate().unwrap_err().code, Some(Code::RpcIllegal));
+    // Tampered frame checksum must fail with FrameCorrupt.
+    let mut tampered = make_ack_frame(vec![]).to_vec();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    let bad_checksum = RepairInput::RepairDb2ReleaseResult {
+        frame: tampered.into(),
+    };
+    assert_eq!(
+        bad_checksum.validate().unwrap_err().code,
+        Some(Code::FrameCorrupt)
+    );
     Ok(())
 }
 
@@ -2263,8 +2323,8 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         RepairTask,
         pages::ImageInfo,
         types::{
-            PinInfo, RepairIdentity, RepairInput, RepairMessage, RepairOptions, RepairReport,
-            RepairResult, RepairSession,
+            DecodedRepairInput, PinInfo, RepairIdentity, RepairMessage, RepairOptions,
+            RepairReport, RepairResult, RepairSession,
         },
     };
     let nodes: Vec<String> = ["a", "b", "c", "d", "e"]
@@ -2357,6 +2417,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         tick_count: exec0.tick_count,
         receipt: receipt.clone(),
         outcomes: vec![],
+        patchset_hash: [0; 16],
     }))?;
     let encode_msg = |msg: &RepairMessage| {
         monsterft::wire::decode_payload::<Value>(&monsterft::wire::encode_payload(msg).unwrap())
@@ -2440,7 +2501,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         auto_vacuum: 0,
     };
     let pinned = node.input(Task::Repair(RepairTask::Input(
-        RepairInput::RepairDb2PinResult {
+        DecodedRepairInput::RepairDb2PinResult {
             reply: RepairResult {
                 cid: pin_cid,
                 session: session.clone(),
@@ -2472,7 +2533,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         })
         .unwrap();
     node.input(Task::Repair(RepairTask::Input(
-        RepairInput::RepairDb2InventoryResult {
+        DecodedRepairInput::RepairDb2InventoryResult {
             reply: RepairResult {
                 cid: inv_cid,
                 session: session.clone(),
@@ -2485,7 +2546,7 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         },
     )))?;
     node.input(Task::Repair(RepairTask::Input(
-        RepairInput::RepairDb1PrepareFinish {
+        DecodedRepairInput::RepairDb1PrepareFinish {
             reply: RepairIdentity {
                 cid: db1_cid,
                 session: session.clone(),

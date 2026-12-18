@@ -13,6 +13,24 @@ pub type Seed = [u8; 16];
 pub type Seq = i64;
 pub type Term = i64;
 
+pub(crate) fn env_bool(name: &str, fallback: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Ok(value) => match value.as_str() {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(Error::new(
+                Code::ArgumentIllegal,
+                format!("{name} must be 0 or 1"),
+            )),
+        },
+        Err(_) => Err(Error::new(
+            Code::ArgumentIllegal,
+            format!("{name} must be 0 or 1"),
+        )),
+    }
+}
+
 pub(crate) fn env_positive_usize(name: &str, fallback: usize) -> Result<usize> {
     match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => Ok(fallback),
@@ -449,6 +467,11 @@ pub struct ApplyCompletion {
     pub tick_count: i64,
     pub receipt: crate::storage::Receipt,
     pub outcomes: Vec<Outcome>,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub patchset_hash: Hash,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -477,7 +500,16 @@ pub struct Envelope<T> {
     pub message: T,
 }
 
-pub fn digest_cmd(term: Term, seq: Seq, patchset: &[u8], outcomes: &[Outcome]) -> Result<Hash> {
+pub fn empty_patchset_hash() -> Hash {
+    wire::checksum(&[])
+}
+
+pub fn digest_cmd(
+    term: Term,
+    seq: Seq,
+    patchset_hash: &Hash,
+    outcomes: &[Outcome],
+) -> Result<Hash> {
     struct Outcomes<'a>(&'a [Outcome]);
     impl Serialize for Outcomes<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -490,7 +522,7 @@ pub fn digest_cmd(term: Term, seq: Seq, patchset: &[u8], outcomes: &[Outcome]) -
     Ok(wire::checksum(&wire::encode_payload(&(
         term,
         seq,
-        serde_bytes::Bytes::new(patchset),
+        serde_bytes::Bytes::new(patchset_hash),
         Outcomes(outcomes),
     ))?))
 }
@@ -512,9 +544,12 @@ pub fn validate_members(
     }
 }
 
-pub(crate) fn command_bytes(items: &[Bytes], nodes: usize) -> usize {
+pub(crate) fn command_bytes(items: &[Bytes], nodes: &[String]) -> usize {
+    let max_id_bytes = nodes.iter().map(String::len).max().unwrap_or(0);
     items.iter().fold(
-        64usize.saturating_add(9usize.saturating_mul(nodes)),
+        256usize
+            .saturating_add(2usize.saturating_mul(max_id_bytes))
+            .saturating_add(9usize.saturating_mul(nodes.len())),
         |total, item| total.saturating_add(item.len()).saturating_add(5),
     )
 }

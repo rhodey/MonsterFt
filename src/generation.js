@@ -57,18 +57,20 @@ function generationTemplate(pageSize) {
 function canonicalGenerationPage(raw, generation) {
   // This reserved singleton has a 19-byte payload, rowid 1, and the fixed
   // record header (NULL INTEGER PRIMARY KEY alias, 16-byte BLOB). No overflow.
-  if (raw.length < 10) {
+  if (raw.length < 512 || raw.length > 65536 || (raw.length & (raw.length - 1)) !== 0 ||
+      generation.length !== 16) {
     corrupt('generation root is not the expected singleton leaf')
   }
-  const cell = raw.readUInt16BE(8)
-  const contentStart = raw.readUInt16BE(5)
-  if (raw[0] !== 13 || raw.readUInt16BE(3) !== 1 || cell < 10 || cell + 21 > raw.length ||
-      contentStart < 10 || contentStart > cell ||
-      !raw.subarray(cell, cell + 5).equals(Buffer.from([19, 1, 3, 0, 44])) ||
-      !raw.subarray(cell + 5, cell + 21).equals(generation)) {
+  const template = generationTemplate(raw.length)
+  const cell = template.readUInt16BE(8)
+  const genStart = cell + 5
+  const genEnd = cell + 21
+  if (!raw.subarray(0, genStart).equals(template.subarray(0, genStart)) ||
+      !raw.subarray(genStart, genEnd).equals(generation) ||
+      !raw.subarray(genEnd).equals(template.subarray(genEnd))) {
     corrupt('generation root is not the expected singleton leaf')
   }
-  return generationTemplate(raw.length)
+  return template
 }
 
 export { createGeneration, readGeneration, canonicalGenerationPage }

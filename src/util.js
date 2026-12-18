@@ -81,7 +81,7 @@ function normalizeRaftOptions(opts = {}) {
   const options = {
     ...opts,
     electionTimeout: opts.electionTimeout === undefined ? 1500 : opts.electionTimeout,
-    appendTimeout: opts.appendTimeout === undefined ? 1500 : opts.appendTimeout,
+    appendTimeout: opts.appendTimeout === undefined ? 3000 : opts.appendTimeout,
     rpcMax: opts.rpcMax === undefined ? DEFAULT_RPL_MAX : opts.rpcMax,
     rpcMaxBytes: opts.rpcMaxBytes === undefined ? DEFAULT_RPL_MAX_BYTES : opts.rpcMaxBytes,
   }
@@ -184,6 +184,14 @@ function validate(schema, value, label, code = Err.RPC_ILLEGAL) {
   throw new Err.ErrorWithCode(`${location} is ${problem}`, code)
 }
 
+function envFlag(name, fallback = false) {
+  const value = process.env[name]
+  if (value === undefined) { return fallback }
+  if (value === '0') { return false }
+  if (value === '1') { return true }
+  throw new Err.ErrorWithCode(`${name} must be 0 or 1`, Err.ARGUMENT_ILLEGAL)
+}
+
 function envPositiveInt(name, fallback) {
   const value = process.env[name]
   if (value === undefined) { return fallback }
@@ -204,7 +212,7 @@ export {
   schemas, logSchemas, raftSchemas, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
   HASH_BYTES, hash, hashParts,
-  oneShot, envPositiveInt,
+  oneShot, envFlag, envPositiveInt,
   createSQLiteDirectory,
   deleteSQLiteFiles,
 }

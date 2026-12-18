@@ -102,14 +102,31 @@ no findings
 
 ## `RepairTarget.install`
 
-Diffs the target's local DB2 inventory against the donor's packed group hashes
-(or selects all groups for full replacement), installs the donated DB1 and
-required DB2 groups, validates the committed result, and clears the
-incomplete-installation marker.
+Preserves eligible local election state, diffs local DB2 against donor hashes,
+installs donated DB1 and required DB2 groups, finalizes validation, and clears
+the repair marker.
 
 ### findings
 
-no findings
+- **Safety invariant (`repair_begin` log-completeness barrier):** When fewer
+  than 2 of 3 local DB1s agree (total local amnesia), online repair still
+  preserves Raft Election Safety and Leader Completeness under majority quorum
+  alone because the donor commits a fresh `repair_begin` entry at `(T, S)` on a
+  quorum excluding the target after all target `Proc`s have stopped, making
+  every peer in that quorum strictly more up-to-date than any candidate holding
+  a pre-repair vote from this node. This relies on two preconditions: (1) all
+  target `Proc`s are stopped before `repair_request` is sent (enforced by
+  `Supervisor` and generation guards), and (2) blank-disk and partial-wipe
+  replacements on an active cluster are routed into `RepairTarget`
+  automatically by `Gate.open` (`REPAIR_OUTSIDE`) and `checkLocals`
+  (`REPAIR_CORRUPT`) unless `FT_FIRST_EVER=1` is explicitly set for initial
+  bootstrap (see [GATE.md](../GATE.md#open)).
+- **Deferred: per-group hash verification during transfer.** `install` does not
+  verify each DB2 group against its agreed group hash during transfer, so a
+  transient donor read glitch fails at final whole-DB canonical verification
+  instead of retrying a single group (availability/efficiency only — whole-DB
+  canonical verification still rejects corruption before `finalizeRepair`; see
+  [ENGINE.md](ENGINE.md#fetchgroup)).
 
 ## `RepairTarget.run`
 
@@ -119,7 +136,10 @@ repair fails.
 
 ### findings
 
-no findings
+- **Deferred: `repair_cancel` has no ACK or retry.** Cancellation is
+  fire-and-forget; if `repair_cancel` is dropped on the wire, the leader can
+  continue returning `REPAIR_BUSY` until donor `repairTimeout` expires or
+  leadership changes.
 
 ## `RepairInstalled.constructor`
 

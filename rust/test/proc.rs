@@ -81,6 +81,7 @@ impl LocalProcs {
             proc.on_receive(
                 wire::encode_frame(&StartupRequest::Open {
                     cid: rpc_id("open"),
+                    first_ever: None,
                 })
                 .unwrap(),
                 "gate",
@@ -106,14 +107,22 @@ impl LocalProcs {
                 assert!(!proc.is_stopped());
             }
         }
+        let page_count = apply
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let mut ready = LocalReply::ack(rpc_id("ready"));
+        if let LocalReply::Ack {
+            page_count: count, ..
+        } = &mut ready
+        {
+            *count = Some(page_count);
+        }
         let input = OrderedInput {
             cid: rpc_id("start"),
             tick_count: 1,
             timems: 1,
             input: Input::Start {
-                page_count: apply
-                    .query_row("PRAGMA page_count", [], |row| row.get(0))
-                    .unwrap(),
+                frame: wire::encode_frame(&ready).unwrap(),
             },
         };
         for proc in &mut procs {
@@ -167,6 +176,7 @@ fn startup_lock_is_reported_without_requesting_repair() {
         },
         StartupRequest::Open {
             cid: rpc_id("open"),
+            first_ever: None,
         },
     ] {
         proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
@@ -317,6 +327,7 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
                 local_digest: Some([1; 16]),
             },
             outcomes: vec![Outcome::Fulfilled("ok".into())],
+            patchset_hash: monsterft::protocol::empty_patchset_hash(),
         });
         let mut reply_value: Value =
             wire::decode_frame(&wire::encode_frame(&reply).unwrap()).unwrap();
@@ -330,6 +341,89 @@ fn malformed_apply_outcomes_stop_before_protocol_execution_or_publication() {
         field.1 = outcomes;
         let input = OrderedInput {
             cid: rpc_id("malformed-apply-outcomes"),
+            tick_count: 4,
+            timems: 4,
+            input: Input::ApplyResult {
+                frame: wire::encode_frame(&reply_value).unwrap(),
+            },
+        };
+        let frame = wire::encode_frame(&input).unwrap();
+        for (index, proc) in locals.procs.iter_mut().enumerate() {
+            let before = storage::read_state(proc.store.db().unwrap()).unwrap();
+            let count = locals.replies[index].borrow().len();
+            proc.on_receive(frame.clone(), "gate");
+            assert!(proc.is_stopped());
+            assert_eq!(proc.fatal_error().unwrap().code, Some(Code::RpcIllegal));
+            assert_eq!(locals.replies[index].borrow().len(), count + 1);
+            assert!(matches!(
+                locals.replies[index].borrow().last(),
+                Some(LocalReply::Err { error, .. }) if error.code == Some(Code::RpcIllegal)
+            ));
+            assert_eq!(proc.tick_count, 3, "malformed input never executes");
+            assert_eq!(
+                storage::read_database(&proc.store.log.path, storage::read_state).unwrap(),
+                before
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_or_malformed_apply_patchset_hash_fails_all_procs_with_rpc_illegal() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{ApplyCompletion, Outcome, digest_cmd, empty_patchset_hash},
+    };
+    for replacement in [None, Some(Value::Nil), Some(Value::Binary(vec![0; 15]))] {
+        let mut locals = LocalProcs::new();
+        deliver(
+            &mut locals,
+            2,
+            append_input(
+                -1,
+                1,
+                vec![
+                    LogEntry {
+                        term: 1,
+                        entry: Vec::new(),
+                    },
+                    command_entry(),
+                ],
+            ),
+        );
+        let setup = latest_execute(&locals);
+        finish_execute(&mut locals, 3, setup);
+        let command = latest_execute(&locals);
+        let outcomes = vec![Outcome::Fulfilled("ok".into())];
+        let patchset_hash = empty_patchset_hash();
+        let digest = digest_cmd(command.term, command.seq, &patchset_hash, &outcomes).unwrap();
+        let reply = LocalReply::completion(ApplyCompletion {
+            cid: command.cid,
+            tick_count: command.tick_count,
+            receipt: storage::Receipt {
+                seq: command.seq,
+                entry_hash: Some(command.entry_hash),
+                local_digest: Some(digest),
+            },
+            outcomes,
+            patchset_hash,
+        });
+        let mut reply_value: Value =
+            wire::decode_frame(&wire::encode_frame(&reply).unwrap()).unwrap();
+        let Value::Map(fields) = &mut reply_value else {
+            unreachable!()
+        };
+        if let Some(value) = replacement {
+            let field = fields
+                .iter_mut()
+                .find(|(key, _)| key.as_str() == Some("patchsetHash"))
+                .unwrap();
+            field.1 = value;
+        } else {
+            fields.retain(|(key, _)| key.as_str() != Some("patchsetHash"));
+        }
+        let input = OrderedInput {
+            cid: rpc_id("malformed-apply-patchset-hash"),
             tick_count: 4,
             timems: 4,
             input: Input::ApplyResult {
@@ -391,6 +485,7 @@ fn corrupted_apply_result_frame_fails_all_procs_with_frame_corrupt() {
             local_digest: Some([1; 16]),
         },
         outcomes: vec![Outcome::Fulfilled("ok".into())],
+        patchset_hash: monsterft::protocol::empty_patchset_hash(),
     }))
     .unwrap()
     .to_vec();
@@ -823,11 +918,24 @@ fn latest_execute(locals: &LocalProcs) -> monsterft::protocol::Execute {
 }
 
 fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protocol::Execute) {
-    use monsterft::protocol::{ApplyCompletion, Outcome};
+    use monsterft::protocol::{ApplyCompletion, Outcome, digest_cmd, empty_patchset_hash};
+    let outcomes = request.items.map_or_else(Vec::new, |items| {
+        items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
+    });
+    let patchset_hash = if request.seq == 0 {
+        [0; 16]
+    } else {
+        empty_patchset_hash()
+    };
+    let local_digest = if request.seq == 0 {
+        [0; 16]
+    } else {
+        digest_cmd(request.term, request.seq, &patchset_hash, &outcomes).unwrap()
+    };
     let receipt = storage::Receipt {
         seq: request.seq,
         entry_hash: Some(request.entry_hash),
-        local_digest: Some(if request.seq == 0 { [0; 16] } else { [1; 16] }),
+        local_digest: Some(local_digest),
     };
     locals._apply.execute_batch("BEGIN IMMEDIATE").unwrap();
     storage::write_receipt(&locals._apply, &receipt).unwrap();
@@ -840,9 +948,8 @@ fn finish_execute(locals: &mut LocalProcs, tick: i64, request: monsterft::protoc
                 cid: request.cid,
                 tick_count: request.tick_count,
                 receipt,
-                outcomes: request.items.map_or_else(Vec::new, |items| {
-                    items.iter().map(|_| Outcome::Fulfilled(1.into())).collect()
-                }),
+                outcomes,
+                patchset_hash,
             }))
             .unwrap(),
         },
@@ -1150,15 +1257,33 @@ fn warning_listener_failure_stops_before_later_listeners() {
 #[test]
 fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     let mut locals = LocalProcs::new();
-    let other = rusqlite::Connection::open(&locals.procs[0].store.log.path).unwrap();
+    let db1_path = locals.procs[0].store.log.path.clone();
+    let other = rusqlite::Connection::open(&db1_path).unwrap();
     other
         .execute(
             "UPDATE monsterft_meta SET generation = zeroblob(16) WHERE id = 1",
             [],
         )
         .unwrap();
+    drop(other);
     let before = locals.replies[0].borrow().len();
     let cid = rpc_id("corrupt-gen");
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let replies = locals.replies[0].clone();
+    let seen = order.clone();
+    let check_path = db1_path.clone();
+    locals.procs[0].diagnostics.on_error(move |error| {
+        assert_eq!(error.code, Some(Code::RepairCorrupt));
+        // Best-effort ERR reply must already be sent and DB1 closed before on_error runs.
+        assert_eq!(replies.borrow().len(), before + 1);
+        let check = rusqlite::Connection::open(&check_path).unwrap();
+        check.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
+        seen.borrow_mut().push("error");
+    });
+    let seen = order.clone();
+    locals.procs[0]
+        .diagnostics
+        .on_close(move || seen.borrow_mut().push("close"));
     locals.procs[0].on_receive(
         wire::encode_frame(&OrderedInput {
             cid,
@@ -1174,6 +1299,7 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
         locals.procs[0].fatal_error().unwrap().code,
         Some(Code::RepairCorrupt)
     );
+    assert_eq!(*order.borrow(), vec!["error", "close"]);
     let replies = locals.replies[0].borrow();
     assert_eq!(replies.len(), before + 1);
     assert!(matches!(
@@ -1187,6 +1313,43 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
             ..
         } if *got_cid == cid
     ));
+}
+
+#[test]
+fn proc_enforces_bounded_clock_steps_after_start() {
+    let mut locals = LocalProcs::new();
+    // Default Options: election_timeout = 1500, local_timeout = 1000 -> max_time_step = 15_000.
+    // LocalProcs::new starts at tick_count = 1, timems = 1.
+    locals.procs[0].on_receive(
+        wire::encode_frame(&OrderedInput {
+            cid: rpc_id("step-ok"),
+            tick_count: 2,
+            timems: 15_001,
+            input: Input::Tick,
+        })
+        .unwrap(),
+        "gate",
+    );
+    assert!(
+        locals.procs[0].is_open(),
+        "{:?}",
+        locals.procs[0].fatal_error()
+    );
+    locals.procs[0].on_receive(
+        wire::encode_frame(&OrderedInput {
+            cid: rpc_id("step-too-large"),
+            tick_count: 3,
+            timems: 30_002,
+            input: Input::Tick,
+        })
+        .unwrap(),
+        "gate",
+    );
+    assert!(locals.procs[0].is_stopped());
+    assert_eq!(
+        locals.procs[0].fatal_error().unwrap().code,
+        Some(Code::MonsterIllegal)
+    );
 }
 
 fn rpc_id(value: impl AsRef<str>) -> u64 {

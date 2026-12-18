@@ -4,11 +4,27 @@ import * as Err from '../error.js'
 import { maxFrameBytes as defaultMaxFrameBytes } from '../wire.js'
 
 const noop = () => {}
+const FRAME_HEADER_BYTES = 8
+const FRAME_HEADER_MAGIC = 0x4d4e_5354
 const MAX_FRAME_BYTES = 64 * 1024 * 1024
 const MAX_QUEUED_BYTES = 128 * 1024 * 1024
 const MAX_QUEUED_MESSAGES = 64
 const READABLE_HIGH_WATER_MARK = 4
 const KEEPALIVE_MS = 5_000
+
+function frameHeaderCheck(length) {
+  let x = (length ^ FRAME_HEADER_MAGIC) >>> 0
+  x = Math.imul(x ^ (x >>> 16), 0x85eb_ca6b) >>> 0
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2_ae35) >>> 0
+  return (x ^ (x >>> 16)) >>> 0
+}
+
+function encodeFrameHeader(length) {
+  const header = Buffer.allocUnsafe(FRAME_HEADER_BYTES)
+  header.writeUInt32BE(length, 0)
+  header.writeUInt32BE(frameHeaderCheck(length), 4)
+  return header
+}
 
 function frameOptions(opts = {}) {
   const maxFrameBytes = opts.maxFrameBytes ?? defaultMaxFrameBytes()
@@ -17,7 +33,7 @@ function frameOptions(opts = {}) {
   if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 0 || maxFrameBytes > 0xffff_ffff) {
     throw new Err.ErrorWithCode('illegal maxFrameBytes', Err.ARGUMENT_ILLEGAL)
   }
-  if (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 4) {
+  if (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < FRAME_HEADER_BYTES) {
     throw new Err.ErrorWithCode('illegal maxQueuedBytes', Err.ARGUMENT_ILLEGAL)
   }
   if (!Number.isSafeInteger(maxQueuedMessages) || maxQueuedMessages < 1) {
@@ -42,7 +58,7 @@ class FrameSocket extends Duplex {
     }
     this.bodyTimeout = opts.bodyTimeout ?? null
     this._bodyTimer = null
-    this.header = Buffer.allocUnsafe(4)
+    this.header = Buffer.allocUnsafe(FRAME_HEADER_BYTES)
     this.headerSize = 0
     this.remaining = null
     this.parts = []
@@ -103,12 +119,11 @@ class FrameSocket extends Duplex {
     }
     return this.writable && !this.destroyed &&
       this.queuedMessages < this.maxQueuedMessages &&
-      frame.length + 4 <= this.maxQueuedBytes - this.queuedBytes
+      frame.length + FRAME_HEADER_BYTES <= this.maxQueuedBytes - this.queuedBytes
   }
 
   _write(frame, encoding, callback) {
-    const header = Buffer.allocUnsafe(4)
-    header.writeUInt32BE(frame.length)
+    const header = encodeFrameHeader(frame.length)
     this.socket.cork()
     this.socket.write(header)
     this.socket.write(frame, callback)
@@ -131,7 +146,7 @@ class FrameSocket extends Duplex {
       if (callback) { process.nextTick(callback, err) }
       return false
     }
-    const size = frame.length + 4
+    const size = frame.length + FRAME_HEADER_BYTES
     this.queuedBytes += size
     this.queuedMessages += 1
     return super.write(frame, encoding, (err) => {
@@ -185,16 +200,21 @@ class FrameSocket extends Duplex {
           throw new Err.ErrorWithCode('sent on an outgoing connection', Err.FRAME_CORRUPT)
         }
         if (this.remaining === null) {
-          const count = Math.min(4 - this.headerSize, available)
+          const count = Math.min(FRAME_HEADER_BYTES - this.headerSize, available)
           this.chunk.copy(this.header, this.headerSize, this.offset, this.offset + count)
           this.headerSize += count
           this.offset += count
-          if (this.headerSize === 4) {
-            this.remaining = this.header.readUInt32BE()
+          if (this.headerSize === FRAME_HEADER_BYTES) {
+            const length = this.header.readUInt32BE(0)
+            const check = this.header.readUInt32BE(4)
             this.headerSize = 0
-            if (this.remaining > this.maxFrameBytes) {
+            if (check !== frameHeaderCheck(length)) {
+              throw new Err.ErrorWithCode('frame header checksum differs', Err.FRAME_CORRUPT)
+            }
+            if (length > this.maxFrameBytes) {
               throw new Err.ErrorWithCode('frame exceeds maxFrameBytes', Err.FRAME_CORRUPT)
             }
+            this.remaining = length
           }
         } else {
           const count = Math.min(this.remaining, available)
@@ -330,4 +350,7 @@ function connectFrames(address, opts = {}) {
   })
 }
 
-export { FrameSocket, frameOptions, connectFrames, listenFrames }
+export {
+  FRAME_HEADER_BYTES, frameHeaderCheck, encodeFrameHeader,
+  FrameSocket, frameOptions, connectFrames, listenFrames,
+}

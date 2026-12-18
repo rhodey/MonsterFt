@@ -209,6 +209,7 @@ function readDb2Range(db, { start, count, cycleEnd }, schema='main') {
       type = GENERATION
       canonical = template
     } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
+      readPage(pgno)
       type = FREE_LEAF
       canonical = zero
     } else {

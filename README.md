@@ -9,7 +9,11 @@ and the return value.
 
 [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 reveals that even ECC RAM has an error rate of 1 error per 100 server-years
-(Earth). Thus a 100 server fleet is 1 error per 1 year. See also [MonsterXt](https://github.com/rhodey/MonsterXt)
+(Earth). Thus a 100 server fleet is 1 error per 1 year. [Our modeling](MODEL.md)
+puts Ft at 1 error per 100 Billion server-years 🚨!!
+
+
+See also [MonsterXt](https://github.com/rhodey/MonsterXt)
 and watch live!
 
 <a href="https://www.youtube.com/@americansmeagol/live">
@@ -149,25 +153,25 @@ in the background can also queue repair:
 ```js
 // library defaults
 const opts = {
-  keepTarget: 100_000,
-  keepTrigger: 102_000,
-  scrubPages: 1_024,
-  scrubIntervalCmd: 100,
-  scrubIntervalMs: 30_000,
-  repairPages: 256,
-  repairTimeout: 600_000,
+  keepTarget: 400_000,
+  keepTrigger: 410_000,
+  scrubPages: 4_096,
+  scrubIntervalCmd: 0,
+  scrubIntervalMs: 4_000,
+  repairPages: 1_024,
+  repairTimeout: 1_800_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
 )
 ```
 
-At Raft log entry `102,000` nodes will shrink the logs so only `100,000`
-entries remain, and then again after the next `2,000`. Also every `100`
-commands (or batches) the next `1,024` SQLite pages will be scrubbed.
-Or every `30s` if `30s` is first. Also at repair time SQLite pages will
-be compared in groups of `256` and a total repair budget of `10min` is
-allowed.
+At Raft log entry `410,000` nodes will shrink the logs so only `400,000`
+entries remain, and then again after the next `10,000`. Also every `4s`
+the next `4,096` SQLite pages will be scrubbed (and setting a positive
+`scrubIntervalCmd` can additionally trigger scrubs by command count). Also at
+repair time SQLite pages will be compared in groups of `1,024` and a total repair
+budget of `30min` is allowed.
 
 Repair is an online protocol and commands don't stop being accepted or
 applied. SQLite `WAL` mode allows a reader to keep a read-only view of
@@ -193,30 +197,34 @@ Nix.
 
 ### Roadmap
 
-A thorough reading of [DRAM Errors in the Wild: A Large-Scale Field Study](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
+A thorough reading of [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
-What we're aiming for is on the order of 1 error per 100 Billion server-years
-and we think our current direction can get us there. MonsterFt has these
-users in mind: space, aerospace, defense, fintech, ai (autonomy).
+Our original goal for MonsterFt was 1 in 100 Billion server-years and [Our Modeling](MODEL.md)
+says we've unlocked this 🚨!!
+
+The next frontier for MonsterFT is to expand on roughly 15k test cases and
+to include the best of new testing methodologies, especially deterministic
+simulation testing. MonsterFt has these users in mind: space, aerospace,
+defense, fintech, ai (autonomy).
 
 #### Latency (rust (p95))
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.811ms | 1.443ms |
-| 256 | 1.867ms | 2.570ms |
-| 512 | 2.895ms | 3.496ms |
-| 1024 | 5.060ms | 5.642ms |
+| 1 | 0.896ms | 1.550ms |
+| 256 | 1.843ms | 2.617ms |
+| 512 | 2.927ms | 3.664ms |
+| 1024 | 5.080ms | 5.737ms |
 
 #### Throughput (rust)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,839/s | 1,026/s |
-| 256 | 157,758/s | 123,155/s |
-| 512 | 192,602/s | 164,429/s |
-| 1024 | 213,638/s | 195,453/s |
+| 1 | 1,920/s | 1,000/s |
+| 256 | 159,991/s | 123,083/s |
+| 512 | 193,691/s | 163,983/s |
+| 1024 | 214,390/s | 196,798/s |
 
 ### Collaborations
 
@@ -229,7 +237,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 ### Install
 
 
-The software is on NPM with version `0.9.4`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.5`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 

@@ -226,7 +226,7 @@ impl Engine {
         });
         Ok(())
     }
-    fn sync_agrees(&self, entry: &Entry, digest: &Hash) -> bool {
+    fn sync_agrees(&self, entry: &Entry, digest: &Hash) -> Result<bool> {
         let Entry::Sync {
             quorum,
             agree,
@@ -235,11 +235,25 @@ impl Engine {
             ..
         } = entry
         else {
-            return false;
+            return Ok(false);
         };
-        *quorum
-            && (agree.contains(&self.id)
-                || (!disagree.contains(&self.id) && agreed.as_ref() == Some(digest)))
+        if !*quorum {
+            return Ok(false);
+        }
+        let matches = agreed.as_ref() == Some(digest);
+        if agree.contains(&self.id) && !matches {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "SYNC agree contradicts local digest",
+            ));
+        }
+        if disagree.contains(&self.id) && matches {
+            return Err(Error::new(
+                Code::MonsterCorrupt,
+                "SYNC disagree contradicts local digest",
+            ));
+        }
+        Ok(matches)
     }
     fn apply_sync(
         &mut self,
@@ -267,7 +281,7 @@ impl Engine {
                 .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
             if !quorum {
                 REPAIR_NO_QUORUM
-            } else if self.sync_agrees(&entry, &command.digest) {
+            } else if self.sync_agrees(&entry, &command.digest)? {
                 REPAIR_NONE
             } else {
                 REPAIR_OUTSIDE
@@ -432,7 +446,7 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "decision has no pending CMD"))?
             .digest;
-        let agrees = self.sync_agrees(&sync, &local);
+        let agrees = self.sync_agrees(&sync, &local)?;
         let has_quorum = matches!(sync, Entry::Sync { quorum: true, .. });
         let mut command = self.leader_command.take().unwrap();
         if let Some(request) = &mut command.request {
@@ -735,11 +749,19 @@ impl Engine {
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply reply has no matching request"))?
             .clone();
         reply.receipt.validate()?;
-        if reply.receipt.seq == 0 && reply.receipt.local_digest != Some([0; 16]) {
-            return Err(Error::new(
-                Code::MonsterCorrupt,
-                "Apply setup receipt digest is not zero",
-            ));
+        if reply.receipt.seq == 0 {
+            if reply.receipt.local_digest != Some([0; 16]) {
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "Apply setup receipt digest is not zero",
+                ));
+            }
+            if reply.patchset_hash != [0; 16] {
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "Apply setup patchset hash is not zero",
+                ));
+            }
         }
         if reply.receipt.seq != pending.seq {
             return Err(Error::new(
@@ -759,9 +781,21 @@ impl Engine {
                 "Apply outcome count does not match execution",
             ));
         }
-        if pending.scrub.is_some() || pending.repair_complete.is_some() {
-            let expected =
-                crate::protocol::digest_cmd(pending.term, reply.receipt.seq, &[], &reply.outcomes)?;
+        if reply.receipt.seq > 0 {
+            if (pending.scrub.is_some() || pending.repair_complete.is_some())
+                && reply.patchset_hash != crate::protocol::empty_patchset_hash()
+            {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "Apply internal command patchset hash is not empty",
+                ));
+            }
+            let expected = crate::protocol::digest_cmd(
+                pending.term,
+                reply.receipt.seq,
+                &reply.patchset_hash,
+                &reply.outcomes,
+            )?;
             if reply.receipt.local_digest != Some(expected) {
                 return Err(Error::new(
                     Code::MonsterIllegal,
@@ -822,7 +856,7 @@ impl Engine {
         };
         let max_bytes = wire::max_frame_bytes()?;
         let validation = self.available().and_then(|()| {
-            if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+            if command_bytes(&request.items, &self.nodes) > max_bytes {
                 Err(Error::new(Code::RpcIllegal, "command items are illegal"))
             } else if self.state != State::Leader && self.leader.is_none() {
                 Err(Error::new(Code::NoLeader, "forward no leader"))
@@ -900,7 +934,7 @@ impl Engine {
                     repair_complete: None,
                 };
                 let max_bytes = wire::max_frame_bytes()?;
-                let validation = if command_bytes(&request.items, self.nodes.len()) > max_bytes {
+                let validation = if command_bytes(&request.items, &self.nodes) > max_bytes {
                     Err(Error::new(Code::RpcIllegal, "forward CMD illegal"))
                 } else if self.state != State::Leader {
                     Err(Error::new(Code::NotLeader, "node not leader"))

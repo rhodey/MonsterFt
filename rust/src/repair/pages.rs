@@ -3,6 +3,8 @@ use crate::{
     Value,
     error::{Code, Error, Result},
     generation::{canonical_generation_page, read_generation},
+    local,
+    log::{Election, validate_election},
     protocol::Hash,
     repair::types::RepairBoundary,
     storage::{self, ProcRole, Receipt},
@@ -181,6 +183,7 @@ pub struct RepairImage {
 impl RepairImage {
     pub fn pin(filename: impl AsRef<Path>, db2: bool) -> Result<Self> {
         let db = Connection::open_with_flags(filename, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        storage::enable_defensive(&db)?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         db.execute_batch("BEGIN")?;
         Self::from_connection(db, db2, "main")
@@ -514,6 +517,7 @@ impl RepairWriter {
             }
             fs::create_dir_all(directory(filename))?;
             let fresh = Connection::open(filename)?;
+            storage::enable_defensive(&fresh)?;
             fresh.busy_timeout(std::time::Duration::ZERO)?;
             fresh.execute_batch(&format!("PRAGMA page_size={page_size}; PRAGMA auto_vacuum={auto_vacuum};
                 PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE monsterft_repair_seed(value);"))?;
@@ -645,6 +649,43 @@ pub fn remove_repair_marker(base: impl AsRef<Path>) -> Result<()> {
     remove_file(&filename)?;
     sync_directory(&filename)
 }
+fn parse_election_value(value: &Value) -> Option<Election> {
+    if value.is_nil() {
+        return None;
+    }
+    let term = local::field(value, "term")?.as_i64()?;
+    let voted_for = match local::field(value, "votedFor")? {
+        Value::Nil => None,
+        Value::String(text) => Some(text.as_str()?.to_owned()),
+        _ => return None,
+    };
+    let election = Election { term, voted_for };
+    validate_election(&election, Code::RepairFailed).ok()?;
+    Some(election)
+}
+
+pub fn read_preserved_election(base: impl AsRef<Path>) -> Option<Election> {
+    let base = base.as_ref();
+    if let Ok(Some(marker)) = read_repair_marker(base)
+        && let Some(value) = local::field(&marker, "election")
+    {
+        return parse_election_value(value);
+    }
+    let paths = storage::database_paths(base).ok()?;
+    let mut elections = Vec::with_capacity(3);
+    for role in ProcRole::ALL {
+        if let Ok(state) = storage::read_database(paths.proc(role), storage::read_state) {
+            elections.push(state.election);
+        }
+    }
+    for candidate in &elections {
+        if elections.iter().filter(|peer| *peer == candidate).count() >= 2 {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
 pub fn integrity(db: &Connection) -> Result<()> {
     let checks = db
         .prepare("PRAGMA integrity_check")?
@@ -658,11 +699,26 @@ pub fn integrity(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
-fn claim(filename: &Path, table: &str, generation: &Hash) -> Result<()> {
+fn claim(
+    filename: &Path,
+    table: &str,
+    generation: &Hash,
+    election: Option<&Election>,
+) -> Result<()> {
     let db = Connection::open(filename)?;
+    storage::enable_defensive(&db)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE")?;
     storage::claim_generation(&db, table, generation)?;
+    if let Some(election) = election {
+        let changed = db.execute(
+            "UPDATE raft_election SET current_term=?, voted_for=? WHERE id=1",
+            params![election.term, election.voted_for],
+        )?;
+        if changed != 1 {
+            return Err(repair_failed("election row is missing"));
+        }
+    }
     db.execute_batch("COMMIT")?;
     db.close().map_err(|(_, error)| Error::from(error))?;
     Ok(())
@@ -678,14 +734,29 @@ pub struct Db2Manifest {
     pub hashes: Vec<Hash>,
 }
 
-pub async fn validate_repair(
+pub async fn finalize_repair(
     base: impl AsRef<Path>,
     db1: &Db1Manifest,
     db2: &Db2Manifest,
     boundary: &RepairBoundary,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Receipt> {
+    finalize_repair_with_election(base, db1, db2, boundary, None, check).await
+}
+
+pub async fn finalize_repair_with_election(
+    base: impl AsRef<Path>,
+    db1: &Db1Manifest,
+    db2: &Db2Manifest,
+    boundary: &RepairBoundary,
+    election: Option<&Election>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Receipt> {
+    if let Some(election) = election {
+        validate_election(election, Code::RepairFailed)?;
+    }
     let paths = storage::database_paths(base)?;
+    let mut donated_election = None;
     for role in ProcRole::ALL {
         check()?;
         let image = RepairImage::pin(paths.proc(role), false)?;
@@ -698,7 +769,7 @@ pub async fn validate_repair(
                 role.as_str()
             )));
         }
-        image.with_db(|db| {
+        let state_election = image.with_db(|db| {
             integrity(db)?;
             let state = storage::read_state(db)?;
             if state.meta.pending_cmd_seq.is_some()
@@ -717,20 +788,32 @@ pub async fn validate_repair(
                     role.as_str()
                 )));
             }
-            Ok(())
+            Ok(state.election)
         })?;
+        donated_election = Some(state_election);
         image.close()?;
     }
+    let restored_election = election.filter(|preserved| {
+        donated_election.as_ref().is_some_and(|donated| {
+            preserved.term > donated.term
+                || (preserved.term == donated.term && preserved.voted_for.is_some())
+        })
+    });
     let mut generation = [0; 16];
     getrandom::fill(&mut generation)
         .map_err(|error| Error::new(Code::FsError, error.to_string()))?;
     for role in ProcRole::ALL {
         check()?;
-        claim(paths.proc(role), "monsterft_meta", &generation)?;
+        claim(
+            paths.proc(role),
+            "monsterft_meta",
+            &generation,
+            restored_election,
+        )?;
         yield_work(check).await?;
     }
     check()?;
-    claim(&paths.apply, "monsterft_generation", &generation)?;
+    claim(&paths.apply, "monsterft_generation", &generation, None)?;
     yield_work(check).await?;
     let image = RepairImage::pin(&paths.apply, true)?;
     if image.info().page_count != db2.page_count {

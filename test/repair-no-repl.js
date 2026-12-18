@@ -50,7 +50,7 @@ function localNode(base, callback, heldSeq = null) {
     localTimeout: 10_000, applyTimeout: 10_000 }
   members.gate = new Gate('a', ['a', 'b', 'c'], (to, frame) => {
     remote.push({ to, message: wire.decodeFrame(frame).message })
-  }, localSend('gate'), options)
+  }, localSend('gate'), { ...options, firstEver: !fs.existsSync(paths.procA) })
   for (const role of roles) {
     members[role] = new MonsterProc(role, 'a', ['a', 'b', 'c'], localSend(role), base, options)
   }
@@ -119,7 +119,8 @@ test('failed cancellation fence writes roll back without publishing a fence', (t
 })
 
 test('an initial cancellation fence is not pristine partial initialization', (t) => {
-  const damagedSets = [...roles.map((role) => [role]), ['apply'], ['procB', 'procC']]
+  // Missing DB2 or two missing DB1s with REPAIR_NO_REPL must fail (never treated as pristine).
+  const damagedSets = [['apply'], ['procB', 'procC'], ['procA', 'procC']]
   for (const damaged of damagedSets) {
     for (const damage of ['missing file', 'empty schema']) {
       const f = protocol()
@@ -149,6 +150,30 @@ test('an initial cancellation fence is not pristine partial initialization', (t)
         for (const role of roles.filter((role) => !damaged.includes(role))) {
           const meta = readDatabase(f.paths[role], readMeta)
           t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_REPL), `${role} keeps its fence`)
+          t.equal(meta.applied_seq, -1n, `${role} remains before setup`)
+        }
+      } finally { f.close() }
+    }
+  }
+
+  // One missing or empty DB1 with two fenced peers + DB2 heals locally and preserves REPAIR_NO_REPL.
+  for (const damaged of roles) {
+    for (const damage of ['missing file', 'empty schema']) {
+      const f = protocol()
+      try {
+        f.rpc(append({ term: 0n, replCancelled: true }))
+        f.stop()
+        fs.rmSync(f.paths[damaged])
+        if (damage === 'empty schema') {
+          const db = new DatabaseSync(f.paths[damaged])
+          db.exec('PRAGMA user_version=1')
+          db.close()
+        }
+        f.open()
+        for (const role of roles) {
+          const meta = readDatabase(f.paths[role], readMeta)
+          t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_REPL),
+            `${damaged} ${damage}: ${role} preserves REPAIR_NO_REPL after local 2-of-3 healing`)
           t.equal(meta.applied_seq, -1n, `${role} remains before setup`)
         }
       } finally { f.close() }

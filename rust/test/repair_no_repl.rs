@@ -79,6 +79,7 @@ impl Node {
                 tick_interval: Duration::from_secs(60),
                 local_timeout: Duration::from_secs(10),
                 apply_timeout: Some(Duration::from_secs(10)),
+                first_ever: Some(!paths.proc_a.exists()),
                 ..Default::default()
             },
         )

@@ -184,7 +184,7 @@ impl Default for SupervisorOptions {
     fn default() -> Self {
         Self {
             restart_delay: Duration::from_millis(1000),
-            startup_timeout: Duration::from_secs(5),
+            startup_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -679,8 +679,15 @@ impl SupervisorRunner {
         if !attempt.gate.is_stopped() && attempt.gate.stop().is_ok() {
             attempt.gate.wait_stopped().await;
         }
-        if graceful && let Err(error) = attempt.gate.close().await {
-            gate_error = Some(error);
+        if graceful {
+            if let Err(error) = attempt.gate.close().await {
+                gate_error = Some(error);
+            }
+        } else if !attempt.gate.repair_needed() && attempt.gate.has_stopped_requests() {
+            attempt
+                .gate
+                .wait_repair_notice(Duration::from_millis(25))
+                .await;
         }
         let stop_error =
             attempt
@@ -803,6 +810,7 @@ impl SupervisorRunner {
             self.control(command);
         }
         let mut repair: Option<PreparedRepair> = None;
+        let mut local_repair_retry: Option<(i64, i64)> = None;
         loop {
             if self.requested.is_some() {
                 self.explicit_shutdown(None).await;
@@ -822,6 +830,9 @@ impl SupervisorRunner {
                     continue;
                 }
             };
+            if self.view.borrow().opened {
+                setup.gate.clear_first_ever();
+            }
             let mut active_repair = repair.take();
             let mut repair_error = None;
             if let Some(prepared) = active_repair.as_ref() {
@@ -876,29 +887,40 @@ impl SupervisorRunner {
                 return;
             }
             if self.requested.is_none() && attempt.gate.repair_needed() {
-                match self.prepare_auto_repair(&attempt.gate).await {
-                    Ok(Some(prepared)) => repair = Some(prepared),
-                    Ok(None) => {
-                        let reason = if active_repair.is_some() {
-                            attempt_error
-                        } else {
-                            attempt.gate.wait_stopped().await
-                        };
-                        self.repair_stopped(reason).await;
-                        return;
-                    }
-                    Err(error) => {
-                        if self.requested.is_some() {
-                            continue;
+                let status = attempt.gate.status();
+                let key = (status.term, status.commit_seq);
+                if attempt.gate.local_repair_candidate() && local_repair_retry != Some(key) {
+                    local_repair_retry = Some(key);
+                    repair = None;
+                } else {
+                    local_repair_retry = None;
+                    match self.prepare_auto_repair(&attempt.gate).await {
+                        Ok(Some(prepared)) => repair = Some(prepared),
+                        Ok(None) => {
+                            let reason = if active_repair.is_some() {
+                                attempt_error
+                            } else {
+                                attempt.gate.wait_stopped().await
+                            };
+                            self.repair_stopped(reason).await;
+                            return;
                         }
-                        self.view.borrow_mut().stopped = true;
-                        self.report(error.clone());
-                        self.repair_stopped(error).await;
-                        return;
+                        Err(error) => {
+                            if self.requested.is_some() {
+                                continue;
+                            }
+                            self.view.borrow_mut().stopped = true;
+                            self.report(error.clone());
+                            self.repair_stopped(error).await;
+                            return;
+                        }
                     }
                 }
             } else if let Some(prepared) = active_repair {
+                local_repair_retry = None;
                 repair = Some(prepared);
+            } else {
+                local_repair_retry = None;
             }
             self.delay().await;
         }

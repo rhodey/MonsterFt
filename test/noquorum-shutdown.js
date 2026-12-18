@@ -54,8 +54,7 @@ function network(ids, deliver = () => true) {
     const { from, to, message } = item
     if (to === 'apply') {
       invoke(from, (member) => member.complete(message,
-        message.items?.map(() => [0, from]) ?? [],
-        Buffer.alloc(16, message.seq === 0n ? 0 : ids.indexOf(from) + 1)))
+        message.items?.map(() => [0, from]) ?? []))
     } else if (deliver(item)) {
       invoke(to, (member) => member.rpc(message, from))
     }

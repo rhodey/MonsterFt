@@ -76,12 +76,15 @@ test('generation bytes are stored separately from protocol meta and Apply receip
   t.end()
 })
 
-test('missing generation columns reject reopening without changing established state', (t) => {
+test('missing generation columns reject reopening on DB2 or two DB1s without changing established state', (t) => {
   for (const role of Object.keys(tables)) {
     const f = fixture()
     try {
-      const db = new DatabaseSync(f.paths[role])
-      try { db.exec(`ALTER TABLE ${tables[role]} DROP COLUMN generation`) } finally { db.close() }
+      const damaged = role === 'apply' ? ['apply'] : ['procA', 'procB']
+      for (const target of damaged) {
+        const db = new DatabaseSync(f.paths[target])
+        try { db.exec(`ALTER TABLE ${tables[role]} DROP COLUMN generation`) } finally { db.close() }
+      }
       const before = f.snapshot(role)
       t.throws(() => f.reopen(role),
         (err) => role === 'apply' ? err.code === Err.MONSTER_CORRUPT : /generation/.test(err.message),
@@ -92,20 +95,23 @@ test('missing generation columns reject reopening without changing established s
   t.end()
 })
 
-test('corrupt stored generations are rejected instead of replaced during startup', (t) => {
+test('corrupt stored generations are rejected on DB2 or two DB1s instead of replaced during startup', (t) => {
   for (const role of Object.keys(tables)) {
     for (const value of [Buffer.alloc(15, 1), Buffer.alloc(17, 1), Buffer.alloc(16), null]) {
       const f = fixture()
       try {
-        const db = new DatabaseSync(f.paths[role])
-        try {
-          db.exec(`
-            ALTER TABLE ${tables[role]} RENAME TO saved;
-            CREATE TABLE ${tables[role]} AS SELECT * FROM saved;
-            DROP TABLE saved;
-          `)
-          db.prepare(`UPDATE ${tables[role]} SET generation = ?`).run(value)
-        } finally { db.close() }
+        const damaged = role === 'apply' ? ['apply'] : ['procA', 'procB']
+        for (const target of damaged) {
+          const db = new DatabaseSync(f.paths[target])
+          try {
+            db.exec(`
+              ALTER TABLE ${tables[role]} RENAME TO saved;
+              CREATE TABLE ${tables[role]} AS SELECT * FROM saved;
+              DROP TABLE saved;
+            `)
+            db.prepare(`UPDATE ${tables[role]} SET generation = ?`).run(value)
+          } finally { db.close() }
+        }
         const before = f.snapshot(role)
         t.throws(() => f.reopen(role), (err) => err.code === Err.MONSTER_CORRUPT,
           `${role}: invalid generation is corruption`)

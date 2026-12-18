@@ -6,7 +6,7 @@ import * as utilr from './utilr.js'
 import { databasePaths } from '../storage.js'
 import {
   pinRepairImage, openRepairWriter,
-  writeRepairMarker, removeRepairMarker, validateRepair,
+  writeRepairMarker, removeRepairMarker, readPreservedElection, finalizeRepair,
 } from './repair-pages.js'
 
 const error = (message, code) => new Err.ErrorWithCode(message, code)
@@ -229,7 +229,8 @@ class RepairTarget {
   async install(inventory, status) {
     const { db1, db2, boundary } = status
     this.checkActive()
-    writeRepairMarker(this.settings.databasePath, { session: this.session, boundary })
+    const election = readPreservedElection(this.settings.databasePath)
+    writeRepairMarker(this.settings.databasePath, { session: this.session, boundary, election })
     const paths = databasePaths(this.settings.databasePath)
     const options = { checkActive: this.checkActive }
     const db1Writers = ['procA', 'procB', 'procC'].map((role) => {
@@ -269,8 +270,8 @@ class RepairTarget {
     }
     db2Writer.finish(db2.pageCount)
     this.writers.length = 0
-    await validateRepair(this.settings.databasePath, {
-      db1: { ...db1, ...db1Complete }, db2: { ...db2, groupPages: db2.repairPages }, boundary,
+    await finalizeRepair(this.settings.databasePath, {
+      db1: { ...db1, ...db1Complete }, db2: { ...db2, groupPages: db2.repairPages }, boundary, election,
     }, options)
     this.checkActive()
     this.close()
