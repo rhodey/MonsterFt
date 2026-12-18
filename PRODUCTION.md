@@ -77,7 +77,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `tick_interval` | `10` ms | Protocol clock cadence. |
+| `tick_interval` | `10` ms | Protocol clock cadence. Drives timers. Not throughput. |
 | `local_timeout` | `1,000` ms | Handshake/local RPC deadline to workers (`procA`/`B`/`C`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
 | `before_repair` | `None` (`true`) | Return `Ok(false)` to block automatic repair and keep the node stopped. |
@@ -147,7 +147,7 @@ Environment variables cover defaults kept out of the main option structs — mos
 
 ## 4. Final Notes
 
-- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your `Apply` callback verify the input checksum and add a checksum to return values too. This library protects commands once appended, but what happens before `Gate`, and on return values handed back to your caller is outside our control.
+- **Application checksums:** If you're really serious you'll choose to checksum your commands before they're sent from their source to `Gate` where they are appended, and have your `Apply` callback verify the input checksum and add a checksum to return values too. This library protects commands once appended, but what happens before `Gate`, and on return values handed back to your caller, is outside our control.
 - **Application errors:** If your `apply()` function catches errors instead of letting them reject commands: check for `db.isTransaction === true` (JS) and `db.is_autocommit() == false` (Rust) in the catch code path and don't try to use the SQLite connection further within that apply step if the condition is not met. This is something you'd return an HTTP 500 for, for example, and MonsterFt will handle it at a higher level.
 - **3-physical-core CPU pinning (Linux):** To isolate `procA`, `procB`, and `procC` against deterministic single-core CPU ("mercurial core") defects pin each `Proc` process to a distinct physical core (never SMT/Hyper-Threading siblings of the same core). See [MODEL.md](MODEL.md) for details.
 - **Allocator (`tikv-jemallocator`):** On Linux the `monsterft` library stays allocator-agnostic. We've found that production binaries benefit with `tikv-jemallocator`. See [rust/bench/README.md](rust/bench/README.md) for exact allocator flags and details.
