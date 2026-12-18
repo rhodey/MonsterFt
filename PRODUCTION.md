@@ -115,7 +115,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 ## 2. Environment Variables
 
-Environment variables cover defaults kept out of the main option structs — most deployments don't need to change these. All `FT_*` integer variables must be positive (`>= 1`), except `FT_IPC_POLL_US` which accepts `>= 0`.
+Environment variables cover defaults kept out of the main option structs — most deployments don't need to change these.
 
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
