@@ -81,6 +81,7 @@ impl LocalProcs {
             proc.on_receive(
                 wire::encode_frame(&StartupRequest::Open {
                     cid: rpc_id("open"),
+                    first_ever: None,
                 })
                 .unwrap(),
                 "gate",
@@ -175,6 +176,7 @@ fn startup_lock_is_reported_without_requesting_repair() {
         },
         StartupRequest::Open {
             cid: rpc_id("open"),
+            first_ever: None,
         },
     ] {
         proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");

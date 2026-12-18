@@ -2783,3 +2783,108 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn partial_empty_files_without_first_ever_request_repair() {
+    use monsterft::{
+        apply::{Apply, apply_sync},
+        local::Received,
+        proc::{Options as ProcOptions, Proc},
+        storage::ProcRole,
+    };
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for all_four in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let base = temp.path().join("node");
+                let paths = monsterft::storage::database_paths(&base).unwrap();
+                if all_four {
+                    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+                        std::fs::write(path, b"").unwrap();
+                    }
+                } else {
+                    std::fs::write(&paths.proc_a, b"").unwrap();
+                }
+
+                let (gate_tx, mut gate_rx) = mpsc::channel::<(String, Bytes)>(64);
+                let mut senders: std::collections::BTreeMap<String, mpsc::Sender<Received>> =
+                    std::collections::BTreeMap::new();
+                let (gate, runner) = Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new({
+                        let gate_tx = gate_tx.clone();
+                        move |to, frame| {
+                            let _ = gate_tx.try_send((to.to_owned(), frame));
+                            Ok(())
+                        }
+                    }),
+                    GateOptions {
+                        first_ever: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                gate.on_error(|_| {});
+
+                let mut handles = Vec::new();
+                for role in ProcRole::ALL {
+                    let (tx, rx) = mpsc::channel::<Received>(64);
+                    senders.insert(role.as_str().to_owned(), tx);
+                    let gate_clone = gate.clone();
+                    let role_name = role.as_str().to_owned();
+                    let proc = Proc::new(
+                        role,
+                        "a",
+                        vec!["a".into(), "b".into(), "c".into()],
+                        Box::new(move |_, frame| gate_clone.on_receive(frame, Some(&role_name))),
+                        &base,
+                        ProcOptions::default(),
+                    )
+                    .unwrap();
+                    proc.diagnostics.on_error(|_| {});
+                    handles.push(tokio::task::spawn_local(async move {
+                        let _ = proc.run(rx).await;
+                    }));
+                }
+                let (apply_tx, apply_rx) = mpsc::channel::<Received>(64);
+                senders.insert("apply".to_owned(), apply_tx);
+                let apply = Apply::new("a", &base, apply_sync(|_, _, _| Ok(Value::Nil))).unwrap();
+                apply.diagnostics().on_error(|_| {});
+                let gate_clone = gate.clone();
+                handles.push(tokio::task::spawn_local(async move {
+                    let _ = apply
+                        .run(
+                            apply_rx,
+                            Box::new(move |_, frame| gate_clone.on_receive(frame, Some("apply"))),
+                        )
+                        .await;
+                }));
+                let router = tokio::task::spawn_local(async move {
+                    while let Some((to, frame)) = gate_rx.recv().await {
+                        if let Some(tx) = senders.get(&to) {
+                            let _ = tx.try_send(Received {
+                                from: "gate".into(),
+                                frame,
+                            });
+                        }
+                    }
+                });
+                let driver = tokio::task::spawn_local(runner.run());
+
+                let err = gate.open().await.unwrap_err();
+                assert_eq!(err.code, Some(Code::RepairCorrupt));
+                assert!(gate.repair_needed());
+
+                let _ = gate.close().await;
+                driver.abort();
+                router.abort();
+                for h in handles {
+                    h.abort();
+                }
+            }
+        })
+        .await;
+}

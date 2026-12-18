@@ -8,8 +8,14 @@ import * as utilr from './repair/utilr.js'
 const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
 const helloSchema = requestSchema.extend({ type: z.literal('hello'), seed: schemas.seed })
 const requestSchemas = {
-  Proc: requestSchema.extend({ type: z.enum(['open', 'capture', 'adopt', 'reconcile', 'close']) }),
-  Apply: requestSchema.extend({ type: z.enum(['open', 'ready', 'close']) }),
+  Proc: requestSchema.extend({
+    type: z.enum(['open', 'capture', 'adopt', 'reconcile', 'close']),
+    firstEver: z.boolean().optional(),
+  }),
+  Apply: requestSchema.extend({
+    type: z.enum(['open', 'ready', 'close']),
+    firstEver: z.boolean().optional(),
+  }),
 }
 const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const clientAckErrSchema = z.looseObject({
@@ -224,7 +230,7 @@ const digestWireCmd = (term, seq, patchsetHash, outcomes) => hash(wire.encodePay
 ]))
 
 const normalizeKeepOptions = (opts) => {
-  const { keepTarget = 200_000, keepTrigger = 210_000 } = opts
+  const { keepTarget = 400_000, keepTrigger = 410_000 } = opts
   if (keepTarget === 0) { return null }
   for (const [name, value] of Object.entries({ keepTarget, keepTrigger })) {
     if (!Number.isSafeInteger(value)) {

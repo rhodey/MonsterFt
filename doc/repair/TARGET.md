@@ -116,9 +116,10 @@ the repair marker.
   every peer in that quorum strictly more up-to-date than any candidate holding
   a pre-repair vote from this node. This relies on two preconditions: (1) all
   target `Proc`s are stopped before `repair_request` is sent (enforced by
-  `Supervisor` and generation guards), and (2) blank-disk replacements on an
-  active cluster are routed into `RepairTarget` automatically by `Gate.open`
-  (`REPAIR_OUTSIDE`) unless `FT_FIRST_EVER=1` is explicitly set for initial
+  `Supervisor` and generation guards), and (2) blank-disk and partial-wipe
+  replacements on an active cluster are routed into `RepairTarget`
+  automatically by `Gate.open` (`REPAIR_OUTSIDE`) and `checkLocals`
+  (`REPAIR_CORRUPT`) unless `FT_FIRST_EVER=1` is explicitly set for initial
   bootstrap (see [GATE.md](../GATE.md#open)).
 - **Deferred: per-group hash verification during transfer.** `install` does not
   verify each DB2 group against its agreed group hash during transfer, so a

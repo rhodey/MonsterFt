@@ -122,7 +122,7 @@ const inventoryResultSchema = z.object({
 })
 
 const normalizeScrubOptions = (opts) => {
-  const { scrubPages = 4_096, scrubIntervalCmd = 0, scrubIntervalMs = 5_000 } = opts
+  const { scrubPages = 4_096, scrubIntervalCmd = 0, scrubIntervalMs = 4_000 } = opts
   if (scrubPages === 0) { return null }
   for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
     if (!Number.isSafeInteger(value) || value < 0) {
@@ -141,7 +141,7 @@ const normalizeScrubOptions = (opts) => {
   }
 }
 
-const normalizeRepairOptions = ({ repairPages = 1_024, repairTimeout = 900_000 }) => {
+const normalizeRepairOptions = ({ repairPages = 1_024, repairTimeout = 1_800_000 }) => {
   if (!Number.isSafeInteger(repairPages) || repairPages < 0 || repairPages > 0xfffffffe ||
       !Number.isSafeInteger(repairTimeout) || repairTimeout < 0 ||
       (repairPages === 0) !== (repairTimeout === 0)) {

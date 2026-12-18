@@ -568,7 +568,7 @@ enum Db1Inspect {
     Healthy(HealthyDb1),
 }
 
-fn inspect_locals(paths: &DatabasePaths) -> Result<LocalCheck> {
+fn inspect_locals(paths: &DatabasePaths, first_ever: bool) -> Result<LocalCheck> {
     let mut apply_incomplete = false;
     let mut apply_pristine = true;
     if !file_exists(&paths.apply)? {
@@ -645,14 +645,18 @@ fn inspect_locals(paths: &DatabasePaths) -> Result<LocalCheck> {
         }
     }
     if missing.is_empty() && damaged.is_empty() {
-        if apply_incomplete && !healthy.iter().all(|entry| entry.pristine) {
+        if apply_incomplete && (!first_ever || !healthy.iter().all(|entry| entry.pristine)) {
             return Err(corrupt(
                 "missing database or schema beside established state",
             ));
         }
         return Ok(LocalCheck { heal: None });
     }
-    if damaged.is_empty() && apply_pristine && healthy.iter().all(|entry| entry.pristine) {
+    if first_ever
+        && damaged.is_empty()
+        && apply_pristine
+        && healthy.iter().all(|entry| entry.pristine)
+    {
         return Ok(LocalCheck { heal: None });
     }
     if !apply_incomplete && healthy.len() == 2 && missing.len() + damaged.len() == 1 {
@@ -682,7 +686,11 @@ fn inspect_locals(paths: &DatabasePaths) -> Result<LocalCheck> {
 }
 
 pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
-    inspect_locals(paths).map(|_| ())
+    inspect_locals(paths, true).map(|_| ())
+}
+
+pub fn check_locals_with_first_ever(paths: &DatabasePaths, first_ever: bool) -> Result<()> {
+    inspect_locals(paths, first_ever).map(|_| ())
 }
 
 pub fn create_apply(db: &Connection, generation: &Digest) -> Result<()> {
@@ -785,9 +793,17 @@ pub fn claim_generation(db: &Connection, table: &str, generation: &Digest) -> Re
 }
 
 pub fn open_apply_database(base: &Path, generation: &Digest) -> Result<Connection> {
+    open_apply_database_with_first_ever(base, generation, true)
+}
+
+pub fn open_apply_database_with_first_ever(
+    base: &Path,
+    generation: &Digest,
+    first_ever: bool,
+) -> Result<Connection> {
     validate_generation(generation)?;
     let paths = database_paths(base)?;
-    check_locals(&paths)?;
+    check_locals_with_first_ever(&paths, first_ever)?;
     if let Some(parent) = paths.apply.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -1008,6 +1024,10 @@ impl ProtocolStore {
     }
 
     pub fn open(&mut self, generation: &Digest) -> Result<()> {
+        self.open_with_first_ever(generation, true)
+    }
+
+    pub fn open_with_first_ever(&mut self, generation: &Digest, first_ever: bool) -> Result<()> {
         validate_generation(generation)?;
         if self.log.is_open() {
             if self.generation.as_ref() != Some(generation) {
@@ -1015,7 +1035,7 @@ impl ProtocolStore {
             }
             return self.check_generation();
         }
-        let local = inspect_locals(&self.paths)?;
+        let local = inspect_locals(&self.paths, first_ever)?;
         let result = (|| {
             if let Some((target, format)) = local.heal
                 && target == self.role

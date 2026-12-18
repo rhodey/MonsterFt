@@ -263,7 +263,10 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
                 cid: 11,
                 seed: [1; 16],
             },
-            StartupRequest::Open { cid: 12 },
+            StartupRequest::Open {
+                cid: 12,
+                first_ever: None,
+            },
             StartupRequest::Ready { cid: 13 },
         ] {
             send(wire::encode_frame(&request).unwrap().to_vec()).await;

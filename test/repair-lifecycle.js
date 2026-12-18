@@ -6,9 +6,11 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 import { Gate } from '../src/gate.js'
+import { MonsterProc } from '../src/proc.js'
+import { MonsterApply } from '../src/apply.js'
 import { RepairTarget, RepairInstalled } from '../src/repair/repair-target.js'
 import { createApply } from '../src/utils.js'
-import { databasePaths } from '../src/storage.js'
+import { ProtocolStore, databasePaths, openApplyDatabase } from '../src/storage.js'
 import { writeRepairMarker } from '../src/repair/repair-pages.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -718,5 +720,84 @@ test('Gate enforces blank-disk and existing-cluster FT_FIRST_EVER guards before 
     t.equal(fullOpt.failure.message, 'FT_FIRST_EVER=1 cannot be set when database files already exist')
     t.notOk(fullOpt.repairNeeded)
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  t.end()
+})
+
+test('partial empty or pristine files without FT_FIRST_EVER request online repair instead of cold bootstrapping', async (t) => {
+  const runCase = async (prepare) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-partial-wipe-'))
+    const databasePath = path.join(directory, 'node')
+    try {
+      prepare(databasePath)
+      const local = new Map()
+      const localSend = (from) => (to, frame) => {
+        queueMicrotask(() => local.get(to)?.onReceive(frame, from))
+      }
+      const gate = new Gate('a', ['a', 'b', 'c'], () => {}, localSend('gate'), { firstEver: false })
+      gate.on('error', () => {})
+      local.set('gate', gate)
+      for (const role of ['procA', 'procB', 'procC']) {
+        const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], localSend(role), databasePath)
+        proc.on('error', () => {})
+        local.set(role, proc)
+      }
+      const apply = new MonsterApply('a', localSend('apply'), databasePath, () => {})
+      apply.on('error', () => {})
+      local.set('apply', apply)
+      try {
+        const failure = await gate.open().catch((error) => error)
+        return { failure, repairNeeded: gate.repairNeeded }
+      } finally {
+        await gate.close().catch(() => {})
+        for (const role of ['procA', 'procB', 'procC', 'apply']) {
+          try { await local.get(role).close() } catch { }
+        }
+      }
+    } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  }
+
+  // 1. Single 0-byte DB1 file with firstEver: false.
+  const oneEmpty = await runCase((base) => {
+    fs.writeFileSync(databasePaths(base).procA, '')
+  })
+  t.equal(oneEmpty.failure.code, Err.REPAIR_CORRUPT, 'single 0-byte file promotes to REPAIR_CORRUPT')
+  t.ok(oneEmpty.repairNeeded, 'single 0-byte file triggers online repair')
+
+  // 2. All 4 files as 0-byte files with firstEver: false.
+  const fourEmpty = await runCase((base) => {
+    for (const file of Object.values(databasePaths(base))) { fs.writeFileSync(file, '') }
+  })
+  t.equal(fourEmpty.failure.code, Err.REPAIR_CORRUPT, 'four 0-byte files promote to REPAIR_CORRUPT')
+  t.ok(fourEmpty.repairNeeded, 'four 0-byte files trigger online repair')
+
+  // 3. Three pristine DB1s with missing DB2 and firstEver: false.
+  const missingApply = await runCase((base) => {
+    const seed = Buffer.alloc(16, 7)
+    for (const role of ['procA', 'procB', 'procC']) {
+      const store = new ProtocolStore(role, base)
+      store.open(seed, true)
+      store.close()
+    }
+  })
+  t.equal(missingApply.failure.code, Err.REPAIR_CORRUPT, 'three pristine DB1s + missing DB2 promotes to REPAIR_CORRUPT')
+  t.ok(missingApply.repairNeeded, 'three pristine DB1s + missing DB2 triggers online repair')
+
+  // 4. All 4 initialized pristine files still open cleanly with firstEver: false.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-pristine-restart-'))
+  try {
+    const base = path.join(directory, 'node')
+    const seed = Buffer.alloc(16, 8)
+    for (const role of ['procA', 'procB', 'procC']) {
+      const store = new ProtocolStore(role, base)
+      store.open(seed, true)
+      store.close()
+    }
+    openApplyDatabase(base, seed, true).close()
+    const store = new ProtocolStore('procA', base)
+    store.open(seed, false)
+    store.close()
+    t.pass('all 4 initialized pristine files reopen cleanly with firstEver: false')
+  } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+
   t.end()
 })

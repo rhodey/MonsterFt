@@ -13,17 +13,17 @@ let mut proc_opts = monsterft::proc::Options::default();
 proc_opts.protocol.election_timeout = 1_500; // 3_000 for higher-RTT Multi-AZ; rpc_timeout = 0.3x, retryms = 0.1x
 proc_opts.protocol.append_timeout = 3_000;   // 2x election_timeout; tolerate brief failovers/stalls without spurious client timeouts
 proc_opts.protocol.keep = Some(monsterft::engine::Retention {
-    target: 200_000,                         // 16.7-33 min of Raft log at 100-200 entries/s (~6.0 GiB across 3 Procs)
-    trigger: 210_000,                        // prune 10,000 entries every ~50-100 s (0.02% of batches — outside p99)
+    target: 400_000,                         // 33.3 min of Raft log at 200 entries/s (~11.2 GiB across 3 Procs)
+    trigger: 410_000,                        // prune 10,000 entries every ~50 s (0.02% of batches — outside p99)
 });
 proc_opts.protocol.scrub = Some(monsterft::engine::Scrub {
-    pages: 4_096,                            // 16 MiB/scrub; 6,400 scrubs x 5 s ≈ 8.92 h full cycle (3.2 MiB/s)
+    pages: 4_096,                            // 16 MiB/scrub; 6,400 scrubs x 4 s ≈ 7.14 h full cycle (4.0 MiB/s)
     interval_cmd: 0,                         // time-driven only, decoupled from write bursts
-    interval_ms: 5_000,
+    interval_ms: 4_000,
 });
 proc_opts.protocol.repair = monsterft::repair::types::RepairOptions {
     pages: 1_024,                            // 4 MiB/group -> 25,600 groups (400 KiB hash list); ~10-20 ms per RPC
-    timeout: 900_000,                        // 15 min: full 100 GiB rebuild (~4-7 min xfer + hash + integrity_check)
+    timeout: 1_800_000,                      // 30 min: covers partial (~5 min) and full 100 GiB rebuild (~15-25 min)
 };
 
 let gate_opts = monsterft::gate::GateOptions {
@@ -41,9 +41,9 @@ let supervisor_opts = monsterft::supervisor::SupervisorOptions {
 
 Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
 - **Repair inventory & RPC budget:** `repair.pages = 1_024` yields `25,600` groups × 16 B (`400 KiB`), well below the `64 MiB` `FT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single group transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `450 ms`), or repair RPCs will time out and retry whole groups.
-- **Scrub cycle:** The library defaults (`pages = 4_096`, `interval_cmd = 0`, `interval_ms = 5_000`) are already tuned for a 100 GiB DB2 — keeping background reads at a steady `3.2 MiB/s` decoupled from traffic bursts and completing a full 100 GiB pass (`6,400` scrubs) in ≈ `8.92` hours (with `PRAGMA shrink_memory` and Linux `posix_fadvise(POSIX_FADV_DONTNEED)` forcing media readback). For smaller 10 GiB DBs you can dial this down (e.g., `2_048` pages every `10_000` ms = `0.8 MiB/s`); for 1 TiB DBs, raise it (e.g., `16_384` pages every `5_000` ms = `12.8 MiB/s`, ≈ 23 h cycle). See [MODEL.md](MODEL.md) for the exact 3-node and 5-node numbers.
-- **WAL growth during repair:** Donors hold a read snapshot on `DB2` (followers do not pin `DB1`) until repair finishes or `repair.timeout` expires, pausing WAL checkpointing. At `100` batches/s touching 50–100 dirty 4 KiB pages per batch, a 15-minute (`900 s`) repair pause accumulates ≈ `18–35 GiB` in donor `db2-wal`.
-- **Total disk budget:** Each node holds 3 copies of DB1 (`procA`, `procB`, `procC`) + 1 copy of DB2 (`apply`), plus WAL files and repair headroom. At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with unpaired SYNCs), `keep.target = 200_000` is ≈ `6.0 GiB` across all three Procs, retains 16.7–33 minutes of Raft history before `Code::RepairNoRepl`, and puts per-node local NVMe sizing at **≈ 150 GiB** (`100 GiB` DB2 + `≈ 6.0 GiB` DB1 + up to `≈ 35 GiB` repair WAL + safety margin).
+- **Scrub cycle:** The library defaults (`pages = 4_096`, `interval_cmd = 0`, `interval_ms = 4_000`) are already tuned for a 100 GiB DB2 — keeping background reads at a steady `4.0 MiB/s` decoupled from traffic bursts and completing a full 100 GiB pass (`6,400` scrubs) in ≈ `7.14` hours (with `PRAGMA shrink_memory` and Linux `posix_fadvise(POSIX_FADV_DONTNEED)` forcing media readback). For smaller 10 GiB DBs you can dial this down (e.g., `2_048` pages every `10_000` ms = `0.8 MiB/s`); for 1 TiB DBs, raise it (e.g., `16_384` pages every `5_000` ms = `12.8 MiB/s`, ≈ 23 h cycle). See [MODEL.md](MODEL.md) for the exact 3-node and 5-node numbers.
+- **WAL growth during repair:** Donors hold a read snapshot on `DB2` (followers do not pin `DB1`) until repair finishes or `repair.timeout` expires, pausing WAL checkpointing. Partial repairs (~5 min) accumulate ≈ `6–12 GiB` in donor `db2-wal`; a worst-case 30-minute (`1,800 s`) full rebuild at `100` batches/s touching 50–100 dirty 4 KiB pages per batch can accumulate ≈ `35–70 GiB`.
+- **Total disk budget:** Each node holds 3 copies of DB1 (`procA`, `procB`, `procC`) + 1 copy of DB2 (`apply`), plus WAL files and repair headroom. At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with SYNCs), `keep.target = 400_000` is ≈ `11.2 GiB` across all three Procs, retains `33.3` minutes of Raft history at `200` entries/s (covering a full 100 GiB rebuild before `Code::RepairNoRepl`), and puts per-node local NVMe sizing at **≈ 200 GiB** (`100 GiB` DB2 + `≈ 11.2 GiB` DB1 + up to `≈ 70 GiB` worst-case full-rebuild WAL + safety margin).
 
 ---
 
@@ -55,13 +55,13 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | --- | --- | --- |
 | `election_timeout` | `1,500` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. |
 | `append_timeout` | `3,000` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
-| `keep.target` | `200,000` | Entries kept after pruning. `None` to disable retention. |
-| `keep.trigger` | `210,000` | Prune threshold; must be strictly greater than `target` when enabled. |
+| `keep.target` | `400,000` | Entries kept after pruning. `None` to disable retention. |
+| `keep.trigger` | `410,000` | Prune threshold; must be strictly greater than `target` when enabled. |
 | `scrub.pages` | `4,096` | DB2 pages hashed per scrub step (`0` / `None` disables scrubbing and ignores both intervals). |
 | `scrub.interval_cmd` | `0` | Application CMD batches between scrubs (`0` disables command trigger; default is time-driven only). |
-| `scrub.interval_ms` | `5,000` ms | Milliseconds between scrubs (`0` disables timer trigger). |
+| `scrub.interval_ms` | `4,000` ms | Milliseconds between scrubs (`0` disables timer trigger). |
 | `repair.pages` | `1,024` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
-| `repair.timeout` | `900,000` ms | Total wall-clock budget per repair attempt (`0` disables repair). |
+| `repair.timeout` | `1,800,000` ms | Total wall-clock budget per repair attempt (`0` disables repair). |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
 

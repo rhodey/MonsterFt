@@ -134,7 +134,7 @@ function resetDamagedDb1(filename, { pageSize, autoVacuum }) {
 // are still pristine. Once established, tolerate at most one missing, empty,
 // or corrupt DB1 when DB2 exists and the other two DB1s pass full canonical
 // page-image validation and agree.
-function checkLocals(paths) {
+function checkLocals(paths, firstEver = true) {
   let applyIncomplete = false
   let applyPristine = true
   if (!fileExists(paths.apply)) {
@@ -184,12 +184,12 @@ function checkLocals(paths) {
     }
   }
   if (missing.length === 0 && damaged.length === 0) {
-    if (applyIncomplete && !healthy.every((entry) => entry.pristine)) {
+    if (applyIncomplete && (!firstEver || !healthy.every((entry) => entry.pristine))) {
       corrupt('missing database or schema beside established state')
     }
     return { heal: null, format: null }
   }
-  if (damaged.length === 0 && applyPristine && healthy.every((entry) => entry.pristine)) {
+  if (firstEver && damaged.length === 0 && applyPristine && healthy.every((entry) => entry.pristine)) {
     return { heal: null, format: null }
   }
   if (!applyIncomplete && healthy.length === 2 && missing.length + damaged.length === 1) {
@@ -209,12 +209,12 @@ function checkLocals(paths) {
   corrupt('missing database or schema beside established state')
 }
 
-function openApplyDatabase(base, generation) {
+function openApplyDatabase(base, generation, firstEver = true) {
   if (!util.isSeed(generation)) {
     throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
   }
   const paths = databasePaths(base)
-  checkLocals(paths)
+  checkLocals(paths, firstEver)
   util.createSQLiteDirectory(paths.apply)
   const db = new DatabaseSync(paths.apply, { readBigInts: true })
   try {
@@ -310,7 +310,7 @@ class ProtocolStore {
     snapshot?.db.close()
   }
 
-  open(generation) {
+  open(generation, firstEver = true) {
     if (!util.isSeed(generation)) {
       throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
     }
@@ -321,7 +321,7 @@ class ProtocolStore {
       this.checkGeneration()
       return
     }
-    const local = checkLocals(this.paths)
+    const local = checkLocals(this.paths, firstEver)
     // Proc owns teardown if startup fails; only roll back any open transaction here
     // so native db.close() is attempted once and cleanup failures are not swallowed.
     try {

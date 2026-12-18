@@ -809,7 +809,9 @@ class Gate extends EventEmitter {
       }
       // Opening inspects peer files; do not overlap those reads with fresh
       // schema creation or another owner's switch into WAL mode.
-      for (const to of COMPONENTS) { await this._request(to, { type: 'open' }) }
+      for (const to of COMPONENTS) {
+        await this._request(to, { type: 'open', firstEver: this._firstEver })
+      }
       // New readers can contend while SQLite recovers the shared WAL index.
       const captured = []
       for (const to of PROCS) { captured.push(await this._request(to, { type: 'capture' })) }

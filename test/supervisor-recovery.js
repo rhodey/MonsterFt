@@ -29,7 +29,6 @@ async function processCluster(options = {}) {
   const ids = ['a', 'b', 'c']
   const supervisors = new Map()
   const runs = new Map(ids.map((id) => [id, []]))
-  const bootstrapped = new Set()
   const errors = []
   let stopped = false
   for (const id of ids) {
@@ -88,13 +87,7 @@ async function processCluster(options = {}) {
         }, {
           tickInterval: 5, localTimeout: 1_500, applyTimeout: 400,
           beforeRepair: options.beforeRepair,
-          firstEver: options.firstEver !== undefined
-            ? options.firstEver(id)
-            : (() => {
-              const first = !bootstrapped.has(id)
-              bootstrapped.add(id)
-              return first
-            })(),
+          firstEver: options.firstEver !== undefined ? options.firstEver(id) : true,
         })
         gate.on('error', (error) => {
           errors.push({ id, role: 'gate', error })

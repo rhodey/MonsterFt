@@ -39,8 +39,8 @@ pub struct Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            target: 200_000,
-            trigger: 210_000,
+            target: 400_000,
+            trigger: 410_000,
         }
     }
 }
@@ -55,7 +55,7 @@ impl Default for Scrub {
         Self {
             pages: 4_096,
             interval_cmd: 0,
-            interval_ms: 5_000,
+            interval_ms: 4_000,
         }
     }
 }

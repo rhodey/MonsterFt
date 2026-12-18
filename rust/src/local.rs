@@ -31,6 +31,8 @@ pub enum StartupRequest {
     },
     Open {
         cid: u64,
+        #[serde(rename = "firstEver", default, skip_serializing_if = "Option::is_none")]
+        first_ever: Option<bool>,
     },
     Capture {
         cid: u64,
@@ -52,7 +54,7 @@ impl StartupRequest {
     pub fn cid(&self) -> u64 {
         match self {
             Self::Hello { cid, .. }
-            | Self::Open { cid }
+            | Self::Open { cid, .. }
             | Self::Capture { cid }
             | Self::Adopt { cid }
             | Self::Reconcile { cid }

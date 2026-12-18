@@ -1034,3 +1034,51 @@ fn reconcile_receipt_rejects_post_pruning_seq_and_entry_hash_corruption() {
     assert_eq!(err.code, Some(Code::MonsterCorrupt));
     assert_eq!(err.message, "apply receipt entry hash does not match");
 }
+
+#[test]
+fn partial_empty_or_pristine_files_require_first_ever() {
+    // 1. Single 0-byte DB1 file with first_ever = false must be rejected (cannot cold-bootstrap).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let paths = storage::database_paths(&base).unwrap();
+        std::fs::write(&paths.proc_a, b"").unwrap();
+        let err = storage::check_locals_with_first_ever(&paths, false).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+        assert!(storage::check_locals_with_first_ever(&paths, true).is_ok());
+    }
+    // 2. All 4 files present as 0-byte files with first_ever = false must be rejected.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let paths = storage::database_paths(&base).unwrap();
+        for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+            std::fs::write(path, b"").unwrap();
+        }
+        let err = storage::check_locals_with_first_ever(&paths, false).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+        assert!(storage::check_locals_with_first_ever(&paths, true).is_ok());
+    }
+    // 3. Three initialized pristine DB1s + missing DB2 must require first_ever = true,
+    //    whereas all 4 initialized pristine DBs succeed with first_ever = false.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let paths = storage::database_paths(&base).unwrap();
+        let seed = [5u8; 16];
+        for role in ProcRole::ALL {
+            let mut store = ProtocolStore::new(role, &base, 16).unwrap();
+            store.open_with_first_ever(&seed, true).unwrap();
+            store.close().unwrap();
+        }
+        let err = storage::check_locals_with_first_ever(&paths, false).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+        assert!(storage::check_locals_with_first_ever(&paths, true).is_ok());
+        // Create DB2 with first_ever = true, then verify normal restart with first_ever = false works.
+        storage::open_apply_database_with_first_ever(&base, &seed, true)
+            .unwrap()
+            .close()
+            .unwrap();
+        assert!(storage::check_locals_with_first_ever(&paths, false).is_ok());
+    }
+}

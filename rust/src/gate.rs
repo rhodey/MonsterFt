@@ -1163,7 +1163,10 @@ impl GateRunner {
                 .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
             let cid = self.next_local_cid();
             let message = match stage {
-                Stage::Open(_) => StartupRequest::Open { cid },
+                Stage::Open(_) => StartupRequest::Open {
+                    cid,
+                    first_ever: Some(self.view.borrow().first_ever),
+                },
                 Stage::Capture(_) => StartupRequest::Capture { cid },
                 Stage::Adopt => StartupRequest::Adopt { cid },
                 Stage::Reconcile => StartupRequest::Reconcile { cid },

@@ -358,6 +358,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
             },
             StartupRequest::Open {
                 cid: rpc_id("open"),
+                first_ever: None,
             },
             StartupRequest::Ready {
                 cid: rpc_id("ready"),
@@ -796,7 +797,11 @@ async fn startup_sqlite_busy_replies_with_sqlite_error_and_stopped_run_skips_que
     .unwrap();
     tx.send(Received {
         from: "gate".into(),
-        frame: wire::encode_frame(&StartupRequest::Open { cid: rpc_id("o") }).unwrap(),
+        frame: wire::encode_frame(&StartupRequest::Open {
+            cid: rpc_id("o"),
+            first_ever: None,
+        })
+        .unwrap(),
     })
     .await
     .unwrap();
@@ -1039,7 +1044,11 @@ async fn fatal_err_reply_and_db2_close_precede_error_listeners() {
     let (tx, rx) = mpsc::channel(2);
     tx.send(Received {
         from: "gate".into(),
-        frame: wire::encode_frame(&StartupRequest::Open { cid: rpc_id("o") }).unwrap(),
+        frame: wire::encode_frame(&StartupRequest::Open {
+            cid: rpc_id("o"),
+            first_ever: None,
+        })
+        .unwrap(),
     })
     .await
     .unwrap();

@@ -304,7 +304,7 @@ class MonsterApply extends EventEmitter {
         if (this.db !== null) {
           throw new Err.ErrorWithCode('Apply is already open', Err.MONSTER_ILLEGAL)
         }
-        this.db = openApplyDatabase(this._databasePath, this._seed)
+        this.db = openApplyDatabase(this._databasePath, this._seed, msg.firstEver ?? true)
         this._ack(msg)
         return
       }

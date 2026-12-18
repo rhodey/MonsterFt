@@ -320,12 +320,12 @@ impl<C: ApplyCallback> Apply<C> {
         Ok(())
     }
     pub fn open(&mut self) -> Result<()> {
-        match self.open_inner() {
+        match self.open_inner(true) {
             Ok(()) => Ok(()),
             Err(error) => self.fail(error),
         }
     }
-    fn open_inner(&mut self) -> Result<()> {
+    fn open_inner(&mut self, first_ever: bool) -> Result<()> {
         self.check_running()?;
         let seed = self
             .seed
@@ -334,7 +334,10 @@ impl<C: ApplyCallback> Apply<C> {
         if self.db.is_some() {
             return Err(Error::new(Code::MonsterIllegal, "Apply is already open"));
         }
-        self.db = Some(storage::open_apply_database(&self.path, &seed).map_err(startup_error)?);
+        self.db = Some(
+            storage::open_apply_database_with_first_ever(&self.path, &seed, first_ever)
+                .map_err(startup_error)?,
+        );
         if let Ok(paths) = storage::database_paths(&self.path) {
             self.scrub_fds.refresh(&paths.apply);
         }
@@ -725,7 +728,9 @@ impl<C: ApplyCallback> Apply<C> {
                     let close = matches!(request, StartupRequest::Close { .. });
                     let result = match request {
                         StartupRequest::Hello { seed, .. } => self.hello_inner(seed).map(|()| None),
-                        StartupRequest::Open { .. } => self.open_inner().map(|()| None),
+                        StartupRequest::Open { first_ever, .. } => {
+                            self.open_inner(first_ever.unwrap_or(true)).map(|()| None)
+                        }
                         StartupRequest::Ready { .. } => self.ready_page_count_inner().map(Some),
                         StartupRequest::Close { .. } => self.close().map(|()| None),
                         _ => Err(Error::new(Code::RpcIllegal, "Apply request is not execute")),

@@ -132,6 +132,7 @@ impl Protocol {
                 },
                 StartupRequest::Open {
                     cid: rpc_id("open"),
+                    first_ever: None,
                 },
             ] {
                 proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");

@@ -32,7 +32,7 @@ class ProcStartup {
     if (this.seed === null) { throw illegal('Proc has not received hello') }
     if (message.type === 'open' && this.step === 'hello') {
       proc.random = new Random(this.seed)
-      proc.store.open(this.seed)
+      proc.store.open(this.seed, message.firstEver ?? true)
       this.step = 'opened'
       proc._ack(message)
     } else if (message.type === 'capture' && this.step === 'opened') {

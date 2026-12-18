@@ -498,7 +498,7 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         RepairOptions::default(),
         RepairOptions {
             pages: 1_024,
-            timeout: 900_000
+            timeout: 1_800_000
         }
     );
     for (pages, timeout, valid) in [(0, 0, true), (1, 1, true), (0, 1, false), (1, 0, false)] {

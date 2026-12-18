@@ -69,8 +69,9 @@ no findings
 
 ## `checkLocals`
 
-Checks whether the local databases can be opened or initialized, tolerating one
-missing or corrupt DB1.
+Checks whether the local databases can be opened or initialized (requiring
+`firstEver` to resume incomplete pristine creation), tolerating one missing or
+corrupt DB1 beside agreeing established copies.
 
 ### findings
 
