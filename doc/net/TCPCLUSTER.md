@@ -33,7 +33,7 @@ Sends a frame to a peer or drops it when disconnected or overloaded.
 
 ### findings
 
-- Accepted: outbound byte and message limits (`maxQueuedBytes` / `maxQueuedMessages`) apply per peer connection, so worst-case outbound buffering scales as `(N - 1) × maxQueuedBytes` across `N` peers. Tune `maxQueuedBytes` and `maxQueuedMessages` if deploying with many peers.
+no findings
 
 ## `_retry`
 

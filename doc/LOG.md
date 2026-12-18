@@ -141,7 +141,4 @@ Opens the log database, initializing a fresh log when needed.
 
 ### findings
 
-- **Accepted helper behavior: an empty schema is initialized as a fresh log.**
-  Normal node startup first checks the four local databases and rejects a
-  missing schema beside established state; see `checkLocals` in
-  [STORAGE.md](STORAGE.md).
+no findings

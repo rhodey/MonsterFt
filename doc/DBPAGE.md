@@ -67,11 +67,4 @@ pages visible before commit.
 
 ### findings
 
-- **Accepted: donor/recipient auto-vacuum mode mismatches.** A recipient opened
-  with FULL auto-vacuum can fail or change the installed image at COMMIT even
-  after successful page readback because replacing page 1 does not clear its
-  cached auto-vacuum behavior. Accepted because local DB1s are all created with
-  matching settings (a mismatch requires a damaged header or external change),
-  postcommit verification rejects any altered image safely without silent
-  corruption, and online repair recreates incompatible recipients (see
-  `openRepairWriter` in [repair/PAGES.md](repair/PAGES.md)).
+no findings

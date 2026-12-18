@@ -90,12 +90,6 @@ Reconciles DB1's protocol progress with a completed Apply receipt.
 
 ### findings
 
-- **Accepted: reconciliation checks entry identity, not entry type.** A
-  retained entry must match the receipt's sequence and hash, but need not
-  decode as CMD or sequence-zero setup, and a matching receipt alone does not
-  detect a manually cleared `pending_cmd_seq`. Accepted because ordinary
-  protocol application validates entry types and only manual DB tampering can
-  violate these invariants.
 - **Accepted: initial metadata and an initial receipt are accepted even if
   retention has removed sequence zero.** Accepted because normal retention
   (`keepTarget >= 2`) never prunes an unapplied entry, and ordinary apply still
