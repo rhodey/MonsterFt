@@ -109,6 +109,7 @@ what defines a quorum the GET should immediately return the confirmed
 fact; no retry loop needed.
 
 ## Copyright
+
 LOCK HOST, INC. 2026. GNU AGPLv3.
 
 Commercial license contact: hello@lock.host.

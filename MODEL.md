@@ -1,18 +1,13 @@
 # MonsterFt Reliability & Fault-Tolerance Analysis
 
-**Target:** Reduce baseline server hardware/ECC error rates from **$10^{-2}$ / server-year** (1 in 100 server-years) to **$10^{-11}$ / server-year** (1 in 100 billion server-years) — a **$10^{9}\times$** reduction.  
-**Scope:** Both the **JavaScript reference** ([src/](src/)) and **Rust production crate** ([rust/src/](rust/src/)) as of branch `0.9.5-model` (and shared core changes in MonsterXt `0.9.1-model`), cross-checked against [doc/](doc/).
-
----
-
-## 1. Executive Verdict
-
 > **5-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, 3-Physical-Core CPU Pinning):**
 > MonsterFt **meets and exceeds the $10^{-11}$ / server-year target** (1 error per 100 billion server-years) out of the box for **both Silent Data Corruption (Safety)** and **Unrecoverable Quorum Loss (Availability)** across both DRAM-only (`4.93e-13`, 1 in 2.0 trillion) and Full-Hardware (`8.06e-12`, 1 in 124 billion) fault profiles.
 >
-> **Without 3-physical-core CPU pinning** (i.e., if `procA/B/C` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size. Pinning `procA`, `procB`, and `procC` onto **3 distinct physical cores** closes that correlated core-defect boundary across the entire protocol stack.
+> **Without 3-physical-core CPU pinning** (i.e., if `procA/B/C` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size.
 
-### Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 3-Core Pinning)
+---
+
+## 1. Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 3-Core Pinning)
 
 Library scrub defaults (`scrubPages = 4_096` = 16 MiB/step, `scrubIntervalCmd = 0`, `scrubIntervalMs = 5_000` = 5 s; 3.2 MiB/s background read I/O; $T_{\text{scrub}} = 8.92\text{ hr}$, $T_{\text{repair}} = 300\text{ s}$):
 
@@ -39,20 +34,19 @@ Achieving $10^{-11}$ / server-year assumes high-assurance callers enforce simple
 
 1. **Authenticated Command Inputs:** Every command payload carries an application-level checksum (e.g., CRC32C / XXH3 / BLAKE3). `apply()` verifies it and rejects corrupted commands before mutating `DB2`.
    - *Closes:* `Gate` ingress payload corruption (`Client → Gate → wire.encodeFrame`) — otherwise a $\sim 4 \times 10^{-7}$ / server-year Size-1 SDC cut-set where all 3 Procs and all cluster nodes unanimously commit corrupted input bytes.
-2. **Authenticated Command Outputs Bound to `cmdSeq` & Request Identity:** `apply()` embeds `(requestId, cmdSeq, payload, checksum)` in its return value; callers of `append()` / `appendBatch()` verify both the checksum and that `(requestId, cmdSeq)` match the call.
-   - *Closes:* `Gate` egress payload corruption and `clientId` misrouting (`Gate → Client`) where no library verifier exists past `Gate`.
-3. **Application-Level Idempotency / Request Deduplication in `DB2`:** Because duplicate `fwd_cmd` frames can execute twice at distinct `cmdSeq`s across the cluster ([doc/MONSTER.md](doc/MONSTER.md)), an input checksum alone does not prevent double-execution; a processed-`requestId` table in `DB2` closes it cleanly.
-4. **Defensive Callback & Schema Hygiene:**
-   - Never issue SQL after catching a SQLite error if `db.isTransaction === false` / `db.is_autocommit() === true` (open finding in [doc/APPLY.md](doc/APPLY.md)).
-   - Give every replicated `DB2` table an explicit `PRIMARY KEY` (avoiding silent omission by SQLite's session extension).
+2. **Authenticated Command Outputs:** `apply()` embeds an application-level checksum (e.g., CRC32C / XXH3 / BLAKE3) in its return value; callers of `append()` / `appendBatch()` verify it before trusting the result.
+   - *Closes:* `Gate` egress payload corruption (`Gate → Client`) where no library verifier exists past `Gate`.
+3. **Defensive Callback & Schema Hygiene:**
+   - Follow the `db.isTransaction` / `db.is_autocommit()` guidance in [PRODUCTION.md](PRODUCTION.md#4-final-notes).
+   - Give every replicated `DB2` table an explicit `PRIMARY KEY` (avoiding silent omission by SQLite's patchsets).
    - If business error codes/messages are safety-critical, return checksummed structured fulfilled outputs rather than relying on unchecksummed exception strings.
-   - Keep `quorum` configuration identical across all nodes ([doc/UTILM.md](doc/UTILM.md)).
+   - Keep `quorum` configuration identical across all nodes.
 
 ### End-to-End Checksum & Fault-Boundary Map
 
 ```mermaid
 flowchart LR
-    Client["Client / Consumer\n(Checks Output CRC + cmdSeq + reqId)"]
+    Client["Client / Consumer\n(Checks Output CRC)"]
     Gate["Gate (Single Process)\nOrders inputs, verifies B||C,\nforwards raw Apply frames unmodified,\nmonotonic bounded timems"]
     PA["ProcA (Core 0, DB1a)\nEmits Payload"]
     PB["ProcB (Core 1, DB1b)\nEmits XXH3[0..7]"]
@@ -66,7 +60,7 @@ flowchart LR
     Gate -- "framePayload(A, B||C)" --> Peers
     Gate -- "framePayload(A, B||C)" --> Apply
     Apply -- "Raw verified frame\n(Procs verify XXH3 + outcomes\nvs local_digest via patchsetHash)" --> Gate
-    Gate -- "Verified by consumer\noutput CRC + cmdSeq" --> Client
+    Gate -- "Verified by consumer\noutput CRC" --> Client
 ```
 
 ---
@@ -75,7 +69,7 @@ flowchart LR
 
 ### 3.1 Fault Profiles & Parameters
 We evaluate two hardware profiles (rates per physical server-year):
-- **DRAM-Only Baseline:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years, matching the DRAM field study cited in [README.md](README.md)).
+- **DRAM-Only Baseline:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years, matching [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)).
 - **Full-Hardware Profile:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$ / server-year + $\lambda_{\text{CPU-SDC}} = 1.0 \times 10^{-3}$ / server-year (1 in 1,000 server-years, mercurial-core field rate) + $\lambda_{\text{disk}} = 1.0 \times 10^{-2}$ / server-year (1 in 100 server-years, silent storage/NVMe corruption).
 
 ### 3.2 Exact `DB2` Full Scrub Cycle Time $T_{\text{scrub}}$
