@@ -50,7 +50,7 @@ function localNode(base, callback, heldSeq = null) {
     localTimeout: 10_000, applyTimeout: 10_000 }
   members.gate = new Gate('a', ['a', 'b', 'c'], (to, frame) => {
     remote.push({ to, message: wire.decodeFrame(frame).message })
-  }, localSend('gate'), options)
+  }, localSend('gate'), { ...options, firstEver: !fs.existsSync(paths.procA) })
   for (const role of roles) {
     members[role] = new MonsterProc(role, 'a', ['a', 'b', 'c'], localSend(role), base, options)
   }

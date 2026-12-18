@@ -269,6 +269,7 @@ class Supervisor extends EventEmitter {
   async _loop() {
     let repair = null
     let localRepairRetry = null
+    let openedOnce = false
     while (!this._stopped) {
       let setup
       try {
@@ -293,6 +294,7 @@ class Supervisor extends EventEmitter {
       try {
         const entries = this._validate(setup)
         run.validated = true
+        if (openedOnce) { setup.gate._clearFirstEver() }
         if (this._stopped) { continue }
         this._gate = setup.gate
         run.onError = (err) => {
@@ -320,6 +322,7 @@ class Supervisor extends EventEmitter {
           throw err
         }
         run.opened = true
+        openedOnce = true
         repair = null
         this._openWait.resolve()
         this._emitSafe('open', setup.gate)

@@ -75,15 +75,7 @@ pass full canonical page-image validation and agree.
 
 ### findings
 
-- **Deferred: blank-disk replacement on an already-running cluster.** When all
-  four local database files (`1a`, `1b`, `1c`, `2`) are absent, `checkLocals`
-  treats startup as a pristine initial bootstrap (`term = 0`, `seq = -1`). If a
-  node whose disk was completely wiped rejoins an already-running 5+ node
-  cluster this way, it bypasses `RepairTarget`'s quorum-committed `repair_begin`
-  log-completeness barrier and can cause Raft split-brain if a partitioned peer
-  still holds a pre-loss vote from that node ID. A replacement node on an active
-  cluster must enter `RepairTarget` rather than cold-booting pristine; adding a
-  public API or guard to enforce this is deferred.
+no findings
 
 ## `openApplyDatabase`
 

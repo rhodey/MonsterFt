@@ -27,6 +27,8 @@ export interface GateOptions {
   applyTimeout?: number
   /** Runs after owner cleanup. Omission or true permits repair; false leaves the node stopped. */
   beforeRepair?: (context: RepairContext) => boolean | Promise<boolean>
+  /** Test/programmatic override for FT_FIRST_EVER; when omitted, reads FT_FIRST_EVER (default false). */
+  firstEver?: boolean
 }
 
 export interface ChangeEvent {

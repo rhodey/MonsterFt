@@ -92,7 +92,7 @@ class Smoke:
         logfile = open(self.artifacts / f"node{node}.log", "wb")
         self.logs[node] = logfile
         env = dict(os.environ, MONSTERFT_BASE_PORT=str(self.base),
-                   MONSTERFT_DATA_DIR=str(self.data))
+                   MONSTERFT_DATA_DIR=str(self.data), FT_FIRST_EVER="1")
         parent = subprocess.Popen(
             [str(self.binaries / "example2-entry"), node], env=env,
             stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True,

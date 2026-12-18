@@ -115,10 +115,11 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 ## 2. Environment Variables
 
-Environment variables cover defaults kept out of the main option structs — most deployments don't need to change these.
+Environment variables cover defaults kept out of the main option structs.
 
 | Variable | Default | Scope | Description |
 | --- | --- | --- | --- |
+| `FT_FIRST_EVER` | `0` | `Gate` | Set to `1` only on first-ever node boot. |
 | `FT_MAX_FRAME_BYTES` | `67,108,864` (`64 MiB`) | Wire | Maximum wire/IPC frame size in bytes. |
 | `FT_NET_MAX_CONNECTIONS` | `64` | `TcpCluster` | Maximum concurrent inbound TCP connections accepted per node. |
 | `FT_NET_BODY_TIMEOUT_MS` | `10,000` | `TcpCluster` | Maximum milliseconds to receive a TCP frame body once its 8-byte checksummed length header has started arriving. |

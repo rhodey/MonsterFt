@@ -13,6 +13,24 @@ pub type Seed = [u8; 16];
 pub type Seq = i64;
 pub type Term = i64;
 
+pub(crate) fn env_bool(name: &str, fallback: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Ok(value) => match value.as_str() {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(Error::new(
+                Code::ArgumentIllegal,
+                format!("{name} must be 0 or 1"),
+            )),
+        },
+        Err(_) => Err(Error::new(
+            Code::ArgumentIllegal,
+            format!("{name} must be 0 or 1"),
+        )),
+    }
+}
+
 pub(crate) fn env_positive_usize(name: &str, fallback: usize) -> Result<usize> {
     match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => Ok(fallback),

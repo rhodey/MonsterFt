@@ -830,6 +830,9 @@ impl SupervisorRunner {
                     continue;
                 }
             };
+            if self.view.borrow().opened {
+                setup.gate.clear_first_ever();
+            }
             let mut active_repair = repair.take();
             let mut repair_error = None;
             if let Some(prepared) = active_repair.as_ref() {

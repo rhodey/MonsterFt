@@ -127,8 +127,7 @@ Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader $A$ is in ter
 - **Inductive proof** holds for all cluster sizes $N \ge 3$ and across arbitrary sequences of multiple repairs.
 - **Exhaustive 5-node BFS model checker** (250,000 reachable states): **0** Election Safety or Leader Completeness violations with `repair_begin` enabled (whereas removing `repair_begin` immediately produces a split-brain counterexample in 1,921 states).
 - **Defense-in-depth preserved in code:** When $\ge 2$ of $D$'s 3 local `DB1`s agree on `(current_term, voted_for)`, `RepairTarget` still records that election state in `.repair` and restores it across all 3 `DB1`s during `finalizeRepair` if it is ahead of the donated `DB1`. When $< 2$ agree, online repair still completes safely via the `repair_begin` quorum barrier without requiring `N - 1` replies or an all-nodes reboot.
-
-> **Critical Boundary Condition (Blank-Disk Replacement — see [doc/STORAGE.md](doc/STORAGE.md) and [doc/repair/TARGET.md](doc/repair/TARGET.md)):** This proof relies on the repaired node going through `RepairTarget` (which forces the `repair_begin` quorum barrier). If all 4 local files (`1a`, `1b`, `1c`, `2`) are wiped on an existing cluster member and it is allowed to cold-bootstrap pristine (`term = 0, seq = -1`), it bypasses `repair_begin` and *is* vulnerable to classic Raft amnesia split-brain on 5+ node clusters.
+- **Blank-disk replacement enforced by default:** When all 4 local database files (`1a`, `1b`, `1c`, `2`) are missing and `FT_FIRST_EVER` is unset (the default), `Gate` refuses pristine cold bootstrap and routes directly into `RepairTarget` (`REPAIR_OUTSIDE`), guaranteeing every wiped member passes through the `repair_begin` quorum barrier. Leaving `FT_FIRST_EVER=1` set once all 4 database files exist fails loudly with `MONSTER_ILLEGAL`.
 
 ---
 

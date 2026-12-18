@@ -37,7 +37,7 @@ function localNode(base, options = {}) {
     const { message } = wire.decodeFrame(frame)
     sent.push({ to, message })
     options.send?.({ to, message, gate: local.gate })
-  }, localSend('gate'), opts)
+  }, localSend('gate'), { ...opts, firstEver: options.firstEver ?? !fs.existsSync(databasePaths(base).procA) })
   for (const role of roles) {
     local[role] = new MonsterProc(role, 'a', nodes, localSend(role), base, opts)
   }

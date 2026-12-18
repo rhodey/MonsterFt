@@ -1,10 +1,12 @@
+import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import * as Err from './error.js'
 import * as wire from './wire.js'
 import * as utilm from './utilm.js'
-import { oneShot, envPositiveInt, MAX_UINT64 } from './util.js'
+import { oneShot, envPositiveInt, envFlag, MAX_UINT64 } from './util.js'
 import { FOLLOWER, LEADER } from './raft.js'
+import { databasePaths } from './storage.js'
 import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
 import { readRepairMarker } from './repair/repair-pages.js'
 import * as utilr from './repair/utilr.js'
@@ -17,6 +19,20 @@ const nodeClosed = () => new Err.ErrorWithCode('node not open', Err.NODE_NOT_OPE
 const illegal = (message) => new Err.ErrorWithCode(message, Err.ARGUMENT_ILLEGAL)
 const rpcIllegal = (message) => new Err.ErrorWithCode(message, Err.RPC_ILLEGAL)
 const monsterIllegal = (message) => new Err.ErrorWithCode(message, Err.MONSTER_ILLEGAL)
+
+function countDatabaseFiles(databasePath) {
+  const paths = databasePaths(databasePath)
+  let count = 0
+  for (const role of COMPONENTS) {
+    try {
+      fs.lstatSync(paths[role])
+      count++
+    } catch (err) {
+      if (err.code !== 'ENOENT') { throw Err.wrapError(err, Err.FS_ERROR) }
+    }
+  }
+  return count
+}
 
 class Gate extends EventEmitter {
   constructor(id, nodes, send, localSend, opts = {}) {
@@ -53,6 +69,10 @@ class Gate extends EventEmitter {
       throw illegal('beforeRepair must be a function')
     }
     this._beforeRepair = opts.beforeRepair
+    if (opts.firstEver !== undefined && typeof opts.firstEver !== 'boolean') {
+      throw illegal('firstEver must be a boolean')
+    }
+    this._firstEver = opts.firstEver ?? envFlag('FT_FIRST_EVER', false)
     for (const name of ['tickInterval', 'localTimeout', 'applyTimeout']) {
       if (name === 'applyTimeout' && this.applyTimeout === null) { continue }
       if (!Number.isSafeInteger(this[name]) || this[name] < 1) {
@@ -119,6 +139,8 @@ class Gate extends EventEmitter {
 
   get isOpen() { return this._open && !this._stopped }
   get repairNeeded() { return this._repairReason !== null }
+
+  _clearFirstEver() { this._firstEver = false }
 
   async prepareAutoRepair() {
     if (!this.repairNeeded || this._repairSettings?.repairPages === 0 || !this._repairSettings) {
@@ -769,6 +791,20 @@ class Gate extends EventEmitter {
           const error = new Err.ErrorWithCode('incomplete repair requires retry', Err.REPAIR_OUTSIDE)
           this._repairReason = error
           throw error
+        }
+        const existing = countDatabaseFiles(this._repairSettings.databasePath)
+        if (existing === 0 && !this._firstEver) {
+          const error = new Err.ErrorWithCode(
+            'blank disk requires online repair',
+            Err.REPAIR_OUTSIDE,
+          )
+          this._repairReason = error
+          throw error
+        }
+        if (existing === COMPONENTS.length && this._firstEver) {
+          throw monsterIllegal(
+            'FT_FIRST_EVER=1 cannot be set when database files already exist',
+          )
         }
       }
       // Opening inspects peer files; do not overlap those reads with fresh

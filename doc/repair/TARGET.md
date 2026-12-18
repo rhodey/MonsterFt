@@ -121,8 +121,9 @@ incomplete-installation marker.
   a pre-repair vote from this node. This relies on two preconditions: (1) all
   target `Proc`s are stopped before `repair_request` is sent (enforced by
   `Supervisor` and generation guards), and (2) blank-disk replacements on an
-  active cluster must enter `RepairTarget` rather than cold-booting pristine
-  (see [STORAGE.md](../STORAGE.md#checklocals)).
+  active cluster are routed into `RepairTarget` automatically by `Gate.open`
+  (`REPAIR_OUTSIDE`) unless `FT_FIRST_EVER=1` is explicitly set for initial
+  bootstrap (see [GATE.md](../GATE.md#open)).
 - **Deferred: per-group hash verification during transfer.** `install` does not
   verify each DB2 group against its agreed group hash during transfer, so a
   transient donor read glitch fails at final whole-DB canonical verification

@@ -250,7 +250,15 @@ and Apply.
 ## `open`
 
 Coordinates database startup and local reconciliation before normal protocol
-processing and any repair-installed notification. If pre-open cluster traffic
+processing and any repair-installed notification. After `hello` agreement and
+`.repair` marker inspection (and before sending `open` to any child), `open`
+enforces the `FT_FIRST_EVER` blank-disk guard: if all four database files
+(`1a`, `1b`, `1c`, `2`) are missing and `FT_FIRST_EVER` is off (the default),
+it sets `repairNeeded` and fails with `REPAIR_OUTSIDE` so supervision enters
+online repair instead of cold-booting pristine; if all four files already exist
+and `FT_FIRST_EVER=1`, it fails with `MONSTER_ILLEGAL` without requesting
+repair (`Supervisor` clears `firstEver` on replacement attempts after initial
+open). If pre-open cluster traffic
 fills the ordered input queue to `FT_MAX_INBOX`, Gate evicts the oldest
 droppable `cluster_message` (or `tick`) to make room for `start` (and does the
 same at runtime when enqueuing critical internal completions like

@@ -84,6 +84,7 @@ struct Run {
     before_repair: RefCell<Option<BeforeRepair>>,
     proc_b_corrupt_ticks: Cell<usize>,
     proc_b_late_open_corrupt: Cell<bool>,
+    create_db_files_on_open: Cell<bool>,
     tick_interval: Cell<Duration>,
 }
 
@@ -101,6 +102,19 @@ fn setup(
         let kind = field(&value, "type").and_then(Value::as_str).unwrap();
         let cid = field(&value, "cid").and_then(Value::as_u64).unwrap();
         logs.requests.borrow_mut().push(format!("{to}/{kind}"));
+        if kind == "open"
+            && logs.create_db_files_on_open.get()
+            && let Some(repair) = logs.repair.borrow().as_ref()
+            && let Ok(paths) = monsterft::storage::database_paths(&repair.database_path)
+        {
+            let target = match to {
+                "procA" => &paths.proc_a,
+                "procB" => &paths.proc_b,
+                "procC" => &paths.proc_c,
+                _ => &paths.apply,
+            };
+            std::fs::write(target, b"created").unwrap();
+        }
         let mut reply = if kind == "close" && close_fails {
             LocalReply::Err {
                 cid,
@@ -272,6 +286,7 @@ fn setup(
             },
             local_timeout: Duration::from_millis(500),
             before_repair: record.before_repair.borrow().clone(),
+            first_ever: Some(true),
             ..Default::default()
         },
     )?;
@@ -1251,11 +1266,13 @@ fn supervisor_off_removes_open_close_and_error_listeners() {
 fn supervisor_retries_single_proc_runtime_repair_corrupt_locally_once_before_online_repair() {
     // 1. One transient single-Proc runtime RepairCorrupt recovers via local restart with 0 before_repair calls.
     run(async {
+        let dir = tempfile::tempdir().unwrap();
         let record = Rc::new(Run::default());
         record.tick_interval.set(Duration::from_millis(10));
         record.proc_b_corrupt_ticks.set(1);
+        record.create_db_files_on_open.set(true);
         *record.repair.borrow_mut() = Some(RepairSettings {
-            database_path: std::path::PathBuf::from("/tmp/monsterft-supervisor-local-corrupt"),
+            database_path: dir.path().join("node"),
             repair_pages: 4,
             repair_timeout: 5_000,
             rpc_timeout: 450,
@@ -1289,11 +1306,13 @@ fn supervisor_retries_single_proc_runtime_repair_corrupt_locally_once_before_onl
 
     // 2. Repeated runtime Proc RepairCorrupt at the same (term, commit_seq) escalates to before_repair.
     run(async {
+        let dir = tempfile::tempdir().unwrap();
         let record = Rc::new(Run::default());
         record.tick_interval.set(Duration::from_millis(10));
         record.proc_b_corrupt_ticks.set(10);
+        record.create_db_files_on_open.set(true);
         *record.repair.borrow_mut() = Some(RepairSettings {
-            database_path: std::path::PathBuf::from("/tmp/monsterft-supervisor-escalate-corrupt"),
+            database_path: dir.path().join("node"),
             repair_pages: 4,
             repair_timeout: 5_000,
             rpc_timeout: 450,
@@ -1353,6 +1372,53 @@ fn supervisor_drains_late_repair_corrupt_when_child_exit_beats_ipc() {
         assert!(supervisor.open().await.is_err());
         until(|| supervisor.is_stopped()).await;
         assert_eq!(callbacks.get(), 1);
+        supervisor.close(false).await?;
+        task.await.unwrap();
+        Ok(())
+    });
+}
+
+#[test]
+fn supervisor_clears_first_ever_after_initial_open() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let record = Rc::new(Run::default());
+        record.create_db_files_on_open.set(true);
+        *record.repair.borrow_mut() = Some(RepairSettings {
+            database_path: base,
+            repair_pages: 8,
+            repair_timeout: 5_000,
+            rpc_timeout: 450,
+            retryms: 50,
+        });
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            options(),
+        )?;
+        let opens = Rc::new(Cell::new(0usize));
+        let opened = opens.clone();
+        supervisor.on_open(move |_| opened.set(opened.get() + 1))?;
+        let task = tokio::task::spawn_local(runner.run());
+        supervisor.open().await?;
+        assert_eq!(opens.get(), 1);
+        record
+            .failed
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .send(Err(Error::new(Code::SendError, "child crash")))
+            .unwrap();
+        until(|| opens.get() >= 2).await;
+        assert!(
+            supervisor
+                .gate()
+                .is_some_and(|gate| gate.is_open() && !gate.repair_needed())
+        );
         supervisor.close(false).await?;
         task.await.unwrap();
         Ok(())

@@ -120,6 +120,7 @@ impl Cluster {
                 GateOptions {
                     local_timeout: LOCAL_TIMEOUT,
                     apply_timeout: Some(LOCAL_TIMEOUT),
+                    first_ever: Some(!storage::database_paths(&base).unwrap().proc_a.exists()),
                     ..Default::default()
                 },
             )

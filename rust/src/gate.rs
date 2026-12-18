@@ -24,6 +24,7 @@ use std::{
     future::Future,
     ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -36,12 +37,26 @@ use tokio::{
 
 const DEFAULT_MAX_INBOX: usize = 1024;
 
+fn count_database_files(database_path: &Path) -> Result<usize> {
+    let paths = crate::storage::database_paths(database_path)?;
+    let mut count = 0;
+    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => count += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::new(Code::FsError, error.to_string())),
+        }
+    }
+    Ok(count)
+}
+
 #[derive(Clone)]
 pub struct GateOptions {
     pub tick_interval: Duration,
     pub local_timeout: Duration,
     pub apply_timeout: Option<Duration>,
     pub before_repair: Option<BeforeRepair>,
+    pub first_ever: Option<bool>,
 }
 impl Default for GateOptions {
     fn default() -> Self {
@@ -50,6 +65,7 @@ impl Default for GateOptions {
             local_timeout: Duration::from_millis(1000),
             apply_timeout: None,
             before_repair: None,
+            first_ever: None,
         }
     }
 }
@@ -62,6 +78,7 @@ impl std::fmt::Debug for GateOptions {
             .field("local_timeout", &self.local_timeout)
             .field("apply_timeout", &self.apply_timeout)
             .field("before_repair", &self.before_repair.is_some())
+            .field("first_ever", &self.first_ever)
             .finish()
     }
 }
@@ -137,6 +154,7 @@ struct View {
     local_repair_candidate: bool,
     pending_corrupt_check: bool,
     before_repair: Option<BeforeRepair>,
+    first_ever: bool,
 }
 enum Command {
     Open(Reply<()>),
@@ -187,6 +205,10 @@ impl Gate {
         }
         let max_inbox = protocol::env_positive_usize("FT_MAX_INBOX", DEFAULT_MAX_INBOX)?;
         let max_waiters = protocol::env_positive_usize("FT_MAX_WAITERS", 1024)?;
+        let first_ever = match options.first_ever {
+            Some(value) => value,
+            None => protocol::env_bool("FT_FIRST_EVER", false)?,
+        };
         let (commands, command_rx) = mpsc::channel(max_inbox);
         let (incoming, incoming_rx) = mpsc::channel(max_inbox);
         let view = Rc::new(RefCell::new(View {
@@ -209,6 +231,7 @@ impl Gate {
             local_repair_candidate: false,
             pending_corrupt_check: false,
             before_repair: options.before_repair.clone(),
+            first_ever,
         }));
         let listeners = Listeners::default();
         let warnings = Listeners::default();
@@ -414,6 +437,9 @@ impl Gate {
     }
     pub fn drain_cmd(&self) -> Operation<()> {
         self.operation(Command::Drain)
+    }
+    pub(crate) fn clear_first_ever(&self) {
+        self.view.borrow_mut().first_ever = false;
     }
     pub fn stop(&self) -> Result<()> {
         if self.is_stopped() {
@@ -1755,6 +1781,22 @@ impl GateRunner {
                                     self.view.borrow_mut().repair_reason = Some(error.clone());
                                     return Err(error);
                                 }
+                            }
+                            let existing = count_database_files(&settings.database_path)?;
+                            let first_ever = self.view.borrow().first_ever;
+                            if existing == 0 && !first_ever {
+                                let error = Error::new(
+                                    Code::RepairOutside,
+                                    "blank disk requires online repair",
+                                );
+                                self.view.borrow_mut().repair_reason = Some(error.clone());
+                                return Err(error);
+                            }
+                            if existing == COMPONENTS.len() && first_ever {
+                                return Err(Error::new(
+                                    Code::MonsterIllegal,
+                                    "FT_FIRST_EVER=1 cannot be set when database files already exist",
+                                ));
                             }
                         }
                         self.startup(Stage::Open(0), &[COMPONENTS[0]])?;

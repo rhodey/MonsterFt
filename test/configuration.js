@@ -96,3 +96,28 @@ test('hello supplies repair settings before database opens with the same timing 
   }
   t.end()
 })
+
+test('Gate firstEver option and FT_FIRST_EVER env var reject non-boolean or invalid values', (t) => {
+  const noop = () => {}
+  for (const firstEver of [null, 0, 1, 'true', '1']) {
+    t.throws(() => new Gate('a', ['a', 'b', 'c'], noop, noop, { firstEver }),
+      (err) => err.code === Err.ARGUMENT_ILLEGAL)
+  }
+  const prev = process.env.FT_FIRST_EVER
+  try {
+    for (const bad of ['', '2', 'true', 'yes']) {
+      process.env.FT_FIRST_EVER = bad
+      t.throws(() => new Gate('a', ['a', 'b', 'c'], noop, noop),
+        (err) => err.code === Err.ARGUMENT_ILLEGAL)
+    }
+    for (const [val, expected] of [['0', false], ['1', true]]) {
+      process.env.FT_FIRST_EVER = val
+      const g = new Gate('a', ['a', 'b', 'c'], noop, noop)
+      t.equal(g._firstEver, expected)
+      g.stop()
+    }
+  } finally {
+    if (prev === undefined) { delete process.env.FT_FIRST_EVER } else { process.env.FT_FIRST_EVER = prev }
+  }
+  t.end()
+})

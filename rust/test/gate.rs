@@ -2604,3 +2604,182 @@ async fn command_bytes_boundary_accounts_for_longest_node_id_and_append_rpc_enve
         })
         .await;
 }
+
+struct FirstEverEnvGuard(Option<String>);
+impl FirstEverEnvGuard {
+    fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var("FT_FIRST_EVER").ok();
+        // SAFETY: callers hold INBOX_ENV_LOCK exclusively while mutating FT_FIRST_EVER across Gate::new.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var("FT_FIRST_EVER", v),
+                None => std::env::remove_var("FT_FIRST_EVER"),
+            }
+        }
+        Self(previous)
+    }
+}
+impl Drop for FirstEverEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold INBOX_ENV_LOCK exclusively until after this guard drops.
+        unsafe {
+            match &self.0 {
+                Some(value) => std::env::set_var("FT_FIRST_EVER", value),
+                None => std::env::remove_var("FT_FIRST_EVER"),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ft_first_ever_env_and_blank_disk_guards() {
+    LocalSet::new()
+        .run_until(async {
+            // 1. Validate FT_FIRST_EVER parsing.
+            for bad in ["", "2", "true", "yes"] {
+                let _lock = INBOX_ENV_LOCK.write().unwrap();
+                let _env = FirstEverEnvGuard::set(Some(bad));
+                let err = match Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new(|_, _| Ok(())),
+                    GateOptions::default(),
+                ) {
+                    Ok(_) => panic!("invalid FT_FIRST_EVER={bad:?} must be rejected"),
+                    Err(error) => error,
+                };
+                assert_eq!(err.code, Some(Code::ArgumentIllegal));
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("node");
+            let repair = monsterft::repair::types::RepairSettings {
+                database_path: base.clone(),
+                repair_pages: 8,
+                repair_timeout: 5_000,
+                rpc_timeout: 450,
+                retryms: 50,
+            };
+
+            let run_startup = |options: GateOptions| {
+                let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+                let (gate, runner) = Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new(move |to, frame| {
+                        let _ = local_tx.send((to.to_owned(), frame));
+                        Ok(())
+                    }),
+                    options,
+                )
+                .unwrap();
+                gate.on_error(|_| {});
+                let driver = tokio::task::spawn_local(runner.run());
+                let repair = repair.clone();
+                async move {
+                    let opening = gate.open();
+                    let mut requests = Vec::new();
+                    let responder = tokio::task::spawn_local({
+                        let gate = gate.clone();
+                        async move {
+                            while requests.len() < 4 {
+                                let Some((to, frame)) = local_rx.recv().await else {
+                                    break;
+                                };
+                                let value: Value = wire::decode_frame(&frame).unwrap();
+                                let kind = value
+                                    .as_map()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|(k, _)| k.as_str() == Some("type"))
+                                    .unwrap()
+                                    .1
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                let cid = value
+                                    .as_map()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|(k, _)| k.as_str() == Some("cid"))
+                                    .unwrap()
+                                    .1
+                                    .as_u64()
+                                    .unwrap();
+                                requests.push(kind.clone());
+                                let mut reply = LocalReply::ack(cid);
+                                if to != "apply"
+                                    && let LocalReply::Ack {
+                                        append_timeout,
+                                        repair: repair_ack,
+                                        ..
+                                    } = &mut reply
+                                {
+                                    *append_timeout = Some(3_000);
+                                    *repair_ack = Some(repair.clone());
+                                }
+                                let _ =
+                                    gate.on_receive(wire::encode_frame(&reply).unwrap(), Some(&to));
+                            }
+                            requests
+                        }
+                    });
+                    let err = opening.await.unwrap_err();
+                    let _ = gate.close().await;
+                    driver.abort();
+                    let requests = responder.await.unwrap();
+                    (err, gate.repair_needed(), requests)
+                }
+            };
+
+            // 2. Blank disk with first_ever = false (default) requests online repair and creates 0 files.
+            {
+                let (err, repair_needed, requests) = {
+                    let _lock = INBOX_ENV_LOCK.write().unwrap();
+                    let _env = FirstEverEnvGuard::set(Some("0"));
+                    run_startup(GateOptions::default())
+                }
+                .await;
+                assert_eq!(err.code, Some(Code::RepairOutside));
+                assert_eq!(err.message, "blank disk requires online repair");
+                assert!(repair_needed);
+                assert_eq!(requests, vec!["hello", "hello", "hello", "hello"]);
+                assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+            }
+
+            // 3. All 4 files present with FT_FIRST_EVER=1 fails loudly with MonsterIllegal and no repair.
+            let paths = monsterft::storage::database_paths(&base).unwrap();
+            for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+                std::fs::write(path, b"existing").unwrap();
+            }
+            {
+                let (err, repair_needed, requests) = {
+                    let _lock = INBOX_ENV_LOCK.write().unwrap();
+                    let _env = FirstEverEnvGuard::set(Some("1"));
+                    run_startup(GateOptions::default())
+                }
+                .await;
+                assert_eq!(err.code, Some(Code::MonsterIllegal));
+                assert_eq!(
+                    err.message,
+                    "FT_FIRST_EVER=1 cannot be set when database files already exist"
+                );
+                assert!(!repair_needed);
+                assert_eq!(requests, vec!["hello", "hello", "hello", "hello"]);
+            }
+            let (err, repair_needed, _) = run_startup(GateOptions {
+                first_ever: Some(true),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(err.code, Some(Code::MonsterIllegal));
+            assert_eq!(
+                err.message,
+                "FT_FIRST_EVER=1 cannot be set when database files already exist"
+            );
+            assert!(!repair_needed);
+        })
+        .await;
+}

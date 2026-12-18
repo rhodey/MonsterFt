@@ -374,7 +374,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
             fields = { selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' } }
           } else if (message.type === 'reconcile') { fields = { state: Buffer.alloc(16) } }
           gate.onReceive(wire.encodeFrame({ type: 'ack', cid: message.cid, ...fields }), to)
-        })
+        }, { firstEver: true })
         gate.on('error', () => {})
         const failure = await gate.open().catch((error) => error)
         t.equal(failure.code, code, `${stage}: the reported code is retained`)
@@ -667,5 +667,56 @@ test('repair target validates status, discovery terms, deduplication, and page e
       t.equal(err.code, Err.RPC_ILLEGAL, 'null page element fails with RPC_ILLEGAL, not TypeError')
     } finally { target.close() }
   }
+  t.end()
+})
+
+test('Gate enforces blank-disk and existing-cluster FT_FIRST_EVER guards before open', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-first-ever-'))
+  const databasePath = path.join(directory, 'node')
+  const repair = { ...settings(), databasePath }
+  const openBlankOrFull = async (firstEver) => {
+    const requests = []
+    let gate
+    gate = new Gate('a', ['a', 'b', 'c'], () => {}, (to, frame) => {
+      const message = wire.decodeFrame(frame)
+      requests.push(message.type)
+      gate.onReceive(wire.encodeFrame({ type: 'ack', cid: message.cid,
+        ...(to === 'apply' ? {} : { repair }),
+      }), to)
+    }, firstEver === undefined ? {} : { firstEver })
+    gate.on('error', () => {})
+    try {
+      const failure = await gate.open().catch((error) => error)
+      return { failure, repairNeeded: gate.repairNeeded, requests }
+    } finally { gate.stop() }
+  }
+  try {
+    // 1. Blank disk without FT_FIRST_EVER triggers online repair without opening owners.
+    const blank = await openBlankOrFull(false)
+    t.equal(blank.failure.code, Err.REPAIR_OUTSIDE)
+    t.equal(blank.failure.message, 'blank disk requires online repair')
+    t.ok(blank.repairNeeded)
+    t.deepEqual(blank.requests, ['hello', 'hello', 'hello', 'hello'])
+    t.deepEqual(fs.readdirSync(directory), [], 'blank-disk guard creates zero database files')
+
+    // 2. All 4 files existing with FT_FIRST_EVER=1 fails loudly with MONSTER_ILLEGAL and no repair.
+    const paths = databasePaths(databasePath)
+    for (const file of Object.values(paths)) { fs.writeFileSync(file, 'existing') }
+    const prev = process.env.FT_FIRST_EVER
+    try {
+      process.env.FT_FIRST_EVER = '1'
+      const fullEnv = await openBlankOrFull(undefined)
+      t.equal(fullEnv.failure.code, Err.MONSTER_ILLEGAL)
+      t.equal(fullEnv.failure.message, 'FT_FIRST_EVER=1 cannot be set when database files already exist')
+      t.notOk(fullEnv.repairNeeded, 'existing cluster with FT_FIRST_EVER=1 does not request repair')
+      t.deepEqual(fullEnv.requests, ['hello', 'hello', 'hello', 'hello'])
+    } finally {
+      if (prev === undefined) { delete process.env.FT_FIRST_EVER } else { process.env.FT_FIRST_EVER = prev }
+    }
+    const fullOpt = await openBlankOrFull(true)
+    t.equal(fullOpt.failure.code, Err.MONSTER_ILLEGAL)
+    t.equal(fullOpt.failure.message, 'FT_FIRST_EVER=1 cannot be set when database files already exist')
+    t.notOk(fullOpt.repairNeeded)
+  } finally { fs.rmSync(directory, { recursive: true, force: true }) }
   t.end()
 })

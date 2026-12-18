@@ -21,7 +21,7 @@ test('public components are explicitly wired and preserve command APIs', async (
       // Match the helper's budget for nine durable Procs sharing one event loop.
       const opts = { electionTimeout: 500, appendTimeout: 1_000, tickInterval: 10 }
       const gate = new api.Gate(id, ids,
-        (to, frame) => nodes.get(to)?.gate.onReceive(frame), localSend('gate'), () => opts)
+        (to, frame) => nodes.get(to)?.gate.onReceive(frame), localSend('gate'), () => ({ ...opts, firstEver: true }))
       components.set('gate', gate)
       for (const role of ['procA', 'procB', 'procC']) {
         components.set(role, new api.MonsterProc(role, id, ids, localSend(role), base, opts))
