@@ -38,9 +38,7 @@ no findings
 
 ## `FrameSocket._write`
 
-Transmits a Buffer as a frame prefixed with an 8-byte big-endian header
-`[u32 length][u32 headerCheck]` (using `fmix32(length ^ 0x4d4e5354)`) over the
-connection.
+Transmits a Buffer as a frame over the connection.
 
 ### findings
 
@@ -72,9 +70,7 @@ no findings
 
 ## `FrameSocket._receive`
 
-Reconstructs and delivers frames from incoming socket data, verifying each
-frame's 8-byte length header checksum before reading any body bytes and
-destroying the socket immediately with `FRAME_CORRUPT` on mismatch.
+Reconstructs and delivers frames from incoming socket data.
 
 ### findings
 

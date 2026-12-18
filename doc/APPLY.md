@@ -56,17 +56,16 @@ no findings
 ## `_execute`
 
 Executes setup, user commands, or internal commands in DB2 and commits their
-outcomes with a durable apply receipt. Before running `readDb2Range` on a scrub
-command, runs `PRAGMA shrink_memory` to drop clean SQLite `PCache` pages (and
-the Rust implementation additionally calls Linux `posix_fadvise(POSIX_FADV_DONTNEED)`
-via SQLite's already-open `/proc/self/fd` descriptors (cached at `Apply::open` and
-verified by inode on scrub) on page 1, the scrubbed `DB2` byte slice, and `DB2-wal`
-to bypass the kernel page cache without opening/closing a duplicate fd that would
-release SQLite's POSIX `fcntl` locks; the Node.js implementation omits `posix_fadvise`
-to stay free of custom native addons).
+outcomes with a durable apply receipt.
 
 ### findings
 
+- **Accepted (JS vs. Rust scrub cache bypass):** Both runtimes run
+  `PRAGMA shrink_memory` before `readDb2Range` on scrub; Rust additionally
+  calls Linux `posix_fadvise(POSIX_FADV_DONTNEED)` via startup-cached
+  `/proc/self/fd` descriptors (verified by inode so SQLite POSIX `fcntl` locks
+  are never dropped), while Node.js omits `posix_fadvise` to stay free of
+  custom native addons.
 - **Open: the apply contract does not cover SQL after a caught automatic
   rollback.** The callback receives the raw DB2 connection. If it catches a
   SQLite error that ended the transaction, later SQL can autocommit before the

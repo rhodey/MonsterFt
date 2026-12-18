@@ -30,10 +30,7 @@ no findings
 
 ## `canonicalGenerationPage`
 
-Validates the reserved generation leaf byte-for-byte against the SQLite
-generation template everywhere outside the 16-byte generation value (including
-B-tree header fields such as freeblock/fragmented-byte counters and unallocated
-zero bytes) and returns its canonical representation.
+Validates the reserved generation leaf and returns its canonical representation.
 
 ### findings
 

@@ -102,13 +102,9 @@ no findings
 
 ## `RepairTarget.install`
 
-Captures any strict 2-of-3 agreed local `raft_election` (or carries it forward
-from an existing `.repair` marker), records it durably in the repair marker,
-diffs the target's local DB2 inventory against the donor's packed group hashes
-(or selects all groups for full replacement), installs the donated DB1 and
-required DB2 groups, validates the committed result (restoring higher or
-same-term voted local election state across all three DB1s), and clears the
-incomplete-installation marker.
+Preserves eligible local election state, diffs local DB2 against donor hashes,
+installs donated DB1 and required DB2 groups, finalizes validation, and clears
+the repair marker.
 
 ### findings
 

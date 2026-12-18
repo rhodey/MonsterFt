@@ -293,9 +293,8 @@ Retires a local repair attempt and releases its snapshots and pending work.
 
 ## `releaseFollower`
 
-Requests follower snapshot release until acknowledged, leadership invalidates
-the attempt, or the bounded retry window (`2 × electionTimeout` / 8 attempts /
-4 pending entries per follower) expires.
+Requests follower snapshot release with backoff until acknowledged, superseded,
+or leadership changes.
 
 ### findings
 

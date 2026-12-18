@@ -69,9 +69,8 @@ no findings
 
 ## `checkLocals`
 
-Checks whether the local databases can be opened or initialized. Tolerates at
-most one missing, empty, or corrupt DB1 when DB2 exists and the other two DB1s
-pass full canonical page-image validation and agree.
+Checks whether the local databases can be opened or initialized, tolerating one
+missing or corrupt DB1.
 
 ### findings
 
@@ -128,8 +127,7 @@ Opens or initializes the Proc database for the current startup generation.
 
 ## `ProtocolStore.capture`
 
-Selects the local 2-of-3 majority canonical DB1 page image (tolerating one
-missing or corrupt participant) and captures the Apply receipt.
+Selects the local 2-of-3 majority DB1 page image and captures the Apply receipt.
 
 ### findings
 

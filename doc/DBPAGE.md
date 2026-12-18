@@ -46,8 +46,7 @@ no findings
 ## `readDb2Range`
 
 Hashes a committed scrub range using canonical page representations and the
-current database dimensions, reading `FREE_LEAF` pages from SQLite (while still
-hashing zeros) so media I/O errors on freelist leaves surface during scrub.
+current database dimensions.
 
 ### findings
 

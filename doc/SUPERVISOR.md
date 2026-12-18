@@ -73,9 +73,6 @@ no findings
 ## `_stopRun`
 
 Stops a supervision attempt and waits for child termination and host cleanup.
-On ungraceful teardown without an existing repair reason, briefly drains
-in-flight local `REPAIR_CORRUPT` replies before closing the local transport so a
-child exit (`SIGCHLD`) racing ahead of IPC cannot hide corruption.
 Optional graceful shutdown gives the database owners a chance to close first;
 forced cleanup still runs if that fails.
 
@@ -104,10 +101,7 @@ no findings
 ## `_loop`
 
 Supervises node startup and runtime, arranging ordinary restarts or approved
-automatic repair after owner shutdown. On a runtime `REPAIR_CORRUPT` reported
-by a `Proc`, attempts one ordinary local restart at the current `(term, commitSeq)`
-so local 2-of-3 DB1 self-healing can recover a single damaged DB1 before
-escalating to online cluster repair.
+automatic repair after owner shutdown.
 
 ### findings
 

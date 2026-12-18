@@ -101,9 +101,7 @@ no findings
 
 ## `_stop`
 
-Stops Gate's processing and cancels outstanding work, retaining cancelled
-non-close local requests until `close()` so late `REPAIR_CORRUPT` replies
-arriving after an external stop are still recorded for repair.
+Stops Gate's processing and cancels outstanding work.
 
 ### findings
 
@@ -209,10 +207,8 @@ no findings
 
 ## `_nextTimems`
 
-Computes monotonic elapsed milliseconds since the first ordered input (`start`)
-using `process.hrtime.bigint()`, failing fatally with `MONSTER_ILLEGAL` if the
-monotonic clock regresses, `timems` was corrupted upward, or a post-start step
-exceeds `max(10 * appendTimeout, 2 * localTimeout)`.
+Computes monotonic elapsed milliseconds for ordered inputs, rejecting clock
+regressions and oversized steps.
 
 ### findings
 
@@ -249,20 +245,8 @@ and Apply.
 
 ## `open`
 
-Coordinates database startup and local reconciliation before normal protocol
-processing and any repair-installed notification. After `hello` agreement and
-`.repair` marker inspection (and before sending `open` to any child), `open`
-enforces the `FT_FIRST_EVER` blank-disk guard: if all four database files
-(`1a`, `1b`, `1c`, `2`) are missing and `FT_FIRST_EVER` is off (the default),
-it sets `repairNeeded` and fails with `REPAIR_OUTSIDE` so supervision enters
-online repair instead of cold-booting pristine; if all four files already exist
-and `FT_FIRST_EVER=1`, it fails with `MONSTER_ILLEGAL` without requesting
-repair (`Supervisor` clears `firstEver` on replacement attempts after initial
-open). If pre-open cluster traffic
-fills the ordered input queue to `FT_MAX_INBOX`, Gate evicts the oldest
-droppable `cluster_message` (or `tick`) to make room for `start` (and does the
-same at runtime when enqueuing critical internal completions like
-`apply_result` or repair replies).
+Coordinates database startup, blank-disk guard checks, and local reconciliation
+before normal protocol processing and any repair-installed notification.
 
 ### findings
 
