@@ -53,15 +53,15 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 
 | Option | Default | Notes |
 | --- | --- | --- |
-| `election_timeout` | `1,500` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. Raise when cross-AZ RTT is high or GC/IO pauses cause spurious elections. |
+| `election_timeout` | `1,500` ms | Min `10` ms. Derives `rpc_timeout = 0.3 × election_timeout` and `retryms = max(2, 0.1 × election_timeout)`. |
 | `append_timeout` | `3,000` ms | Total caller wait for `Gate::append()` / `Gate::append_batch()` and Raft replication. Timing out does **not** cancel in-flight execution. |
-| `keep.target` | `200,000` | Entries kept after pruning (`>= 2`, or `0` in `Some(Retention { target: 0, .. })` / `None` to disable retention and ignore `trigger`). |
+| `keep.target` | `200,000` | Entries kept after pruning. `None` to disable retention. |
 | `keep.trigger` | `210,000` | Prune threshold; must be strictly greater than `target` when enabled. |
 | `scrub.pages` | `4,096` | DB2 pages hashed per scrub step (`0` / `None` disables scrubbing and ignores both intervals). |
 | `scrub.interval_cmd` | `0` | Application CMD batches between scrubs (`0` disables command trigger; default is time-driven only). |
-| `scrub.interval_ms` | `5,000` ms | Milliseconds between scrubs (`0` disables timer trigger). At least one interval must be positive when `pages > 0`. |
+| `scrub.interval_ms` | `5,000` ms | Milliseconds between scrubs (`0` disables timer trigger). |
 | `repair.pages` | `1,024` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
-| `repair.timeout` | `900,000` ms | Total wall-clock budget per repair attempt; retries do not extend it (`0` disables repair). Both `pages` and `timeout` must be positive or both `0`. |
+| `repair.timeout` | `900,000` ms | Total wall-clock budget per repair attempt (`0` disables repair). |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
 
@@ -109,7 +109,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | Option | Default | Notes |
 | --- | --- | --- |
 | `restart_delay` | `1,000` ms | Backoff between supervision restart attempts. |
-| `startup_timeout` | `10,000` ms | Maximum wait for `Gate` + all 4 workers to open cleanly; raise if opening large DBs or cold caches takes > 10 s. |
+| `startup_timeout` | `10,000` ms | Maximum wait for `Gate` + all 4 workers to open cleanly. |
 
 ---
 
