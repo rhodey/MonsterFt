@@ -55,7 +55,7 @@ impl Default for Scrub {
         Self {
             pages: 4_096,
             interval_cmd: 0,
-            interval_ms: 2_000,
+            interval_ms: 4_000,
         }
     }
 }

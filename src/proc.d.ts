@@ -25,7 +25,7 @@ export interface ProcOptions {
   scrubPages?: number
   /** Application CMD batches between scrubs; defaults to 0 (disabled). */
   scrubIntervalCmd?: number
-  /** Milliseconds between scrubs; defaults to 2,000. Zero disables this trigger. A new leader may scrub earlier. */
+  /** Milliseconds between scrubs; defaults to 4,000. Zero disables this trigger. A new leader may scrub earlier. */
   scrubIntervalMs?: number
   /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 1,024. Both repair settings must be zero to disable. */
   repairPages?: number

@@ -232,7 +232,7 @@ fn defaults_enable_scrubbing_and_retention() {
     let scrub = options.scrub.unwrap();
     assert_eq!(scrub.pages, 4_096);
     assert_eq!(scrub.interval_cmd, 0);
-    assert_eq!(scrub.interval_ms, 2_000);
+    assert_eq!(scrub.interval_ms, 4_000);
     let keep = options.keep.unwrap();
     assert_eq!(keep.target, 400_000);
     assert_eq!(keep.trigger, 410_000);
@@ -304,7 +304,7 @@ fn defaults_enable_scrubbing_and_retention() {
         1,
         "default command interval is disabled"
     );
-    driver.advance(2_000);
+    driver.advance(4_000);
     assert_eq!(
         driver.scrubs().len(),
         2,
