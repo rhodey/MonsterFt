@@ -688,3 +688,38 @@ fn mixed_size_budget_waiters_reentrant_warn_and_recv_after_stop() {
         b.close().await.unwrap();
     });
 }
+
+#[test]
+fn inbound_bytes_validation_requires_full_header_budget() {
+    run(async {
+        let members = peers(&["a", "b"]);
+        let mut bad = options();
+        bad.frames.max_frame_bytes = 64;
+        bad.frames.max_queued_bytes = 128;
+        bad.inbound_bytes = 64 + tcp::HEADER_BYTES - 1;
+        assert_eq!(
+            TcpCluster::open("a", members.clone(), bad)
+                .await
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+
+        let mut exact = options();
+        exact.frames.max_frame_bytes = 64;
+        exact.frames.max_queued_bytes = 128;
+        exact.inbound_bytes = 64 + tcp::HEADER_BYTES;
+        let mut a = TcpCluster::open("a", members.clone(), exact).await.unwrap();
+        let mut b_opts = options();
+        b_opts.frames.max_frame_bytes = 64;
+        b_opts.frames.max_queued_bytes = 128;
+        b_opts.inbound_bytes = 64 + tcp::HEADER_BYTES;
+        let mut b = TcpCluster::open("b", members, b_opts).await.unwrap();
+        connected(&b.sender(), &["a"]).await;
+        let payload = Bytes::from(vec![0xabu8; 64]);
+        assert!(b.sender().send("a", payload.clone()).unwrap());
+        assert_eq!(a.recv().await.unwrap(), Some(payload));
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    });
+}

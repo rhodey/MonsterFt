@@ -115,8 +115,10 @@ the repair marker.
   quorum excluding the target after all target `Proc`s have stopped, making
   every peer in that quorum strictly more up-to-date than any candidate holding
   a pre-repair vote from this node. This relies on two preconditions: (1) all
-  target `Proc`s are stopped before `repair_request` is sent (enforced by
-  `Supervisor` and generation guards), and (2) blank-disk and partial-wipe
+  target `Proc`s are terminated and reaped before `repair_request` is sent
+  (enforced by `Supervisor`, or by standalone callers of `Gate::repair()`;
+  generation guards fence stale owners on normal restart/claim rather than
+  during offline `RepairTarget` unlinking), and (2) blank-disk and partial-wipe
   replacements on an active cluster are routed into `RepairTarget`
   automatically by `Gate.open` (`REPAIR_OUTSIDE`) and `checkLocals`
   (`REPAIR_CORRUPT`) unless `FT_FIRST_EVER=1` is explicitly set for initial

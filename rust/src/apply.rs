@@ -484,6 +484,25 @@ impl<C: ApplyCallback> Apply<C> {
             .db
             .as_ref()
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply is not open"))?;
+        if let Some(range) = &request.scrub {
+            (|| -> Result<()> {
+                // Evict SQLite PCache and OS page cache before BEGIN IMMEDIATE pins Page 1.
+                let page_size: i64 = db.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
+                db.execute_batch("PRAGMA shrink_memory;")?;
+                let apply_path = storage::database_paths(&self.path)?.apply;
+                self.scrub_fds.evict(&apply_path, page_size, range);
+                Ok(())
+            })()
+            .map_err(|error| {
+                if matches!(error.code, Some(Code::MonsterCorrupt | Code::SqliteError)) {
+                    let mut error = error.with_code(Code::RepairOutside);
+                    error.message = format!("DB2 scrub {}", error.message);
+                    error
+                } else {
+                    error
+                }
+            })?;
+        }
         db.prepare_cached("BEGIN IMMEDIATE")?.execute([])?;
         storage::check_generation(db, "monsterft_generation", self.seed.as_ref().unwrap())?;
         let previous = storage::read_apply(db)?;
@@ -511,15 +530,7 @@ impl<C: ApplyCallback> Apply<C> {
             let mut session = Session::new(db)?;
             session.attach::<&str>(None)?;
             if let Some(range) = &request.scrub {
-                let result = (|| -> Result<_> {
-                    let page_size: i64 =
-                        db.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
-                    db.execute_batch("PRAGMA shrink_memory;")?;
-                    let apply_path = storage::database_paths(&self.path)?.apply;
-                    self.scrub_fds.evict(&apply_path, page_size, range);
-                    read_db2_range(db, range, "main")
-                })()
-                .map_err(|error| {
+                let result = read_db2_range(db, range, "main").map_err(|error| {
                     if matches!(error.code, Some(Code::MonsterCorrupt | Code::SqliteError)) {
                         let mut error = error.with_code(Code::RepairOutside);
                         error.message = format!("DB2 scrub {}", error.message);

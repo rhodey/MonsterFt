@@ -205,8 +205,6 @@ class MonsterApply extends EventEmitter {
         if (msg.scrub) {
           let result
           try {
-            // Drop clean SQLite PCache pages so scrub reads through to OS/storage.
-            db.exec('PRAGMA shrink_memory')
             result = readDb2Range(db, msg.scrub)
           } catch (err) {
             err = Err.wrapError(err)
@@ -337,6 +335,10 @@ class MonsterApply extends EventEmitter {
         throw new Err.ErrorWithCode('Apply execution tickCount is not advancing', Err.MONSTER_ILLEGAL)
       }
       this.tickCount = msg.tickCount
+      if (msg.scrub) {
+        // Drop clean SQLite PCache pages before BEGIN IMMEDIATE pins Page 1.
+        this.db.exec('PRAGMA shrink_memory')
+      }
       // Hold the generation check, receipt read, and callback in one write
       // transaction so a replacement cannot claim DB2 during execution.
       this.db.exec('BEGIN IMMEDIATE')

@@ -1144,6 +1144,22 @@ async fn scrub_flushes_pcache_to_detect_disk_flip() {
     // Post-flip scrub must flush PCache via PRAGMA shrink_memory and observe the on-disk byte flip.
     let after_flip = apply.execute(scrub_req(3, root_page, 1)).await.unwrap();
     assert_ne!(after_flip.outcomes, baseline.outcomes);
+
+    // Verify DB2 Page 1 is also evicted from PCache (not left pinned inside BEGIN IMMEDIATE).
+    let baseline_p1 = apply.execute(scrub_req(4, 1, 1)).await.unwrap();
+    let raw_p1 = std::fs::read(&paths.apply).unwrap();
+    let schema_needle = b"CREATE TABLE blobs";
+    let p1_offset = raw_p1[100..page_size]
+        .windows(schema_needle.len())
+        .position(|w| w == schema_needle.as_slice())
+        .map(|pos| (100 + pos) as u64)
+        .expect("sqlite_schema SQL must be present on DB2 Page 1");
+    file.seek(SeekFrom::Start(p1_offset)).unwrap();
+    file.write_all(b"c").unwrap();
+    file.sync_all().unwrap();
+
+    let after_p1_flip = apply.execute(scrub_req(5, 1, 1)).await.unwrap();
+    assert_ne!(after_p1_flip.outcomes, baseline_p1.outcomes);
 }
 
 #[test]

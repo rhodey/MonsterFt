@@ -462,7 +462,11 @@ fn validate(id: &str, peers: &BTreeMap<String, TcpPeer>, options: &TcpOptions) -
     }
     if options.connect_timeout.is_zero()
         || options.inbound_messages == 0
-        || options.inbound_bytes < options.frames.max_frame_bytes.saturating_add(4)
+        || options.inbound_bytes
+            < options
+                .frames
+                .max_frame_bytes
+                .saturating_add(tcp::HEADER_BYTES)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
