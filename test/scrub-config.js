@@ -18,7 +18,7 @@ const execute = (entry=command()) => ({
 })
 
 test('scrub configuration defaults to enabled and supports either interval', (t) => {
-  const defaults = { pages: 4_096, intervalCmd: null, intervalMs: 4_000 }
+  const defaults = { pages: 4_096, intervalCmd: null, intervalMs: 2_000 }
   t.deepEqual(utilr.normalizeScrubOptions({}), defaults, 'omitted settings enable the default timer interval')
   t.deepEqual(utilr.normalizeScrubOptions({
     scrubPages: undefined, scrubIntervalCmd: undefined, scrubIntervalMs: undefined,
@@ -44,7 +44,7 @@ test('scrub configuration defaults to enabled and supports either interval', (t)
     } finally { f.close() }
   }
   t.deepEqual(utilr.normalizeScrubOptions({ scrubPages: 0xfffffffe, scrubIntervalCmd: Number.MAX_SAFE_INTEGER }),
-    { pages: 0xfffffffe, intervalCmd: BigInt(Number.MAX_SAFE_INTEGER), intervalMs: 4_000 },
+    { pages: 0xfffffffe, intervalCmd: BigInt(Number.MAX_SAFE_INTEGER), intervalMs: 2_000 },
     'largest supported page count and exact command interval are accepted')
   t.end()
 })

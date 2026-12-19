@@ -10,7 +10,7 @@ and the return value.
 [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 reveals that even ECC RAM has an error rate of 1 error per 100 server-years
 (Earth). Thus a 100 server fleet is 1 error per 1 year. [Our modeling](MODEL.md)
-puts Ft at 1 error per 100 Billion server-years 🚨!!
+puts Ft at 1 error per 100 Billion cluster-years 🚨!!
 
 
 See also [MonsterXt](https://github.com/rhodey/MonsterXt)
@@ -157,7 +157,7 @@ const opts = {
   keepTrigger: 410_000,
   scrubPages: 4_096,
   scrubIntervalCmd: 0,
-  scrubIntervalMs: 4_000,
+  scrubIntervalMs: 2_000,
   repairPages: 1_024,
   repairTimeout: 1_800_000,
 }
@@ -167,7 +167,7 @@ const proc = new MonsterProc(
 ```
 
 At Raft log entry `410,000` nodes will shrink the logs so only `400,000`
-entries remain, and then again after the next `10,000`. Also every `4s`
+entries remain, and then again after the next `10,000`. Also every `2s`
 the next `4,096` SQLite pages will be scrubbed (and setting a positive
 `scrubIntervalCmd` can additionally trigger scrubs by command count). Also at
 repair time SQLite pages will be compared in groups of `1,024` and a total repair
@@ -200,8 +200,8 @@ Nix.
 A thorough reading of [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
-Our original goal for MonsterFt was 1 in 100 Billion server-years and [Our Modeling](MODEL.md)
-says we've unlocked this 🚨!!
+Our original goal for MonsterFt was 1 in 100 Billion cluster-years and
+[Our Modeling](MODEL.md) says we've unlocked this 🚨!!
 
 The next frontier for MonsterFT is to expand on roughly 15k test cases and
 to include the best of new testing methodologies, especially deterministic

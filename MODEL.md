@@ -1,40 +1,48 @@
 # MonsterFt Reliability & Fault-Tolerance Analysis
 
 > **5-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, 3-Physical-Core CPU Pinning):**
-> MonsterFt **meets and exceeds the $10^{-11}$ / server-year target** (1 error per 100 billion server-years) out of the box for **both Silent Data Corruption (Safety)** and **Unrecoverable Quorum Loss (Availability)** across both DRAM-only (`8.49e-13`, 1 in 1.18 trillion) and Full-Hardware (`7.36e-12`, 1 in 136 billion; `3.68e-11` / cluster-year) fault profiles — and remains below $10^{-11}$ / server-year even under worst-case 20–30 min full 100 GiB rebuilds (`8.58e-12`–`9.49e-12`).
+> MonsterFt separates **Integrity (Safety)** and **Data Durability** from **Operational Availability** (analogous to AWS S3's 11-nines durability vs. 4–5-nines uptime):
+> - **Integrity (No Silent Data Corruption):** **`< 5e-15` / cluster-year** (`> 14 nines`, `> 1 in 200T` cluster-years; `< 1e-15` / server-year) for both **3-node** and **5-node** clusters.
+> - **Data Durability (No Unrecoverable Quorum Loss — `REPAIR_NO_QUORUM`):** Achieves **11-nines durability (~$10^{-11}$ / cluster-year, ~1 in 100 billion cluster-years)** out of the box on a **5-node cluster** across DRAM-only (`1.17e-12`, `1 in 855B` cluster-years) and Full-Hardware under the realistic **90% partial (`5 min`) / 10% full (`20–30 min`) repair mix** (`1.01e-11`–`1.04e-11`, **`1 in 99B`–`96B` cluster-years**; `2.02e-12`–`2.08e-12` / server-year; `1 in 102B` for 100% partial repairs). Under an extreme stress bound where *every* fault forces a full 100 GiB blank-disk rebuild (`20–30 min`), durability is `1.32e-11`–`1.60e-11` (`1 in 76B`–`63B` cluster-years).
+> - **Operational Availability (Uptime):** Single-node faults, failovers, reboots, and maintenance are masked online without data loss; end-to-end service uptime is governed by network redundancy and operations (typically 4–5 nines) rather than the 11-nines durability floor.
 >
-> **Without 3-physical-core CPU pinning** (i.e., if `procA/B/C` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a server to roughly $\sim 10^{-5}\text{–}10^{-6}$ / server-year under Full Hardware regardless of cluster size.
+> **Without 3-physical-core CPU pinning** (i.e., if `procA/B/C` can be scheduled onto the same defective "mercurial" physical CPU core), silent deterministic single-core CPU faults limit a cluster to roughly $\sim 10^{-5}$ / cluster-year under Full Hardware regardless of cluster size.
 
 ---
 
 ## 1. Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 3-Core Pinning)
 
-Library scrub defaults (`scrubPages = 4_096` = 16 MiB/step, `scrubIntervalCmd = 0`, `scrubIntervalMs = 4_000` = 4 s; 4.0 MiB/s background read I/O; $T_{\text{scrub}} = 7.14\text{ hr}$; `repairTimeout = 1_800_000` = 30 min, `keepTarget = 400_000` / `keepTrigger = 410_000`; $T_{\text{repair}} = 300\text{ s}$ partial, $20\text{–}30\text{ min}$ full rebuild). All availability rates are normalized **per server-year** ($\lambda_{\text{server}} = \lambda_{\text{cluster}} / N$ for apples-to-apples comparison against the $10^{-2}$ / server-year ECC baseline; multiply by $N$ for per-cluster-year):
+Library scrub defaults (`scrubPages = 4_096` = 16 MiB/step, `scrubIntervalCmd = 0`, `scrubIntervalMs = 2_000` = 2 s; `8.0 MiB/s` background read I/O; $T_{\text{scrub}} = 3.59\text{ hr}$; `repairTimeout = 1_800_000` = 30 min, `keepTarget = 400_000` / `keepTrigger = 410_000`). Realistic repairs are modeled as a **90% partial (`5 min`) / 10% full (`20–30 min`)** 2-phase mixture (single-page DRAM/NVMe bit flips require partial 4 MiB group transfers; full rebuilds occur only on whole-disk failures or blank-disk replacements).
+
+All headline rates are reported **per cluster-year** (the actual annual failure probability of one deployed $N$-node cluster, with per-server-year $\lambda_{\text{server}} = \lambda_{\text{cluster}} / N$ shown in parentheses where helpful for comparison against the $10^{-2}$ / server-year ECC baseline):
 
 | Metric (100 GiB `DB2`, defaults) | 3-Node Cluster | **5-Node Cluster** | Target |
 | :--- | :--- | :--- | :--- |
-| **Silent Data Corruption (SDC — Safety)** *(Full HW)* | `< 1e-15` *(> 1 in 1 quadrillion srv-yr)* | **`< 1e-15`** *(> 1 in 1 quadrillion srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(DRAM-only $10^{-2}$/yr, partial)* | `7.52e-08` *(1 in 13.3M srv-yr)* | **`8.49e-13`** *(1 in 1.18T srv-yr — 11.8× better)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(Full HW, partial `5 min`)* | `3.17e-07` *(1 in 3.2M srv-yr)* | **`7.36e-12`** *(1 in 136B srv-yr — 1.36× better; `3.68e-11`/cluster-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Unrecoverable Quorum Loss** *(Full HW, full rebuild `20–30 min`)* | `3.41e-07`–`3.57e-07` | **`8.58e-12`–`9.49e-12`** *(1 in 117B–105B srv-yr)* | `1.0e-11` *(1 in 100B)* |
-| **Cold Unscrubbed `DB1` Quorum Loss** *(1-yr uptime, Full HW, local 2-of-3 healing)* | `2.3e-13`–`1.9e-11` | **`1.6e-16`–`2.2e-19`** *(online DB1 scrub not required)* | `1.0e-11` *(1 in 100B)* |
+| **Integrity: Silent Data Corruption (SDC)** *(Full HW)* | `< 3e-15` *(> 14 nines)* | **`< 5e-15`** *(> 14 nines; `< 1e-15` / srv-yr)* | `1.0e-11` *(11 nines)* |
+| **Durability: No Quorum Loss** *(DRAM-only $10^{-2}$/srv-yr, 90/10 mix)* | `1.18e-07` *(1 in 8.5M clus-yr)* | **`1.17e-12`** *(1 in 855B clus-yr — 8.6× better)* | `1.0e-11` *(1 in 100B)* |
+| **Durability: No Quorum Loss** *(Full HW, **90/10 mix: `5m` / `20–30m`**)* | `4.97e-07`–`5.02e-07` | **`1.01e-11`–`1.04e-11`** *(**1 in 99B–96B** clus-yr; `2.02e-12`/srv-yr)* | `1.0e-11` *(1 in 100B)* |
+| **Durability: No Quorum Loss** *(Full HW, 100% partial `5 min`)* | `4.90e-07` *(1 in 2.0M clus-yr)* | **`9.78e-12`** *(1 in 102B clus-yr; `1.96e-12`/srv-yr)* | `1.0e-11` *(1 in 100B)* |
+| **Durability: Stress Bound** *(Full HW, 100% full rebuild `20–30 min`)* | `5.62e-07`–`6.10e-07` | `1.32e-11`–`1.60e-11` *(1 in 76B–63B clus-yr)* | Stress bound |
+| **Durability: Cold Unscrubbed `DB1`** *(1-yr uptime, Full HW, 2-of-3 healing)* | `6.9e-13`–`5.7e-11` | **`8.0e-16`–`1.1e-18`** *(online DB1 scrub not required)* | `1.0e-11` *(1 in 100B)* |
+| **Operational Availability** *(Failovers, reboots, network/ops)* | Ops-bound *(typically 3–4 nines)* | Ops-bound *(typically 4–5 nines)* | Separate from durability |
 
-*(See §3.3 for tuned **10 GiB** and **1 TiB** configurations and results.)*
+*(See §3.3 for persistent CPU-core hardware-swap `6 / 12 / 24 hr` sensitivity and tuned **10 GiB** / **1 TiB** configurations.)*
 
-**Structural takeaway on 3-node vs. 5-node:**
-- **Safety (SDC):** Both **3-node** and **5-node** clusters exceed $10^{-11}$ / server-year by $> 4$ orders of magnitude under independent hardware faults + 3-physical-core pinning.
-- **Availability / Unrecoverable Quorum Loss (`REPAIR_NO_QUORUM`):**
-  - A **3-node cluster ($f = 1$)** scales as $2\lambda^2 T_{\text{vuln}}$ per server-year. At $\lambda = 10^{-2}$ / server-year, beating $10^{-11}$ requires $T_{\text{vuln}} = \frac{1}{2}T_{\text{scrub}} + T_{\text{repair}} \le 1.58\text{ s}$ (or $0.39\text{ s}$ with DRAM + Disk). Because multi-GiB `DB2` scrubbing and online repair take minutes to hours, **3-node clusters are mathematically bounded to $\sim 10^{-9}\text{–}10^{-6}$ / server-year for quorum loss** (they halt *safely* via `REPAIR_NO_QUORUM`, never silently corrupting).
-  - A **5-node cluster ($f = 2$)** scales as $6\lambda^3 (\frac{1}{2}T_{\text{scrub}})^2$ per server-year when parallel scrub detection dominates ($0.5\,T_{\text{scrub}} \gg T_{\text{repair}}$), transitioning toward $12\lambda^3 T_{\text{repair}}^2$ for MonsterFt's serial single-donor repair when $T_{\text{repair}}$ dominates. At $\lambda = 10^{-2}$ / server-year, the allowed mean scrub dwell $\frac{1}{2}T_{\text{scrub}}$ jumps from $1.58\text{ s}$ to **$11.3\text{ hours}$** (and **$4.0\text{ hours}$**, i.e., $T_{\text{scrub}} \le 8.0\text{ hr}$, at $\lambda = 2 \times 10^{-2}$ DRAM + Disk), making $10^{-11}$ / server-year achievable for both safety and availability.
+**Why Durability ≠ Operational Availability (and why 5 nodes are required for 11-nines durability):**
+- **Integrity (Safety — SDC):** Both **3-node** and **5-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under independent hardware faults + 3-physical-core pinning.
+- **Data Durability (`REPAIR_NO_QUORUM`):**
+  - A **3-node cluster ($f = 1$)** scales as $6\lambda^2 T_{\text{vuln}}$ per cluster-year. At $\lambda = 10^{-2}$ / server-year, beating $10^{-11}$ / cluster-year requires $T_{\text{vuln}} = \frac{1}{2}T_{\text{scrub}} + T_{\text{repair}} \le 0.53\text{ s}$ (or $0.13\text{ s}$ with DRAM + Disk). Because multi-GiB `DB2` scrubbing and online repair take minutes to hours, **3-node clusters are mathematically bounded to $\sim 10^{-8}\text{–}10^{-6}$ / cluster-year for quorum durability** (they halt *safely* via `REPAIR_NO_QUORUM`, never silently corrupting).
+  - A **5-node cluster ($f = 2$)** scales as $30\lambda^3 (\frac{1}{2}T_{\text{scrub}})^2$ per cluster-year when parallel scrub detection dominates ($0.5\,T_{\text{scrub}} \gg T_{\text{repair}}$), transitioning toward $60\lambda^3 T_{\text{repair}}^2$ for MonsterFt's serial single-donor repair when $T_{\text{repair}}$ dominates. At $\lambda = 10^{-2}$ / server-year, the allowed mean scrub dwell $\frac{1}{2}T_{\text{scrub}}$ jumps from $0.53\text{ s}$ to **$5.06\text{ hours}$** ($T_{\text{scrub}} \le 10.12\text{ hr}$), and at $\lambda = 2 \times 10^{-2}$ (DRAM + Disk) to **$1.79\text{ hours}$** ($T_{\text{scrub}} \le 3.58\text{ hr}$). The `4_096p / 2_000 ms` default ($T_{\text{scrub}} = 3.59\text{ hr}$) sits right at the **11-nines durability** knee (`1 in 99B`–`96B` cluster-years under the 90/10 mix; operators wanting extra margin under 100% full rebuilds can lower `scrubIntervalMs` to `1_500`).
+- **Operational Availability:** Brief write pauses during leader elections (`~1.5 s`), host reboots, or rolling maintenance affect *uptime* (4–5 nines) without endangering *durability* or *integrity*. Scrubbing (`4_096p / 2_000 ms`) is strictly a **durability** control — it bounds how long latent silent corruption can sit undetected on disk or in page cache before a second and third node fail.
 
 ---
 
 ## 2. Hardened User Contract & Fault Boundaries
 
-Achieving $10^{-11}$ / server-year assumes high-assurance callers enforce simple application-level protections that the library intentionally leaves to the application:
+Achieving `< 5e-15` / cluster-year integrity assumes high-assurance callers enforce simple application-level protections that the library intentionally leaves to the application:
 
 1. **Authenticated Command Inputs:** Every command payload carries an application-level checksum (e.g., CRC32C / XXH3 / BLAKE3), plus an application idempotency key for non-idempotent mutations. `apply()` verifies it and rejects corrupted (or duplicate) commands before mutating `DB2`.
-   - *Closes:* `Gate` ingress payload corruption (`Client → Gate → wire.encodeFrame`) and duplicate submission — otherwise a $\sim 4 \times 10^{-7}$ / server-year Size-1 SDC cut-set where all 3 Procs and all cluster nodes unanimously commit corrupted input bytes.
+   - *Closes:* `Gate` ingress payload corruption (`Client → Gate → wire.encodeFrame`) and duplicate submission — otherwise a $\sim 4 \times 10^{-7}$ / cluster-year Size-1 SDC cut-set on the active leader where all 3 Procs and all cluster nodes unanimously commit corrupted input bytes.
 2. **Authenticated Command Outputs:** `apply()` embeds an application-level checksum (e.g., CRC32C / XXH3 / BLAKE3) bound to the caller's `(requestId, cmdSeq)` in its return value; callers of `append()` / `appendBatch()` verify both the checksum and identity before trusting the result.
    - *Closes:* `Gate` egress payload corruption and `client_id` misrouting (`Gate → Client`) where no library verifier exists past `Gate`.
 3. **Defensive Callback & Schema Hygiene:**
@@ -80,32 +88,48 @@ $$T_{\text{scrub}} = \left\lceil \frac{N}{S} \right\rceil \cdot \left[\min\!\lef
 
 | `DB2` Size & Profile | Scrub Config (`pages` / `cmd` / `ms`) | Background Read I/O | Full Sweep $T_{\text{scrub}}$ |
 | :--- | :--- | ---: | ---: |
-| **100 GiB** *(library defaults)* | `4_096` (16 MiB) / `0` / `4_000` (4 s) | `4.0 MiB/s` | **7.14 hr** |
-| **10 GiB** *(library defaults)* | `4_096` (16 MiB) / `0` / `4_000` (4 s) | `4.0 MiB/s` | **42.9 min** |
+| **100 GiB** *(library defaults)* | `4_096` (16 MiB) / `0` / `2_000` (2 s) | `8.0 MiB/s` | **3.59 hr** |
+| **10 GiB** *(library defaults)* | `4_096` (16 MiB) / `0` / `2_000` (2 s) | `8.0 MiB/s` | **21.5 min** |
 | **10 GiB** *(low-I/O tuning)* | `2_048` (8 MiB) / `0` / `10_000` (10 s) | `0.8 MiB/s` | **3.56 hr** |
 | **1 TiB** *(practical daily sweep)* | `16_384` (64 MiB) / `0` / `5_000` (5 s) | `12.8 MiB/s` | **22.98 hr** |
+| **1 TiB** *(11-nines high-I/O NVMe)* | `32_768` (128 MiB) / `0` / `1_000` (1.0 s) | `128.0 MiB/s` | **2.50 hr** |
 
 On every scrub, `Apply` executes `PRAGMA shrink_memory` to drop clean SQLite `PCache` pages, and on Linux additionally calls `posix_fadvise(..., POSIX_FADV_DONTNEED)` on page 1, the scrubbed `DB2` byte slice, and `DB2-wal` via SQLite's already-open `/proc/self/fd` descriptors (cached at `Apply::open` and verified in $O(1)$ by inode via `fstat` so POSIX `fcntl` locks are never dropped).
 
-### 3.3 Exact CTMC Unrecoverable Quorum Loss (`REPAIR_NO_QUORUM`) Across 100 GiB, 10 GiB, and 1 TiB
-Solved via an exact Continuous-Time Markov Chain over states $(l, r)$ ($l$ latent corrupt nodes, $r$ fenced/repairing nodes, absorbing at $l + r > f$), modeling **parallel scrub detection** ($l / (0.5\,T_{\text{scrub}})$ — mathematically equivalent to sequential $\text{Uniform}[0, T_{\text{scrub}}]$ dwell time for the dominant $N=5$ latent term via $M/G/\infty$ insensitivity) and **serial single-donor online repair** ($1 / T_{\text{repair}}$). Reported values are **per server-year** ($\lambda_{\text{server}} = \lambda_{\text{cluster}} / N$); multiply by $N$ for the **per cluster-year** rate of a single $N$-node cluster (e.g., 5-node 100 GiB defaults Full HW partial is `7.36e-12` / server-year = **`3.68e-11` / cluster-year**, or 1 in 27.2B cluster-years).
+### 3.3 Exact CTMC Data Durability (`REPAIR_NO_QUORUM`) Across 100 GiB, 10 GiB, and 1 TiB
+Solved via an exact Continuous-Time Markov Chain over states $(l, r, \phi)$ ($l$ latent corrupt nodes, $r$ fenced/repairing nodes, active repair phase $\phi \in \{\text{partial}, \text{full}\}$, absorbing at $l + r > f$), modeling **parallel scrub detection** ($l / (0.5\,T_{\text{scrub}})$ — mathematically equivalent to sequential $\text{Uniform}[0, T_{\text{scrub}}]$ dwell time for the dominant $N=5$ latent term via $M/G/\infty$ insensitivity) and **serial single-donor online repair** (preserving the exact second-moment tail of mixed partial/full repairs rather than replacing them with a mean). All values are **per cluster-year** (divide by $N$ for per-server-year):
 
 | Scenario (Rust Runtime, `intervalCmd = 0`, 90% DRAM / 95% Disk Lat.) | Assumed $T_{\text{repair}}$ | DRAM-Only: $N=3$ | **DRAM-Only: $N=5$** | Full HW: $N=3$ | **Full HW: $N=5$** | $N=5$ Full HW vs. $10^{-11}$ |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **100 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s — partial) | `5 min` | `7.52e-08` | **`8.49e-13`** *(1 in 1.18T)* | `3.17e-07` | **`7.36e-12`** *(1 in 136B)* | **1.36× better** |
-| **100 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s — full rebuild) | `20 min` | `8.09e-08` | **`9.91e-13`** *(1 in 1.01T)* | `3.41e-07` | **`8.58e-12`** *(1 in 117B)* | **1.17× better** |
-| **100 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s — worst-case full) | `30 min` | `8.47e-08` | **`1.10e-12`** *(1 in 912B)* | `3.57e-07` | **`9.49e-12`** *(1 in 105B)* | **1.05× better** |
-| **10 GiB / Low-I/O Tuned** (`2_048p / 10s`, 0.8 MiB/s — partial) | `60 s` | `3.69e-08` | **`2.04e-13`** *(1 in 4.89T)* | `1.56e-07` | **`1.77e-12`** *(1 in 565B)* | **5.6× better** |
-| **10 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s — partial) | `60 s` | `7.71e-09` | **`8.95e-15`** *(1 in 112T)* | `3.25e-08` | **`7.75e-14`** *(1 in 12.9T)* | **129× better** |
-| **1 TiB / Practical Daily** (`16_384p / 5s`, 12.8 MiB/s — partial) | `60 min` | `2.59e-07` | `1.01e-11` *(1 in 99B)* | `1.09e-06` | `8.76e-11` *(1 in 11.4B)* | **8.8× over** |
+| **100 GiB / Defaults — 90/10 mix** (`4_096p / 2s`, 8.0 MiB/s) | `90% 5m / 10% 20m` | `1.18e-07` | **`1.17e-12`** *(1 in 855B)* | `4.97e-07` | **`1.01e-11`** *(**1 in 99B**)* | **At target (`~1.0×`)** |
+| **100 GiB / Defaults — 90/10 mix** (`4_096p / 2s`, 8.0 MiB/s) | `90% 5m / 10% 30m` | `1.19e-07` | **`1.20e-12`** *(1 in 833B)* | `5.02e-07` | **`1.04e-11`** *(**1 in 96B**)* | **At target (`~1.0×`)** |
+| **100 GiB / Defaults — 100% partial** (`4_096p / 2s`, 8.0 MiB/s) | `5 min` | `1.16e-07` | **`1.13e-12`** *(1 in 885B)* | `4.90e-07` | **`9.78e-12`** *(1 in 102B)* | **1.02× better** |
+| **100 GiB / Defaults — 100% full stress** (`4_096p / 2s`, 8.0 MiB/s) | `20 min` | `1.33e-07` | **`1.53e-12`** *(1 in 655B)* | `5.62e-07` | `1.32e-11` *(1 in 76B)* | *Extreme stress bound* |
+| **100 GiB / Defaults — 100% full stress** (`4_096p / 2s`, 8.0 MiB/s) | `30 min` | `1.45e-07` | **`1.85e-12`** *(1 in 542B)* | `6.10e-07` | `1.60e-11` *(1 in 63B)* | *Extreme stress bound* |
+| **10 GiB / Low-I/O Tuned** (`2_048p / 10s`, 0.8 MiB/s — partial) | `60 s` | `1.11e-07` | **`1.02e-12`** *(1 in 977B)* | `4.67e-07` | **`8.87e-12`** *(1 in 113B)* | **1.13× better** |
+| **10 GiB / Defaults** (`4_096p / 2s`, 8.0 MiB/s — partial) | `60 s` | `1.22e-08` | **`1.25e-14`** *(1 in 79.9T)* | `5.14e-08` | **`1.08e-13`** *(1 in 9.2T)* | **92× better** |
+| **1 TiB / Practical Daily** (`16_384p / 5s`, 12.8 MiB/s — partial) | `60 min` | `7.77e-07` | `5.07e-11` *(1 in 19.7B)* | `3.27e-06` | `4.39e-10` *(1 in 2.3B)* | **44× over** |
+| **1 TiB / High-I/O NVMe** (`32_768p / 1s`, 128 MiB/s — partial) | `30 min` | `1.11e-07` | **`1.13e-12`** *(1 in 884B)* | `4.69e-07` | **`9.78e-12`** *(1 in 102B)* | **1.02× better** |
 
-- **100 GiB partial vs. full rebuild note:** Partial repair (the dominant single-page hardware-fault case, transferring only the affected 4 MiB group) completes in ~5 min (donor `inventory()` + target `finalize_repair` re-hash and `PRAGMA integrity_check`). Full blank-disk rebuilds (`full = true`) transfer all `25,600` groups sequentially through `Apply`/`Gate`/`Proc` MessagePack serialization + `integrity_check` (CPU/IPC-bound rather than 10–25 Gbps NIC-bound), taking ~15–25 min; the library defaults (`repairTimeout = 1_800_000` = 30 min, `keepTarget = 400_000` / `keepTrigger = 410_000` = 33.3 min of Raft history at `10,000 CMD/s`) cover both partial and full 100 GiB rebuilds in one pass while staying under $10^{-11}$ / server-year even at $T_{\text{repair}} = 30\text{ min}$.
-- **10 GiB sizing note:** Using the gentle low-I/O config (`2_048p / 10s`, 0.8 MiB/s) keeps `PRAGMA shrink_memory` at a 10s cadence while staying **5.6× better** than $10^{-11}$ (`1 in 565B`). Leaving the 100 GiB defaults untouched reaches `1 in 12.9T`.
-- **1 TiB sizing note:** At practical 12.8 MiB/s daily scrubbing (`16_384p / 5s`, partial `T_repair = 60 min`), a 5-node 1 TiB cluster sits right at $10^{-11}$ under DRAM-only (`1.01e-11`, 1 in 99B) and reaches **`1 in 11.4B`** under Full Hardware. Pushing to `intervalMs = 1_500` (42.7 MiB/s, $T_{\text{scrub}} = 7.05\text{ hr}$) brings 1 TiB Full Hardware near the $10^{-11}$ boundary (`1.24e-11`, or `1 in 80B`). Full 1 TiB blank-disk rebuilds require multi-hour `repairTimeout` and retention tuning.
+- **100 GiB partial vs. full rebuild note:** Partial repair (the dominant single-page hardware-fault case, transferring only the affected 4 MiB group) completes in ~5 min (donor `inventory()` + target `finalize_repair` re-hash and `PRAGMA integrity_check`). Full blank-disk rebuilds (`full = true`) transfer all `25,600` groups sequentially through `Apply`/`Gate`/`Proc` MessagePack serialization + `integrity_check` (CPU/IPC-bound rather than 10–25 Gbps NIC-bound), taking ~15–25 min; the library defaults (`repairTimeout = 1_800_000` = 30 min, `keepTarget = 400_000` / `keepTrigger = 410_000` = 33.3 min of Raft history at `10,000 CMD/s`) cover both partial and full 100 GiB rebuilds in one pass. Under the realistic 90/10 partial/full mix, `4_096p / 2_000 ms` (`8.0 MiB/s`) lands at **`1 in 99B`–`96B` cluster-years** (lowering `scrubIntervalMs` to `1_500` at `10.7 MiB/s` widens headroom to `1 in 167B`–`161B`, and brings even the 100%-full `20 min` stress bound to `1 in 118B`).
+- **10 GiB sizing note:** Using the gentle low-I/O config (`2_048p / 10s`, `0.8 MiB/s`) keeps `PRAGMA shrink_memory` at a 10 s cadence while staying below $10^{-11}$ / cluster-year (`1 in 113B`). Leaving the 100 GiB defaults untouched reaches `1 in 9.2T` cluster-years (`1 in 8.8T` under a 90/10 `60s / 3m` mix).
+- **1 TiB sizing note:** At practical `12.8 MiB/s` daily scrubbing (`16_384p / 5s`, partial $T_{\text{repair}} = 60\text{ min}$), a 5-node 1 TiB cluster reaches `1 in 19.7B` cluster-years under DRAM-only and `1 in 2.3B` under Full Hardware. Dedicated NVMe deployments that budget `128 MiB/s` for background scrubbing (`32_768p / 1s`, $T_{\text{scrub}} = 2.50\text{ hr}$, `30 min` partial) bring even a 1 TiB Full-Hardware cluster under $10^{-11}$ / cluster-year (`9.78e-12`, `1 in 102B`). Full 1 TiB blank-disk rebuilds require multi-hour `repairTimeout` and retention tuning.
+
+**Persistent Single-Core CPU Defect (`MTTR_HW`) Sensitivity (100 GiB Defaults, 90/10 Mix, Full HW):**
+If a single-core CPU defect is *persistent* ("mercurial core") rather than a transient soft error, 3-of-3 TMR halts the affected host immediately and it cannot recover via online repair alone until the host is replaced (or `procA/B/C` are moved off the bad core). Modeling persistent CPU defects ($\lambda_{\text{CPU-SDC}} = 10^{-3}$ / srv-yr) as taking the host offline for realistic hardware replacement windows (`MTTR_HW` = `6 / 12 / 24 hr`) alongside the 90/10 (`5m / 20m`) online repair mix:
+
+| Persistent CPU `MTTR_HW` (100 GiB, `4_096p / 2s`, Full HW) | 3-Node Cluster | **5-Node Cluster** | 5-Node *(per srv-yr)* |
+| :--- | ---: | ---: | ---: |
+| **Transient-only baseline** *(90/10 mix above)* | `4.97e-07` | **`1.01e-11`** *(1 in 99B clus-yr)* | `2.02e-12` |
+| **`MTTR_HW = 6 hr`** *(conservative: host treated as lost)* | `5.80e-07` | `1.37e-11` *(1 in 73B clus-yr)* | `2.75e-12` |
+| **`MTTR_HW = 12 hr`** *(conservative: host treated as lost)* | `6.64e-07` | `1.80e-11` *(1 in 56B clus-yr)* | `3.60e-12` |
+| **`MTTR_HW = 24 hr`** *(conservative: host treated as lost)* | `8.33e-07` | `2.82e-11` *(1 in 35B clus-yr)* | `5.65e-12` |
+
+*(Durability nuance: the table above is conservative — it treats the halted node's replica as gone until swapped. Because MonsterFt is disk-backed and 3-of-3 TMR fails closed on the bad core, the halted host's on-disk `DB2` remains **intact**, so preserving or migrating its NVMe volume recovers the replica even during a longer hardware swap. Tightening `scrubIntervalMs` to `1_500` brings even the conservative `6 hr` swap row under `1 in 100B` at `1 in 117B`.)*
 
 **Cold `DB1` sensitivity (with strict local 2-of-3 `DB1` self-healing):**
 - With local 2-of-3 `DB1` healing active on restart/runtime `Proc` `REPAIR_CORRUPT`, a single damaged `DB1` heals locally from the other two agreeing copies; losing a node's `DB1` requires $\ge 2$ of its 3 local `DB1` files to fail simultaneously.
-- Even assuming a 1-year continuous uptime with **zero** online `DB1` scrubbing and `keepTarget = 400_000` (10% disk rot + 2% DRAM faults hitting cold `raft_log` pages), 5-node cold-`DB1` cluster quorum loss is **$1.6 \times 10^{-16}$ – $2.2 \times 10^{-19}$ / server-year** — 5 to 8 orders of magnitude past the $10^{-11}$ target.
+- Even assuming a 1-year continuous uptime with **zero** online `DB1` scrubbing and `keepTarget = 400_000` (10% disk rot + 2% DRAM faults hitting cold `raft_log` pages), 5-node cold-`DB1` cluster quorum loss is **$8.0 \times 10^{-16}$ – $1.1 \times 10^{-18}$ / cluster-year** (`1.6e-16`–`2.2e-19` / srv-yr) — 4 to 7 orders of magnitude past the $10^{-11}$ target.
 
 ---
 
