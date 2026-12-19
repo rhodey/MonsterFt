@@ -140,7 +140,7 @@ Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader `A` is in ter
 1. **Before `A` donates `DB1` in term $T$**, `A` excludes target `D` (`holdReplication(D)`) and commits a **brand-new** `repair_begin` log entry at $(T, S)$ on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$ strictly *after* all 3 `Proc`s of `D` have stopped.
 2. Because `E` called `voteSelf()` (setting its term to $T' > T$) **before** `D` stopped — and therefore strictly **before** $(T, S)$ existed — `E` does not contain $(T, S)$. Furthermore, while at term $T' > T$, `E` rejects any `append` RPC with term $T$, so `E` can never acquire $(T, S)$.
 3. Therefore `E`'s last log position $(\text{termP}, \text{seqP})$ is strictly less than $(T, S)$ (any entry `E` might have in term $T$ has $\text{seq} < S$, and `E` has not yet won an election in $T'$ to append in $T'$).
-4. Consequently, **every node in quorum $M$** (which holds $(T, S)$) **rejects `E`'s `vote_request` via Raft's log-completeness check** (`termP < lastTerm || (termP == lastTerm && seqP < lastSeq)`).
+4. Consequently, **every node in quorum $M$**, which holds $(T, S)$, **rejects `E`'s `vote_request` via Raft's log-completeness check** (`termP < lastTerm || (termP == lastTerm && seqP < lastSeq)`).
 5. Even if `D` restarts at term $T$ and later votes for another candidate `B` in term $T'$, `E` cannot collect a quorum of votes from $\text{Nodes} \setminus M$ (since $|M| \ge q \implies |\text{Nodes} \setminus M| < q$), so two leaders can **never** be elected in $T'$.
 
 ### Verification & Defense-in-Depth
