@@ -1,6 +1,6 @@
 # MonsterFt Reliability & Fault-Tolerance Analysis
 
-> **5-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, 3-Physical-Core CPU Pinning):**
+> **5-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, 4-Physical-Core CPU Pinning):**
 > MonsterFt separates **Integrity (Safety)** and **Data Durability** from **Operational Availability** (analogous to AWS S3's 11-nines durability vs. 4–5-nines uptime):
 > - **Integrity (No Silent Data Corruption):** **`< 5e-15` / cluster-year** (`> 14 nines`, `> 1 in 200T` cluster-years; `< 1e-15` / server-year) for both **3-node** and **5-node** clusters.
 > - **Data Durability (No Unrecoverable Quorum Loss):** Exceeds **11-nines durability ($10^{-11}$ / cluster-year, 1 in 100 billion cluster-years)** out of the box on a **5-node cluster** across DRAM-only (`2.86e-13`, `1 in 3.5T` cluster-years) and Full-Hardware under the realistic **90% partial (`5 min`) / 10% full (`20–30 min`) repair mix** (`2.47e-12`–`2.92e-12`, **`1 in 405B`–`342B` cluster-years** — **4× better than target**; `4.94e-13`–`5.85e-13` / server-year; `1 in 539B` for 100% partial repairs), staying below $10^{-11}$ / cluster-year even under a `100%` full-rebuild `20 min` stress bound (`7.99e-12`, `1 in 125B`) and conservative `6 hr` persistent single-core CPU swaps (`9.19e-12`, `1 in 109B`).
@@ -8,7 +8,7 @@
 
 ---
 
-## 1. Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 3-Core Pinning)
+## 1. Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 4-Core Pinning)
 
 Library scrub defaults (`scrubPages = 4_096` = 16 MiB/step, `scrubIntervalCmd = 0`, `scrubIntervalMs = 4_000` = 4 s; `4.0 MiB/s` background read I/O; $T_{\text{scrub}} = 7.14\text{ hr}$; `repairTimeout = 1_800_000` = 30 min, `keepTarget = 400_000` / `keepTrigger = 410_000`). Realistic repairs are modeled as a **90% partial (`5 min`) / 10% full (`20–30 min`)** 2-phase mixture using MonsterFt's actual per-group (`1,024`-page) repair voting protocol (`25,600` groups in 100 GiB).
 
@@ -27,7 +27,7 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 *(See §3.3 for persistent CPU-core hardware-swap `6 / 12 / 24 hr` sensitivity and tuned **10 GiB** / **1 TiB** configurations.)*
 
 **Why Durability ≠ Operational Availability (and why 5 nodes are required for 11-nines durability):**
-- **Integrity (Safety — SDC):** Both **3-node** and **5-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under the independent-component fault model (excluding common-mode kernel, uncore, and shared-`.text` faults) with 3-physical-core pinning.
+- **Integrity (Safety — SDC):** Both **3-node** and **5-node** clusters exceed $10^{-11}$ / cluster-year by $> 3$ orders of magnitude under the independent-component fault model (excluding common-mode kernel, uncore, and shared-`.text` faults) with 4-physical-core pinning.
 - **Data Durability (`REPAIR_NO_QUORUM`):**
   - A **3-node cluster ($f = 1$)** scales as $6\lambda^2 T_{\text{vuln}}$ per cluster-year. At $\lambda = 10^{-2}$ / server-year, beating $10^{-11}$ / cluster-year requires $T_{\text{vuln}} = \frac{1}{2}T_{\text{scrub}} + T_{\text{repair}} \le 0.53\text{ s}$ (or $0.13\text{ s}$ with DRAM + Disk). Because multi-GiB `DB2` scrubbing and online repair take minutes to hours, **3-node clusters are mathematically bounded to $\sim 10^{-8}\text{–}10^{-6}$ / cluster-year for quorum durability** (they halt *safely* via `REPAIR_NO_QUORUM`, never silently corrupting).
   - A **5-node cluster ($f = 2$)** gains a major structural advantage from MonsterFt's **per-group repair voting** (`choose_db2_groups` votes independently across each of the `25,600` 4 MiB groups, with `donor.nominee` chaining any disagreeing survivor next): 3+ nodes holding latent flips on *distinct* pages do **not** lose quorum because 3 of the 4 surviving nodes still agree on every single group during the first node's repair. Unrecoverable quorum loss only occurs when 2 nodes are actively offline/repairing while a 3rd survivor holds a latent flip, when 3 nodes fail/fence simultaneously, or on a same-group collision (`1 / 25,600` chance). That shifts 5-node Full-HW scaling from $\propto T_{\text{scrub}}^2$ down to $\propto T_{\text{scrub}} \cdot T_{\text{repair}}$, letting the gentle `4_096p / 4_000 ms` (`4.0 MiB/s`, $T_{\text{scrub}} = 7.14\text{ hr}$) default reach **`1 in 405B`–`342B` cluster-years** (4× past 11-nines durability).
@@ -154,33 +154,34 @@ Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader `A` is in ter
 
 ---
 
-## 5. 3-Physical-Core CPU Pinning (Linux)
+## 5. 4-Physical-Core CPU Pinning (Linux)
 
 ### Why It Is Required for Full-Hardware $10^{-11}$
-- Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA`, `procB`, and `procC` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 3-Proc TMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes). Without 3-physical-core pinning, silent deterministic single-core CPU faults limit a cluster to roughly $\sim 10^{-5}$ / cluster-year under Full Hardware regardless of cluster size.
-- Pinning `procA`, `procB`, and `procC` onto **3 distinct physical cores** (3 physical cores only — never 2 cores, and never SMT/Hyper-Threading siblings sharing a physical core) guarantees:
+- Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA`, `procB`, and `procC` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 3-Proc TMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes). Similarly, if `Gate` can share a defective core with `procA` and `Apply`, the single core covers the leader's local `ClientReply` comparison (`procA` vs. `procB`/`procC` at `Gate`). Without physical-core pinning, silent deterministic single-core CPU faults limit a cluster to roughly $\sim 10^{-5}$ / cluster-year under Full Hardware regardless of cluster size.
+- Pinning `procA`, `procB`, `procC`, and `Gate` onto **4 distinct physical cores** (never SMT/Hyper-Threading siblings sharing a physical core; `Apply` may share a core or take a 5th core because remote quorum `SYNC` always cross-checks `Apply`) guarantees:
   - At most **1** `Proc` runs on any defective core — preserving **100%** runtime fail-stop detection at `Gate` (3-of-3 split checksum) and **100%** safe local 2-of-3 `DB1` healing on restart.
-  - Any single defective core also overlaps at most 1 `Proc` with `Gate` or `Apply`, keeping `Apply`/`Proc`/`Gate` cross-checks independent.
+  - `Gate` never shares a defective core with any `Proc`, keeping the local `ClientReply` TMR check independent even if `Apply` and one `Proc` share a core.
 - **Eliminating shared userspace `.text` DRAM frames:** On Linux, running `procA`, `procB`, and `procC` from the same binary inode maps their read-only `.text`/`.rodata` pages to the same physical DRAM frames. For high-assurance deployments, deploy `procA`, `procB`, and `procC` as **3 separate binary copies on disk (distinct inodes)** — ideally statically linked (e.g., `musl`) — so a single userspace code-page DRAM flip cannot affect all 3 Procs identically. (Common-mode Linux kernel and CPU uncore/L3/memory-controller faults remain outside the independent-component fault model.)
 
 ### Operator Configuration (Outside the Library)
 - Because MonsterFt runs `Gate`, `procA`/`procB`/`procC`, and `Apply` as separate OS processes launched by the operator or supervisor, Linux scheduler controls handle CPU affinity cleanly outside the library (avoiding platform-specific topology code and container cgroup conflicts; macOS and non-Linux dev setups simply skip pinning).
-- **1. Pick 3 distinct physical cores (`(SOCKET, CORE)` pairs):**
+- **1. Pick 4 distinct physical cores (`(SOCKET, CORE)` pairs):**
   ```sh
   lscpu -e=CPU,SOCKET,CORE,ONLINE
   # Or inspect sysfs directly:
   grep -H . /sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}
   ```
-  - On non-SMT hosts (e.g., AWS Graviton / `c8g` ARM64), each logical CPU is a distinct physical core (e.g., `0`, `1`, `2`).
-  - On x86_64 hosts with SMT/Hyper-Threading enabled, two logical CPUs share one `(SOCKET, CORE)` — pick one CPU from each of 3 **different** physical `CORE`s (never sibling threads of the same core).
-- **2. Pin each `Proc` process at launch (or via `sched_setaffinity`):**
-  - Wrap `procA`, `procB`, and `procC` with `taskset -c <cpu>` in your `Supervisor` `ChildSpec` or service launcher:
+  - On non-SMT hosts (e.g., AWS Graviton / `c8g` ARM64), each logical CPU is a distinct physical core (e.g., `0`, `1`, `2`, `3`).
+  - On x86_64 hosts with SMT/Hyper-Threading enabled, two logical CPUs share one `(SOCKET, CORE)` — pick one CPU from each of 4 **different** physical `CORE`s (never sibling threads of the same core).
+- **2. Pin `procA`, `procB`, `procC`, and `Gate` at launch (or via `sched_setaffinity`):**
+  - Wrap `procA`, `procB`, `procC`, and `Gate` with `taskset -c <cpu>` in your `Supervisor` `ChildSpec` or service launcher:
     ```sh
     taskset -c 0 /path/to/procA ...
     taskset -c 1 /path/to/procB ...
     taskset -c 2 /path/to/procC ...
+    taskset -c 3 /path/to/gate ...
     ```
-  - Alternatively, call `sched_setaffinity(0, ...)` (e.g., via `libc` or the `core_affinity` crate) early in `procA` / `procB` / `procC` `main()`, or combine container/cgroup `cpuset.cpus` (or systemd `CPUAffinity=`) with per-child `taskset`.
+  - Alternatively, call `sched_setaffinity(0, ...)` (e.g., via `libc` or the `core_affinity` crate) early in `procA` / `procB` / `procC` / `Gate` `main()`, or combine container/cgroup `cpuset.cpus` (or systemd `CPUAffinity=`) with per-child `taskset`.
 - **3. Verify live affinity:**
   ```sh
   taskset -pc <proc_pid>
