@@ -11,7 +11,7 @@ Each node stores two SQLite database types: **DB1** (three copies, one per `Proc
 // All values below match the library defaults for a 100 GiB DB2 baseline.
 let mut proc_opts = monsterft::proc::Options::default();
 proc_opts.protocol.election_timeout = 1_500; // 3_000 for higher-RTT Multi-AZ; rpc_timeout = 0.3x, retryms = 0.1x
-proc_opts.protocol.append_timeout = 3_000;   // 2x election_timeout; tolerate brief failovers/stalls without spurious client timeouts
+proc_opts.protocol.append_timeout = 3_000;   // tolerate brief failovers/stalls without spurious client timeouts
 proc_opts.protocol.keep = Some(monsterft::engine::Retention {
     target: 400_000,                         // 33.3 min of Raft log at 200 entries/s (~11.2 GiB across 3 Procs)
     trigger: 410_000,                        // prune 10,000 entries every ~50 s (0.02% of batches — outside p99)
