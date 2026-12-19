@@ -4,7 +4,7 @@
 
 ### How to Optimize: 100 GB DB2
 
-Each node stores two SQLite database types: **DB1** (three copies, one per `Proc`, holding Raft logs and protocol metadata) and **DB2** (one copy in `Apply`, holding application state). The library defaults are already tuned for a **7-node cluster** (recommended for 1 in 100 billion cluster-years even across whole-server hardware swaps on unmirrored NVMe; **5-node** clears 1 in 100 billion against transient soft errors & disk bit-rot; see [MODEL.md](MODEL.md)), a 100 GiB DB2 (`26,214,400` 4 KiB pages), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
+Each node stores two SQLite database types: **DB1** (three copies, one per `Proc`, holding Raft logs and protocol metadata) and **DB2** (one copy in `Apply`, holding application state). The library defaults are already tuned for a **7-node cluster** (recommended for 1 in 100 billion years even across whole-server hardware swaps on unmirrored NVMe; **5-node** clears 1 in 100 billion against transient soft errors & disk bit-rot; see [MODEL.md](MODEL.md)), a 100 GiB DB2 (`26,214,400` 4 KiB pages), private AWS/NVMe networking (10–25 Gbps within an AZ, < 1 ms Multi-AZ RTT), and **10,000 CMD/s** (`100` batches/s × `100` CMDs/batch, generating up to `200` Raft log entries/s):
 
 ```rust
 // Rust configuration (monsterft::{proc, engine, gate, repair, supervisor})
