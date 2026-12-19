@@ -125,8 +125,11 @@ If a single-core CPU defect is *persistent* ("mercurial core") rather than a tra
 
 *(Durability nuance: the table above is conservative — it treats the halted node's replica as gone until swapped. Because MonsterFt is disk-backed and 3-of-3 TMR fails closed on the bad core, the halted host's on-disk `DB2` remains **intact**, so preserving or migrating its NVMe volume recovers the replica even during a longer hardware swap. Tightening `scrubIntervalMs` to `1_500` brings even the conservative `6 hr` swap row under `1 in 100B` at `1 in 117B`.)*
 
+**Whole-Drive NVMe Failure Sensitivity (Unmirrored Single Drive):**
+- Outright whole-drive failure (`0.5%–1.0% / yr` AFR on an unmirrored single NVMe) is an infrastructure hardware-swap event analogous to a persistent CPU defect: under `30 min` cloud auto-replacement + full rebuild, 5-node durability is `1 in 51B`–`69B` cluster-years (`1 in 80B`–`113B` at `scrubIntervalMs = 1_500`); under `6–24 hr` bare-metal physical swaps, `1 in 9B`–`23B` (`6 hr`) to `1 in 1B`–`4B` (`24 hr`). Deployments needing 11-nines through manual drive swaps can optionally use RAID-1 NVMe, replicated cloud volumes, or a 7-node cluster without changing library defaults.
+
 **Cold `DB1` sensitivity (with strict local 2-of-3 `DB1` self-healing):**
-- With local 2-of-3 `DB1` healing active on restart/runtime `Proc` `REPAIR_CORRUPT`, a single damaged `DB1` heals locally from the other two agreeing copies; losing a node's `DB1` requires $\ge 2$ of its 3 local `DB1` files to fail simultaneously.
+- With local 2-of-3 `DB1` healing active on restart/runtime `Proc` `REPAIR_CORRUPT`, a single damaged `DB1` heals locally from the other two agreeing copies against independent NAND page/block corruption; losing a node's `DB1` requires $\ge 2$ of its 3 local `DB1` files to fail simultaneously (a shared-drive controller failure degrades cleanly to normal 1-of-5 online repair without risking SDC).
 - Even assuming a 1-year continuous uptime with **zero** online `DB1` scrubbing and `keepTarget = 400_000` (10% disk rot + 2% DRAM faults hitting cold `raft_log` pages), 5-node cold-`DB1` cluster quorum loss is **$8.0 \times 10^{-16}$ – $1.1 \times 10^{-18}$ / cluster-year** (`1.6e-16`–`2.2e-19` / srv-yr) — 4 to 7 orders of magnitude past the $10^{-11}$ target.
 
 ---
