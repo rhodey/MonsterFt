@@ -17,7 +17,7 @@ All headline rates are reported **per cluster-year** (the actual annual failure 
 | Metric (100 GiB `DB2`, defaults) | 3-Node Cluster | **5-Node Cluster** | Target |
 | :--- | :--- | :--- | :--- |
 | **Integrity: Silent Data Corruption (SDC)** *(Full HW)* | `< 3e-15` *(> 14 nines)* | **`< 5e-15`** *(> 14 nines; `< 1e-15` / srv-yr)* | `1.0e-11` *(11 nines)* |
-| **Durability: No Quorum Loss** *(DRAM-only $10^{-2}$/srv-yr, 90/10 mix)* | `1.18e-07` *(1 in 8.5M clus-yr)* | **`1.17e-12`** *(1 in 855B clus-yr — 8.6× better)* | `1.0e-11` *(1 in 100B)* |
+| **Durability: No Quorum Loss** *(DRAM-only `1e-2`/srv-yr, 90/10 mix)* | `1.18e-07` *(1 in 8.5M clus-yr)* | **`1.17e-12`** *(1 in 855B clus-yr — 8.6× better)* | `1.0e-11` *(1 in 100B)* |
 | **Durability: No Quorum Loss** *(Full HW, **90/10 mix: `5m` / `20–30m`**)* | `4.97e-07`–`5.02e-07` | **`1.01e-11`–`1.04e-11`** *(**1 in 99B–96B** clus-yr; `2.02e-12`/srv-yr)* | `1.0e-11` *(1 in 100B)* |
 | **Durability: No Quorum Loss** *(Full HW, 100% partial `5 min`)* | `4.90e-07` *(1 in 2.0M clus-yr)* | **`9.78e-12`** *(1 in 102B clus-yr; `1.96e-12`/srv-yr)* | `1.0e-11` *(1 in 100B)* |
 | **Durability: Stress Bound** *(Full HW, 100% full rebuild `20–30 min`)* | `5.62e-07`–`6.10e-07` | `1.32e-11`–`1.60e-11` *(1 in 76B–63B clus-yr)* | Stress bound |
@@ -135,18 +135,18 @@ If a single-core CPU defect is *persistent* ("mercurial core") rather than a tra
 
 ### Why the Split-Brain Trace Cannot Occur
 
-Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader $A$ is in term $T$, and candidate $E$ in term $T' > T$ obtains $D$'s vote before $D$ enters `RepairTarget`:
+Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader `A` is in term $T$, and candidate `E` in term $T' > T$ obtains `D`'s vote before `D` enters `RepairTarget`:
 
-1. **Before `A` donates `DB1` in term $T$**, `A` excludes target $D$ (`holdReplication(D)`) and commits a **brand-new** `repair_begin` log entry at $(T, S)$ on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$ strictly *after* all 3 `Proc`s of $D$ have stopped.
-2. Because $E$ called `voteSelf()` (setting its term to $T' > T$) **before** $D$ stopped — and therefore strictly **before** $(T, S)$ existed — $E$ does not contain $(T, S)$. Furthermore, while at term $T' > T$, $E$ rejects any `append` RPC with term $T$, so $E$ can never acquire $(T, S)$.
-3. Therefore $E$'s last log position $(\text{termP}, \text{seqP})$ is strictly less than $(T, S)$ (any entry $E$ might have in term $T$ has $\text{seq} < S$, and $E$ has not yet won an election in $T'$ to append in $T'$).
-4. Consequently, **every node in quorum $M$** (which holds $(T, S)$) **rejects $E$'s `vote_request` via Raft's log-completeness check** (`termP < lastTerm || (termP == lastTerm && seqP < lastSeq)`).
-5. Even if $D$ restarts at term $T$ and later votes for another candidate $B$ in term $T'$, $E$ cannot collect a quorum of votes from $\text{Nodes} \setminus M$ (since $|M| \ge q \implies |\text{Nodes} \setminus M| < q$), so two leaders can **never** be elected in $T'$.
+1. **Before `A` donates `DB1` in term $T$**, `A` excludes target `D` (`holdReplication(D)`) and commits a **brand-new** `repair_begin` log entry at $(T, S)$ on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$ strictly *after* all 3 `Proc`s of `D` have stopped.
+2. Because `E` called `voteSelf()` (setting its term to $T' > T$) **before** `D` stopped — and therefore strictly **before** $(T, S)$ existed — `E` does not contain $(T, S)$. Furthermore, while at term $T' > T$, `E` rejects any `append` RPC with term $T$, so `E` can never acquire $(T, S)$.
+3. Therefore `E`'s last log position $(\text{termP}, \text{seqP})$ is strictly less than $(T, S)$ (any entry `E` might have in term $T$ has $\text{seq} < S$, and `E` has not yet won an election in $T'$ to append in $T'$).
+4. Consequently, **every node in quorum $M$** (which holds $(T, S)$) **rejects `E`'s `vote_request` via Raft's log-completeness check** (`termP < lastTerm || (termP == lastTerm && seqP < lastSeq)`).
+5. Even if `D` restarts at term $T$ and later votes for another candidate `B` in term $T'$, `E` cannot collect a quorum of votes from $\text{Nodes} \setminus M$ (since $|M| \ge q \implies |\text{Nodes} \setminus M| < q$), so two leaders can **never** be elected in $T'$.
 
 ### Verification & Defense-in-Depth
 - **Inductive proof** holds for all cluster sizes $N \ge 3$ and across arbitrary sequences of multiple repairs.
 - **Exhaustive 5-node BFS model checker** (250,000 reachable states): **0** Election Safety or Leader Completeness violations with `repair_begin` enabled (whereas removing `repair_begin` immediately produces a split-brain counterexample in 1,921 states).
-- **Defense-in-depth preserved in code:** When $\ge 2$ of $D$'s 3 local `DB1`s agree on `(current_term, voted_for)`, `RepairTarget` still records that election state in `.repair` and restores it across all 3 `DB1`s during `finalizeRepair` if it is ahead of the donated `DB1`. When $< 2$ agree, online repair still completes safely via the `repair_begin` quorum barrier without requiring `N - 1` replies or an all-nodes reboot.
+- **Defense-in-depth preserved in code:** When $\ge 2$ of `D`'s 3 local `DB1`s agree on `(current_term, voted_for)`, `RepairTarget` still records that election state in `.repair` and restores it across all 3 `DB1`s during `finalizeRepair` if it is ahead of the donated `DB1`. When $< 2$ agree, online repair still completes safely via the `repair_begin` quorum barrier without requiring `N - 1` replies or an all-nodes reboot.
 - **Blank-disk and partial-wipe replacement enforced by default:** When all 4 local database files (`1a`, `1b`, `1c`, `2`) are missing and `FT_FIRST_EVER` is unset (the default), `Gate` refuses pristine cold bootstrap and routes directly into `RepairTarget` (`REPAIR_OUTSIDE`), and `Gate` passes `firstEver` into `Open` so `inspect_locals` / `checkLocals` also rejects partial-wipe empty or pristine-only files into online repair (`REPAIR_CORRUPT`) unless `FT_FIRST_EVER=1`, guaranteeing every wiped member passes through the `repair_begin` quorum barrier. Leaving `FT_FIRST_EVER=1` set once all 4 database files exist fails loudly with `MONSTER_ILLEGAL`.
 
 ---
