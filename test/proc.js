@@ -66,7 +66,7 @@ function fixture(opts={}) {
     input(i, type, fields={}) {
       return this.request(i, {
         type, tickCount: procs[i].tickCount + 1n,
-        ...(type === 'start' ? { pageCount: 3 } : {}),
+        ...(type === 'start' ? { frame: wire.encodeFrame({ type: 'ack', cid: rpcId('ready'), pageCount: 3 }) } : {}),
         timems: procs[i].executor.timems, ...fields,
       })
     },
@@ -446,7 +446,7 @@ test('Proc treats CMD insert failures as fatal for local and forwarded commands'
       f.input(0, 'apply_result', { frame: wire.encodeFrame({
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
-        outcomes: [],
+        outcomes: [], patchsetHash: Buffer.alloc(16),
       }) })
       t.equal(proc.engine.appliedSeq, 0n, 'real election no-op and setup completed')
       proc.db.exec(`
@@ -485,7 +485,7 @@ test('Proc independently matches Apply replies to the original execution identit
       const proc = f.procs[0]
       const reply = { type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: 0n, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
-        outcomes: [],
+        outcomes: [], patchsetHash: Buffer.alloc(16),
       }
       if (kind === 'missing tick') { delete reply.tickCount }
       if (kind === 'delivery tick') { reply.tickCount = proc.tickCount + 1n }
@@ -857,6 +857,7 @@ test('Proc rejects malformed inputs, input reordering, and clock regressions', (
     [{ tickCount: 1n, timems: 5 }, Err.MONSTER_ILLEGAL],
     [{ tickCount: 3n, timems: 5 }, Err.MONSTER_ILLEGAL],
     [{ tickCount: 2n, timems: 4 }, Err.MONSTER_ILLEGAL],
+    [{ tickCount: 2n, timems: 5 + 15_001 }, Err.MONSTER_ILLEGAL],
   ]) {
     const f = fixture().startup()
     try {
@@ -873,6 +874,15 @@ test('Proc rejects malformed inputs, input reordering, and clock regressions', (
       t.equal(f.procs[0].tickCount, 1n, 'rejected input cannot advance the clock')
     } finally { f.cleanup() }
   }
+  const f = fixture({ electionTimeout: 100, localTimeout: 200 }).startup()
+  try {
+    f.input(0, 'start', { timems: 50_000 })
+    t.equal(f.input(0, 'tick', { timems: 51_000 }).type, 'ack', 'step at max(10*electionTimeout, 2*localTimeout) succeeds')
+    const reply = f.input(0, 'tick', { timems: 52_001 })
+    t.equal(reply?.type, 'err')
+    t.equal(reply?.code, Err.MONSTER_ILLEGAL, 'step above bound fails fatally')
+    t.notOk(f.procs[0].isOpen)
+  } finally { f.cleanup() }
   t.end()
 })
 

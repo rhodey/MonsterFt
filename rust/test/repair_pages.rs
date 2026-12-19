@@ -349,8 +349,12 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
     log.db()
         .unwrap()
         .execute(
-            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?",
-            params![hash.as_slice(), [0u8; 16].as_slice()],
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
+            params![
+                hash.as_slice(),
+                boundary.receipt.entry_hash.unwrap().as_slice(),
+                [0u8; 16].as_slice()
+            ],
         )
         .unwrap();
     log.close().unwrap();
@@ -377,7 +381,7 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
         ..db1
     };
     assert_eq!(
-        validate_repair(&base, &wrong, &manifest, &boundary, &active)
+        finalize_repair(&base, &wrong, &manifest, &boundary, &active)
             .await
             .unwrap_err()
             .code,
@@ -388,7 +392,7 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
         .execute("UPDATE items SET value=? WHERE id=0", [vec![42; 2500]])
         .unwrap();
     drop(damage);
-    let bad_db2 = validate_repair(&base, &db1, &manifest, &boundary, &active)
+    let bad_db2 = finalize_repair(&base, &db1, &manifest, &boundary, &active)
         .await
         .unwrap_err();
     assert_eq!(bad_db2.code, Some(Code::RepairFailed));
@@ -402,7 +406,7 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
     }
     copy(&data, &paths.apply, true, false).await;
     assert_eq!(
-        validate_repair(&base, &db1, &manifest, &boundary, &active)
+        finalize_repair(&base, &db1, &manifest, &boundary, &active)
             .await
             .unwrap(),
         boundary.receipt
@@ -420,4 +424,170 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
     assert_eq!(generations[1], generations[2]);
     remove_repair_marker(&base).unwrap();
     assert!(read_repair_marker(&base).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn preserved_election_enforces_two_of_three_and_restores_across_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("node");
+    let paths = storage::database_paths(&base).unwrap();
+    let donor = dir.path().join("donor");
+    let db2 = seed(&donor, 10, 4096, 0, 2500);
+    let entry = b"repair boundary".to_vec();
+    let hash = storage::digest_entry(3, &entry);
+    db2.execute(
+        "UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?",
+        params![
+            storage::digest_entry(3, &[]).as_slice(),
+            [0u8; 16].as_slice()
+        ],
+    )
+    .unwrap();
+    let boundary = RepairBoundary {
+        seq: 1,
+        hash,
+        receipt: storage::read_apply(&db2).unwrap(),
+    };
+    drop(db2);
+
+    let mut log = SqliteLog::new(dir.path().join("db1"), 16).unwrap();
+    log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
+    log.append(
+        &LogEntry {
+            term: 3,
+            entry: vec![],
+        },
+        None,
+    )
+    .unwrap();
+    log.append(
+        &LogEntry {
+            term: 3,
+            entry: entry.clone(),
+        },
+        None,
+    )
+    .unwrap();
+    log.election(3, Some("leader".into())).unwrap();
+    log.db()
+        .unwrap()
+        .execute(
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
+            params![
+                boundary.hash.as_slice(),
+                boundary.receipt.entry_hash.unwrap().as_slice(),
+                boundary.receipt.local_digest.unwrap().as_slice()
+            ],
+        )
+        .unwrap();
+    log.close().unwrap();
+
+    let db1_image = RepairImage::pin(dir.path().join("db1"), false).unwrap();
+    let db1 = Db1Manifest {
+        page_size: db1_image.info().page_size,
+        page_count: db1_image.info().page_count,
+        digest: db1_digest(&db1_image, &active).await.unwrap(),
+    };
+    let data = RepairImage::pin(&donor, true).unwrap();
+    let inventory = data.inventory(8, &active).await.unwrap();
+    let manifest = Db2Manifest {
+        page_count: inventory.page_count,
+        group_pages: 8,
+        hashes: inventory.hashes,
+    };
+
+    // 1. 2 agreeing DB1s preserve election even when 3rd DB1 is corrupt.
+    for role in ProcRole::ALL {
+        copy(&db1_image, paths.proc(role), true, false).await;
+    }
+    for role in [ProcRole::A, ProcRole::B] {
+        let db = Connection::open(paths.proc(role)).unwrap();
+        db.execute(
+            "UPDATE raft_election SET current_term=4, voted_for='peer-e' WHERE id=1",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::write(&paths.proc_c, b"corrupt db1").unwrap();
+    let preserved = read_preserved_election(&base).unwrap();
+    assert_eq!(preserved.term, 4);
+    assert_eq!(preserved.voted_for.as_deref(), Some("peer-e"));
+
+    // 2. Only 1 readable DB1 returns None (strict 2-of-3 modality).
+    std::fs::write(&paths.proc_b, b"corrupt db1").unwrap();
+    assert!(read_preserved_election(&base).is_none());
+
+    // 3. Existing marker carries preserved election across mid-install crashes.
+    write_repair_marker(
+        &base,
+        &monsterft::Value::Map(vec![(
+            "election".into(),
+            monsterft::Value::Map(vec![
+                ("term".into(), 4.into()),
+                ("votedFor".into(), "peer-e".into()),
+            ]),
+        )]),
+    )
+    .unwrap();
+    for role in ProcRole::ALL {
+        copy(&db1_image, paths.proc(role), true, false).await;
+    }
+    let from_marker = read_preserved_election(&base).unwrap();
+    assert_eq!(from_marker.term, 4);
+    assert_eq!(from_marker.voted_for.as_deref(), Some("peer-e"));
+
+    // 4. finalize_repair_with_election restores higher local election into all 3 DB1s.
+    copy(&data, &paths.apply, true, false).await;
+    finalize_repair_with_election(
+        &base,
+        &db1,
+        &manifest,
+        &boundary,
+        Some(&from_marker),
+        &active,
+    )
+    .await
+    .unwrap();
+    for role in ProcRole::ALL {
+        let state = storage::read_database(paths.proc(role), storage::read_state).unwrap();
+        assert_eq!(state.election.term, 4);
+        assert_eq!(state.election.voted_for.as_deref(), Some("peer-e"));
+    }
+
+    // 5. Lower local election does not roll back donated election.
+    for role in ProcRole::ALL {
+        copy(&db1_image, paths.proc(role), true, false).await;
+    }
+    copy(&data, &paths.apply, true, false).await;
+    let older = monsterft::log::Election {
+        term: 2,
+        voted_for: Some("old-peer".into()),
+    };
+    finalize_repair_with_election(&base, &db1, &manifest, &boundary, Some(&older), &active)
+        .await
+        .unwrap();
+    for role in ProcRole::ALL {
+        let state = storage::read_database(paths.proc(role), storage::read_state).unwrap();
+        assert_eq!(state.election.term, 3);
+        assert_eq!(state.election.voted_for.as_deref(), Some("leader"));
+    }
+
+    // 6. Equal term with local vote preserves local voted_for.
+    for role in ProcRole::ALL {
+        copy(&db1_image, paths.proc(role), true, false).await;
+    }
+    copy(&data, &paths.apply, true, false).await;
+    let same_term = monsterft::log::Election {
+        term: 3,
+        voted_for: Some("peer-e".into()),
+    };
+    finalize_repair_with_election(&base, &db1, &manifest, &boundary, Some(&same_term), &active)
+        .await
+        .unwrap();
+    for role in ProcRole::ALL {
+        let state = storage::read_database(paths.proc(role), storage::read_state).unwrap();
+        assert_eq!(state.election.term, 3);
+        assert_eq!(state.election.voted_for.as_deref(), Some("peer-e"));
+    }
+    remove_repair_marker(&base).unwrap();
 }

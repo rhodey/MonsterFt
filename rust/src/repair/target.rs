@@ -486,11 +486,23 @@ impl RepairTarget {
     ) -> Result<()> {
         self.check()?;
         let settings = self.0.borrow().prepared.settings.clone();
+        let election = pages::read_preserved_election(&settings.database_path);
+        let election_value = match &election {
+            Some(election) => map(vec![
+                ("term", election.term.into()),
+                (
+                    "votedFor",
+                    election.voted_for.as_deref().map_or(Value::Nil, Into::into),
+                ),
+            ]),
+            None => Value::Nil,
+        };
         pages::write_repair_marker(
             &settings.database_path,
             &map(vec![
                 ("session", value(&status.session)?),
                 ("boundary", value(&status.boundary)?),
+                ("election", election_value),
             ]),
         )?;
         self.yield_work().await?;
@@ -586,7 +598,7 @@ impl RepairTarget {
         self.check()?;
         db2.finish(status.db2.info.page_count)?;
         self.yield_work().await?;
-        pages::validate_repair(
+        pages::finalize_repair_with_election(
             &settings.database_path,
             &Db1Manifest {
                 page_size: status.db1.page_size,
@@ -599,6 +611,7 @@ impl RepairTarget {
                 hashes: status.db2.hashes.clone(),
             },
             &status.boundary,
+            election.as_ref(),
             &|| self.check(),
         )
         .await?;

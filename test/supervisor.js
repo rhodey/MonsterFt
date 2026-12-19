@@ -79,6 +79,7 @@ function harness(options = {}) {
     }
     gate = new Gate('a', ['a', 'b', 'c'], () => {}, localSend, {
       tickInterval: 10_000, localTimeout: 100, applyTimeout: 100,
+      firstEver: true,
       ...options.gateOptions,
     })
     if (options.repair) { gate.repair = (context) => options.repair(run, context) }
@@ -394,7 +395,7 @@ test('Supervisor graceful close releases real SQLite owners and reopens retained
         .map((row) => Buffer.from(row.value).toString())
     } finally { db.close() }
   }
-  const open = async () => {
+  const open = async (firstEver = false) => {
     current = new Map(ids.map((id) => {
       const supervisor = new Supervisor(async () => {
         const base = path.join(directory, id)
@@ -405,7 +406,7 @@ test('Supervisor graceful close releases real SQLite owners and reopens retained
         const gate = new Gate(id, ids,
           (to, frame) => current.get(to)?.gate?.onReceive(frame),
           (to, frame) => local.send(to, frame), {
-            tickInterval: 5, localTimeout: 3_000, applyTimeout: 3_000,
+            tickInterval: 5, localTimeout: 3_000, applyTimeout: 3_000, firstEver,
           })
         gate.on('error', (error) => errors.push(error))
         gate.on('close', () => { run.closed = true })
@@ -445,7 +446,7 @@ test('Supervisor graceful close releases real SQLite owners and reopens retained
     'real owner cluster leader', 10_000)
   }
   try {
-    const first = await open()
+    const first = await open(true)
     t.ok(sidecars.every((file) => fs.existsSync(file)), 'each live SQLite owner has WAL and SHM files')
     t.equal((await first.append(Buffer.from('retained')))[1], 'retained')
     await until(() => ids.every((id) => values(id).includes('retained')), 'retained work on every Apply')
@@ -500,6 +501,7 @@ test('real startup database failures reach Gate over IPC before coordinated owne
         return local.send(to, frame)
       }, {
         localTimeout: 3_000,
+        firstEver: fault === 'DB2',
         beforeRepair(context) {
           callbacks += 1
           t.equal(context.reason.code, Err.REPAIR_CORRUPT, `${fault}: startup failure requests repair`)
@@ -1456,6 +1458,164 @@ test('Supervisor retries invalid setup, handles drain/close ordering, avoids dup
       t.equal(first.cleaned, 1)
       t.deepEqual(h.errors, [])
     } finally { await h.supervisor.close() }
+  }
+  t.end()
+})
+
+test('Supervisor retries single-Proc runtime REPAIR_CORRUPT locally once before escalating to online repair', async (t) => {
+  const directory = fs.mkdtempSync('/tmp/monsterft-supervisor-local-corrupt-')
+  try {
+    // 1. One transient single-Proc runtime REPAIR_CORRUPT heals via local restart with 0 beforeRepair calls.
+    {
+      const base = path.join(directory, 'local')
+      const paths = databasePaths(base)
+      const repairSettings = {
+        databasePath: base,
+        repairPages: 4, repairTimeout: 5_000, rpcTimeout: 450, retryms: 50,
+      }
+      let injected = false
+      let callbacks = 0
+      const h = harness({
+        gateOptions: { tickInterval: 10, beforeRepair() { callbacks += 1; return false } },
+        local(run, to, message, reply) {
+          if (message.type === 'hello' && to !== 'apply') {
+            reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings })
+            return true
+          }
+          if (message.type === 'open') {
+            fs.writeFileSync(paths[to], 'created')
+            return false
+          }
+          if (injected || run.number !== 0 || to !== 'procB' || message.type !== 'tick') { return false }
+          injected = true
+          reply(to, {
+            type: 'err', cid: message.cid,
+            error: wire.errorToWire(new Err.ErrorWithCode('single DB1 corrupt', Err.REPAIR_CORRUPT, 11)),
+          })
+          return true
+        },
+      })
+      try {
+        await h.supervisor.open()
+        await until(() => h.opens.length === 2, 'local restart after single-Proc runtime REPAIR_CORRUPT')
+        t.equal(callbacks, 0, 'single-Proc runtime REPAIR_CORRUPT tries local restart before online repair')
+      } finally { await h.supervisor.close() }
+    }
+
+    // 2. Repeated runtime Proc REPAIR_CORRUPT at the same (term, commitSeq) escalates to beforeRepair.
+    {
+      const base = path.join(directory, 'escalate')
+      const paths = databasePaths(base)
+      const repairSettings = {
+        databasePath: base,
+        repairPages: 4, repairTimeout: 5_000, rpcTimeout: 450, retryms: 50,
+      }
+      let callbacks = 0
+      const h = harness({
+        gateOptions: { tickInterval: 10, beforeRepair() { callbacks += 1; return false } },
+        local(run, to, message, reply) {
+          if (message.type === 'hello' && to !== 'apply') {
+            reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings })
+            return true
+          }
+          if (message.type === 'open') {
+            fs.writeFileSync(paths[to], 'created')
+            return false
+          }
+          if (to !== 'procB' || message.type !== 'tick') { return false }
+          reply(to, {
+            type: 'err', cid: message.cid,
+            error: wire.errorToWire(new Err.ErrorWithCode('persistent corrupt', Err.REPAIR_CORRUPT, 11)),
+          })
+          return true
+        },
+      })
+      try {
+        await h.supervisor.open()
+        await until(() => h.supervisor.isStopped, 'escalation to beforeRepair on repeated runtime REPAIR_CORRUPT')
+        t.equal(h.runs.length, 2, 'one local restart attempted before escalating')
+        t.equal(callbacks, 1, 'second runtime REPAIR_CORRUPT at same (term, commitSeq) escalates to online repair')
+      } finally { await h.supervisor.close() }
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  t.end()
+})
+
+test('Supervisor drains late REPAIR_CORRUPT frame when child exit beats IPC', async (t) => {
+  const repairSettings = {
+    databasePath: '/tmp/monsterft-supervisor-late-corrupt',
+    repairPages: 4, repairTimeout: 5_000, rpcTimeout: 450, retryms: 50,
+  }
+  let callbacks = 0
+  let delivered = false
+  const h = harness({
+    gateOptions: { tickInterval: 10, beforeRepair() { callbacks += 1; return false } },
+    local(run, to, message, reply) {
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, { type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings })
+        return true
+      }
+      if (to === 'procB' && message.type === 'open') {
+        // Simulate SIGCHLD arriving BEFORE the child's REPAIR_CORRUPT frame reaches Gate.
+        run.children.get('procB').kill('SIGKILL')
+        setTimeout(() => {
+          delivered = true
+          reply(to, {
+            type: 'err', cid: message.cid,
+            error: wire.errorToWire(new Err.ErrorWithCode('late startup corrupt', Err.REPAIR_CORRUPT, 11)),
+          })
+        }, 5)
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    const err = await h.supervisor.open().catch((e) => e)
+    t.ok(delivered, 'late REPAIR_CORRUPT frame was drained before transport teardown')
+    t.equal(callbacks, 1, 'Supervisor invoked beforeRepair instead of infinite restart loop')
+    t.ok(h.supervisor.isStopped)
+    t.ok(err instanceof Error)
+  } finally { await h.supervisor.close() }
+  t.end()
+})
+
+test('Supervisor clears firstEver on replacement Gate after initial open succeeds', async (t) => {
+  const directory = fs.mkdtempSync('/tmp/monsterft-sup-first-ever-')
+  const base = path.join(directory, 'node')
+  const paths = databasePaths(base)
+  const repairSettings = {
+    databasePath: base, repairPages: 4, repairTimeout: 5_000, rpcTimeout: 450, retryms: 50,
+  }
+  const firstEvers = []
+  const h = harness({
+    gateOptions: { tickInterval: 10 },
+    local(run, to, message, reply) {
+      if (message.type === 'hello') {
+        if (to === 'procA') { firstEvers.push(run.gate._firstEver) }
+        reply(to, {
+          type: 'ack', cid: message.cid,
+          ...(to === 'apply' ? {} : { appendTimeout: 1_500, repair: repairSettings }),
+        })
+        return true
+      }
+      if (message.type === 'open') {
+        fs.writeFileSync(paths[to], 'created')
+        return false
+      }
+      return false
+    },
+  })
+  try {
+    await h.supervisor.open()
+    h.runs[0].children.get('apply').kill('SIGKILL')
+    await until(() => h.opens.length >= 2 && h.runs[1]?.gate?.isOpen, 'replacement Gate opens cleanly', 5_000)
+    t.deepEqual(firstEvers, [true, false],
+      'Supervisor clears firstEver before opening replacement Gate on existing database files')
+    t.equal(h.runs[1].gate._repairReason, null)
+  } finally {
+    await h.supervisor.close()
+    fs.rmSync(directory, { recursive: true, force: true })
   }
   t.end()
 })

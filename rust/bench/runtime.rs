@@ -176,6 +176,7 @@ pub async fn setup(
             local_send,
             GateOptions {
                 tick_interval: std::time::Duration::from_millis(config.tick_ms),
+                first_ever: Some(true),
                 ..Default::default()
             },
         )?;

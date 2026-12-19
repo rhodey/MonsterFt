@@ -20,7 +20,7 @@ for (const phase of ['cmd', 'sync']) {
       if (phase === 'sync') {
         const committed = ack(f, page(submitted))
         f.complete(messages(committed, 'execute', 'apply')[0])
-        const decided = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.alloc(16) }, 'b')
+        const decided = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.from(f.state().meta.applied_local_digest) }, 'b')
         t.equal(client(decided)[0].type, 'ack', 'outcome agreement already answered the caller')
       }
       const command = engine.leaderCommand
@@ -48,7 +48,7 @@ for (const phase of ['cmd', 'sync']) {
       if (phase === 'cmd') {
         const executed = f.complete(messages(committed, 'execute', 'apply')[0])
         t.equal(client(executed).length, 0)
-        const decided = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.alloc(16) }, 'b')
+        const decided = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.from(f.state().meta.applied_local_digest) }, 'b')
         t.equal(client(decided).length, 0, 'late outcome agreement cannot settle the caller twice')
         ack(f, page(decided))
       }

@@ -8,8 +8,14 @@ import * as utilr from './repair/utilr.js'
 const requestSchema = z.looseObject({ type: z.string(), cid: schemas.cid })
 const helloSchema = requestSchema.extend({ type: z.literal('hello'), seed: schemas.seed })
 const requestSchemas = {
-  Proc: requestSchema.extend({ type: z.enum(['open', 'capture', 'adopt', 'reconcile', 'close']) }),
-  Apply: requestSchema.extend({ type: z.enum(['open', 'ready', 'close']) }),
+  Proc: requestSchema.extend({
+    type: z.enum(['open', 'capture', 'adopt', 'reconcile', 'close']),
+    firstEver: z.boolean().optional(),
+  }),
+  Apply: requestSchema.extend({
+    type: z.enum(['open', 'ready', 'close']),
+    firstEver: z.boolean().optional(),
+  }),
 }
 const ackErrSchema = requestSchema.extend({ type: z.enum(['ack', 'err']) })
 const clientAckErrSchema = z.looseObject({
@@ -17,6 +23,9 @@ const clientAckErrSchema = z.looseObject({
 })
 const applyReplySchema = requestSchema.extend({
   type: z.enum(['ack', 'err']), tickCount: schemas.tickCount,
+})
+const readyAckSchema = requestSchema.extend({
+  type: z.literal('ack'), pageCount: z.number().int().min(1).max(0xfffffffe),
 })
 const completionSchema = z.looseObject({ tickCount: schemas.tickCount })
 const outcomeCode = z.number().int().nullable()
@@ -73,7 +82,7 @@ const inputSchema = requestSchema.extend({
   tickCount: schemas.tickCount, timems: schemas.timems,
 })
 const inputSchemas = {
-  start: inputSchema.extend({ pageCount: pageCountSchema }), tick: inputSchema,
+  start: inputSchema.extend({ frame: schemas.buffer }), tick: inputSchema,
   cluster_message: inputSchema.extend({ frame: schemas.buffer }),
   append: inputSchema.extend({
     clientId: schemas.cid, items: z.array(schemas.buffer).min(1),
@@ -211,16 +220,17 @@ const digestEntry = (term, buffer) => {
   return buffer === null ? hash(prefix) : hashParts(prefix, buffer)
 }
 
-const digestCmd = (term, seq, patchset, outcomes) =>
-  hash(wire.encodePayload([term, seq, patchset, outcomesWire(outcomes, false)]))
+const EMPTY_PATCHSET_HASH = hash(Buffer.alloc(0))
+const digestCmd = (term, seq, patchsetHash, outcomes) =>
+  hash(wire.encodePayload([term, seq, patchsetHash, outcomesWire(outcomes, false)]))
 
-const digestWireCmd = (term, seq, patchset, outcomes) => hash(wire.encodePayload([
-  term, seq, patchset,
+const digestWireCmd = (term, seq, patchsetHash, outcomes) => hash(wire.encodePayload([
+  term, seq, patchsetHash,
   outcomes.map((item) => item[0] === 0 ? item : item.slice(0, 4)),
 ]))
 
 const normalizeKeepOptions = (opts) => {
-  const { keepTarget = 100_000, keepTrigger = 102_000 } = opts
+  const { keepTarget = 400_000, keepTrigger = 410_000 } = opts
   if (keepTarget === 0) { return null }
   for (const [name, value] of Object.entries({ keepTarget, keepTrigger })) {
     if (!Number.isSafeInteger(value)) {
@@ -256,8 +266,17 @@ const validateOutcomeRequestMsg = (msg) =>
 const validateOutcomeMsg = (msg) =>
   validate(monsterSchemas.outcomeReport, msg, 'outcome')
 
-const commandBytes = (items, nodes) =>
-  items.reduce((total, item) => total + item.byteLength + 5, 64 + 9 * nodes)
+function commandBytes(items, nodes) {
+  let maxNodeIdBytes = 0
+  for (const id of nodes) {
+    const bytes = Buffer.byteLength(id, 'utf8')
+    if (bytes > maxNodeIdBytes) { maxNodeIdBytes = bytes }
+  }
+  return items.reduce(
+    (total, item) => total + item.byteLength + 5,
+    256 + 2 * maxNodeIdBytes + 9 * nodes.length,
+  )
+}
 
 function validateCommandResult(message, count, lengthCode = Err.MONSTER_ILLEGAL) {
   validate(commandResultSchema, message, 'command result')
@@ -419,16 +438,31 @@ function validateEvent(message, nodes, id) {
 }
 
 function parseProcRequest(message, id, nodes) {
-  const parsed = { message, clusterMessage: null, applyReply: null, warning: null }
+  const parsed = {
+    message, clusterMessage: null, applyReply: null, repairReply: null, pageCount: null, warning: null,
+  }
   if (!isInputType(message?.type)) {
     validateRequest(message, 'Proc')
     return parsed
   }
   validate(inputSchemas[message.type], message, 'Proc input')
+  if (message.type === 'start') {
+    // Gate has checked this frame already; a later checksum failure is local.
+    const payload = wire.verifyFrame(message.frame)
+    const reply = validate(readyAckSchema, wire.decodePayload(payload), 'Proc start ready')
+    parsed.pageCount = reply.pageCount
+    return parsed
+  }
   if (message.type === 'apply_result') {
     // Gate has checked this frame already; a later checksum failure is local.
     const payload = wire.verifyFrame(message.frame)
     parsed.applyReply = validate(applyReplySchema, wire.decodePayload(payload), 'Proc apply_result')
+    return parsed
+  }
+  if (message.type.startsWith('repair_db2_') && message.type.endsWith('_result')) {
+    // Gate has checked this frame already; a later checksum failure is local.
+    const payload = wire.verifyFrame(message.frame)
+    parsed.repairReply = utilr.parseRepairApplyReply(message.type, wire.decodePayload(payload))
     return parsed
   }
   if (message.type !== 'cluster_message') { return parsed }
@@ -451,7 +485,7 @@ export {
   monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
-  asBuffer, outcomesWire, outcomesPublic, digestCmd, digestWireCmd, assertEncodable,
+  asBuffer, outcomesWire, outcomesPublic, EMPTY_PATCHSET_HASH, digestCmd, digestWireCmd, assertEncodable,
   digestEntry, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,

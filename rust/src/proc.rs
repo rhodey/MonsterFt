@@ -45,6 +45,7 @@ pub struct Proc {
     pub store: ProtocolStore,
     pub diagnostics: Diagnostics,
     options: Options,
+    max_time_step: u64,
     local_send: SendFrame,
     startup: Option<Startup>,
     engine: Option<Engine>,
@@ -89,6 +90,12 @@ impl Proc {
         let store = ProtocolStore::new(role, base.as_ref(), options.iter_step)?;
         let repair1 = RepairDb1::new(store.paths.proc(role));
         let startup = Startup::new(base.as_ref(), &options.protocol);
+        let local_ms = u64::try_from(options.local_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max_time_step = options
+            .protocol
+            .election_timeout
+            .saturating_mul(10)
+            .max(local_ms.saturating_mul(2));
         Ok(Self {
             role,
             id,
@@ -97,6 +104,7 @@ impl Proc {
             store,
             diagnostics: Diagnostics::default(),
             options,
+            max_time_step,
             local_send,
             startup: Some(startup),
             engine: None,
@@ -129,10 +137,10 @@ impl Proc {
     }
 
     pub fn close(&mut self) -> Result<()> {
-        self.close_with(None)
+        self.close_with(None, None)
     }
 
-    fn close_with(&mut self, error: Option<Error>) -> Result<()> {
+    fn close_with(&mut self, error: Option<Error>, reply: Option<LocalReply>) -> Result<()> {
         if self.stopped {
             return self.close_error.clone().map_or(Ok(()), Err);
         }
@@ -149,6 +157,11 @@ impl Proc {
         if self.close_error.is_none() {
             self.close_error = store_error;
         }
+        // Send best-effort fatal ERR after closing storage and before local error
+        // listeners run (a child owner may exit synchronously inside an error listener).
+        if let Some(reply) = reply {
+            self.send_best_effort(reply);
+        }
         if let Some(error) = error {
             self.diagnostics.error(&error);
         }
@@ -161,11 +174,15 @@ impl Proc {
     }
 
     fn fatal(&mut self, error: Error) {
+        self.fatal_with_reply(error, None);
+    }
+
+    fn fatal_with_reply(&mut self, error: Error, reply: Option<LocalReply>) {
         if self.stopped {
             return;
         }
         self.fatal_error = Some(error.clone());
-        let _ = self.close_with(Some(error));
+        let _ = self.close_with(Some(error), reply);
     }
 
     fn warn(&mut self, error: Error) {
@@ -269,8 +286,8 @@ impl Proc {
     fn prepare_input(&self, input: &OrderedInput) -> Result<(Task, Option<Error>)> {
         input.validate()?;
         let task = match &input.input {
-            Input::Start { page_count } => Task::Start {
-                page_count: *page_count,
+            Input::Start { frame } => Task::Start {
+                page_count: local::decode_start_frame(frame)?,
             },
             Input::Tick => Task::Tick,
             Input::Append { client_id, items } => Task::Submit {
@@ -291,6 +308,7 @@ impl Proc {
                         tick_count,
                         receipt,
                         outcomes,
+                        patchset_hash,
                         ..
                     } => {
                         let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
@@ -310,6 +328,9 @@ impl Proc {
                             })?,
                             outcomes: outcomes.ok_or_else(|| {
                                 Error::new(Code::RpcIllegal, "Apply outcomes missing")
+                            })?,
+                            patchset_hash: patchset_hash.ok_or_else(|| {
+                                Error::new(Code::RpcIllegal, "Apply patchsetHash missing")
                             })?,
                         })
                     }
@@ -335,7 +356,7 @@ impl Proc {
                     }
                 }
             }
-            Input::Repair(input) => Task::Repair(RepairTask::Input(input.clone())),
+            Input::Repair(input) => Task::Repair(RepairTask::Input(input.decode()?)),
             Input::ClusterMessage { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.
                 let payload = wire::verify_frame(frame)?;
@@ -399,6 +420,12 @@ impl Proc {
             return Err(Error::new(
                 Code::MonsterIllegal,
                 "Proc input order is illegal",
+            ));
+        }
+        if self.tick_count >= 1 && input.timems - self.executor.timems() > self.max_time_step {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Proc clock step exceeded bound",
             ));
         }
         self.tick_count = input.tick_count;
@@ -490,14 +517,12 @@ impl Proc {
                 } else {
                     error
                 };
-                self.fatal(error.clone());
-                if input.cid >= 1 {
-                    self.send_best_effort(LocalReply::Err {
-                        cid: input.cid,
-                        error: error.without_stack(),
-                        tick_count: Some(input.tick_count),
-                    });
-                }
+                let reply = (input.cid >= 1).then(|| LocalReply::Err {
+                    cid: input.cid,
+                    error: error.clone().without_stack(),
+                    tick_count: Some(input.tick_count),
+                });
+                self.fatal_with_reply(error, reply);
                 return Ok(());
             }
             // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
@@ -522,6 +547,7 @@ impl Proc {
             state: None,
             receipt: None,
             outcomes: None,
+            patchset_hash: None,
             page_count: None,
             append_timeout: None,
             repair: None,
@@ -608,29 +634,29 @@ impl Proc {
         match processed {
             Ok(Ok(())) => (),
             Ok(Err(error)) => {
-                let error = if error.is_corruption() {
-                    error.with_code(Code::RepairCorrupt)
-                } else {
-                    error
-                };
-                self.fatal(error.clone());
-                if let Some(cid) = reply_cid {
-                    self.send_best_effort(LocalReply::Err {
+                if !self.stopped {
+                    let error = if error.is_corruption() {
+                        error.with_code(Code::RepairCorrupt)
+                    } else {
+                        error
+                    };
+                    let reply = reply_cid.map(|cid| LocalReply::Err {
                         cid,
-                        error: error.without_stack(),
+                        error: error.clone().without_stack(),
                         tick_count: None,
                     });
+                    self.fatal_with_reply(error, reply);
                 }
             }
             Err(panic) => {
-                let error = panic_error(panic);
-                self.fatal(error.clone());
-                if let Some(cid) = reply_cid {
-                    self.send_best_effort(LocalReply::Err {
+                if !self.stopped {
+                    let error = panic_error(panic);
+                    let reply = reply_cid.map(|cid| LocalReply::Err {
                         cid,
-                        error: error.without_stack(),
+                        error: error.clone().without_stack(),
                         tick_count: None,
                     });
+                    self.fatal_with_reply(error, reply);
                 }
             }
         }

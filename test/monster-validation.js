@@ -6,24 +6,24 @@ import { Executor } from '../src/executor.js'
 import { Random } from '../src/random.js'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { readDatabase, readState } from '../src/storage.js'
-import { isFwdCmdAck } from '../src/utilm.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd, isFwdCmdAck } from '../src/utilm.js'
 import { encodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
-const digest = Buffer.alloc(16, 7)
+const digest = digestWireCmd(1n, 1n, EMPTY_PATCHSET_HASH, [[0, 'ok']])
 const sync = (fields={}) => ({
   type: 'sync', cmdSeq: 1n, quorum: true, digest, agree: ['a', 'b'], disagree: [], ...fields,
 })
 function pending(f) {
   const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }))
-  f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)
+  f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']])
 }
 const page = (r) => messages(r, 'append', 'b').find((msg) => msg.data)
 const ack = (f, msg, from='b') => f.rpc({ type: 'ack', cid: msg.cid, term: msg.term, seq: msg.seqP + 1n }, from)
 function active(f) {
   const request = f.input('append', { clientId: rpcId('user'), items: [Buffer.from('item')] })
   const r = ack(f, page(request))
-  f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)
+  f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']])
 }
 
 test('queued commands resume after first setup and later election no-ops', (t) => {
@@ -47,8 +47,9 @@ test('queued commands resume after first setup and later election no-ops', (t) =
       const committed = ack(f, page(released))
       const execute = messages(committed, 'execute', 'apply')[0]
       t.deepEqual(execute.items, [Buffer.from('item')])
-      f.complete(execute, [[0, 'ok']], digest)
-      const decision = f.rpc({ type: 'monster_outcome', cmdSeq: execute.seq, digest })
+      f.complete(execute, [[0, 'ok']])
+      const cmdDigest = Buffer.from(f.state().meta.applied_local_digest)
+      const decision = f.rpc({ type: 'monster_outcome', cmdSeq: execute.seq, digest: cmdDigest })
       t.deepEqual(messages(decision, 'ack', 'gate').map(({ clientId, results }) => [clientId, results]),
         [[rpcId('queued'), [[0, 'ok']]]], 'queued caller receives its command result')
       ack(f, page(decision))
@@ -74,7 +75,7 @@ test('Apply completions distinguish malformed ticks from pending execution misma
       const reply = {
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount,
         receipt: { seq: execute.seq, entry_hash: execute.entryHash, local_digest: Buffer.alloc(16) },
-        outcomes: [], ...fields,
+        outcomes: [], patchsetHash: Buffer.alloc(16), ...fields,
       }
       t.equal(f.input('apply_result', { frame: encodeFrame(reply) }), undefined, `${name}: input has no successful completion`)
       for (const proc of f.procs) {
@@ -88,12 +89,16 @@ test('Apply completions distinguish malformed ticks from pending execution misma
 
 test('Apply completion errors distinguish corrupt receipts, malformed outcomes and execution mismatches', (t) => {
   for (const {
-    name, setup = false, receipt: fields = {}, outcomes = [[0, 'ok']], code, message,
+    name, setup = false, receipt: fields = {}, outcomes = [[0, 'ok']], patchsetHash, code, message,
   } of [
     { name: 'malformed receipt hash', receipt: { entry_hash: Buffer.alloc(15) },
       code: Err.REPAIR_CORRUPT },
+    { name: 'missing patchsetHash', patchsetHash: null, code: Err.RPC_ILLEGAL },
+    { name: 'wrong-size patchsetHash', patchsetHash: Buffer.alloc(15), code: Err.RPC_ILLEGAL },
     { name: 'nonzero setup digest', setup: true, receipt: { local_digest: digest }, outcomes: [],
       code: Err.REPAIR_CORRUPT, message: 'Apply setup receipt digest is not zero' },
+    { name: 'nonzero setup patchsetHash', setup: true, patchsetHash: Buffer.alloc(16, 1), outcomes: [],
+      code: Err.REPAIR_CORRUPT, message: 'Apply setup patchset hash is not zero' },
     { name: 'corrupt setup digest before sequence mismatch', receipt: { seq: 0n },
       code: Err.REPAIR_CORRUPT, message: 'Apply setup receipt digest is not zero' },
     { name: 'different receipt sequence', receipt: { seq: 2n },
@@ -108,6 +113,12 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
       message: 'Apply outcome count does not match execution' },
     { name: 'too many outcomes', outcomes: [[0, 'ok'], [0, 'extra']], code: Err.MONSTER_ILLEGAL,
       message: 'Apply outcome count does not match execution' },
+    { name: 'tampered fulfilled outcome', outcomes: [[0, 'tampered']], code: Err.MONSTER_ILLEGAL,
+      message: 'Apply receipt digest does not match execution outcomes' },
+    { name: 'tampered rejected outcome', outcomes: [[1, 'tampered', Err.APPLY_ERROR, null]],
+      code: Err.MONSTER_ILLEGAL, message: 'Apply receipt digest does not match execution outcomes' },
+    { name: 'mismatched patchsetHash', patchsetHash: Buffer.alloc(16, 9), code: Err.MONSTER_ILLEGAL,
+      message: 'Apply receipt digest does not match execution outcomes' },
   ]) {
     const f = protocol()
     try {
@@ -125,7 +136,11 @@ test('Apply completion errors distinguish corrupt receipts, malformed outcomes a
         receipt: { seq: execute.seq, entry_hash: execute.entryHash,
           local_digest: setup ? Buffer.alloc(16) : digest, ...fields },
         outcomes,
+        patchsetHash: patchsetHash === undefined
+          ? (setup ? Buffer.alloc(16) : EMPTY_PATCHSET_HASH)
+          : patchsetHash,
       }
+      if (patchsetHash === null) { delete reply.patchsetHash }
       f.input('apply_result', { frame: encodeFrame(reply) })
       t.equal(published.length, f.procs.length, `${name}: each Proc reports best-effort ERR`)
       t.ok(published.every(({ reply: out }) => out.type === 'err' && out.code === code),
@@ -180,10 +195,8 @@ test('committed malformed CMD and SYNC entries cannot advance Apply', (t) => {
   t.end()
 })
 
-test('SYNC membership takes precedence over the unlisted digest comparison', (t) => {
+test('unlisted SYNC members compare their local digest against entry.digest', (t) => {
   for (const [fields, expected] of [
-    [{ agree: ['a', 'b'], disagree: ['c'], digest: Buffer.alloc(16, 9) }, 0],
-    [{ agree: ['b', 'c'], disagree: ['a'] }, Err.REPAIR_OUTSIDE],
     [{ agree: ['b', 'c'], disagree: [] }, 0],
     [{ agree: ['b', 'c'], disagree: [], digest: Buffer.alloc(16, 9) }, Err.REPAIR_OUTSIDE],
   ]) {
@@ -493,5 +506,35 @@ test('applySync rejects SYNC entries with overlapping agree and disagree members
       t.equal(proc._fatalError?.code, Err.REPAIR_CORRUPT, `${proc.role} promotes overlapping SYNC to REPAIR_CORRUPT`)
     }
   } finally { f.close() }
+  t.end()
+})
+
+test('applySync rejects SYNC whose agree or disagree contradicts localDigest', (t) => {
+  const otherDigest = Buffer.from(digest)
+  otherDigest[0] ^= 1
+  for (const [name, entry, message] of [
+    ['agree contradicts local digest',
+      { type: 'sync', cmdSeq: 1n, quorum: true, digest: otherDigest, agree: ['a', 'b'], disagree: [] },
+      'SYNC agree contradicts local digest'],
+    ['disagree contradicts local digest',
+      { type: 'sync', cmdSeq: 1n, quorum: true, digest, agree: ['b', 'c'], disagree: ['a'] },
+      'SYNC disagree contradicts local digest'],
+  ]) {
+    const f = protocol().setup()
+    try {
+      pending(f)
+      const before = f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta)
+      const reply = f.rpc(append({
+        seqP: 1n, termP: 1n, commitSeq: 2n, data: [record(1n, pack(entry))],
+      }))
+      t.equal(reply, undefined, `${name}: contradictory SYNC is fatal`)
+      for (const proc of f.procs) {
+        t.equal(proc._fatalError?.code, Err.REPAIR_CORRUPT, `${name}: ${proc.role} promotes to REPAIR_CORRUPT`)
+        t.equal(proc._fatalError?.message, message, `${name}: ${proc.role} reports expected message`)
+      }
+      t.deepEqual(f.procs.map((proc) => readDatabase(f.paths[proc.role], readState).meta), before,
+        `${name}: all DB1 metadata rolls back`)
+    } finally { f.close() }
+  }
   t.end()
 })

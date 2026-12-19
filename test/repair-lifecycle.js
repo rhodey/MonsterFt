@@ -6,9 +6,11 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 import { Gate } from '../src/gate.js'
+import { MonsterProc } from '../src/proc.js'
+import { MonsterApply } from '../src/apply.js'
 import { RepairTarget, RepairInstalled } from '../src/repair/repair-target.js'
 import { createApply } from '../src/utils.js'
-import { databasePaths } from '../src/storage.js'
+import { ProtocolStore, databasePaths, openApplyDatabase } from '../src/storage.js'
 import { writeRepairMarker } from '../src/repair/repair-pages.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -374,7 +376,7 @@ test('Gate recognizes explicit repair failures throughout startup', async (t) =>
             fields = { selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' } }
           } else if (message.type === 'reconcile') { fields = { state: Buffer.alloc(16) } }
           gate.onReceive(wire.encodeFrame({ type: 'ack', cid: message.cid, ...fields }), to)
-        })
+        }, { firstEver: true })
         gate.on('error', () => {})
         const failure = await gate.open().catch((error) => error)
         t.equal(failure.code, code, `${stage}: the reported code is retained`)
@@ -482,10 +484,11 @@ test('Gate routes operation-local Apply repair failures without stopping healthy
   ]) {
     const inputs = []
     const errors = []
-    const reply = { type: 'err', cid: rpcId('release'), ...fields }
+    const reply = { type: 'err', cid: rpcId('release'), session: session(), ...fields }
+    const replyFrame = wire.encodeFrame(reply)
     let gate
     gate = new Gate('a', ['a', 'b', 'c'], () => {}, () => {
-      gate.onReceive(wire.encodeFrame(reply), 'apply')
+      gate.onReceive(replyFrame, 'apply')
     })
     gate._open = true
     gate._enqueue = (input) => inputs.push(input)
@@ -496,9 +499,9 @@ test('Gate routes operation-local Apply repair failures without stopping healthy
       } })
       gate._release(payload, wire.checksum(payload))
       await pause(0)
-      t.deepEqual(inputs, [{ type: 'repair_db2_release_result', reply: {
-        cid: reply.cid, session: session(), error: wire.errorToWire(fields.error ?? fields, false),
-      } }], 'the explicit release outcome reaches Proc')
+      t.equal(inputs.length, 1, 'the explicit release outcome reaches Proc')
+      t.equal(inputs[0].type, 'repair_db2_release_result')
+      t.ok(inputs[0].frame.equals(replyFrame), 'Gate forwards Apply release frame unchanged')
       t.ok(gate.isOpen)
       t.deepEqual(errors, [])
     } finally { gate.stop() }
@@ -510,13 +513,16 @@ test('Gate consumes inventory acceptance and orders only the explicit inventory 
   const inputs = []
   const errors = []
   let rejection = false
+  let lastRejectFrame = null
   let gate
   gate = new Gate('a', ['a', 'b', 'c'], () => {}, (_, frame) => {
     const { message } = wire.decodeFrame(frame)
     const reply = rejection
-      ? { type: 'err', cid: message.cid, code: Err.REPAIR_FAILED, message: 'snapshot unavailable' }
+      ? { type: 'err', cid: message.cid, session: message.session, code: Err.REPAIR_FAILED, message: 'snapshot unavailable' }
       : { type: 'ack', cid: message.cid, accepted: true }
-    gate.onReceive(wire.encodeFrame(reply), 'apply')
+    const encoded = wire.encodeFrame(reply)
+    if (rejection) { lastRejectFrame = encoded }
+    gate.onReceive(encoded, 'apply')
   }, { localTimeout: 20 })
   gate._open = true
   gate._enqueue = (input) => inputs.push(input)
@@ -535,16 +541,18 @@ test('Gate consumes inventory acceptance and orders only the explicit inventory 
     const outcome = { type: 'repair_db2_inventory_result', reply: {
       cid: request.cid, session: request.session, result: { pageCount: 1, hashes: Buffer.alloc(16) },
     } }
-    gate.onReceive(wire.encodeFrame(outcome), 'apply')
-    t.deepEqual(inputs, [outcome], 'asynchronous completion becomes the ordered input unchanged')
+    const outcomeFrame = wire.encodeFrame(outcome)
+    gate.onReceive(outcomeFrame, 'apply')
+    t.equal(inputs.length, 1)
+    t.equal(inputs[0].type, 'repair_db2_inventory_result')
+    t.ok(inputs[0].frame.equals(outcomeFrame), 'asynchronous completion forwards Apply frame unchanged')
     rejection = true
     request.cid = rpcId('rejected-inventory')
     release()
     await pause(0)
-    t.deepEqual(inputs[1], { type: 'repair_db2_inventory_result', reply: {
-      cid: request.cid, session: request.session,
-      error: wire.errorToWire({ code: Err.REPAIR_FAILED, message: 'snapshot unavailable' }, false),
-    } }, 'an admission error uses the same inventory outcome path')
+    t.equal(inputs.length, 2)
+    t.equal(inputs[1].type, 'repair_db2_inventory_result')
+    t.ok(inputs[1].frame.equals(lastRejectFrame), 'an admission error forwards Apply frame unchanged')
     t.ok(gate.isOpen)
   } finally { gate.stop() }
   t.end()
@@ -661,5 +669,135 @@ test('repair target validates status, discovery terms, deduplication, and page e
       t.equal(err.code, Err.RPC_ILLEGAL, 'null page element fails with RPC_ILLEGAL, not TypeError')
     } finally { target.close() }
   }
+  t.end()
+})
+
+test('Gate enforces blank-disk and existing-cluster FT_FIRST_EVER guards before open', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-first-ever-'))
+  const databasePath = path.join(directory, 'node')
+  const repair = { ...settings(), databasePath }
+  const openBlankOrFull = async (firstEver) => {
+    const requests = []
+    let gate
+    gate = new Gate('a', ['a', 'b', 'c'], () => {}, (to, frame) => {
+      const message = wire.decodeFrame(frame)
+      requests.push(message.type)
+      gate.onReceive(wire.encodeFrame({ type: 'ack', cid: message.cid,
+        ...(to === 'apply' ? {} : { repair }),
+      }), to)
+    }, firstEver === undefined ? {} : { firstEver })
+    gate.on('error', () => {})
+    try {
+      const failure = await gate.open().catch((error) => error)
+      return { failure, repairNeeded: gate.repairNeeded, requests }
+    } finally { gate.stop() }
+  }
+  try {
+    // 1. Blank disk without FT_FIRST_EVER triggers online repair without opening owners.
+    const blank = await openBlankOrFull(false)
+    t.equal(blank.failure.code, Err.REPAIR_OUTSIDE)
+    t.equal(blank.failure.message, 'blank disk requires online repair')
+    t.ok(blank.repairNeeded)
+    t.deepEqual(blank.requests, ['hello', 'hello', 'hello', 'hello'])
+    t.deepEqual(fs.readdirSync(directory), [], 'blank-disk guard creates zero database files')
+
+    // 2. All 4 files existing with FT_FIRST_EVER=1 fails loudly with MONSTER_ILLEGAL and no repair.
+    const paths = databasePaths(databasePath)
+    for (const file of Object.values(paths)) { fs.writeFileSync(file, 'existing') }
+    const prev = process.env.FT_FIRST_EVER
+    try {
+      process.env.FT_FIRST_EVER = '1'
+      const fullEnv = await openBlankOrFull(undefined)
+      t.equal(fullEnv.failure.code, Err.MONSTER_ILLEGAL)
+      t.equal(fullEnv.failure.message, 'FT_FIRST_EVER=1 cannot be set when database files already exist')
+      t.notOk(fullEnv.repairNeeded, 'existing cluster with FT_FIRST_EVER=1 does not request repair')
+      t.deepEqual(fullEnv.requests, ['hello', 'hello', 'hello', 'hello'])
+    } finally {
+      if (prev === undefined) { delete process.env.FT_FIRST_EVER } else { process.env.FT_FIRST_EVER = prev }
+    }
+    const fullOpt = await openBlankOrFull(true)
+    t.equal(fullOpt.failure.code, Err.MONSTER_ILLEGAL)
+    t.equal(fullOpt.failure.message, 'FT_FIRST_EVER=1 cannot be set when database files already exist')
+    t.notOk(fullOpt.repairNeeded)
+  } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  t.end()
+})
+
+test('partial empty or pristine files without FT_FIRST_EVER request online repair instead of cold bootstrapping', async (t) => {
+  const runCase = async (prepare) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-partial-wipe-'))
+    const databasePath = path.join(directory, 'node')
+    try {
+      prepare(databasePath)
+      const local = new Map()
+      const localSend = (from) => (to, frame) => {
+        queueMicrotask(() => local.get(to)?.onReceive(frame, from))
+      }
+      const gate = new Gate('a', ['a', 'b', 'c'], () => {}, localSend('gate'), { firstEver: false })
+      gate.on('error', () => {})
+      local.set('gate', gate)
+      for (const role of ['procA', 'procB', 'procC']) {
+        const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], localSend(role), databasePath)
+        proc.on('error', () => {})
+        local.set(role, proc)
+      }
+      const apply = new MonsterApply('a', localSend('apply'), databasePath, () => {})
+      apply.on('error', () => {})
+      local.set('apply', apply)
+      try {
+        const failure = await gate.open().catch((error) => error)
+        return { failure, repairNeeded: gate.repairNeeded }
+      } finally {
+        await gate.close().catch(() => {})
+        for (const role of ['procA', 'procB', 'procC', 'apply']) {
+          try { await local.get(role).close() } catch { }
+        }
+      }
+    } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  }
+
+  // 1. Single 0-byte DB1 file with firstEver: false.
+  const oneEmpty = await runCase((base) => {
+    fs.writeFileSync(databasePaths(base).procA, '')
+  })
+  t.equal(oneEmpty.failure.code, Err.REPAIR_CORRUPT, 'single 0-byte file promotes to REPAIR_CORRUPT')
+  t.ok(oneEmpty.repairNeeded, 'single 0-byte file triggers online repair')
+
+  // 2. All 4 files as 0-byte files with firstEver: false.
+  const fourEmpty = await runCase((base) => {
+    for (const file of Object.values(databasePaths(base))) { fs.writeFileSync(file, '') }
+  })
+  t.equal(fourEmpty.failure.code, Err.REPAIR_CORRUPT, 'four 0-byte files promote to REPAIR_CORRUPT')
+  t.ok(fourEmpty.repairNeeded, 'four 0-byte files trigger online repair')
+
+  // 3. Three pristine DB1s with missing DB2 and firstEver: false.
+  const missingApply = await runCase((base) => {
+    const seed = Buffer.alloc(16, 7)
+    for (const role of ['procA', 'procB', 'procC']) {
+      const store = new ProtocolStore(role, base)
+      store.open(seed, true)
+      store.close()
+    }
+  })
+  t.equal(missingApply.failure.code, Err.REPAIR_CORRUPT, 'three pristine DB1s + missing DB2 promotes to REPAIR_CORRUPT')
+  t.ok(missingApply.repairNeeded, 'three pristine DB1s + missing DB2 triggers online repair')
+
+  // 4. All 4 initialized pristine files still open cleanly with firstEver: false.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-pristine-restart-'))
+  try {
+    const base = path.join(directory, 'node')
+    const seed = Buffer.alloc(16, 8)
+    for (const role of ['procA', 'procB', 'procC']) {
+      const store = new ProtocolStore(role, base)
+      store.open(seed, true)
+      store.close()
+    }
+    openApplyDatabase(base, seed, true).close()
+    const store = new ProtocolStore('procA', base)
+    store.open(seed, false)
+    store.close()
+    t.pass('all 4 initialized pristine files reopen cleanly with firstEver: false')
+  } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+
   t.end()
 })

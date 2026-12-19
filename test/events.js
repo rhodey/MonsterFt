@@ -258,7 +258,7 @@ test('paired SYNC and CMD report one final change with captured commit status', 
       ['commit', 'change'], 'commit remains observable without a duplicate replication change')
     f.complete(messages(committed, 'execute', 'apply')[0])
     f.input('append', { clientId: rpcId('second'), items: [Buffer.from('second')] })
-    const decision = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.alloc(16) }, 'b')
+    const decision = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.from(f.state().meta.applied_local_digest) }, 'b')
     t.equal(messages(decision, 'change', 'gate').at(-1).status.seq, 3n,
       'the decision input appends both SYNC and the queued CMD')
     const finished = ack(page(decision))
@@ -421,7 +421,7 @@ test('a committed repair decision publishes its outputs and remains inert until 
       seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n,
     }))
     f.complete(messages(command, 'execute', 'apply')[0],
-      [[1, 'dissenting result', Err.APPLY_ERROR, null]], Buffer.alloc(16, 1))
+      [[1, 'dissenting result', Err.APPLY_ERROR, null]])
     const decision = pack({
       type: 'sync', cmdSeq: 1n, quorum: true, digest: Buffer.alloc(16),
       agree: ['b', 'c'], disagree: ['a'],
@@ -455,8 +455,8 @@ test('SYNC events preserve mixed fulfilled and rejected outcomes and omit intern
       commitSeq: 1n,
     }))
     const mixedOutcomes = [[0, 'ok'], [1, 'rejected item', Err.APPLY_ERROR, null]]
-    const digest = Buffer.alloc(16, 7)
-    f.complete(messages(command, 'execute', 'apply')[0], mixedOutcomes, digest)
+    f.complete(messages(command, 'execute', 'apply')[0], mixedOutcomes)
+    const digest = Buffer.from(f.state().meta.applied_local_digest)
     const decision = pack({
       type: 'sync', cmdSeq: 1n, quorum: true, digest, agree: ['a', 'b'], disagree: [],
     })
@@ -470,8 +470,8 @@ test('SYNC events preserve mixed fulfilled and rejected outcomes and omit intern
     const nextCmd = f.rpc(append({
       seqP: 2n, termP: 1n, data: [record(1n, cmd([Buffer.from('two')]))], commitSeq: 3n,
     }))
-    const digest2 = Buffer.alloc(16, 8)
-    f.complete(messages(nextCmd, 'execute', 'apply')[0], [[0, 'two']], digest2)
+    f.complete(messages(nextCmd, 'execute', 'apply')[0], [[0, 'two']])
+    const digest2 = Buffer.from(f.state().meta.applied_local_digest)
     f.reopen()
     const sync2 = pack({
       type: 'sync', cmdSeq: 3n, quorum: true, digest: digest2, agree: ['a', 'b'], disagree: [],

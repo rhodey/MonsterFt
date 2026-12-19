@@ -175,8 +175,9 @@ test('missing DB1 tables report corruption at their owning layer', (t) => {
       db.exec(`DROP TABLE ${table}`)
       const expected = (err) => err.code === code && err.message === `${table} table is missing`
       t.throws(() => readState(db), expected, `${table}: state validation`)
+      f.stores[1].db.exec(`DROP TABLE ${table}`)
       t.throws(() => new ProtocolStore('procA', f.base).open(seed), expected,
-        `${table}: startup local database validation`)
+        `${table}: startup fails when two DB1s lack the table`)
     } finally { f.cleanup() }
   }
   t.end()
@@ -212,11 +213,11 @@ test('fresh metadata can resume after each creation boundary', (t) => {
   t.end()
 })
 
-test('invalid established DB1 cannot be rebuilt from two valid local copies', (t) => {
+test('single damaged established DB1 heals from two agreeing local copies while two damaged DB1s fail startup', (t) => {
   for (const damage of ['missing', 'schema', 'meta', 'term', 'unreadable']) {
     const f = fixture().open()
     try {
-      f.stores.forEach((store) => store.log.append(record()))
+      f.stores.forEach((store) => store.log.append(record(2n, 'majority')))
       f.close()
       if (damage === 'missing') {
         fs.rmSync(f.paths.procC)
@@ -229,9 +230,39 @@ test('invalid established DB1 cannot be rebuilt from two valid local copies', (t
         if (damage === 'term') { db.exec('UPDATE raft_election SET current_term = -1') }
         db.close()
       }
-      t.throws(() => new ProtocolStore('procA', f.base).open(seed), undefined, `${damage} local DB1 stops startup`)
-      if (damage === 'missing') { t.notOk(fs.existsSync(f.paths.procC), 'missing local DB1 remains absent') }
+      const nextSeed = Buffer.alloc(16, 9)
+      f.open(nextSeed)
+      f.reconcile()
+      t.equal(f.stores[2].log.seq, 0n, `${damage}: healed DB1 restores log head`)
+      t.equal(f.stores[2].log.term, 2n, `${damage}: healed DB1 restores entry term`)
+      t.ok(f.stores[2].pageDigest().equals(f.stores[0].pageDigest()),
+        `${damage}: healed DB1 matches local 2-of-3 majority`)
     } finally { f.cleanup() }
+
+    // Two damaged DB1s must never rebuild from 1 remaining DB1 (strict 2-of-3 modality).
+    const f2 = fixture().open()
+    try {
+      f2.stores.forEach((store) => store.log.append(record()))
+      f2.close()
+      for (const role of ['procB', 'procC']) {
+        if (damage === 'missing') {
+          fs.rmSync(f2.paths[role])
+        } else if (damage === 'unreadable') {
+          fs.writeFileSync(f2.paths[role], 'not a sqlite database')
+        } else {
+          const db = new DatabaseSync(f2.paths[role])
+          if (damage === 'schema') { db.exec('DROP TABLE monsterft_meta') }
+          if (damage === 'meta') { db.exec('DELETE FROM monsterft_meta') }
+          if (damage === 'term') { db.exec('UPDATE raft_election SET current_term = -1') }
+          db.close()
+        }
+      }
+      t.throws(() => new ProtocolStore('procA', f2.base).open(seed), undefined,
+        `${damage}: two damaged local DB1s stop startup`)
+      if (damage === 'missing') {
+        t.notOk(fs.existsSync(f2.paths.procC), 'missing local DB1 remains absent without 2-of-3 majority')
+      }
+    } finally { f2.cleanup() }
   }
   t.end()
 })
@@ -439,7 +470,18 @@ test('retained digest permits reopening after the receipt entry was pruned', (t)
     t.ok(metas.every((meta) => Buffer.from(meta.applied_local_digest).equals(localDigest)),
       'resolved CMD digest survives SYNC/noops/retention')
     t.ok(f.stores.every((store) => store.log.begin === 3n), 'old receipt entry not recreated')
-    f.apply.prepare('UPDATE monsterft_meta_apply SET local_digest = ?').run(Buffer.alloc(16, 8))
+    f.apply.prepare('UPDATE monsterft_meta_apply SET seq = 0').run()
+    f.capture()
+    f.stores.forEach((store) => store.adopt())
+    t.throws(() => f.stores[0].reconcile(), /apply receipt sequence does not match/,
+      'receipt seq corruption below first.seq is rejected after pruning')
+    f.apply.prepare('UPDATE monsterft_meta_apply SET seq = 1, entry_hash = ?').run(Buffer.alloc(16, 9))
+    f.capture()
+    f.stores.forEach((store) => store.adopt())
+    t.throws(() => f.stores[0].reconcile(), /apply receipt entry hash does not match/,
+      'receipt entry_hash corruption below first.seq is rejected after pruning')
+    f.apply.prepare('UPDATE monsterft_meta_apply SET entry_hash = ?, local_digest = ?')
+      .run(digestEntry(cmd.term, cmd.entry), Buffer.alloc(16, 8))
     f.capture()
     f.stores.forEach((store) => store.adopt())
     t.throws(() => f.stores[0].reconcile(), /apply local digest does not match/,

@@ -55,7 +55,7 @@ test('runs nine independent protocol processes against shared files with delayed
       }
       node.gate = new Gate(id, ids, (to, frame) => {
         if (connected && !stopped) { members.get(to).gate.onReceive(frame) }
-      }, localSend, opts)
+      }, localSend, { ...opts, firstEver: true })
       node.apply = new MonsterApply(id, (to, frame) => node.gate.onReceive(frame, 'apply'), base,
         async (db, data, term, seq) => {
           calls.push({ id, seq, data })

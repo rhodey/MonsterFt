@@ -212,7 +212,7 @@ impl TcpSender {
         if connection.sender.is_closed() {
             return Ok(false);
         }
-        let Some(charge) = connection.budget.reserve(frame.len() + 4) else {
+        let Some(charge) = connection.budget.reserve(frame.len() + tcp::HEADER_BYTES) else {
             drop(outgoing);
             state.warn(io::Error::other(format!("TCP peer {to} queue is full")));
             return Ok(false);
@@ -462,7 +462,11 @@ fn validate(id: &str, peers: &BTreeMap<String, TcpPeer>, options: &TcpOptions) -
     }
     if options.connect_timeout.is_zero()
         || options.inbound_messages == 0
-        || options.inbound_bytes < options.frames.max_frame_bytes.saturating_add(4)
+        || options.inbound_bytes
+            < options
+                .frames
+                .max_frame_bytes
+                .saturating_add(tcp::HEADER_BYTES)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -620,7 +624,7 @@ async fn receive_loop(state: Rc<Shared>, stream: TcpStream, _guard: InboundGuard
             let Some(len) = reader.recv_header().await? else {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected"));
             };
-            let size = len + 4;
+            let size = len + tcp::HEADER_BYTES;
             let charge = loop {
                 let available = state.inbound.available.notified();
                 tokio::pin!(available);

@@ -18,7 +18,7 @@ const execute = (fields = {}) => ({
 })
 
 const orderedRequests = () => [
-  input('start', { pageCount: 4 }), input('tick'),
+  input('start', { frame: wire.encodeFrame({ type: 'ack', cid: rpcId('ready'), pageCount: 4 }) }), input('tick'),
   input('append', { clientId: rpcId('public'), items: [Buffer.from('item')] }),
   input('drain', { clientId: rpcId('draining') }),
   input('cluster_message', { frame: wire.encodeFrame({
@@ -151,24 +151,43 @@ test('repair local requests and typed results have separate validation from clus
   t.equal(utilr.validateRepairInventoryResult(inventory), inventory)
   const results = [
     input('repair_db1_prepare_finish', { reply: identity }),
-    input('repair_db2_pin_result', { reply: { ...identity, result: {
-      receipt, pageCount: 1, pageSize: 4096, autoVacuum: 0,
-    } } }),
-    input('repair_db2_inventory_result', { reply: inventory.reply }),
-    input('repair_db2_read_result', { reply: { ...identity, result: {
-      pages: [{ pgno: 1, type: 1, canonical: Buffer.alloc(4096) }],
-    } } }),
-    input('repair_db2_release_result', { reply: { ...identity, result: {} } }),
+    input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', ...identity, receipt, pageCount: 1, pageSize: 4096, autoVacuum: 0,
+    }) }),
+    input('repair_db2_inventory_result', { frame: wire.encodeFrame(inventory) }),
+    input('repair_db2_read_result', { frame: wire.encodeFrame({
+      type: 'ack', ...identity, pages: [{ pgno: 1, type: 1, canonical: Buffer.alloc(4096) }],
+    }) }),
+    input('repair_db2_release_result', { frame: wire.encodeFrame({ type: 'ack', ...identity }) }),
   ]
   for (const result of results) {
     t.equal(utilm.parseProcRequest(result, 'a', nodes).message, result)
     if (result.type === 'repair_db1_prepare_finish') { continue }
-    const error = { ...result, reply: { ...identity, error: { message: 'operation failed', code: Err.SQLITE_ERROR } } }
+    const errorFrame = wire.encodeFrame(result.type === 'repair_db2_inventory_result'
+      ? { type: 'repair_db2_inventory_result', reply: { ...identity, error: { message: 'operation failed', code: Err.SQLITE_ERROR } } }
+      : { type: 'err', ...identity, message: 'operation failed', code: Err.SQLITE_ERROR })
+    const error = { ...result, frame: errorFrame }
     t.equal(utilm.parseProcRequest(error, 'a', nodes).message, error)
-    t.throws(() => utilm.parseProcRequest({ ...result, reply: identity }, 'a', nodes),
-      isError(Err.RPC_ILLEGAL), 'a DB2 result must contain a result or error')
-    t.throws(() => utilm.parseProcRequest({ ...result, reply: { ...result.reply, error: error.reply.error } }, 'a', nodes),
-      isError(Err.RPC_ILLEGAL), 'success and failure are mutually exclusive')
+    const tampered = Buffer.from(result.frame)
+    tampered[tampered.length - 1] ^= 0xff
+    t.throws(() => utilm.parseProcRequest({ ...result, frame: tampered }, 'a', nodes),
+      isError(Err.FRAME_CORRUPT), `${result.type}: tampered frame fails checksum verification`)
+    if (result.type === 'repair_db2_inventory_result') {
+      t.throws(() => utilm.parseProcRequest({ ...result, frame: wire.encodeFrame({
+        type: 'repair_db2_inventory_result', reply: identity,
+      }) }, 'a', nodes), isError(Err.RPC_ILLEGAL), 'a DB2 result must contain a result or error')
+      t.throws(() => utilm.parseProcRequest({ ...result, frame: wire.encodeFrame({
+        type: 'repair_db2_inventory_result',
+        reply: { ...inventory.reply, error: { message: 'operation failed', code: Err.SQLITE_ERROR } },
+      }) }, 'a', nodes), isError(Err.RPC_ILLEGAL), 'success and failure are mutually exclusive')
+      t.throws(() => utilm.parseProcRequest({ ...result, frame: wire.encodeFrame({
+        type: 'ack', ...identity, accepted: true,
+      }) }, 'a', nodes), isError(Err.RPC_ILLEGAL), 'sync inventory ack cannot stand in for a completion')
+    } else {
+      t.throws(() => utilm.parseProcRequest({ ...result, frame: wire.encodeFrame({
+        type: 'unknown', ...identity,
+      }) }, 'a', nodes), isError(Err.RPC_ILLEGAL), 'unknown reply type is rejected')
+    }
   }
   t.throws(() => utilr.validateRepairInventoryResult({ ...inventory, reply: { ...identity, result: { pages: [] } } }),
     isError(Err.RPC_ILLEGAL), 'a page read cannot stand in for an inventory result')

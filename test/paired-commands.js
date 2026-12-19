@@ -14,7 +14,7 @@ const ack = (f, message) => f.rpc({
 })
 const submit = (f, label, values=[label]) =>
   f.input('append', { clientId: rpcId(label), items: values.map(buf) })
-const decision = (f, seq, digest=Buffer.alloc(16), from='b') =>
+const decision = (f, seq, digest=Buffer.from(f.state().meta.applied_local_digest), from='b') =>
   f.rpc({ type: 'monster_outcome', cmdSeq: seq, digest }, from)
 const pending = (f) => {
   const first = submit(f, 'first')

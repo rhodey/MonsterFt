@@ -31,25 +31,25 @@ python3 test/supervised_fault_smoke.py --no-build
 
 ## Bench
 
-[bench/README.md](/rust/bench/README.md) (complete)
+[bench/README.md](bench/README.md) (complete)
 
 #### Latency (p95)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.811ms | 1.443ms |
-| 256 | 1.867ms | 2.570ms |
-| 512 | 2.895ms | 3.496ms |
-| 1024 | 5.060ms | 5.642ms |
+| 1 | 0.830ms | 1.563ms |
+| 256 | 1.835ms | 2.625ms |
+| 512 | 2.910ms | 3.741ms |
+| 1024 | 5.102ms | 5.766ms |
 
 #### Throughput
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,839/s | 1,026/s |
-| 256 | 157,758/s | 123,155/s |
-| 512 | 192,602/s | 164,429/s |
-| 1024 | 213,638/s | 195,453/s |
+| 1 | 1,958/s | 1,001/s |
+| 256 | 161,172/s | 123,373/s |
+| 512 | 193,955/s | 161,142/s |
+| 1024 | 211,767/s | 194,083/s |
 
 ## License
 

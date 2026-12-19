@@ -555,7 +555,8 @@ fn cancellation_fence_preserves_receipt_identity_gap_and_pending_checks() {
 
 #[test]
 fn an_initial_cancellation_fence_is_not_pristine_partial_initialization() {
-    for damaged in [vec![0], vec![1], vec![2], vec![3], vec![1, 2]] {
+    // Missing DB2 or two missing DB1s with REPAIR_NO_REPL must fail (never treated as pristine).
+    for damaged in [vec![3], vec![1, 2], vec![0, 2]] {
         for empty_schema in [false, true] {
             let mut locals = Locals::new();
             for store in &mut locals.stores {
@@ -597,6 +598,49 @@ fn an_initial_cancellation_fence_is_not_pristine_partial_initialization() {
                     })
                     .unwrap();
                 }
+            }
+        }
+    }
+
+    // One missing or empty DB1 with two fenced peers + DB2 heals locally and preserves REPAIR_NO_REPL.
+    for damaged in 0..3 {
+        for empty_schema in [false, true] {
+            let mut locals = Locals::new();
+            for store in &mut locals.stores {
+                store
+                    .db()
+                    .unwrap()
+                    .execute(
+                        "UPDATE monsterft_meta SET repair_state=?",
+                        [storage::REPAIR_NO_REPL],
+                    )
+                    .unwrap();
+                store.close().unwrap();
+            }
+            locals.apply.close().unwrap();
+            let paths = storage::database_paths(&locals.base).unwrap();
+            let path = paths.proc(ProcRole::ALL[damaged]);
+            std::fs::remove_file(path).unwrap();
+            if empty_schema {
+                let db = Connection::open(path).unwrap();
+                db.execute_batch("PRAGMA user_version=1").unwrap();
+                db.close().unwrap();
+            }
+            let next_gen = [7; 16];
+            for store in &mut locals.stores {
+                store.open(&next_gen).unwrap();
+            }
+            locals.apply = storage::open_apply_database(&locals.base, &next_gen).unwrap();
+            let captures: Vec<_> = locals
+                .stores
+                .iter_mut()
+                .map(|s| s.capture().unwrap())
+                .collect();
+            assert!(captures.iter().all(|c| c == &captures[0]));
+            for store in &mut locals.stores {
+                store.adopt().unwrap();
+                let meta = store.reconcile().unwrap();
+                assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL);
             }
         }
     }
@@ -858,4 +902,183 @@ fn copy_apply_into_rejects_initial_negative_receipt_as_corrupt() {
             .code,
         Some(Code::MonsterCorrupt)
     );
+}
+
+#[test]
+fn db1_and_db2_connections_enforce_defensive_mode_at_runtime() {
+    use rusqlite::config::DbConfig;
+    let locals = Locals::new();
+    let db1 = locals.stores[0].db().unwrap();
+    let db2 = &locals.apply;
+    for (name, db) in [("DB1", db1), ("DB2", db2)] {
+        assert!(
+            db.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).unwrap(),
+            "{name} must enable SQLITE_DBCONFIG_DEFENSIVE at runtime"
+        );
+        let page1: Vec<u8> = db
+            .query_row("SELECT data FROM sqlite_dbpage WHERE pgno = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            db.execute("UPDATE sqlite_dbpage SET data = ? WHERE pgno = 1", [&page1])
+                .is_err(),
+            "{name} must reject raw sqlite_dbpage writes"
+        );
+    }
+}
+
+#[test]
+fn reconcile_receipt_rejects_post_pruning_seq_and_entry_hash_corruption() {
+    let mut locals = Locals::new();
+    let zero = LogEntry {
+        term: 1,
+        entry: vec![],
+    };
+    let cmd = LogEntry {
+        term: 1,
+        entry: b"cmd".to_vec(),
+    };
+    let tail = LogEntry {
+        term: 2,
+        entry: vec![],
+    };
+    let zero_hash = storage::digest_entry(zero.term, &zero.entry);
+    let cmd_hash = storage::digest_entry(cmd.term, &cmd.entry);
+    let tail_hash = storage::digest_entry(tail.term, &tail.entry);
+    let local_digest = [7u8; 16];
+
+    for store in &mut locals.stores {
+        store.log.append(&zero, None).unwrap();
+    }
+    let zero_receipt = Receipt {
+        seq: 0,
+        entry_hash: Some(zero_hash),
+        local_digest: Some([0; 16]),
+    };
+    locals.apply.execute_batch("BEGIN IMMEDIATE").unwrap();
+    storage::write_receipt(&locals.apply, &zero_receipt).unwrap();
+    locals.apply.execute_batch("COMMIT").unwrap();
+    for store in &mut locals.stores {
+        store.capture().unwrap();
+        store.adopt().unwrap();
+        store.reconcile().unwrap();
+    }
+
+    for store in &mut locals.stores {
+        store
+            .db()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        store
+            .log
+            .append_batch(
+                &[cmd.clone(), tail.clone(), tail.clone(), tail.clone()],
+                None,
+            )
+            .unwrap();
+        store.db().unwrap().execute_batch("COMMIT").unwrap();
+    }
+    let cmd_receipt = Receipt {
+        seq: 1,
+        entry_hash: Some(cmd_hash),
+        local_digest: Some(local_digest),
+    };
+    locals.apply.execute_batch("BEGIN IMMEDIATE").unwrap();
+    storage::write_receipt(&locals.apply, &cmd_receipt).unwrap();
+    locals.apply.execute_batch("COMMIT").unwrap();
+    for store in &mut locals.stores {
+        store.capture().unwrap();
+        store.adopt().unwrap();
+        store.reconcile().unwrap();
+    }
+
+    // Advance applied_seq past pruned receipt_seq=1 and prune raft_log below seq=3.
+    for store in &mut locals.stores {
+        let db = store.db().unwrap();
+        db.execute(
+            "UPDATE monsterft_meta SET applied_seq=4, applied_entry_hash=?, pending_cmd_seq=NULL WHERE id=1",
+            [tail_hash.as_slice()],
+        )
+        .unwrap();
+        db.execute("DELETE FROM raft_log WHERE seq < 3", [])
+            .unwrap();
+        store.log.read_head().unwrap();
+    }
+
+    // 1. Legitimate pruned receipt still passes reconciliation.
+    let db = locals.stores[0].db().unwrap();
+    let meta = storage::reconcile_receipt(db, &cmd_receipt).unwrap();
+    assert_eq!(meta.applied_seq, 4);
+    assert_eq!(meta.receipt_seq, 1);
+    assert_eq!(meta.receipt_entry_hash, Some(cmd_hash));
+
+    // 2. Bit-flip lowering receipt.seq below first.seq (=3) must be caught!
+    let lowered_seq = Receipt {
+        seq: 0,
+        entry_hash: Some(cmd_hash),
+        local_digest: Some(local_digest),
+    };
+    let err = storage::reconcile_receipt(db, &lowered_seq).unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    assert_eq!(err.message, "apply receipt sequence does not match");
+
+    // 3. Bit-flip corrupting receipt.entry_hash while receipt.seq < first.seq must be caught!
+    let bad_hash = Receipt {
+        seq: 1,
+        entry_hash: Some([9u8; 16]),
+        local_digest: Some(local_digest),
+    };
+    let err = storage::reconcile_receipt(db, &bad_hash).unwrap_err();
+    assert_eq!(err.code, Some(Code::MonsterCorrupt));
+    assert_eq!(err.message, "apply receipt entry hash does not match");
+}
+
+#[test]
+fn partial_empty_or_pristine_files_require_first_ever() {
+    // 1. Single 0-byte DB1 file with first_ever = false must be rejected (cannot cold-bootstrap).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let paths = storage::database_paths(&base).unwrap();
+        std::fs::write(&paths.proc_a, b"").unwrap();
+        let err = storage::check_locals_with_first_ever(&paths, false).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+        assert!(storage::check_locals_with_first_ever(&paths, true).is_ok());
+    }
+    // 2. All 4 files present as 0-byte files with first_ever = false must be rejected.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let paths = storage::database_paths(&base).unwrap();
+        for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+            std::fs::write(path, b"").unwrap();
+        }
+        let err = storage::check_locals_with_first_ever(&paths, false).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+        assert!(storage::check_locals_with_first_ever(&paths, true).is_ok());
+    }
+    // 3. Three initialized pristine DB1s + missing DB2 must require first_ever = true,
+    //    whereas all 4 initialized pristine DBs succeed with first_ever = false.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let paths = storage::database_paths(&base).unwrap();
+        let seed = [5u8; 16];
+        for role in ProcRole::ALL {
+            let mut store = ProtocolStore::new(role, &base, 16).unwrap();
+            store.open_with_first_ever(&seed, true).unwrap();
+            store.close().unwrap();
+        }
+        let err = storage::check_locals_with_first_ever(&paths, false).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterCorrupt));
+        assert!(storage::check_locals_with_first_ever(&paths, true).is_ok());
+        // Create DB2 with first_ever = true, then verify normal restart with first_ever = false works.
+        storage::open_apply_database_with_first_ever(&base, &seed, true)
+            .unwrap()
+            .close()
+            .unwrap();
+        assert!(storage::check_locals_with_first_ever(&paths, false).is_ok());
+    }
 }

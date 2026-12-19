@@ -31,6 +31,8 @@ pub enum StartupRequest {
     },
     Open {
         cid: u64,
+        #[serde(rename = "firstEver", default, skip_serializing_if = "Option::is_none")]
+        first_ever: Option<bool>,
     },
     Capture {
         cid: u64,
@@ -52,7 +54,7 @@ impl StartupRequest {
     pub fn cid(&self) -> u64 {
         match self {
             Self::Hello { cid, .. }
-            | Self::Open { cid }
+            | Self::Open { cid, .. }
             | Self::Capture { cid }
             | Self::Adopt { cid }
             | Self::Reconcile { cid }
@@ -67,8 +69,8 @@ impl StartupRequest {
 #[allow(clippy::large_enum_variant)]
 pub enum Input {
     Start {
-        #[serde(rename = "pageCount")]
-        page_count: u32,
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
     },
     Tick,
     ClusterMessage {
@@ -111,9 +113,7 @@ impl OrderedInput {
         }
         match &self.input {
             Input::Repair(input) => input.validate(),
-            Input::Start { page_count } if !(1..=0xffff_fffe).contains(page_count) => Err(
-                Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"),
-            ),
+            Input::Start { frame } => decode_start_frame(frame).map(|_| ()),
             Input::Append { client_id, items } if *client_id < 1 || items.is_empty() => Err(
                 Error::new(Code::RpcIllegal, "Proc append fields are illegal"),
             ),
@@ -123,6 +123,31 @@ impl OrderedInput {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+pub fn decode_start_frame(frame: &[u8]) -> Result<u32> {
+    let payload = crate::wire::verify_frame(frame)?;
+    let reply: LocalReply =
+        crate::wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
+    match reply {
+        LocalReply::Ack {
+            cid, page_count, ..
+        } => {
+            if cid < 1 {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "Proc start ready cid is illegal",
+                ));
+            }
+            page_count
+                .filter(|count| (1..=0xffff_fffe).contains(count))
+                .ok_or_else(|| Error::new(Code::RpcIllegal, "Proc start pageCount is illegal"))
+        }
+        LocalReply::Err { .. } => Err(Error::new(
+            Code::RpcIllegal,
+            "Proc start ready reply is illegal",
+        )),
     }
 }
 
@@ -151,6 +176,13 @@ pub enum LocalReply {
         receipt: Option<Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcomes: Option<Vec<crate::protocol::Outcome>>,
+        #[serde(
+            rename = "patchsetHash",
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::storage::optional_digest"
+        )]
+        patchset_hash: Option<crate::protocol::Hash>,
         #[serde(rename = "pageCount", default, skip_serializing_if = "Option::is_none")]
         page_count: Option<u32>,
         #[serde(
@@ -180,6 +212,7 @@ impl LocalReply {
             state: None,
             receipt: None,
             outcomes: None,
+            patchset_hash: None,
             page_count: None,
             append_timeout: None,
             repair: None,
@@ -199,6 +232,7 @@ impl LocalReply {
             state: None,
             receipt: Some(completion.receipt),
             outcomes: Some(completion.outcomes),
+            patchset_hash: Some(completion.patchset_hash),
             page_count: None,
             append_timeout: None,
             repair: None,

@@ -24,10 +24,11 @@ use std::{
     future::Future,
     ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -36,12 +37,26 @@ use tokio::{
 
 const DEFAULT_MAX_INBOX: usize = 1024;
 
+fn count_database_files(database_path: &Path) -> Result<usize> {
+    let paths = crate::storage::database_paths(database_path)?;
+    let mut count = 0;
+    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => count += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::new(Code::FsError, error.to_string())),
+        }
+    }
+    Ok(count)
+}
+
 #[derive(Clone)]
 pub struct GateOptions {
     pub tick_interval: Duration,
     pub local_timeout: Duration,
     pub apply_timeout: Option<Duration>,
     pub before_repair: Option<BeforeRepair>,
+    pub first_ever: Option<bool>,
 }
 impl Default for GateOptions {
     fn default() -> Self {
@@ -50,6 +65,7 @@ impl Default for GateOptions {
             local_timeout: Duration::from_millis(1000),
             apply_timeout: None,
             before_repair: None,
+            first_ever: None,
         }
     }
 }
@@ -62,6 +78,7 @@ impl std::fmt::Debug for GateOptions {
             .field("local_timeout", &self.local_timeout)
             .field("apply_timeout", &self.apply_timeout)
             .field("before_repair", &self.before_repair.is_some())
+            .field("first_ever", &self.first_ever)
             .finish()
     }
 }
@@ -134,7 +151,10 @@ struct View {
     notify: Rc<tokio::sync::Notify>,
     repair_settings: Option<RepairSettings>,
     repair_reason: Option<Error>,
+    local_repair_candidate: bool,
+    pending_corrupt_check: bool,
     before_repair: Option<BeforeRepair>,
+    first_ever: bool,
 }
 enum Command {
     Open(Reply<()>),
@@ -160,6 +180,7 @@ pub struct Gate {
     warnings: Listeners<ErrorListener>,
     errors: Listeners<ErrorListener>,
     waiters: Rc<RefCell<Vec<EventWait>>>,
+    max_waiters: usize,
 }
 impl Gate {
     pub fn new(
@@ -184,6 +205,10 @@ impl Gate {
         }
         let max_inbox = protocol::env_positive_usize("FT_MAX_INBOX", DEFAULT_MAX_INBOX)?;
         let max_waiters = protocol::env_positive_usize("FT_MAX_WAITERS", 1024)?;
+        let first_ever = match options.first_ever {
+            Some(value) => value,
+            None => protocol::env_bool("FT_FIRST_EVER", false)?,
+        };
         let (commands, command_rx) = mpsc::channel(max_inbox);
         let (incoming, incoming_rx) = mpsc::channel(max_inbox);
         let view = Rc::new(RefCell::new(View {
@@ -203,7 +228,10 @@ impl Gate {
             notify: Rc::new(tokio::sync::Notify::new()),
             repair_settings: None,
             repair_reason: None,
+            local_repair_candidate: false,
+            pending_corrupt_check: false,
             before_repair: options.before_repair.clone(),
+            first_ever,
         }));
         let listeners = Listeners::default();
         let warnings = Listeners::default();
@@ -219,6 +247,7 @@ impl Gate {
             warnings: warnings.clone(),
             errors: errors.clone(),
             waiters: waiters.clone(),
+            max_waiters,
         };
         let (repair_outgoing, repair_outgoing_rx) = mpsc::channel(max_inbox);
         let runner = GateRunner {
@@ -249,6 +278,7 @@ impl Gate {
             captures: Vec::new(),
             reconciled: Vec::new(),
             requests: BTreeMap::new(),
+            stopped_requests: BTreeMap::new(),
             queue: VecDeque::new(),
             current: None,
             clients: BTreeMap::new(),
@@ -256,6 +286,7 @@ impl Gate {
             next_client_id: 1,
             tick_count: 0,
             timems: 0,
+            clock_start: None,
             tick_queued: false,
             next_tick: None,
             open_waiters: Vec::new(),
@@ -278,6 +309,28 @@ impl Gate {
     }
     pub fn repair_needed(&self) -> bool {
         self.view.borrow().repair_reason.is_some()
+    }
+    pub(crate) fn local_repair_candidate(&self) -> bool {
+        self.view.borrow().local_repair_candidate
+    }
+    pub(crate) fn has_stopped_requests(&self) -> bool {
+        self.view.borrow().pending_corrupt_check
+    }
+    pub(crate) async fn wait_repair_notice(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notify = {
+                let view = self.view.borrow();
+                if view.repair_reason.is_some() || !view.pending_corrupt_check {
+                    return;
+                }
+                view.notify.clone()
+            };
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep_until(deadline) => return,
+            }
+        }
     }
     pub fn prepare_auto_repair(
         &self,
@@ -385,6 +438,9 @@ impl Gate {
     pub fn drain_cmd(&self) -> Operation<()> {
         self.operation(Command::Drain)
     }
+    pub(crate) fn clear_first_ever(&self) {
+        self.view.borrow_mut().first_ever = false;
+    }
     pub fn stop(&self) -> Result<()> {
         if self.is_stopped() {
             return Ok(());
@@ -414,7 +470,7 @@ impl Gate {
             Ok(limit) => limit,
             Err(error) => return Operation::failed(error),
         };
-        if protocol::command_bytes(&items, self.nodes.len()) > max_bytes {
+        if protocol::command_bytes(&items, &self.nodes) > max_bytes {
             return Operation::failed(Error::new(
                 Code::ArgumentIllegal,
                 "command items are illegal",
@@ -455,6 +511,12 @@ impl Gate {
         let (tx, rx) = oneshot::channel();
         let mut waiters = self.waiters.borrow_mut();
         waiters.retain(|wait| !wait.reply.is_closed());
+        if waiters.len() >= self.max_waiters {
+            return Operation::failed(Error::new(
+                Code::SendError,
+                "Gate waiter capacity is exhausted",
+            ));
+        }
         waiters.push(EventWait {
             kind,
             condition: Box::new(matches),
@@ -540,6 +602,10 @@ struct Pending {
     purpose: Purpose,
     deadline: Instant,
 }
+struct StoppedRequest {
+    purpose: Purpose,
+    was_open: bool,
+}
 struct Flight {
     input: OrderedInput,
     outputs: [Option<Vec<Bytes>>; 3],
@@ -584,6 +650,7 @@ pub struct GateRunner {
     captures: Vec<Capture>,
     reconciled: Vec<Digest>,
     requests: BTreeMap<(Component, u64), Pending>,
+    stopped_requests: BTreeMap<(Component, u64), StoppedRequest>,
     queue: VecDeque<Input>,
     current: Option<Flight>,
     clients: BTreeMap<u64, Client>,
@@ -591,6 +658,7 @@ pub struct GateRunner {
     next_client_id: u64,
     tick_count: i64,
     timems: u64,
+    clock_start: Option<Instant>,
     tick_queued: bool,
     next_tick: Option<Instant>,
     open_waiters: Vec<Reply<()>>,
@@ -681,16 +749,10 @@ impl GateRunner {
         if self.stage == Stage::Stopped {
             return;
         }
+        let was_open = self.stage == Stage::Running;
         let error = self.view.borrow().error.clone().unwrap_or(error);
         self.shutdown_error = Some(error.clone());
         self.stage = Stage::Stopped;
-        {
-            let mut v = self.view.borrow_mut();
-            v.open = false;
-            v.stopped = true;
-            v.error = Some(error.clone());
-            v.notify.notify_waiters();
-        }
         self.next_tick = None;
         if let Some(target) = self.repair_target.take()
             && let Some(outgoing) = target.cancel(error.clone())
@@ -703,7 +765,27 @@ impl GateRunner {
         }
         self.repair_installed = None;
         self.db1_prepare.clear();
-        self.requests.clear();
+        let no_repair = self.view.borrow().repair_reason.is_none();
+        for (key, pending) in std::mem::take(&mut self.requests) {
+            if no_repair && !matches!(pending.purpose, Purpose::Close) {
+                self.stopped_requests.insert(
+                    key,
+                    StoppedRequest {
+                        purpose: pending.purpose,
+                        was_open,
+                    },
+                );
+            }
+        }
+        {
+            let mut v = self.view.borrow_mut();
+            v.open = false;
+            v.stopped = true;
+            v.error = Some(error.clone());
+            v.pending_corrupt_check =
+                v.repair_reason.is_none() && !self.stopped_requests.is_empty();
+            v.notify.notify_waiters();
+        }
         self.queue.clear();
         self.current = None;
         for (_, client) in std::mem::take(&mut self.clients) {
@@ -979,12 +1061,41 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn evict_droppable(&mut self) -> bool {
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|entry| matches!(entry, Input::ClusterMessage { .. }))
+        {
+            self.queue.remove(index);
+            return true;
+        }
+        if let Some(index) = self
+            .queue
+            .iter()
+            .position(|entry| matches!(entry, Input::Tick))
+        {
+            self.queue.remove(index);
+            self.tick_queued = false;
+            return true;
+        }
+        false
+    }
     fn enqueue(&mut self, input: Input) -> Result<()> {
         if self.queue.len() >= self.max_inbox {
-            return Err(Error::new(
-                Code::SendError,
-                "Gate ordered input capacity is exhausted",
-            ));
+            if matches!(input, Input::ClusterMessage { .. }) {
+                return Ok(());
+            }
+            if matches!(input, Input::Tick) {
+                self.tick_queued = false;
+                return Ok(());
+            }
+            if !self.evict_droppable() {
+                return Err(Error::new(
+                    Code::SendError,
+                    "Gate ordered input capacity is exhausted",
+                ));
+            }
         }
         self.queue.push_back(input);
         Ok(())
@@ -1017,6 +1128,7 @@ impl GateRunner {
         } else {
             self.options.local_timeout
         };
+        let is_close = matches!(purpose, Purpose::Close);
         self.requests.insert(
             key,
             Pending {
@@ -1027,6 +1139,9 @@ impl GateRunner {
         if let Err(error) = guarded(|| (self.local_send)(to.as_str(), frame)) {
             self.requests.remove(&key);
             return Err(error.with_code(Code::SendError).context("localSend "));
+        }
+        if !is_close {
+            self.view.borrow_mut().pending_corrupt_check = true;
         }
         Ok(())
     }
@@ -1048,7 +1163,10 @@ impl GateRunner {
                 .ok_or_else(|| Error::new(Code::MonsterIllegal, "local target is illegal"))?;
             let cid = self.next_local_cid();
             let message = match stage {
-                Stage::Open(_) => StartupRequest::Open { cid },
+                Stage::Open(_) => StartupRequest::Open {
+                    cid,
+                    first_ever: Some(self.view.borrow().first_ever),
+                },
                 Stage::Capture(_) => StartupRequest::Capture { cid },
                 Stage::Adopt => StartupRequest::Adopt { cid },
                 Stage::Reconcile => StartupRequest::Reconcile { cid },
@@ -1070,6 +1188,7 @@ impl GateRunner {
         selection: Option<Capture>,
         state: Option<Digest>,
         page_count: Option<u32>,
+        frame: Bytes,
     ) -> Result<()> {
         if matches!(self.stage, Stage::Capture(_)) {
             self.captures
@@ -1120,12 +1239,12 @@ impl GateRunner {
                 self.startup(Stage::Ready, &["apply"])
             }
             Stage::Ready => {
-                let page_count = page_count
+                page_count
                     .filter(|count| (1..=0xffff_fffe).contains(count))
                     .ok_or_else(|| {
                         Error::new(Code::RpcIllegal, "Apply ready pageCount is illegal")
                     })?;
-                if self.queue.len() >= self.max_inbox {
+                if self.queue.len() >= self.max_inbox && !self.evict_droppable() {
                     return Err(Error::new(
                         Code::SendError,
                         "Gate ordered input capacity is exhausted",
@@ -1133,7 +1252,7 @@ impl GateRunner {
                 }
                 self.stage = Stage::Starting;
                 self.view.borrow_mut().open = true;
-                self.queue.push_front(Input::Start { page_count });
+                self.queue.push_front(Input::Start { frame });
                 Ok(())
             }
             _ => Err(Error::new(
@@ -1151,6 +1270,12 @@ impl GateRunner {
             return Ok(());
         }
         self.closing = true;
+        self.stopped_requests.clear();
+        {
+            let mut v = self.view.borrow_mut();
+            v.pending_corrupt_check = false;
+            v.notify.notify_waiters();
+        }
         // Stop before creating close requests; fatal stop itself never creates them.
         let drain_waiters = std::mem::take(&mut self.drain_waiters);
         self.stop_with(closed());
@@ -1272,6 +1397,48 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn next_timems(&mut self) -> Result<u64> {
+        self.next_timems_at(Instant::now())
+    }
+    fn next_timems_at(&mut self, now_instant: Instant) -> Result<u64> {
+        let clock_start = match self.clock_start {
+            Some(start) => start,
+            None => {
+                if self.tick_count != 1 {
+                    return Err(Error::new(
+                        Code::MonsterIllegal,
+                        "Gate monotonic clock start is missing",
+                    ));
+                }
+                self.clock_start = Some(now_instant);
+                now_instant
+            }
+        };
+        let elapsed = now_instant
+            .checked_duration_since(clock_start)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "Gate monotonic clock regressed"))?;
+        let now = u64::try_from(elapsed.as_millis())
+            .ok()
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
+        if now < self.timems {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Gate monotonic clock regressed",
+            ));
+        }
+        let append_ms = u64::try_from(self.append_timeout.as_millis()).unwrap_or(u64::MAX);
+        let local_ms = u64::try_from(self.options.local_timeout.as_millis()).unwrap_or(u64::MAX);
+        let max_step = append_ms.saturating_mul(10).max(local_ms.saturating_mul(2));
+        if self.tick_count > 1 && now - self.timems > max_step {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Gate clock step exceeded bound",
+            ));
+        }
+        self.timems = now;
+        Ok(now)
+    }
     fn pump(&mut self) -> Result<()> {
         if self.stopped() || !self.view.borrow().open || self.current.is_some() {
             return Ok(());
@@ -1286,19 +1453,11 @@ impl GateRunner {
             .tick_count
             .checked_add(1)
             .ok_or_else(|| Error::new(Code::MonsterIllegal, "tick count exhausted"))?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let now = u64::try_from(now)
-            .ok()
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or_else(|| Error::new(Code::MonsterIllegal, "clock exhausted"))?;
-        self.timems = self.timems.max(now);
+        let timems = self.next_timems()?;
         let input = OrderedInput {
             cid: self.next_local_cid(),
             tick_count: self.tick_count,
-            timems: self.timems,
+            timems,
             input,
         };
         let frame = wire::encode_frame(&input)?;
@@ -1342,16 +1501,73 @@ impl GateRunner {
         }
         Ok(())
     }
+    fn capture_late_repair(&mut self, frame: &[u8], component: Component) -> Result<()> {
+        let payload = wire::verify_frame(frame)?;
+        let envelope: local::LocalEnvelope<'_> = wire::decode_payload(payload)?;
+        if envelope.kind != Some("err") {
+            return Ok(());
+        }
+        let Some(cid) = envelope.cid.filter(|cid| *cid >= 1) else {
+            return Ok(());
+        };
+        let key = (component, cid);
+        let Some(stopped) = self.stopped_requests.get(&key) else {
+            return Ok(());
+        };
+        let error = match &stopped.purpose {
+            Purpose::Apply(request) => {
+                let local::ApplyHeader::Err { tick_count, error } = wire::decode_payload(payload)?
+                else {
+                    return Ok(());
+                };
+                if tick_count != Some(request.tick_count) {
+                    return Ok(());
+                }
+                error
+            }
+            _ => {
+                let LocalReply::Err { error, .. } = wire::decode_payload(payload)? else {
+                    return Ok(());
+                };
+                error
+            }
+        };
+        if error.code != Some(Code::RepairCorrupt) {
+            return Ok(());
+        }
+        let was_open = stopped.was_open;
+        self.stopped_requests.remove(&key);
+        let mut view = self.view.borrow_mut();
+        if view.repair_reason.is_none() {
+            view.repair_reason = Some(error);
+            if was_open && component.is_proc() {
+                view.local_repair_candidate = true;
+            }
+            view.pending_corrupt_check = false;
+            view.notify.notify_waiters();
+        }
+        Ok(())
+    }
     fn receive_local(&mut self, frame: Bytes, from: String) -> Result<()> {
+        if self.stopped() && self.stage != Stage::Stopped {
+            self.observe_stop();
+        }
         let Some(component) = Component::from_name(&from) else {
             return self.warning(Error::new(
                 Code::RpcIllegal,
                 "local reply has invalid sender",
             ));
         };
+        let can_capture_late_repair = self.stopped()
+            && self.view.borrow().repair_reason.is_none()
+            && !self.stopped_requests.is_empty();
         if (self.stage == Stage::Idle && !self.stopped())
-            || (self.stopped() && self.requests.is_empty())
+            || (self.stopped() && self.requests.is_empty() && !can_capture_late_repair)
         {
+            return Ok(());
+        }
+        if can_capture_late_repair && self.requests.is_empty() {
+            let _ = self.capture_late_repair(&frame, component);
             return Ok(());
         }
         let payload = wire::verify_frame(&frame)?;
@@ -1398,10 +1614,12 @@ impl GateRunner {
                     "DB2 inventory sender is illegal",
                 ));
             }
-            let input: RepairInput =
+            let notice: RepairInventoryNotice =
                 wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
-            input.validate()?;
-            return self.enqueue(Input::Repair(input));
+            notice.validate()?;
+            return self.enqueue(Input::Repair(RepairInput::RepairDb2InventoryResult {
+                frame,
+            }));
         }
         let cid = envelope
             .cid
@@ -1414,40 +1632,15 @@ impl GateRunner {
         }) = self.requests.get(&key)
         {
             let request = request.clone();
-            let identity = request.identity();
-            let message: Value = wire::decode_payload(payload)?;
-            let outcome = match kind {
+            match kind {
                 "ack" => {
                     self.requests.remove(&key);
                     if matches!(request, RepairApplyRequest::RepairDb2Inventory { .. }) {
                         return Ok(());
                     }
-                    let Value::Map(fields) = message else {
-                        unreachable!()
-                    };
-                    RepairResult {
-                        cid: identity.cid,
-                        session: identity.session,
-                        error: None,
-                        result: Some(Value::Map(
-                            fields
-                                .into_iter()
-                                .filter(|(k, _)| !matches!(k.as_str(), Some("type" | "cid")))
-                                .collect(),
-                        )),
-                    }
                 }
                 "err" => {
-                    let error = local::decode_value(
-                        local::field(&message, "error").unwrap_or(&message).clone(),
-                    )?;
                     self.requests.remove(&key);
-                    RepairResult {
-                        cid: identity.cid,
-                        session: identity.session,
-                        error: Some(error),
-                        result: None,
-                    }
                 }
                 _ => {
                     return Err(Error::new(
@@ -1455,24 +1648,28 @@ impl GateRunner {
                         "Apply repair response is illegal",
                     ));
                 }
-            };
+            }
             let input = match request {
                 RepairApplyRequest::RepairDb2Pin { .. } => {
-                    RepairInput::RepairDb2PinResult { reply: outcome }
+                    RepairInput::RepairDb2PinResult { frame }
                 }
                 RepairApplyRequest::RepairDb2Inventory { .. } => {
-                    RepairInput::RepairDb2InventoryResult { reply: outcome }
+                    RepairInput::RepairDb2InventoryResult { frame }
                 }
                 RepairApplyRequest::RepairDb2Read { .. } => {
-                    RepairInput::RepairDb2ReadResult { reply: outcome }
+                    RepairInput::RepairDb2ReadResult { frame }
                 }
                 RepairApplyRequest::RepairDb2Release { .. } => {
-                    RepairInput::RepairDb2ReleaseResult { reply: outcome }
+                    RepairInput::RepairDb2ReleaseResult { frame }
                 }
             };
             return self.enqueue(Input::Repair(input));
         }
         let Some(pending) = self.requests.get(&key) else {
+            if can_capture_late_repair {
+                let _ = self.capture_late_repair(&frame, component);
+                return Ok(());
+            }
             let _: LocalReply = wire::decode_payload(payload)?;
             return Ok(());
         };
@@ -1533,6 +1730,12 @@ impl GateRunner {
                     self.finish_close();
                     Ok(())
                 } else {
+                    if error.code == Some(Code::RepairCorrupt)
+                        && self.stage == Stage::Running
+                        && component.is_proc()
+                    {
+                        self.view.borrow_mut().local_repair_candidate = true;
+                    }
                     Err(error)
                 }
             }
@@ -1582,12 +1785,28 @@ impl GateRunner {
                                     return Err(error);
                                 }
                             }
+                            let existing = count_database_files(&settings.database_path)?;
+                            let first_ever = self.view.borrow().first_ever;
+                            if existing == 0 && !first_ever {
+                                let error = Error::new(
+                                    Code::RepairOutside,
+                                    "blank disk requires online repair",
+                                );
+                                self.view.borrow_mut().repair_reason = Some(error.clone());
+                                return Err(error);
+                            }
+                            if existing == COMPONENTS.len() && first_ever {
+                                return Err(Error::new(
+                                    Code::MonsterIllegal,
+                                    "FT_FIRST_EVER=1 cannot be set when database files already exist",
+                                ));
+                            }
                         }
                         self.startup(Stage::Open(0), &[COMPONENTS[0]])?;
                     }
                     Ok(())
                 }
-                Purpose::Startup => self.startup_reply(&from, selection, state, page_count),
+                Purpose::Startup => self.startup_reply(&from, selection, state, page_count, frame),
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
                 Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::RepairPrepare => Ok(()),
@@ -1901,5 +2120,85 @@ impl Drop for GateRunner {
     fn drop(&mut self) {
         // An aborted owner task must not leave its public handle looking alive.
         self.stop_with(closed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_timems_rejects_regression_and_oversized_step() {
+        let (_gate, mut runner) = Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions {
+                local_timeout: Duration::from_millis(200),
+                ..GateOptions::default()
+            },
+        )
+        .unwrap();
+        runner.append_timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        runner.tick_count = 1;
+        assert_eq!(runner.next_timems_at(start).unwrap(), 0);
+        runner.tick_count = 2;
+        assert_eq!(
+            runner
+                .next_timems_at(start + Duration::from_millis(50))
+                .unwrap(),
+            50
+        );
+
+        // Upper-bit SEU in timems must fail immediately on the next input rather than sticking.
+        runner.timems |= 1u64 << 40;
+        runner.tick_count = 3;
+        let err = runner
+            .next_timems_at(start + Duration::from_millis(60))
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Corrupt clock_start ahead of now must fail via checked_duration_since.
+        runner.timems = 50;
+        runner.clock_start = Some(start + Duration::from_millis(100));
+        runner.tick_count = 4;
+        let err = runner.next_timems_at(start).unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+
+        // Oversized forward step (> max(10 * append_timeout, 2 * local_timeout) = 1000ms) fails.
+        runner.clock_start = Some(start);
+        runner.timems = 50;
+        runner.tick_count = 5;
+        let err = runner
+            .next_timems_at(start + Duration::from_millis(1051))
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::MonsterIllegal));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn await_event_enforces_max_waiters_for_non_close_events() {
+        let (mut gate, _runner) = Gate::new(
+            "a",
+            vec!["a".into(), "b".into(), "c".into()],
+            Box::new(|_, _| Ok(())),
+            Box::new(|_, _| Ok(())),
+            GateOptions::default(),
+        )
+        .unwrap();
+        gate.max_waiters = 2;
+        gate.view.borrow_mut().open = true;
+        let first = gate.await_event(EventKind::Change, |_| Ok(false));
+        let _second = gate.await_event(EventKind::Commit, |_| Ok(false));
+        let err = gate
+            .await_event(EventKind::Cmd, |_| Ok(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Some(Code::SendError));
+        assert_eq!(err.message, "Gate waiter capacity is exhausted");
+        drop(first);
+        let _replacement = gate.await_event(EventKind::Sync, |_| Ok(false));
+        assert_eq!(gate.waiters.borrow().len(), 2);
     }
 }

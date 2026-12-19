@@ -2,6 +2,7 @@ import test from 'tape'
 import net from 'node:net'
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { udxServer, udxClient } from '../src/net/udx.js'
+import { encodeFrameHeader } from '../src/net/stream.js'
 import * as Err from '../src/error.js'
 
 const noop = () => {}
@@ -19,11 +20,7 @@ function timeout(work, ms = 5000) {
 }
 
 function framed(frames) {
-  return Buffer.concat(frames.flatMap((frame) => {
-    const header = Buffer.alloc(4)
-    header.writeUInt32BE(frame.length)
-    return [header, frame]
-  }))
+  return Buffer.concat(frames.flatMap((frame) => [encodeFrameHeader(frame.length), frame]))
 }
 
 async function fixture(onConnection = noop) {
@@ -367,7 +364,7 @@ test('UDX applies configurable frame limits before collecting payloads', async (
   try {
     await event(socket, 'connect')
     const closing = event(socket, 'close')
-    socket.write(Buffer.from([0, 0, 0, 3]))
+    socket.write(encodeFrameHeader(3))
     const { err, connection } = await timeout(reported)
     await timeout(closing)
     t.equal(err.code, Err.FRAME_CORRUPT)

@@ -228,7 +228,8 @@ test('adoption readback rejects altered pages before commit and preserves recove
         proc.log.append({ term: 1n, entry: Buffer.alloc(0) })
         proc.log.election(index === 0 ? 7n : 5n, 'b')
         proc.db.prepare(`UPDATE monsterft_meta SET applied_seq = 0,
-          applied_entry_hash = ?, applied_local_digest = ?`).run(entryHash, Buffer.alloc(16))
+          applied_entry_hash = ?, receipt_seq = 0, receipt_entry_hash = ?,
+          applied_local_digest = ?`).run(entryHash, entryHash, Buffer.alloc(16))
       }
       const db2 = new DatabaseSync(f.paths.apply)
       try {
@@ -397,7 +398,38 @@ test('matching copies retain no donor reader after capture', (t) => {
 })
 
 test('partial capture failures release every reader already opened', (t) => {
+  // 1. Non-corruption errors (SQLITE_BUSY) abort immediately at every reader and close all opened readers.
   for (const failAt of [1, 2, 3, 4]) {
+    const f = fixture()
+    const nativeExec = DatabaseSync.prototype.exec
+    try {
+      const group = f.group().open()
+      const readers = []
+      const failure = new Err.ErrorWithCode('capture database busy', Err.SQLITE_ERROR, 5)
+      DatabaseSync.prototype.exec = function (sql) {
+        if (sql === 'BEGIN') {
+          readers.push(this)
+          if (readers.length === failAt) { throw failure }
+        }
+        return nativeExec.call(this, sql)
+      }
+      const response = group.request(0, 'capture')
+      t.equal(response?.type, 'err', `busy reader ${failAt}: failed capture cannot ACK`)
+      t.equal(response?.code, Err.SQLITE_ERROR)
+      DatabaseSync.prototype.exec = nativeExec
+      t.equal(readers.length, failAt, 'the failure occurs at the intended reader')
+      t.ok(readers.every((db) => !db.isOpen), 'every opened reader is closed')
+      t.equal(group.events[0][0].error, failure, 'the original capture failure is reported')
+      t.notOk(group.procs[0].log.isOpen, 'Proc cleanup closes the owner too')
+      t.equal(group.procs[0].store._donorSnapshot, null)
+    } finally {
+      DatabaseSync.prototype.exec = nativeExec
+      f.cleanup()
+    }
+  }
+
+  // 2. Corruption errors on DB2 (reader 4) or two DB1 readers close all opened readers and report REPAIR_CORRUPT.
+  for (const failingReaders of [[1, 2], [2, 3], [4]]) {
     const f = fixture()
     const nativeExec = DatabaseSync.prototype.exec
     try {
@@ -407,17 +439,15 @@ test('partial capture failures release every reader already opened', (t) => {
       DatabaseSync.prototype.exec = function (sql) {
         if (sql === 'BEGIN') {
           readers.push(this)
-          if (readers.length === failAt) { throw failure }
+          if (failingReaders.includes(readers.length)) { throw failure }
         }
         return nativeExec.call(this, sql)
       }
       const response = group.request(0, 'capture')
-      t.equal(response?.type, 'err', `reader ${failAt}: failed capture cannot ACK`)
+      t.equal(response?.type, 'err', `corrupt readers ${failingReaders.join(',')}: failed capture cannot ACK`)
       t.equal(response?.code, Err.REPAIR_CORRUPT)
       DatabaseSync.prototype.exec = nativeExec
-      t.equal(readers.length, failAt, 'the failure occurs at the intended reader')
       t.ok(readers.every((db) => !db.isOpen), 'every opened reader is closed')
-      t.equal(group.events[0][0].error, failure, 'the original capture failure is reported')
       t.notOk(group.procs[0].log.isOpen, 'Proc cleanup closes the owner too')
       t.equal(group.procs[0].store._donorSnapshot, null)
     } finally {

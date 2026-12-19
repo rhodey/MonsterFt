@@ -65,6 +65,9 @@ export class FrameSocket extends Duplex {
 /** connection is null for a listener error and present for a connection error. */
 export type FrameErrorHandler = (error: Error, connection: FrameSocket | null) => void
 
+export const FRAME_HEADER_BYTES: number
+export function frameHeaderCheck(length: number): number
+export function encodeFrameHeader(length: number): Buffer
 export function frameOptions(opts?: FrameOptions): {
   maxFrameBytes: number
   maxQueuedBytes: number

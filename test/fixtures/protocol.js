@@ -5,6 +5,7 @@ import { pack } from 'msgpackr'
 import { MonsterProc } from '../../src/proc.js'
 import { openApplyDatabase, readDatabase, readState, databasePaths } from '../../src/storage.js'
 import { encodeFrame, decodeFrame, decodePayload } from '../../src/wire.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../../src/utilm.js'
 import { rpcId } from './rpc-id.js'
 
 const roles = ['procA', 'procB', 'procC']
@@ -68,7 +69,9 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
           if (f.request(proc, { type })?.type !== 'ack') throw proc._fatalError ?? new Error(type)
         }
       }
-      f.input('start', { pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count) })
+      f.input('start', { frame: encodeFrame({
+        type: 'ack', cid: rpcId('ready'), pageCount: Number(db2.prepare('PRAGMA page_count').get().page_count),
+      }) })
       return f
     },
     input(type, fields={}) {
@@ -94,12 +97,17 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
       }
       return reply
     },
-    complete(execute, outcomes=execute.items?.map(() => [0, 'ok']) ?? [], digest=Buffer.alloc(16)) {
+    complete(execute, outcomes=execute.items?.map(() => [0, 'ok']) ?? [], digest, patchsetHash) {
+      const zero = Buffer.alloc(16)
+      patchsetHash = patchsetHash ?? (execute.seq === 0n ? zero : EMPTY_PATCHSET_HASH)
+      digest = digest ?? (execute.seq === 0n
+        ? zero
+        : digestWireCmd(execute.term, execute.seq, patchsetHash, outcomes))
       const receipt = { seq: execute.seq, entry_hash: execute.entryHash, local_digest: digest }
       db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
         .run(receipt.seq, receipt.entry_hash, digest)
       return f.input('apply_result', { frame: encodeFrame({
-        type: 'ack', cid: execute.cid, tickCount: execute.tickCount, receipt, outcomes,
+        type: 'ack', cid: execute.cid, tickCount: execute.tickCount, receipt, outcomes, patchsetHash,
       }) })
     },
     setup() {

@@ -23,7 +23,8 @@ Checks whether a database file exists, rejecting paths that are not files.
 
 ### findings
 
-no findings
+- **Open: non-file path (`database is not a file`) cannot be cleared by local or online repair.**
+  If a directory or other non-regular file occupies a DB1 or DB2 path, `fileExists` throws `MONSTER_CORRUPT` (`database is not a file`), which startup promotes to `REPAIR_CORRUPT`. Local 2-of-3 DB1 healing intentionally refuses to remove a directory, and `RepairTarget` (`openRepairWriter`) removes only regular files (failing with `EISDIR` rather than recursively deleting a directory). Recovering from a non-file path at a database location requires operator intervention.
 
 ## `receiptDigest`
 
@@ -68,7 +69,9 @@ no findings
 
 ## `checkLocals`
 
-Checks whether the local databases can be opened or initialized.
+Checks whether the local databases can be opened or initialized (requiring
+`firstEver` to resume incomplete pristine creation), tolerating one missing or
+corrupt DB1 beside agreeing established copies.
 
 ### findings
 
@@ -125,7 +128,7 @@ Opens or initializes the Proc database for the current startup generation.
 
 ## `ProtocolStore.capture`
 
-Selects the local majority DB1 page image and captures the Apply receipt.
+Selects the local 2-of-3 majority DB1 page image and captures the Apply receipt.
 
 ### findings
 

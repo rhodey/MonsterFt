@@ -61,6 +61,11 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
             "Apply setup receipt digest is not zero",
         ),
         (
+            "setup patchset hash",
+            Code::RepairCorrupt,
+            "Apply setup patchset hash is not zero",
+        ),
+        (
             "sequence",
             Code::MonsterIllegal,
             "Apply receipt sequence does not match execution",
@@ -85,39 +90,78 @@ fn apply_completion_failures_distinguish_receipt_corruption_from_execution_misma
             Code::MonsterIllegal,
             "Apply outcome count does not match execution",
         ),
+        (
+            "tampered fulfilled outcome",
+            Code::MonsterIllegal,
+            "Apply receipt digest does not match execution outcomes",
+        ),
+        (
+            "tampered rejected outcome",
+            Code::MonsterIllegal,
+            "Apply receipt digest does not match execution outcomes",
+        ),
+        (
+            "mismatched patchset hash",
+            Code::MonsterIllegal,
+            "Apply receipt digest does not match execution outcomes",
+        ),
     ] {
         let mut f = Protocol::new(options());
-        let out = if case == "setup digest" {
+        let out = if matches!(case, "setup digest" | "setup patchset hash") {
             f.rpc("b", append(1, -1, -1, 0, Some(vec![noop(1)])))
         } else {
             f.setup();
             f.rpc("b", append(1, 0, 1, 1, Some(vec![command()])))
         };
         let execute = executes(&out).remove(0);
+        let outcomes: Vec<_> = execute
+            .items
+            .unwrap_or_default()
+            .iter()
+            .map(|_| Outcome::Fulfilled("ok".into()))
+            .collect();
+        let patchset_hash = if execute.seq == 0 {
+            [0; 16]
+        } else {
+            monsterft::protocol::empty_patchset_hash()
+        };
+        let local_digest = if execute.seq == 0 {
+            [0; 16]
+        } else {
+            monsterft::protocol::digest_cmd(execute.term, execute.seq, &patchset_hash, &outcomes)
+                .unwrap()
+        };
         let mut reply = ApplyCompletion {
             cid: execute.cid,
             tick_count: execute.tick_count,
             receipt: Receipt {
                 seq: execute.seq,
                 entry_hash: Some(execute.entry_hash),
-                local_digest: Some(if execute.seq == 0 { [0; 16] } else { [7; 16] }),
+                local_digest: Some(local_digest),
             },
-            outcomes: execute
-                .items
-                .unwrap_or_default()
-                .iter()
-                .map(|_| Outcome::Fulfilled("ok".into()))
-                .collect(),
+            outcomes,
+            patchset_hash,
         };
         match case {
             "missing entry hash" => reply.receipt.entry_hash = None,
             "missing local digest" => reply.receipt.local_digest = None,
             "setup digest" => reply.receipt.local_digest = Some([1; 16]),
+            "setup patchset hash" => reply.patchset_hash = [1; 16],
             "sequence" => reply.receipt.seq += 1,
             "initial receipt" => reply.receipt = Receipt::empty(),
             "entry hash" => reply.receipt.entry_hash.as_mut().unwrap()[0] ^= 1,
             "missing outcome" => reply.outcomes.clear(),
             "extra outcome" => reply.outcomes.push(Outcome::Fulfilled("extra".into())),
+            "tampered fulfilled outcome" => {
+                reply.outcomes = vec![Outcome::Fulfilled("tampered".into())];
+            }
+            "tampered rejected outcome" => {
+                reply.outcomes = vec![Outcome::Rejected(monsterft::error::Error::new(
+                    Code::ApplyError,
+                    "tampered",
+                ))];
+            }
+            "mismatched patchset hash" => reply.patchset_hash = [9; 16],
             _ => unreachable!(),
         }
         let before = f.snapshot();
@@ -672,8 +716,9 @@ fn heartbeats_report_each_followers_cancellation_without_marking_ordinary_retrie
     for terminal in [false, true] {
         let mut f = Protocol::new(liveness_options());
         let elected = f.elect();
+        let base = f.clock;
         let data = page(&elected, "b", true);
-        f.clock = 10_040;
+        f.clock = base + 40;
         f.rpc(
             "b",
             Rpc::Err {
@@ -690,7 +735,7 @@ fn heartbeats_report_each_followers_cancellation_without_marking_ordinary_retrie
                 log_seq: None,
             },
         );
-        let out = f.tick(10_045);
+        let out = f.tick(base + 45);
         for (peer, expected) in [("b", terminal), ("c", false)] {
             assert!(matches!(page(&out, peer, false), Rpc::Append {
                 repl_cancelled: Some(cancelled), ..
@@ -742,9 +787,10 @@ fn lost_page_ack_can_fence_a_caught_up_follower_after_retention_prunes_the_retry
         assert_eq!(f.snapshot()[0].0.meta.applied_seq, 4);
         assert_eq!(f.snapshot()[0].1, expected);
     }
-    a.tick(10_100);
-    a.tick(10_200);
-    let notified = a.tick(10_300);
+    let base = a.clock;
+    a.tick(base + 100);
+    a.tick(base + 200);
+    let notified = a.tick(base + 300);
     let message = page(&notified, "b", false);
     assert!(matches!(
         &message,
@@ -774,6 +820,7 @@ fn lost_page_ack_can_fence_a_caught_up_follower_after_retention_prunes_the_retry
 fn heartbeat_restores_live_quorum_and_commits_an_already_acknowledged_command() {
     let mut f = Protocol::with_members(liveness_options(), "a", &["a", "b", "c", "d", "e"]);
     let election = f.elect();
+    let base = f.clock;
     f.rpc("b", ack(&page(&election, "b", true)));
     let ready = f.rpc("c", ack(&page(&election, "c", true)));
     f.complete(executes(&ready).remove(0));
@@ -785,24 +832,24 @@ fn heartbeat_restores_live_quorum_and_commits_an_already_acknowledged_command() 
             f.rpc(to, ack(heartbeat));
         }
     }
-    f.clock = 10_001;
+    f.clock = base + 1;
     let command = f.input(Input::Append {
         client_id: rpc_id("user-command"),
         items: vec![Bytes::from_static(b"insert")],
     });
-    f.clock = 10_002;
+    f.clock = base + 2;
     f.rpc("b", ack(&page(&command, "b", true)));
-    let heartbeat = page(&f.tick(10_045), "b", false);
-    f.tick(10_090);
-    f.tick(10_135);
-    f.clock = 10_155;
+    let heartbeat = page(&f.tick(base + 45), "b", false);
+    f.tick(base + 90);
+    f.tick(base + 135);
+    f.clock = base + 155;
     f.rpc("c", ack(&page(&command, "c", true)));
     assert_eq!(
         f.status.as_ref().unwrap().commit_seq,
         0,
         "B expired before C acknowledged"
     );
-    f.clock = 10_160;
+    f.clock = base + 160;
     let out = f.rpc("b", ack(&heartbeat));
     let status = f.status.as_ref().unwrap();
     assert_eq!(status.followers, ["b", "c"]);
@@ -819,12 +866,14 @@ fn heartbeat_restores_live_quorum_and_commits_an_already_acknowledged_command() 
 fn missing_data_and_heartbeat_replies_do_not_block_liveness_or_invent_commitment() {
     let mut f = Protocol::new(liveness_options());
     let data = page(&f.elect(), "b", true);
-    let first = page(&f.tick(10_045), "b", false);
-    let second = page(&f.tick(10_090), "b", false);
+    let base = f.clock;
+    let first = page(&f.tick(base + 45), "b", false);
+    let second = page(&f.tick(base + 90), "b", false);
     assert_ne!(first.cid(), second.cid());
-    f.clock = 10_091;
+    f.clock = base + 91;
     f.rpc("b", ack(&second));
-    for time in [10_135, 10_180, 10_225] {
+    for offset in [135, 180, 225] {
+        let time = base + offset;
         let heartbeat = page(&f.tick(time), "b", false);
         f.clock = time + 1;
         f.rpc("b", ack(&heartbeat));
@@ -848,7 +897,8 @@ fn missing_data_and_heartbeat_replies_do_not_block_liveness_or_invent_commitment
 fn heartbeat_does_not_change_data_retry_deadline_and_new_term_cancels_old_work() {
     let mut f = Protocol::new(liveness_options());
     let data = page(&f.elect(), "b", true);
-    f.clock = 10_040;
+    let base = f.clock;
+    f.clock = base + 40;
     f.rpc(
         "b",
         Rpc::Err {
@@ -858,34 +908,34 @@ fn heartbeat_does_not_change_data_retry_deadline_and_new_term_cancels_old_work()
             log_seq: None,
         },
     );
-    let out = f.tick(10_045);
+    let out = f.tick(base + 45);
     assert!(
         !rpcs(&out, "b")
             .iter()
             .any(|r| matches!(r, Rpc::Append { data: Some(_), .. }))
     );
     let heartbeat = page(&out, "b", false);
-    f.clock = 10_046;
+    f.clock = base + 46;
     f.rpc("b", ack(&heartbeat));
-    let retried = page(&f.tick(10_055), "b", true);
+    let retried = page(&f.tick(base + 55), "b", true);
     assert_ne!(retried.cid(), data.cid());
     if let (Rpc::Append { data: a, .. }, Rpc::Append { data: b, .. }) = (&retried, &data) {
         assert_eq!(a, b);
     }
-    let heartbeat = page(&f.tick(10_090), "b", false);
+    let heartbeat = page(&f.tick(base + 90), "b", false);
     let mut higher = ack(&heartbeat);
     if let Rpc::Ack { term, .. } = &mut higher {
         *term = 2;
     }
-    f.clock = 10_091;
+    f.clock = base + 91;
     f.rpc("b", higher);
     assert_eq!(f.status.as_ref().unwrap().state, State::Follower);
     assert!(f.snapshot().iter().all(|(s, _)| s.election.term == 2));
-    f.clock = 10_092;
+    f.clock = base + 92;
     let out = f.rpc("b", ack(&retried));
     assert_eq!(f.status.as_ref().unwrap().commit_seq, -1);
     assert!(rpcs(&out, "b").is_empty());
-    let out = f.tick(10_140);
+    let out = f.tick(base + 140);
     assert!(
         rpcs(&out, "b").is_empty(),
         "old periodic heartbeat was cancelled"
@@ -917,11 +967,12 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
                 items: vec![Bytes::from_static(b"next")],
             });
             f.complete(executes(&committed).remove(0));
+            let first_digest = f.receipt().local_digest.unwrap();
             out = f.rpc(
                 "b",
                 Rpc::MonsterOutcome {
                     cmd_seq: 1,
-                    digest: [7; 16],
+                    digest: first_digest,
                 },
             );
             next_id
@@ -955,11 +1006,12 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
         let cmd_seq = if paired { 3 } else { 1 };
         assert_eq!(execute.seq, cmd_seq);
         f.complete(execute);
+        let cmd_digest = f.receipt().local_digest.unwrap();
         let decision = f.rpc(
             "b",
             Rpc::MonsterOutcome {
                 cmd_seq,
-                digest: [7; 16],
+                digest: cmd_digest,
             },
         );
         assert!(
@@ -1000,9 +1052,10 @@ fn backtracking_replaces_empty_equal_and_longer_divergent_logs_with_delayed_deli
                     .collect::<Vec<_>>()
             };
             queue.extend(collect("a", a.elect(), a.clock));
+            let elected_at = a.clock;
             let mut backtracks = 0;
             let mut deliveries = 0;
-            let mut now = a.clock;
+            let mut now = elected_at;
             while let Some((from, output, due)) = queue.pop_front() {
                 deliveries += 1;
                 assert!(deliveries < 1000, "replication must quiesce");
@@ -1028,7 +1081,7 @@ fn backtracking_replaces_empty_equal_and_longer_divergent_logs_with_delayed_deli
             assert_eq!(a.status.as_ref().unwrap().commit_seq, 20);
             assert_eq!(a.snapshot()[0].1, b.snapshot()[0].1);
             if delay > 0 && length > 0 {
-                assert!(now - 10_000 > 150);
+                assert!(now - elected_at > 150);
             }
         }
     }
@@ -1178,6 +1231,55 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
             .iter()
             .all(|(s, _)| s.meta.pending_cmd_seq.is_none())
     );
+}
+
+#[test]
+fn apply_sync_rejects_agree_or_disagree_contradicting_local_digest() {
+    for (name, agree, disagree, flip_digest, message) in [
+        (
+            "agree contradicts local digest",
+            vec!["a".into(), "b".into()],
+            vec![],
+            true,
+            "SYNC agree contradicts local digest",
+        ),
+        (
+            "disagree contradicts local digest",
+            vec!["b".into(), "c".into()],
+            vec!["a".into()],
+            false,
+            "SYNC disagree contradicts local digest",
+        ),
+    ] {
+        let mut f = Protocol::new(options());
+        f.setup();
+        f.pending();
+        let before = f.snapshot();
+        let mut sync_digest = f.receipt().local_digest.unwrap();
+        if flip_digest {
+            sync_digest[0] ^= 1;
+        }
+        let decision = monsterft::log::LogEntry {
+            term: 1,
+            entry: monsterft::wire::encode_payload(&monsterft::protocol::Entry::Sync {
+                cmd_seq: 1,
+                quorum: true,
+                agree,
+                disagree,
+                digest: Some(sync_digest),
+            })
+            .unwrap(),
+        };
+        let input = f.rpc_input("b", append(1, 1, 1, 2, Some(vec![decision])));
+        assert!(f.try_input(input).is_none(), "{name}");
+        for proc in &f.procs {
+            assert!(proc.is_stopped(), "{name}");
+            let error = proc.fatal_error().expect("contradictory SYNC must fail");
+            assert_eq!(error.code, Some(Code::RepairCorrupt), "{name}");
+            assert_eq!(error.message, message, "{name}");
+        }
+        assert_eq!(f.snapshot(), before, "{name}");
+    }
 }
 
 fn rpc_id(value: impl AsRef<str>) -> u64 {

@@ -16,11 +16,15 @@ const metaFields = z.looseObject({
 })
 const initialMetaSchema = metaFields.extend({
   applied_seq: z.literal(-1n),
+  receipt_seq: z.literal(-1n),
+  receipt_entry_hash: z.null(),
   repair_state: z.literal([BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_REPL)]),
   applied_entry_hash: z.null(), applied_local_digest: z.null(),
 })
 const appliedMetaSchema = metaFields.extend({
   applied_seq: util.schemas.nonnegativeSeq,
+  receipt_seq: util.schemas.nonnegativeSeq,
+  receipt_entry_hash: util.schemas.digest,
   repair_state: z.literal([
     BigInt(Err.REPAIR_NONE), BigInt(Err.REPAIR_NO_QUORUM), BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_NO_REPL),
   ]),
@@ -107,6 +111,8 @@ function createMeta(db1, generation) {
       generation BLOB NOT NULL CHECK (length(generation) = 16),
       applied_seq INTEGER NOT NULL,
       applied_entry_hash BLOB,
+      receipt_seq INTEGER NOT NULL,
+      receipt_entry_hash BLOB,
       repair_state INTEGER NOT NULL CHECK (repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_QUORUM}, ${Err.REPAIR_OUTSIDE}, ${Err.REPAIR_NO_REPL})),
       pending_cmd_seq INTEGER,
       applied_local_digest BLOB,
@@ -116,23 +122,27 @@ function createMeta(db1, generation) {
       scrub_page_count INTEGER NOT NULL CHECK (scrub_page_count BETWEEN 0 AND 4294967294),
       CHECK (
         (applied_seq = -1 AND applied_entry_hash IS NULL AND
+         receipt_seq = -1 AND receipt_entry_hash IS NULL AND
          applied_local_digest IS NULL) OR
         (applied_seq >= 0 AND applied_entry_hash IS NOT NULL AND
-         length(applied_entry_hash) = ${util.HASH_BYTES} AND applied_local_digest IS NOT NULL AND
+         length(applied_entry_hash) = ${util.HASH_BYTES} AND
+         receipt_seq >= 0 AND receipt_seq <= applied_seq AND
+         receipt_entry_hash IS NOT NULL AND length(receipt_entry_hash) = ${util.HASH_BYTES} AND
+         applied_local_digest IS NOT NULL AND
          length(applied_local_digest) = ${util.HASH_BYTES})
       ),
       CHECK (pending_cmd_seq IS NULL OR
-             (pending_cmd_seq >= 0 AND pending_cmd_seq <= applied_seq)),
+             (pending_cmd_seq >= 0 AND pending_cmd_seq = receipt_seq)),
       CHECK ((scrub_cycle_end = 0 AND scrub_next_page = 1) OR
              (scrub_cycle_end > 0 AND scrub_next_page <= scrub_cycle_end))
     ) STRICT;
   `)
   db1.prepare(`
     INSERT INTO monsterft_meta
-      (id, generation, applied_seq, applied_entry_hash, repair_state,
-       pending_cmd_seq, applied_local_digest, scrub_next_page, scrub_cycle_end,
-       scrub_cmd_count, scrub_page_count)
-    VALUES (1, ?, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, 1, 0, 0, 0)
+      (id, generation, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
+       repair_state, pending_cmd_seq, applied_local_digest, scrub_next_page,
+       scrub_cycle_end, scrub_cmd_count, scrub_page_count)
+    VALUES (1, ?, -1, NULL, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, 1, 0, 0, 0)
   `).run(generation)
 }
 
@@ -158,9 +168,9 @@ function readMeta(db1) {
   `).get()
   if (table?.type !== 'table') { corrupt('meta table is missing') }
   const rows = db1.prepare(`
-    SELECT id, generation, applied_seq, applied_entry_hash, repair_state,
-           pending_cmd_seq, applied_local_digest, scrub_next_page, scrub_cycle_end,
-           scrub_cmd_count, scrub_page_count
+    SELECT id, generation, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
+           repair_state, pending_cmd_seq, applied_local_digest, scrub_next_page,
+           scrub_cycle_end, scrub_cmd_count, scrub_page_count
     FROM monsterft_meta
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
@@ -169,8 +179,11 @@ function readMeta(db1) {
   const schema = rows[0].applied_seq === -1n ? initialMetaSchema : appliedMetaSchema
   util.validate(schema, rows[0], 'DB1 meta', Err.MONSTER_CORRUPT)
   const { generation, ...meta } = rows[0]
+  if (meta.applied_seq >= 0n && meta.receipt_seq > meta.applied_seq) {
+    corrupt('receipt sequence exceeds applied sequence')
+  }
   const pending = meta.pending_cmd_seq
-  if (pending !== null && pending > meta.applied_seq) {
+  if (pending !== null && (pending > meta.applied_seq || pending !== meta.receipt_seq)) {
     corrupt('pending command sequence is corrupt')
   }
   if ((meta.scrub_cycle_end === 0n && meta.scrub_next_page !== 1n) ||
@@ -189,10 +202,13 @@ function copyApplyInto(db1, receipt) {
     const result = db1.prepare(`
       UPDATE monsterft_meta
       SET applied_seq = ?, applied_entry_hash = ?,
+          receipt_seq = ?, receipt_entry_hash = ?,
           pending_cmd_seq = ?, applied_local_digest = ?
       WHERE id = 1 AND applied_seq = ? AND pending_cmd_seq IS NULL
         AND repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_REPL})
     `).run(
+      receipt.seq,
+      receipt.entry_hash,
       receipt.seq,
       receipt.entry_hash,
       receipt.seq === 0n ? null : receipt.seq,
@@ -234,6 +250,12 @@ function reconcileReceipt(db1, receipt) {
       corrupt('apply receipt seq is -1 but DB1 applied_seq is not')
     }
     return meta
+  }
+  if (receipt.seq !== meta.receipt_seq) {
+    corrupt('apply receipt sequence does not match')
+  }
+  if (!asBuffer(meta.receipt_entry_hash).equals(asBuffer(receipt.entry_hash))) {
+    corrupt('apply receipt entry hash does not match')
   }
   if (!asBuffer(meta.applied_local_digest).equals(asBuffer(receipt.local_digest))) {
     corrupt('apply local digest does not match')

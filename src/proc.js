@@ -42,6 +42,7 @@ class MonsterProc extends EventEmitter {
     this.random = null
     this._localSend = localSend
     this._startup = new ProcStartup(this, databasePath, opts)
+    this._maxTimeStep = Math.max(10 * this._startup.opts.electionTimeout, 2 * this.localTimeout)
     this._outputs = null
     this._localEvents = null
     this._watchdog = null
@@ -162,9 +163,12 @@ class MonsterProc extends EventEmitter {
     this._emitSafe('close')
   }
 
-  _input(message, clusterMessage, warning, applyReply) {
-    if (message.tickCount !== this.tickCount + 1n || message.timems < this.executor.timems) {
+  _input(message, parsed) {
+    if (message.tickCount !== this.tickCount + 1n || !(message.timems >= this.executor.timems)) {
       throw new Err.ErrorWithCode('Proc input order is illegal', Err.MONSTER_ILLEGAL)
+    }
+    if (this.tickCount >= 1n && !(message.timems - this.executor.timems <= this._maxTimeStep)) {
+      throw new Err.ErrorWithCode('Proc clock step exceeded bound', Err.MONSTER_ILLEGAL)
     }
     this.tickCount = message.tickCount
     this.engine.tickCount = message.tickCount
@@ -175,19 +179,19 @@ class MonsterProc extends EventEmitter {
     let repairError = null
     this.executor.run(message.timems, () => {
       switch (message.type) {
-        case 'start': this.engine.start(message.pageCount); break
+        case 'start': this.engine.start(parsed.pageCount); break
         case 'cluster_message':
-          if (warning) { this.engine.warn(warning) }
-          else { this.engine.receive(clusterMessage.from, clusterMessage) }
+          if (parsed.warning) { this.engine.warn(parsed.warning) }
+          else { this.engine.receive(parsed.clusterMessage.from, parsed.clusterMessage) }
           break
         case 'append': this.engine.submit(message.clientId, message.items); break
         case 'drain': this.engine.drain(message.clientId); break
-        case 'apply_result': this.engine.receiveApply(applyReply); break
+        case 'apply_result': this.engine.receiveApply(parsed.applyReply); break
         case 'repair_db1_prepare_finish': this.engine.receiveRepairDb1PrepareFinish(message.reply); break
-        case 'repair_db2_pin_result': this.engine.receiveRepairDb2PinResult(message.reply); break
-        case 'repair_db2_inventory_result': this.engine.receiveRepairDb2InventoryResult(message.reply); break
-        case 'repair_db2_read_result': this.engine.receiveRepairDb2ReadResult(message.reply); break
-        case 'repair_db2_release_result': this.engine.receiveRepairDb2ReleaseResult(message.reply); break
+        case 'repair_db2_pin_result': this.engine.receiveRepairDb2PinResult(parsed.repairReply); break
+        case 'repair_db2_inventory_result': this.engine.receiveRepairDb2InventoryResult(parsed.repairReply); break
+        case 'repair_db2_read_result': this.engine.receiveRepairDb2ReadResult(parsed.repairReply); break
+        case 'repair_db2_release_result': this.engine.receiveRepairDb2ReleaseResult(parsed.repairReply); break
         case 'tick': break
       }
     }, () => {
@@ -265,7 +269,7 @@ class MonsterProc extends EventEmitter {
         if (!utilm.isInputType(message.type) || message.type === 'start') {
           throw new Err.ErrorWithCode('Proc startup is complete', Err.MONSTER_ILLEGAL)
         }
-        this._input(message, parsed.clusterMessage, parsed.warning, parsed.applyReply)
+        this._input(message, parsed)
       }
     } catch (err) {
       if (this._stopped) { return }

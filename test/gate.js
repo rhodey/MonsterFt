@@ -5,7 +5,8 @@ import crypto from 'node:crypto'
 import { Gate } from '../src/gate.js'
 import * as Err from '../src/error.js'
 import * as wire from '../src/wire.js'
-import { isInputType } from '../src/utilm.js'
+import * as utilm from '../src/utilm.js'
+const { isInputType } = utilm
 
 const procs = ['procA', 'procB', 'procC']
 const contribution = (role, payload) => wire.checksum(payload).subarray(
@@ -60,7 +61,7 @@ function harness(options = {}) {
       reply(to, { type: 'ack', cid: message.cid })
     }
   }
-  gate = new Gate('a', ['a', 'b', 'c'], (to, frame) => {
+  gate = new Gate(options.id ?? 'a', options.nodes ?? ['a', 'b', 'c'], (to, frame) => {
     sent.push({ to, frame })
     return options.send?.(to, frame)
   }, localSend, {
@@ -788,25 +789,66 @@ test('Gate rejects different output counts and preserves received error stacks',
 })
 
 test('Gate assigns monotonic timestamps and counts every ordered input', async (t) => {
-  const now = Date.now
+  const hrtime = process.hrtime.bigint
+  let clock = 10_000_000_000n
   const h = harness({ outputs: (input) => input.type === 'append' ? [client(input)] : [] })
   try {
-    Date.now = () => 2_000
+    process.hrtime.bigint = () => clock
     await h.gate.open()
-    Date.now = () => 1_000
+    clock += 50_000_000n
     await h.gate.append(Buffer.from('second'))
-    Date.now = () => 3_000
+    clock += 100_000_000n
     await h.gate.appendBatch([Buffer.from('third'), Buffer.from('fourth')])
     const a = h.requests.filter((r) => r.to === 'procA' && isInputType(r.message.type))
     t.deepEqual(a.map((r) => r.message.tickCount), [1n, 2n, 3n])
-    t.deepEqual(a.map((r) => r.message.timems), [2_000, 2_000, 3_000])
+    t.deepEqual(a.map((r) => r.message.timems), [0, 50, 150])
     for (const input of a) {
       t.equal(h.requests.filter((r) => r.message.cid === input.message.cid &&
         r.message.timems === input.message.timems).length, 3, 'fanout shares timestamp')
     }
   } finally {
-    Date.now = now
+    process.hrtime.bigint = hrtime
     await h.gate.close()
+  }
+  t.end()
+})
+
+test('Gate fails fatally on monotonic clock regression or upper-bit timems corruption', async (t) => {
+  const hrtime = process.hrtime.bigint
+  let clock = 20_000_000_000n
+  const h1 = harness({ outputs: (input) => input.type === 'append' ? [client(input)] : [] })
+  try {
+    process.hrtime.bigint = () => clock
+    await h1.gate.open()
+    clock += 50_000_000n
+    await h1.gate.append(Buffer.from('ok'))
+    h1.gate.timems += 2 ** 40
+    clock += 10_000_000n
+    const err = await h1.gate.append(Buffer.from('after-flip')).catch((e) => e)
+    t.equal(err.code, Err.MONSTER_ILLEGAL, 'corrupted high timems fails fast instead of freezing')
+    t.equal(h1.errors[0].code, Err.MONSTER_ILLEGAL)
+    t.notOk(h1.gate.isOpen)
+  } finally {
+    process.hrtime.bigint = hrtime
+    await h1.gate.close()
+  }
+
+  const h2 = harness({
+    opts: { localTimeout: 200 },
+    outputs: (input) => input.type === 'append' ? [client(input)] : [],
+  })
+  try {
+    clock = 30_000_000_000n
+    process.hrtime.bigint = () => clock
+    await h2.gate.open()
+    clock += BigInt(Math.max(10 * h2.gate._appendTimeout, 2 * h2.gate.localTimeout) + 1) * 1_000_000n
+    const err = await h2.gate.append(Buffer.from('huge-step')).catch((e) => e)
+    t.equal(err.code, Err.MONSTER_ILLEGAL, 'oversized forward step fails fast')
+    t.equal(h2.errors[0].code, Err.MONSTER_ILLEGAL)
+    t.notOk(h2.gate.isOpen)
+  } finally {
+    process.hrtime.bigint = hrtime
+    await h2.gate.close()
   }
   t.end()
 })
@@ -827,7 +869,7 @@ test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
   await delay(15)
   t.equal(h.gate._queue.filter((work) => work.input.type === 'tick').length, 1,
     'only one clock input waits')
-  const sentBefore = Date.now()
+  const sentBefore = Number((process.hrtime.bigint() - h.gate._clockStart) / 1_000_000n)
   releaseC()
   await pending
   await immediate()
@@ -2117,5 +2159,248 @@ test('Gate rejects oversized commands with ARGUMENT_ILLEGAL before local IPC', a
     t.equal(sent, 0, 'oversized command is rejected at Gate without sending IPC')
     t.ok(h.gate.isOpen, 'rejected oversized command leaves Gate open')
   } finally { await h.gate.close() }
+  t.end()
+})
+
+test('Gate captures late REPAIR_CORRUPT replies arriving after stop()', async (t) => {
+  // 1. Late startup REPAIR_CORRUPT from a Proc after Gate.stop() (simulating SIGCHLD beating IPC).
+  let openCid = null
+  const h1 = harness({
+    local({ to, message }) {
+      if (to === 'procB' && message.type === 'open') {
+        openCid = message.cid
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    const opening = h1.gate.open().catch((err) => err)
+    await immediate()
+    await delay(10)
+    t.ok(openCid !== null, 'procB open request is in flight')
+    h1.gate.stop()
+    await opening
+    t.notOk(h1.gate.repairNeeded, 'stop() alone has no repair reason yet')
+    h1.gate.onReceive(wire.encodeFrame({
+      type: 'err', cid: openCid, code: Err.REPAIR_CORRUPT, message: 'startup db corrupt', sqlCode: 11,
+    }), 'procB')
+    t.ok(h1.gate.repairNeeded, 'late startup REPAIR_CORRUPT marks Gate for repair')
+    t.equal(h1.gate._repairReason.code, Err.REPAIR_CORRUPT)
+    t.notOk(h1.gate._localRepairCandidate, 'startup REPAIR_CORRUPT does not use local retry')
+  } finally { await h1.gate.close() }
+
+  // 2. Late runtime REPAIR_CORRUPT from a Proc after Gate.stop() preserves _localRepairCandidate.
+  let appendCid = null
+  const h2 = harness({
+    local({ to, message }) {
+      if (to === 'procB' && message.type === 'append') {
+        appendCid = message.cid
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    await h2.gate.open()
+    const pending = h2.gate.append(Buffer.from('x')).catch((err) => err)
+    await immediate()
+    t.ok(appendCid !== null, 'procB append request is in flight')
+    h2.gate.stop()
+    await pending
+    h2.gate.onReceive(wire.encodeFrame({
+      type: 'err', cid: appendCid, code: Err.REPAIR_CORRUPT, message: 'runtime db1 corrupt', sqlCode: 11,
+    }), 'procB')
+    t.ok(h2.gate.repairNeeded, 'late runtime Proc REPAIR_CORRUPT marks Gate for repair')
+    t.ok(h2.gate._localRepairCandidate, 'runtime Proc REPAIR_CORRUPT remains eligible for local retry')
+  } finally { await h2.gate.close() }
+
+  // 3. Late runtime REPAIR_CORRUPT from Apply execute after Gate.stop() does not set _localRepairCandidate.
+  let execMsg = null
+  const h3 = harness({
+    local({ to, message, complete }) {
+      if (to === 'apply' && message.type === 'execute') {
+        execMsg = message
+        return true
+      }
+      if (message.type !== 'append') { return false }
+      complete(to, message, [
+        wire.encodePayload({ to: 'apply', message: execution(rpcId('late-exec'), message.tickCount) }),
+      ])
+      return true
+    },
+  })
+  try {
+    await h3.gate.open()
+    const pending = h3.gate.append(Buffer.from('y')).catch((err) => err)
+    await immediate()
+    await immediate()
+    t.ok(execMsg !== null, 'Apply execute request is in flight')
+    h3.gate.stop()
+    await pending
+    h3.gate.onReceive(wire.encodeFrame({
+      type: 'err', cid: execMsg.cid, tickCount: execMsg.tickCount,
+      code: Err.REPAIR_CORRUPT, message: 'runtime db2 corrupt', sqlCode: 11,
+    }), 'apply')
+    t.ok(h3.gate.repairNeeded, 'late Apply REPAIR_CORRUPT marks Gate for repair')
+    t.notOk(h3.gate._localRepairCandidate, 'Apply REPAIR_CORRUPT escalates directly to online repair')
+  } finally { await h3.gate.close() }
+  t.end()
+})
+
+test('Gate evicts oldest droppable cluster_message for startup start and runtime apply_result', async (t) => {
+  const prevInbox = process.env.FT_MAX_INBOX
+  process.env.FT_MAX_INBOX = '3'
+  try {
+    // 1. Saturated pre-open queue evicts oldest cluster_message so start succeeds.
+    const delivered = []
+    let releaseReady = null
+    const h1 = harness({
+      local({ to, message, reply, complete }) {
+        if (to === 'apply' && message.type === 'ready') {
+          releaseReady = () => reply(to, { type: 'ack', cid: message.cid, pageCount: 2 })
+          return true
+        }
+        if (to === 'procA' && message.type === 'cluster_message') {
+          delivered.push(wire.decodeFrame(message.frame).seq)
+        }
+        if (message.type === 'cluster_message') {
+          complete(to, message, [])
+          return true
+        }
+        return false
+      },
+    })
+    try {
+      const opening = h1.gate.open()
+      while (releaseReady === null) { await immediate() }
+      for (const seq of [1, 2, 3, 4]) {
+        h1.gate.onReceive(wire.encodeFrame({ type: 'ping', seq }))
+      }
+      t.equal(h1.gate._queue.length, 3, 'pre-open queue stays bounded by FT_MAX_INBOX')
+      releaseReady()
+      await opening
+      for (let i = 0; i < 6; i++) { await immediate() }
+      t.ok(h1.gate.isOpen, 'startup succeeds under saturated pre-open cluster traffic')
+      t.deepEqual(delivered, [2, 3], 'oldest pre-open cluster_message was evicted to make room for start')
+    } finally { await h1.gate.close() }
+
+    // 2. Runtime apply_result evicts oldest queued cluster_message instead of crashing Gate.
+    let finishExecute = null
+    let sawApplyResult = false
+    const h2 = harness({
+      local({ to, message, reply, complete }) {
+        if (to === 'apply' && message.type === 'execute') {
+          finishExecute = () => reply(to, {
+            type: 'ack', cid: message.cid, tickCount: message.tickCount,
+            receipt: { seq: 1n, entry_hash: Buffer.alloc(16, 1), local_digest: Buffer.alloc(16, 2) },
+            patchsetHash: Buffer.alloc(16, 3),
+            outcomes: [[0, 'ok']],
+          })
+          return true
+        }
+        if (message.type === 'append') {
+          complete(to, message, [
+            wire.encodePayload({ to: 'apply', message: execution(rpcId('evict-exec'), message.tickCount) }),
+          ])
+          return true
+        }
+        if (message.type === 'apply_result') {
+          if (to === 'procA') { sawApplyResult = true }
+          complete(to, message, [])
+          return true
+        }
+        if (message.type === 'cluster_message') {
+          complete(to, message, [])
+          return true
+        }
+        return false
+      },
+    })
+    try {
+      await h2.gate.open()
+      const pending = h2.gate.append(Buffer.from('cmd')).catch(() => {})
+      while (finishExecute === null) { await immediate() }
+      for (const seq of [10, 11, 12]) {
+        h2.gate.onReceive(wire.encodeFrame({ type: 'ping', seq }))
+      }
+      t.equal(h2.gate._queue.length, 3, 'runtime queue saturated with cluster messages')
+      finishExecute()
+      for (let i = 0; i < 8; i++) { await immediate() }
+      t.ok(h2.gate.isOpen, 'runtime apply_result evicts droppable cluster_message without fataling Gate')
+      t.ok(sawApplyResult, 'evicted slot delivered apply_result to Procs')
+      await h2.gate.close()
+      await pending
+    } finally { await h2.gate.close() }
+  } finally {
+    if (prevInbox === undefined) { delete process.env.FT_MAX_INBOX } else { process.env.FT_MAX_INBOX = prevInbox }
+  }
+  t.end()
+})
+
+test('commandBytes accounts for max node ID length and worst-case append/fwd_cmd/execute wire frames', async (t) => {
+  const prevMax = process.env.FT_MAX_FRAME_BYTES
+  process.env.FT_MAX_FRAME_BYTES = '4096'
+  try {
+    const longId = 'node-' + 'x'.repeat(80)
+    const nodes = ['a', 'b', longId]
+    const limit = wire.maxFrameBytes()
+    const emptyOverhead = utilm.commandBytes([Buffer.alloc(0)], nodes)
+    const maxItemLen = limit - emptyOverhead
+    t.ok(maxItemLen > 0, 'boundary payload length is positive')
+    const atLimit = Buffer.alloc(maxItemLen, 7)
+    const overLimit = Buffer.alloc(maxItemLen + 1, 7)
+    t.equal(utilm.commandBytes([atLimit], nodes), limit, 'atLimit hits maxFrameBytes exactly')
+    t.equal(utilm.commandBytes([overLimit], nodes), limit + 1, 'overLimit exceeds maxFrameBytes by 1')
+
+    // Verify every wire frame carrying atLimit encodes within FT_MAX_FRAME_BYTES.
+    const packedCmd = wire.encodePayload({
+      type: 'cmd',
+      items: [atLimit],
+      matchIndex: [1n << 60n, 1n << 60n, 1n << 60n],
+    })
+    const appendRpc = wire.encodePayload({
+      to: longId,
+      message: {
+        from: longId, type: 'append', cid: (1n << 63n) - 1n,
+        term: (1n << 62n) - 1n, seqP: (1n << 62n) - 1n, termP: (1n << 62n) - 1n,
+        commitSeq: (1n << 62n) - 1n,
+        data: [{ term: (1n << 62n) - 1n, entry: packedCmd }],
+      },
+    })
+    t.ok(appendRpc.length + 16 <= limit, 'worst-case append RPC frame fits within maxFrameBytes')
+    const fwdRpc = wire.encodePayload({
+      to: longId,
+      message: {
+        from: longId, type: 'fwd_cmd', cid: (1n << 63n) - 1n, term: (1n << 62n) - 1n, items: [atLimit],
+      },
+    })
+    t.ok(fwdRpc.length + 16 <= limit, 'worst-case fwd_cmd RPC frame fits within maxFrameBytes')
+    const execFrame = wire.encodePayload({
+      to: 'apply',
+      message: {
+        type: 'execute', cid: (1n << 63n) - 1n, tickCount: (1n << 62n) - 1n,
+        term: (1n << 62n) - 1n, seq: (1n << 62n) - 1n, entryHash: Buffer.alloc(16, 1),
+        items: [atLimit], matchIndex: [1n << 60n, 1n << 60n, 1n << 60n],
+      },
+    })
+    t.ok(execFrame.length + 16 <= limit, 'worst-case execute frame fits within maxFrameBytes')
+
+    const h = harness({
+      id: 'a',
+      nodes,
+      outputs: (msg) => msg.type === 'append' ? [client(msg, [[0, 'ok']])] : [],
+    })
+    try {
+      await h.gate.open()
+      await assert.rejects(h.gate.append(overLimit), { code: Err.ARGUMENT_ILLEGAL },
+        'Gate rejects 1-byte-over boundary payload')
+      const [seq, result] = await h.gate.append(atLimit)
+      t.equal(seq, 3n, 'Gate accepts exact-boundary payload')
+      t.equal(result, 'ok')
+    } finally { await h.gate.close() }
+  } finally {
+    if (prevMax === undefined) { delete process.env.FT_MAX_FRAME_BYTES } else { process.env.FT_MAX_FRAME_BYTES = prevMax }
+  }
   t.end()
 })

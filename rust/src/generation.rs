@@ -88,6 +88,7 @@ fn generation_template(page_size: usize) -> Result<Vec<u8>> {
             return Ok(template.clone());
         }
         let db = Connection::open_in_memory()?;
+        crate::storage::enable_defensive(&db)?;
         db.execute_batch(&format!("PRAGMA page_size = {page_size}"))?;
         // Zero is a deterministic placeholder, rejected by generation checks.
         create_generation(&db, &[0; 16])?;
@@ -110,18 +111,20 @@ pub fn canonical_generation_page(raw: &[u8], generation: &[u8; 16]) -> Result<Ve
     // The reserved singleton has a 19-byte payload, rowid 1, and the fixed
     // record header (NULL INTEGER PRIMARY KEY alias, 16-byte BLOB). No overflow.
     let invalid = || corrupt("generation root is not the expected singleton leaf");
-    let pointer = raw.get(8..10).ok_or_else(invalid)?;
-    let cell = u16::from_be_bytes([pointer[0], pointer[1]]) as usize;
-    let content_start = u16::from_be_bytes([raw[5], raw[6]]) as usize;
-    if raw.first() != Some(&13)
-        || raw.get(3..5) != Some(&[0, 1])
-        || cell < 10
-        || content_start < 10
-        || content_start > cell
-        || raw.get(cell..cell + 5) != Some(&[19, 1, 3, 0, 44])
-        || raw.get(cell + 5..cell + 21) != Some(generation.as_slice())
+    if !(512..=65536).contains(&raw.len()) || !raw.len().is_power_of_two() {
+        return Err(invalid());
+    }
+    let template = generation_template(raw.len())?;
+    let cell = u16::from_be_bytes([template[8], template[9]]) as usize;
+    let gen_start = cell + 5;
+    let gen_end = cell + 21;
+    if raw.len() != template.len()
+        || gen_end > raw.len()
+        || raw[..gen_start] != template[..gen_start]
+        || raw[gen_start..gen_end] != generation[..]
+        || raw[gen_end..] != template[gen_end..]
     {
         return Err(invalid());
     }
-    generation_template(raw.len())
+    Ok(template)
 }

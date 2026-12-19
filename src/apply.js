@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import * as Err from './error.js'
-import { isCid, HASH_BYTES } from './util.js'
+import { isCid, HASH_BYTES, hash } from './util.js'
 import {
   asBuffer, assertEncodable, digestCmd, outcomesWire, validateApplyRequest,
 } from './utilm.js'
@@ -190,6 +190,7 @@ class MonsterApply extends EventEmitter {
       local_digest: null,
     }
     const outcomes = []
+    let patchsetHash = Buffer.alloc(HASH_BYTES)
     if (msg.seq === 0n) {
       await this._apply(db, null, msg.term, 0n, 0, null)
       this._throwIfStopped()
@@ -252,13 +253,14 @@ class MonsterApply extends EventEmitter {
       } finally {
         session.close()
       }
-      receipt.local_digest = digestCmd(msg.term, msg.seq, patchset, outcomes)
+      patchsetHash = hash(patchset)
+      receipt.local_digest = digestCmd(msg.term, msg.seq, patchsetHash, outcomes)
     }
     this._throwIfStopped()
     this._writeReceipt(receipt)
     this._throwIfStopped()
     db.exec('COMMIT')
-    return { receipt, outcomes: outcomesWire(outcomes) }
+    return { receipt, outcomes: outcomesWire(outcomes), patchsetHash }
   }
 
   async onReceive(frame, from) {
@@ -300,7 +302,7 @@ class MonsterApply extends EventEmitter {
         if (this.db !== null) {
           throw new Err.ErrorWithCode('Apply is already open', Err.MONSTER_ILLEGAL)
         }
-        this.db = openApplyDatabase(this._databasePath, this._seed)
+        this.db = openApplyDatabase(this._databasePath, this._seed, msg.firstEver ?? true)
         this._ack(msg)
         return
       }
@@ -333,6 +335,10 @@ class MonsterApply extends EventEmitter {
         throw new Err.ErrorWithCode('Apply execution tickCount is not advancing', Err.MONSTER_ILLEGAL)
       }
       this.tickCount = msg.tickCount
+      if (msg.scrub) {
+        // Drop clean SQLite PCache pages before BEGIN IMMEDIATE pins Page 1.
+        this.db.exec('PRAGMA shrink_memory')
+      }
       // Hold the generation check, receipt read, and callback in one write
       // transaction so a replacement cannot claim DB2 during execution.
       this.db.exec('BEGIN IMMEDIATE')

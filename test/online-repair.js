@@ -102,10 +102,14 @@ test('lost installed notifications can elect a new leader and release every repa
     const target = c.makeNode(targetId)
     await target.gate.repair(context)
     const donors = [...c.nodes.values()].filter((node) => node.gate.id !== targetId)
-    const readers = donors.flatMap((node) => [
-      ...roles.map((role) => node[role]._repair1.active.image), node.apply._repair.snapshot.image,
-    ])
-    t.equal(readers.length, 8, 'the donor and verifier each hold three DB1 readers and one DB2 reader')
+    const followers = donors.filter((node) => node.gate.id !== leader.id)
+    t.ok(followers.every((node) => roles.every((role) => node[role]._repair1.active === null)),
+      'followers do not pin DB1 readers during online repair')
+    const readers = [
+      ...roles.map((role) => c.nodes.get(leader.id)[role]._repair1.active.image),
+      ...donors.map((node) => node.apply._repair.snapshot.image),
+    ]
+    t.equal(readers.length, 5, 'leader holds three DB1 readers and each donor/verifier holds one DB2 reader')
     t.ok(readers.every((image) => image.db.isOpen), 'repair readers remain open until completion is learned')
     await target.gate.open()
     t.equal(notifications, 1, 'the first installed request is lost before reaching the donor')
@@ -392,6 +396,51 @@ test('retention can overtake repair and any resulting fence requires a fresh rep
     await c.settled()
     t.equal(next.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 17n,
       'the next attempt catches up normally when retention leaves sufficient history')
+  } catch (error) { t.fail(error.stack) }
+  finally { await c.close() }
+  t.end()
+})
+
+test('online repair preserves a higher 2-of-3 local election across donation from a lower-term leader', async (t) => {
+  const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000, electionTimeout: 600 } })
+  try {
+    await c.open()
+    await c.leader().append(command('before term preservation'))
+    await c.settled()
+    const leaderId = c.leader().id
+    const leaderTerm = c.leader().term
+    const id = c.ids.find((peer) => peer !== leaderId)
+    const old = c.nodes.get(id)
+    old.gate._fatal(new Err.ErrorWithCode('test repair fence', Err.REPAIR_OUTSIDE))
+    await stopOwners(old)
+    const paths = databasePaths(path.join(c.directory, id))
+    const preservedTerm = leaderTerm + 1n
+    // Two agreeing DB1s hold a higher election vote while the third DB1 is damaged.
+    for (const role of ['procA', 'procB']) {
+      const db = new DatabaseSync(paths[role])
+      db.prepare('UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1')
+        .run(preservedTerm, 'other-peer')
+      db.close()
+    }
+    fs.writeFileSync(paths.procC, 'corrupt third DB1')
+    const context = await old.gate.prepareAutoRepair()
+    const repaired = c.makeNode(id)
+    await repaired.gate.repair(context)
+    for (const role of roles) {
+      const db = new DatabaseSync(paths[role], { readBigInts: true })
+      try {
+        const row = db.prepare('SELECT current_term AS term, voted_for AS votedFor FROM raft_election WHERE id = 1').get()
+        t.equal(row.term, preservedTerm, `${role}: preserved higher term survives online repair`)
+        t.equal(row.votedFor, 'other-peer', `${role}: preserved vote survives online repair`)
+      } finally { db.close() }
+    }
+    await repaired.gate.open()
+    t.ok(repaired.gate.term >= preservedTerm, 'repaired node activates without rolling back its term')
+    await until(() => c.leader() && c.leader().term >= preservedTerm, 'cluster advances past preserved term', 10_000)
+    await c.leader().append(command('after term preservation'))
+    await c.settled()
+    t.equal(repaired.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
+      'repaired node continues ordinary replication after term preservation')
   } catch (error) { t.fail(error.stack) }
   finally { await c.close() }
   t.end()

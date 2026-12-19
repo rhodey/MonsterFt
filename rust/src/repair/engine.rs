@@ -91,6 +91,7 @@ pub(crate) struct LocalRepair {
     pin_cid: Option<u64>,
     inventory_cid: Option<u64>,
     prepare_cid: Option<u64>,
+    timer: Option<TimerId>,
 }
 #[derive(Clone, Debug)]
 struct Ready {
@@ -121,7 +122,8 @@ enum RequestAction {
         message: Value,
     },
     Release {
-        key: (AttemptKey, String),
+        to: String,
+        session: RepairSession,
     },
     Fetch(Fetch),
 }
@@ -146,27 +148,23 @@ pub(crate) struct Release {
     session: RepairSession,
     remote: Option<(String, u64)>,
 }
-const MAX_RELEASE_ATTEMPTS: u32 = 8;
-const MAX_FOLLOWER_RELEASES: usize = 4;
-
 #[derive(Clone, Debug)]
 struct FollowerRelease {
     session: RepairSession,
     timer: Option<TimerId>,
-    attempts: u32,
-    deadline: u64,
-    order: u64,
+    delay: u64,
 }
 #[derive(Clone, Debug)]
 pub enum RepairTask {
-    Input(RepairInput),
+    Input(DecodedRepairInput),
     Timeout(u64),
     Expire(RepairSession),
+    ExpireLocal(RepairSession),
     Report {
         session: RepairSession,
         message: Value,
     },
-    Release((AttemptKey, String)),
+    Release(String),
 }
 pub(crate) struct RepairState {
     pub donor: Option<Donor>,
@@ -175,8 +173,8 @@ pub(crate) struct RepairState {
     pub reads: BTreeMap<u64, Read>,
     pub releases: BTreeMap<u64, Release>,
     retired: BTreeSet<AttemptKey>,
-    followers: BTreeMap<(AttemptKey, String), FollowerRelease>,
-    follower_release_order: u64,
+    retired_watermark: Option<(i64, String, i64)>,
+    followers: BTreeMap<String, FollowerRelease>,
     ready: Option<Ready>,
     pub next: Option<NextRepair>,
     pin_after_commit: Option<RepairSession>,
@@ -191,8 +189,8 @@ impl RepairState {
             reads: BTreeMap::new(),
             releases: BTreeMap::new(),
             retired: BTreeSet::new(),
+            retired_watermark: None,
             followers: BTreeMap::new(),
-            follower_release_order: 0,
             ready: None,
             next: None,
             pin_after_commit: None,
@@ -257,6 +255,34 @@ impl Engine {
         }
         Ok(())
     }
+    fn is_repair_retired(&self, session: &RepairSession) -> bool {
+        if self.repair.retired.contains(&session.key()) {
+            return true;
+        }
+        self.repair
+            .retired_watermark
+            .as_ref()
+            .is_some_and(|(term, leader, seq)| {
+                *term == session.term
+                    && *leader == session.leader
+                    && session.seq.is_some_and(|s| s <= *seq)
+            })
+    }
+    fn retire_repair(&mut self, session: &RepairSession) {
+        self.repair.retired.insert(session.key());
+        if let Some(seq) = session.seq {
+            let advance =
+                self.repair
+                    .retired_watermark
+                    .as_ref()
+                    .is_none_or(|(term, leader, current)| {
+                        *term != session.term || *leader != session.leader || seq > *current
+                    });
+            if advance {
+                self.repair.retired_watermark = Some((session.term, session.leader.clone(), seq));
+            }
+        }
+    }
     pub(crate) fn apply_repair_begin(
         &mut self,
         ctx: &mut Context<'_>,
@@ -299,7 +325,7 @@ impl Engine {
         if session.target == self.id
             || session.term != self.term
             || self.leader.as_ref() != Some(&session.leader)
-            || self.repair.retired.contains(&session.key())
+            || self.is_repair_retired(&session)
         {
             ctx.executor.enqueue(Task::ApplyReady);
             return Ok(());
@@ -310,6 +336,15 @@ impl Engine {
         let receipt = self.repair.last_receipt.clone();
         let pin_cid = self.next_local_cid();
         let prepare_cid = (session.leader == self.id).then(|| self.next_local_cid());
+        let timer = if session.leader != self.id {
+            Some(ctx.executor.after(
+                self.opts.repair.timeout,
+                Task::Repair(RepairTask::ExpireLocal(session.clone())),
+                0,
+            )?)
+        } else {
+            None
+        };
         self.repair.local = Some(LocalRepair {
             session: session.clone(),
             blocked: true,
@@ -320,8 +355,11 @@ impl Engine {
             pin_cid: Some(pin_cid),
             inventory_cid: None,
             prepare_cid,
+            timer,
         });
-        self.repair.pin_after_commit = Some(session.clone());
+        if session.leader == self.id {
+            self.repair.pin_after_commit = Some(session.clone());
+        }
         if let Some(donor) = self
             .repair
             .donor
@@ -388,15 +426,26 @@ impl Engine {
                 }
                 Ok(())
             }
+            RepairTask::ExpireLocal(session) => {
+                if self
+                    .repair
+                    .local
+                    .as_ref()
+                    .is_some_and(|l| l.session.same_attempt(&session))
+                {
+                    self.release_local(ctx, &session, None)?;
+                }
+                Ok(())
+            }
             RepairTask::Report { session, message } => {
                 self.report_to_leader(ctx, &session, message)
             }
-            RepairTask::Release(key) => self.send_release(ctx, &key),
+            RepairTask::Release(to) => self.send_release(ctx, &to),
         }
     }
-    fn repair_input(&mut self, ctx: &mut Context<'_>, input: RepairInput) -> Result<()> {
+    fn repair_input(&mut self, ctx: &mut Context<'_>, input: DecodedRepairInput) -> Result<()> {
         match input {
-            RepairInput::RepairDb2PinResult { reply } => {
+            DecodedRepairInput::RepairDb2PinResult { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
                     l.pin_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
@@ -441,7 +490,7 @@ impl Engine {
                 }
                 self.apply_ready(ctx)
             }
-            RepairInput::RepairDb2InventoryResult { reply } => {
+            DecodedRepairInput::RepairDb2InventoryResult { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
                     l.inventory_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
@@ -479,7 +528,7 @@ impl Engine {
                     )
                 }
             }
-            RepairInput::RepairDb1PrepareFinish { reply } => {
+            DecodedRepairInput::RepairDb1PrepareFinish { reply } => {
                 let Some(local) = self.repair.local.as_mut().filter(|l| {
                     l.prepare_cid == Some(reply.cid) && l.session.same_session(&reply.session)
                 }) else {
@@ -501,7 +550,7 @@ impl Engine {
                     }
                 }
             }
-            RepairInput::RepairDb2ReadResult { reply } => {
+            DecodedRepairInput::RepairDb2ReadResult { reply } => {
                 let Some(read) = self
                     .repair
                     .reads
@@ -539,7 +588,7 @@ impl Engine {
                     }
                 }
             }
-            RepairInput::RepairDb2ReleaseResult { reply } => {
+            DecodedRepairInput::RepairDb2ReleaseResult { reply } => {
                 let Some(release) = self
                     .repair
                     .releases
@@ -686,7 +735,7 @@ impl Engine {
             .repair
             .donor
             .as_ref()
-            .filter(|d| d.phase != Phase::Ready && d.session.hash.is_some())
+            .filter(|d| matches!(d.phase, Phase::Pinning | Phase::Voting))
         else {
             return Ok(());
         };
@@ -823,14 +872,17 @@ impl Engine {
             donor.phase = Phase::Committing;
             let session = donor.session.clone();
             let pages = donor.pages;
-            self.append_entries(
-                ctx,
-                vec![wire::encode_payload(&Entry::RepairBegin {
-                    session: session.clone(),
-                    repair_pages: pages,
-                })?],
-                AppendKind::RepairBegin { session },
-            )?;
+            let payload = wire::encode_payload(&Entry::RepairBegin {
+                session: session.clone(),
+                repair_pages: pages,
+            })?;
+            let hash = crate::storage::digest_entry(self.term, &payload);
+            let seq =
+                self.append_entries(ctx, vec![payload], AppendKind::RepairBegin { session })?;
+            if let Some(donor) = self.repair.donor.as_mut() {
+                donor.session.seq = Some(seq);
+                donor.session.hash = Some(hash);
+            }
             return Ok(true);
         }
         Ok(matches!(phase, Phase::Committing | Phase::Pinning))
@@ -882,6 +934,18 @@ impl Engine {
         attempt: String,
         pages: u32,
     ) -> Result<()> {
+        if self
+            .repair
+            .retired_watermark
+            .as_ref()
+            .is_some_and(|(term, leader, _)| {
+                *term != self.term
+                    || self.state == State::Candidate
+                    || self.leader.as_ref() != Some(leader)
+            })
+        {
+            self.repair.retired_watermark = None;
+        }
         if self.state != State::Leader {
             return Err(Error::new(Code::NotLeader, "node not leader"));
         }
@@ -962,8 +1026,10 @@ impl Engine {
             .local
             .as_ref()
             .is_some_and(|l| l.session.same_attempt(session))
+            && let Some(local) = self.repair.local.take()
+            && let Some(timer) = local.timer
         {
-            self.repair.local = None;
+            ctx.executor.cancel(timer);
         }
         self.repair
             .reads
@@ -996,61 +1062,50 @@ impl Engine {
         to: &str,
         session: &RepairSession,
     ) -> Result<()> {
-        let key = (session.key(), to.into());
-        if self.repair.followers.contains_key(&key) {
-            return Ok(());
-        }
-        let mut pending: Vec<((AttemptKey, String), u64)> = self
-            .repair
-            .followers
-            .iter()
-            .filter(|((_, peer), _)| peer == to)
-            .map(|(k, r)| (k.clone(), r.order))
-            .collect();
-        if pending.len() >= MAX_FOLLOWER_RELEASES {
-            pending.sort_by_key(|(_, order)| *order);
-            let remove_count = pending.len() + 1 - MAX_FOLLOWER_RELEASES;
-            for (old_key, _) in pending.into_iter().take(remove_count) {
-                if let Some(old) = self.repair.followers.remove(&old_key)
-                    && let Some(timer) = old.timer
-                {
-                    ctx.executor.cancel(timer);
-                }
+        if let Some(existing) = self.repair.followers.get(to) {
+            if existing
+                .session
+                .seq
+                .zip(session.seq)
+                .is_some_and(|(cur, next)| cur >= next)
+            {
+                return Ok(());
+            }
+            if let Some(timer) = existing.timer {
+                ctx.executor.cancel(timer);
             }
         }
-        self.repair.follower_release_order = self.repair.follower_release_order.wrapping_add(1);
-        let order = self.repair.follower_release_order;
-        let deadline = ctx
-            .executor
-            .timems()
-            .saturating_add(self.opts.election_timeout.saturating_mul(2));
+        let delay = self.retryms();
         self.repair.followers.insert(
-            key.clone(),
+            to.into(),
             FollowerRelease {
                 session: session.clone(),
                 timer: None,
-                attempts: 0,
-                deadline,
-                order,
+                delay,
             },
         );
-        self.send_release(ctx, &key)
+        self.send_release(ctx, to)
     }
-    fn send_release(&mut self, ctx: &mut Context<'_>, key: &(AttemptKey, String)) -> Result<()> {
-        let Some(release) = self.repair.followers.get_mut(key) else {
+    fn send_release(&mut self, ctx: &mut Context<'_>, to: &str) -> Result<()> {
+        let Some(release) = self.repair.followers.get_mut(to) else {
             return Ok(());
         };
         if self.state != State::Leader || release.session.term != self.term {
             return Ok(());
         }
         release.timer = None;
-        release.attempts = release.attempts.saturating_add(1);
         let session = release.session.clone();
         self.repair_request(
             ctx,
-            key.1.clone(),
-            value(&RepairMessage::RepairRelease { cid: 0, session })?,
-            RequestAction::Release { key: key.clone() },
+            to.into(),
+            value(&RepairMessage::RepairRelease {
+                cid: 0,
+                session: session.clone(),
+            })?,
+            RequestAction::Release {
+                to: to.into(),
+                session,
+            },
         )
     }
     pub(crate) fn end_repair(
@@ -1071,9 +1126,11 @@ impl Engine {
         self.release_local(ctx, &donor.session, None)?;
         if self.state == State::Leader && self.term == donor.session.term {
             self.restore_replication(ctx, &donor.session.target)?;
-            for to in self.nodes.clone() {
-                if to != self.id && to != donor.session.target {
-                    self.release_follower(ctx, &to, &donor.session)?;
+            if donor.phase != Phase::Draining {
+                for to in self.nodes.clone() {
+                    if to != self.id && to != donor.session.target {
+                        self.release_follower(ctx, &to, &donor.session)?;
+                    }
                 }
             }
             if success && let Some(next) = donor.nominee {
@@ -1117,6 +1174,18 @@ impl Engine {
             .map(|l| l.session.clone())
         {
             self.release_local(ctx, &session, None)?;
+        }
+        if self
+            .repair
+            .retired_watermark
+            .as_ref()
+            .is_some_and(|(term, leader, _)| {
+                *term != self.term
+                    || self.state == State::Candidate
+                    || self.leader.as_ref() != Some(leader)
+            })
+        {
+            self.repair.retired_watermark = None;
         }
         if self.state != State::Leader {
             self.repair.next = None;
@@ -1266,21 +1335,23 @@ impl Engine {
                 }
                 Ok(())
             }
-            RequestAction::Release { key } => {
-                let retry = self.opts.election_timeout.div_ceil(10).max(2);
-                let now = ctx.executor.timems();
-                let Some(release) = self.repair.followers.get_mut(&key) else {
+            RequestAction::Release { to, session } => {
+                let Some(release) = self
+                    .repair
+                    .followers
+                    .get_mut(&to)
+                    .filter(|r| r.session.same_attempt(&session))
+                else {
                     return Ok(());
                 };
-                if error.is_none()
-                    || release.attempts >= MAX_RELEASE_ATTEMPTS
-                    || now.saturating_add(retry) >= release.deadline
-                {
-                    self.repair.followers.remove(&key);
+                if error.as_ref().is_none_or(|e| !transient(e)) {
+                    self.repair.followers.remove(&to);
                 } else {
+                    let delay = release.delay;
+                    release.delay = delay.saturating_mul(2).min(self.opts.election_timeout);
                     release.timer = Some(ctx.executor.after(
-                        retry,
-                        Task::Repair(RepairTask::Release(key)),
+                        delay,
+                        Task::Repair(RepairTask::Release(to)),
                         0,
                     )?);
                 }
@@ -1427,6 +1498,18 @@ impl Engine {
                 )
             }
             RepairMessage::RepairStatus { cid, attempt, term } => {
+                if self
+                    .repair
+                    .retired_watermark
+                    .as_ref()
+                    .is_some_and(|(term, leader, _)| {
+                        *term != self.term
+                            || self.state == State::Candidate
+                            || self.leader.as_ref() != Some(leader)
+                    })
+                {
+                    self.repair.retired_watermark = None;
+                }
                 if self.state != State::Leader {
                     return Err(Error::new(Code::NotLeader, "node not leader"));
                 }
@@ -1471,7 +1554,19 @@ impl Engine {
                 {
                     return Err(Error::new(Code::TermDiff, "repair leader changed"));
                 }
-                self.release_local(ctx, &session, Some((from.into(), cid)))
+                self.retire_repair(&session);
+                let target = self
+                    .repair
+                    .local
+                    .as_ref()
+                    .filter(|l| {
+                        session
+                            .seq
+                            .zip(l.session.seq)
+                            .is_some_and(|(rel, cur)| cur <= rel)
+                    })
+                    .map_or(session, |l| l.session.clone());
+                self.release_local(ctx, &target, Some((from.into(), cid)))
             }
             RepairMessage::RepairPinned { cid, session, .. } => {
                 if self.state != State::Leader

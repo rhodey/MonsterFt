@@ -147,6 +147,7 @@ impl SqliteLog {
             std::fs::create_dir_all(parent)?;
         }
         let db = Connection::open(&self.path)?;
+        crate::storage::enable_defensive(&db)?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let schema = crate::storage::schema(&db)?;

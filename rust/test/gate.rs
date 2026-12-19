@@ -142,6 +142,7 @@ impl Harness {
             state: None,
             receipt: None,
             outcomes: None,
+            patchset_hash: None,
             page_count: None,
             append_timeout: None,
             repair: None,
@@ -1461,7 +1462,11 @@ async fn apply_ready_page_count_is_forwarded_to_all_ordered_starts() {
             let opening = h.gate.open();
             let requests = h.start_requests().await;
             for (to, input) in requests {
-                assert!(matches!(input.input, Input::Start { page_count: 4 }));
+                assert!(matches!(
+                    input.input,
+                    Input::Start { ref frame }
+                        if monsterft::local::decode_start_frame(frame).unwrap() == 4
+                ));
                 h.complete(&to, &input, vec![]);
             }
             opening.await.unwrap();
@@ -1802,7 +1807,8 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
                 .unwrap();
             tokio::task::yield_now().await;
             assert!(h.local.try_recv().is_err());
-            let result = RepairInput::RepairDb2InventoryResult {
+            let notice = monsterft::repair::types::RepairInventoryNotice {
+                kind: "repair_db2_inventory_result".into(),
                 reply: RepairResult {
                     cid: identity.cid,
                     session: identity.session,
@@ -1813,13 +1819,15 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
                     error: None,
                 },
             };
+            let notice_frame = wire::encode_frame(&notice).unwrap();
             h.gate
-                .on_receive(wire::encode_frame(&result).unwrap(), Some("apply"))
+                .on_receive(notice_frame.clone(), Some("apply"))
                 .unwrap();
             for (to, input) in h.next_input().await {
                 assert!(matches!(
                     input.input,
-                    Input::Repair(RepairInput::RepairDb2InventoryResult { .. })
+                    Input::Repair(RepairInput::RepairDb2InventoryResult { ref frame })
+                        if frame == &notice_frame
                 ));
                 h.complete(&to, &input, vec![]);
             }
@@ -1895,7 +1903,8 @@ async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_s
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_without_stopping() {
+async fn mailbox_capacity_evicts_pre_open_cluster_messages_for_start_and_rejects_drain_without_stopping()
+ {
     use monsterft::local::StartupRequest;
     LocalSet::new()
         .run_until(async {
@@ -1923,7 +1932,8 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
             h.close().await;
             driver.abort();
 
-            // 2. Saturated pre-open queue fatals startup at Stage::Ready instead of exceeding FT_MAX_INBOX.
+            // 2. Saturated pre-open cluster_message queue evicts the oldest cluster_message
+            //    so startup succeeds at Stage::Ready without exceeding FT_MAX_INBOX.
             let mut h2 = Harness::with_max_inbox(opts, 4);
             let driver2 = h2.start();
             let open = h2.gate.open();
@@ -1933,12 +1943,16 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
                 let req: StartupRequest = wire::decode_frame(&frame).unwrap();
                 hello_cids.push((to, req.cid()));
             }
-            // Queue 4 valid cluster frames while Stage::Hello is active (filling self.queue to 4).
-            let payload =
-                wire::encode_payload(&Value::Map(vec![("type".into(), "ping".into())])).unwrap();
-            let cluster_frame = wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
-            for _ in 0..4 {
-                h2.gate.on_receive(cluster_frame.clone(), None).unwrap();
+            // Queue 4 distinct cluster frames while Stage::Hello is active (filling self.queue to 4).
+            for seq in 1u64..=4 {
+                let payload = wire::encode_payload(&Value::Map(vec![
+                    ("type".into(), "ping".into()),
+                    ("seq".into(), seq.into()),
+                ]))
+                .unwrap();
+                let cluster_frame =
+                    wire::frame_payload(&payload, &wire::checksum(&payload)).unwrap();
+                h2.gate.on_receive(cluster_frame, None).unwrap();
                 tokio::task::yield_now().await;
             }
             // Complete Hello -> Open -> Capture -> Adopt -> Reconcile -> Ready.
@@ -1982,8 +1996,36 @@ async fn strict_mailbox_capacity_fatals_saturated_start_and_rejects_drain_withou
                     break;
                 }
             }
-            assert_eq!(open.await.unwrap_err().code, Some(Code::SendError));
-            assert!(h2.gate.is_stopped());
+            // Complete the Start input so open() finishes.
+            let start_reqs = h2.next_input().await;
+            assert!(matches!(start_reqs[0].1.input, Input::Start { .. }));
+            for (to, input) in start_reqs {
+                h2.complete(&to, &input, vec![]);
+            }
+            open.await
+                .expect("saturated pre-open queue must evict cluster_message and open");
+            assert!(h2.gate.is_open());
+            // The oldest pre-open cluster_message (seq=1) was evicted; seq=2,3,4 remain.
+            let mut delivered = Vec::new();
+            for _ in 0..3 {
+                let reqs = h2.next_input().await;
+                let Input::ClusterMessage { frame } = &reqs[0].1.input else {
+                    panic!("expected buffered cluster_message");
+                };
+                let decoded: Value = wire::decode_frame(frame).unwrap();
+                let seq = decoded
+                    .as_map()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some("seq"))
+                    .and_then(|(_, v)| v.as_u64())
+                    .unwrap();
+                delivered.push(seq);
+                for (to, input) in reqs {
+                    h2.complete(&to, &input, vec![]);
+                }
+            }
+            assert_eq!(delivered, vec![2, 3, 4]);
             h2.close().await;
             driver2.abort();
         })
@@ -2249,6 +2291,600 @@ async fn gate_listener_off_removes_protocol_warn_and_error_listeners() {
 
             h.close().await;
             driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gate_captures_late_repair_corrupt_after_stop() {
+    use monsterft::{protocol::Execute, rpc::ApplyRequest};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // 1. Late runtime Proc RepairCorrupt arriving after gate.stop() sets repair_needed().
+            let mut h = Harness::new();
+            let driver = h.start();
+            h.open().await;
+            h.trigger();
+            let requests = h.next_input().await;
+            let (to, input) = requests.into_iter().next().unwrap();
+            h.gate.stop().unwrap();
+            h.gate.wait_stopped().await;
+            assert!(!h.gate.repair_needed());
+            let mut err = Error::new(Code::RepairCorrupt, "late proc corrupt");
+            err.sql_code = Some(11);
+            h.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: input.cid,
+                        tick_count: None,
+                        error: err,
+                    })
+                    .unwrap(),
+                    Some(&to),
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(h.gate.repair_needed());
+            h.close().await;
+            driver.abort();
+
+            // 2. Late Apply execute RepairCorrupt arriving after gate.stop() sets repair_needed().
+            let mut h2 = Harness::new();
+            let driver2 = h2.start();
+            h2.open().await;
+            h2.trigger();
+            let requests2 = h2.next_input().await;
+            let exec_tick = requests2[0].1.tick_count;
+            let exec_cid = 306u64;
+            let execute = Execute {
+                cid: exec_cid,
+                tick_count: exec_tick,
+                term: 1,
+                seq: 0,
+                entry_hash: [0; 16],
+                match_index: None,
+                items: None,
+                scrub: None,
+                repair_complete: None,
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests2 {
+                h2.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (apply_to, _) = h2.local.recv().await.unwrap();
+            assert_eq!(apply_to, "apply");
+            h2.gate.stop().unwrap();
+            h2.gate.wait_stopped().await;
+            assert!(!h2.gate.repair_needed());
+            let mut db2_err = Error::new(Code::RepairCorrupt, "late db2 corrupt");
+            db2_err.sql_code = Some(11);
+            h2.gate
+                .on_receive(
+                    wire::encode_frame(&LocalReply::Err {
+                        cid: exec_cid,
+                        tick_count: Some(exec_tick),
+                        error: db2_err,
+                    })
+                    .unwrap(),
+                    Some("apply"),
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(h2.gate.repair_needed());
+            h2.close().await;
+            driver2.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_apply_result_evicts_droppable_cluster_message_when_inbox_full() {
+    use monsterft::{protocol::Execute, rpc::ApplyRequest};
+    LocalSet::new()
+        .run_until(async {
+            let mut h = Harness::with_max_inbox(GateOptions::default(), 4);
+            let driver = h.start();
+            h.open().await;
+            // Start an Apply execution and occupy the in-flight slot so cluster_messages queue up.
+            h.trigger();
+            let requests = h.next_input().await;
+            let exec_tick = requests[0].1.tick_count;
+            let exec_cid = 505u64;
+            let execute = Execute {
+                cid: exec_cid,
+                tick_count: exec_tick,
+                term: 1,
+                seq: 0,
+                entry_hash: [0; 16],
+                match_index: None,
+                items: None,
+                scrub: None,
+                repair_complete: None,
+            };
+            let payload: Bytes = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute { execute }),
+            })
+            .unwrap()
+            .into();
+            for (to, input) in requests {
+                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
+            }
+            let (apply_to, _) = h.local.recv().await.unwrap();
+            assert_eq!(apply_to, "apply");
+
+            // Keep one input in flight and fill all 4 queue slots with cluster_messages.
+            let _a0 = h.gate.append(Bytes::from_static(b"hold"));
+            let held = h.next_input().await;
+            for seq in 10u64..=13 {
+                let msg = wire::encode_payload(&Value::Map(vec![
+                    ("type".into(), "ping".into()),
+                    ("seq".into(), seq.into()),
+                ]))
+                .unwrap();
+                h.gate
+                    .on_receive(
+                        wire::frame_payload(&msg, &wire::checksum(&msg)).unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+            // Now deliver Apply's execute completion while the queue is saturated with cluster_messages.
+            let mut apply_reply = LocalReply::ack(exec_cid);
+            if let LocalReply::Ack {
+                tick_count,
+                receipt,
+                patchset_hash,
+                outcomes,
+                ..
+            } = &mut apply_reply
+            {
+                *tick_count = Some(exec_tick);
+                *receipt = Some(monsterft::storage::Receipt {
+                    seq: 0,
+                    entry_hash: Some([0; 16]),
+                    local_digest: Some([0; 16]),
+                });
+                *patchset_hash = Some([0; 16]);
+                *outcomes = Some(vec![]);
+            }
+            h.gate
+                .on_receive(wire::encode_frame(&apply_reply).unwrap(), Some("apply"))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                h.gate.is_open(),
+                "apply_result must evict droppable cluster_message"
+            );
+
+            // Complete the held input and verify remaining cluster_messages + ApplyResult are delivered.
+            for (to, input) in held {
+                h.complete(&to, &input, vec![]);
+            }
+            let mut saw_apply_result = false;
+            for _ in 0..4 {
+                let reqs = h.next_input().await;
+                if matches!(reqs[0].1.input, Input::ApplyResult { .. }) {
+                    saw_apply_result = true;
+                }
+                for (to, input) in reqs {
+                    h.complete(&to, &input, vec![]);
+                }
+            }
+            assert!(
+                saw_apply_result,
+                "ApplyResult was delivered after evicting oldest cluster_message"
+            );
+            assert!(h.gate.is_open());
+            h.close().await;
+            driver.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn command_bytes_boundary_accounts_for_longest_node_id_and_append_rpc_envelope() {
+    use monsterft::{
+        log::LogEntry,
+        protocol::{Entry, Execute},
+        rpc::{ApplyRequest, Rpc, RpcEnvelope},
+    };
+    LocalSet::new()
+        .run_until(async {
+            let long_id = format!("node-{}", "x".repeat(80));
+            let nodes = vec!["a".into(), "b".into(), long_id.clone()];
+            let limit = wire::max_frame_bytes().unwrap();
+            // Overhead for a 1-item batch with 3 nodes including an 85-byte ID:
+            // 256 + 2 * 85 + 9 * 3 + 5 = 458 bytes.
+            let max_item_len = limit - (256 + 2 * long_id.len() + 9 * nodes.len() + 5);
+            let at_limit = Bytes::from(vec![7u8; max_item_len]);
+            let over_limit = Bytes::from(vec![7u8; max_item_len + 1]);
+
+            // Verify worst-case wire frames carrying at_limit all encode within max_frame_bytes().
+            let packed_cmd = wire::encode_payload(&Entry::Cmd {
+                items: vec![at_limit.clone()],
+                match_index: vec![1 << 60, 1 << 60, 1 << 60],
+                scrub: None,
+                repair_complete: None,
+            })
+            .unwrap();
+            let append_rpc = wire::encode_payload(&Output {
+                to: long_id.clone(),
+                message: OutputMessage::Cluster(RpcEnvelope {
+                    from: long_id.clone(),
+                    rpc: Rpc::Append {
+                        cid: (1u64 << 63) - 1,
+                        term: (1i64 << 62) - 1,
+                        seq_p: (1i64 << 62) - 1,
+                        term_p: (1i64 << 62) - 1,
+                        commit_seq: (1i64 << 62) - 1,
+                        repl_cancelled: None,
+                        data: Some(vec![LogEntry {
+                            term: (1i64 << 62) - 1,
+                            entry: packed_cmd,
+                        }]),
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(append_rpc.len() + wire::HASH_BYTES <= limit);
+
+            let fwd_rpc = wire::encode_payload(&Output {
+                to: long_id.clone(),
+                message: OutputMessage::Cluster(RpcEnvelope {
+                    from: long_id.clone(),
+                    rpc: Rpc::FwdCmd {
+                        cid: (1u64 << 63) - 1,
+                        term: (1i64 << 62) - 1,
+                        items: vec![at_limit.clone()],
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(fwd_rpc.len() + wire::HASH_BYTES <= limit);
+
+            let exec_frame = wire::encode_payload(&Output {
+                to: "apply".into(),
+                message: OutputMessage::Apply(ApplyRequest::Execute {
+                    execute: Execute {
+                        cid: (1u64 << 63) - 1,
+                        tick_count: (1i64 << 62) - 1,
+                        term: (1i64 << 62) - 1,
+                        seq: (1i64 << 62) - 1,
+                        entry_hash: [1; 16],
+                        items: Some(vec![at_limit.clone()]),
+                        match_index: Some(vec![1 << 60, 1 << 60, 1 << 60]),
+                        scrub: None,
+                        repair_complete: None,
+                    },
+                }),
+            })
+            .unwrap();
+            assert!(exec_frame.len() + wire::HASH_BYTES <= limit);
+
+            let gate_input = wire::encode_frame(&OrderedInput {
+                cid: (1u64 << 63) - 1,
+                tick_count: (1i64 << 62) - 1,
+                timems: (1u64 << 62) - 1,
+                input: Input::Append {
+                    client_id: (1u64 << 63) - 1,
+                    items: vec![at_limit.clone()],
+                },
+            })
+            .unwrap();
+            assert!(gate_input.len() <= limit);
+
+            // Gate accepts at_limit and rejects over_limit with ArgumentIllegal.
+            let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+            let (gate, runner) = Gate::new(
+                "a",
+                nodes,
+                Box::new(move |_, _| Ok(())),
+                Box::new(move |to, frame| {
+                    let _ = local_tx.send((to.to_owned(), frame));
+                    Ok(())
+                }),
+                GateOptions::default(),
+            )
+            .unwrap();
+            let driver = tokio::task::spawn_local(runner.run());
+            assert_eq!(
+                gate.append(over_limit).await.unwrap_err().code,
+                Some(Code::ArgumentIllegal)
+            );
+            assert!(local_rx.try_recv().is_err());
+            gate.close().await.unwrap();
+            driver.abort();
+        })
+        .await;
+}
+
+struct FirstEverEnvGuard(Option<String>);
+impl FirstEverEnvGuard {
+    fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var("FT_FIRST_EVER").ok();
+        // SAFETY: callers hold INBOX_ENV_LOCK exclusively while mutating FT_FIRST_EVER across Gate::new.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var("FT_FIRST_EVER", v),
+                None => std::env::remove_var("FT_FIRST_EVER"),
+            }
+        }
+        Self(previous)
+    }
+}
+impl Drop for FirstEverEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold INBOX_ENV_LOCK exclusively until after this guard drops.
+        unsafe {
+            match &self.0 {
+                Some(value) => std::env::set_var("FT_FIRST_EVER", value),
+                None => std::env::remove_var("FT_FIRST_EVER"),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ft_first_ever_env_and_blank_disk_guards() {
+    LocalSet::new()
+        .run_until(async {
+            // 1. Validate FT_FIRST_EVER parsing.
+            for bad in ["", "2", "true", "yes"] {
+                let _lock = INBOX_ENV_LOCK.write().unwrap();
+                let _env = FirstEverEnvGuard::set(Some(bad));
+                let err = match Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new(|_, _| Ok(())),
+                    GateOptions::default(),
+                ) {
+                    Ok(_) => panic!("invalid FT_FIRST_EVER={bad:?} must be rejected"),
+                    Err(error) => error,
+                };
+                assert_eq!(err.code, Some(Code::ArgumentIllegal));
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("node");
+            let repair = monsterft::repair::types::RepairSettings {
+                database_path: base.clone(),
+                repair_pages: 8,
+                repair_timeout: 5_000,
+                rpc_timeout: 450,
+                retryms: 50,
+            };
+
+            let run_startup = |options: GateOptions| {
+                let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+                let (gate, runner) = Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new(move |to, frame| {
+                        let _ = local_tx.send((to.to_owned(), frame));
+                        Ok(())
+                    }),
+                    options,
+                )
+                .unwrap();
+                gate.on_error(|_| {});
+                let driver = tokio::task::spawn_local(runner.run());
+                let repair = repair.clone();
+                async move {
+                    let opening = gate.open();
+                    let mut requests = Vec::new();
+                    let responder = tokio::task::spawn_local({
+                        let gate = gate.clone();
+                        async move {
+                            while requests.len() < 4 {
+                                let Some((to, frame)) = local_rx.recv().await else {
+                                    break;
+                                };
+                                let value: Value = wire::decode_frame(&frame).unwrap();
+                                let kind = value
+                                    .as_map()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|(k, _)| k.as_str() == Some("type"))
+                                    .unwrap()
+                                    .1
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                let cid = value
+                                    .as_map()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|(k, _)| k.as_str() == Some("cid"))
+                                    .unwrap()
+                                    .1
+                                    .as_u64()
+                                    .unwrap();
+                                requests.push(kind.clone());
+                                let mut reply = LocalReply::ack(cid);
+                                if to != "apply"
+                                    && let LocalReply::Ack {
+                                        append_timeout,
+                                        repair: repair_ack,
+                                        ..
+                                    } = &mut reply
+                                {
+                                    *append_timeout = Some(3_000);
+                                    *repair_ack = Some(repair.clone());
+                                }
+                                let _ =
+                                    gate.on_receive(wire::encode_frame(&reply).unwrap(), Some(&to));
+                            }
+                            requests
+                        }
+                    });
+                    let err = opening.await.unwrap_err();
+                    let _ = gate.close().await;
+                    driver.abort();
+                    let requests = responder.await.unwrap();
+                    (err, gate.repair_needed(), requests)
+                }
+            };
+
+            // 2. Blank disk with first_ever = false (default) requests online repair and creates 0 files.
+            {
+                let (err, repair_needed, requests) = {
+                    let _lock = INBOX_ENV_LOCK.write().unwrap();
+                    let _env = FirstEverEnvGuard::set(Some("0"));
+                    run_startup(GateOptions::default())
+                }
+                .await;
+                assert_eq!(err.code, Some(Code::RepairOutside));
+                assert_eq!(err.message, "blank disk requires online repair");
+                assert!(repair_needed);
+                assert_eq!(requests, vec!["hello", "hello", "hello", "hello"]);
+                assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+            }
+
+            // 3. All 4 files present with FT_FIRST_EVER=1 fails loudly with MonsterIllegal and no repair.
+            let paths = monsterft::storage::database_paths(&base).unwrap();
+            for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+                std::fs::write(path, b"existing").unwrap();
+            }
+            {
+                let (err, repair_needed, requests) = {
+                    let _lock = INBOX_ENV_LOCK.write().unwrap();
+                    let _env = FirstEverEnvGuard::set(Some("1"));
+                    run_startup(GateOptions::default())
+                }
+                .await;
+                assert_eq!(err.code, Some(Code::MonsterIllegal));
+                assert_eq!(
+                    err.message,
+                    "FT_FIRST_EVER=1 cannot be set when database files already exist"
+                );
+                assert!(!repair_needed);
+                assert_eq!(requests, vec!["hello", "hello", "hello", "hello"]);
+            }
+            let (err, repair_needed, _) = run_startup(GateOptions {
+                first_ever: Some(true),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(err.code, Some(Code::MonsterIllegal));
+            assert_eq!(
+                err.message,
+                "FT_FIRST_EVER=1 cannot be set when database files already exist"
+            );
+            assert!(!repair_needed);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn partial_empty_files_without_first_ever_request_repair() {
+    use monsterft::{
+        apply::{Apply, apply_sync},
+        local::Received,
+        proc::{Options as ProcOptions, Proc},
+        storage::ProcRole,
+    };
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for all_four in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let base = temp.path().join("node");
+                let paths = monsterft::storage::database_paths(&base).unwrap();
+                if all_four {
+                    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+                        std::fs::write(path, b"").unwrap();
+                    }
+                } else {
+                    std::fs::write(&paths.proc_a, b"").unwrap();
+                }
+
+                let (gate_tx, mut gate_rx) = mpsc::channel::<(String, Bytes)>(64);
+                let mut senders: std::collections::BTreeMap<String, mpsc::Sender<Received>> =
+                    std::collections::BTreeMap::new();
+                let (gate, runner) = Gate::new(
+                    "a",
+                    vec!["a".into(), "b".into(), "c".into()],
+                    Box::new(|_, _| Ok(())),
+                    Box::new({
+                        let gate_tx = gate_tx.clone();
+                        move |to, frame| {
+                            let _ = gate_tx.try_send((to.to_owned(), frame));
+                            Ok(())
+                        }
+                    }),
+                    GateOptions {
+                        first_ever: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                gate.on_error(|_| {});
+
+                let mut handles = Vec::new();
+                for role in ProcRole::ALL {
+                    let (tx, rx) = mpsc::channel::<Received>(64);
+                    senders.insert(role.as_str().to_owned(), tx);
+                    let gate_clone = gate.clone();
+                    let role_name = role.as_str().to_owned();
+                    let proc = Proc::new(
+                        role,
+                        "a",
+                        vec!["a".into(), "b".into(), "c".into()],
+                        Box::new(move |_, frame| gate_clone.on_receive(frame, Some(&role_name))),
+                        &base,
+                        ProcOptions::default(),
+                    )
+                    .unwrap();
+                    proc.diagnostics.on_error(|_| {});
+                    handles.push(tokio::task::spawn_local(async move {
+                        let _ = proc.run(rx).await;
+                    }));
+                }
+                let (apply_tx, apply_rx) = mpsc::channel::<Received>(64);
+                senders.insert("apply".to_owned(), apply_tx);
+                let apply = Apply::new("a", &base, apply_sync(|_, _, _| Ok(Value::Nil))).unwrap();
+                apply.diagnostics().on_error(|_| {});
+                let gate_clone = gate.clone();
+                handles.push(tokio::task::spawn_local(async move {
+                    let _ = apply
+                        .run(
+                            apply_rx,
+                            Box::new(move |_, frame| gate_clone.on_receive(frame, Some("apply"))),
+                        )
+                        .await;
+                }));
+                let router = tokio::task::spawn_local(async move {
+                    while let Some((to, frame)) = gate_rx.recv().await {
+                        if let Some(tx) = senders.get(&to) {
+                            let _ = tx.try_send(Received {
+                                from: "gate".into(),
+                                frame,
+                            });
+                        }
+                    }
+                });
+                let driver = tokio::task::spawn_local(runner.run());
+
+                let err = gate.open().await.unwrap_err();
+                assert_eq!(err.code, Some(Code::RepairCorrupt));
+                assert!(gate.repair_needed());
+
+                let _ = gate.close().await;
+                driver.abort();
+                router.abort();
+                for h in handles {
+                    h.abort();
+                }
+            }
         })
         .await;
 }

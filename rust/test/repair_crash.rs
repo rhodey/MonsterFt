@@ -58,8 +58,12 @@ fn seed(directory: &Path) {
     log.db()
         .unwrap()
         .execute(
-            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,applied_local_digest=?",
-            params![hash.as_slice(), [0u8; 16].as_slice()],
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
+            params![
+                hash.as_slice(),
+                storage::digest_entry(1, &[]).as_slice(),
+                [0u8; 16].as_slice()
+            ],
         )
         .unwrap();
     log.close().unwrap();
@@ -141,7 +145,7 @@ impl Donation {
             }
             Ok(())
         };
-        validate_repair(base, &self.one, &self.two, &self.boundary, &check)
+        finalize_repair(base, &self.one, &self.two, &self.boundary, &check)
             .await
             .unwrap();
         signal("validated");
@@ -332,7 +336,7 @@ async fn a_checksummed_bad_page_commits_then_fails_final_install_validation() {
     assert!(changed);
     writer.finish(donation.two.page_count).unwrap();
     integrity(&Connection::open(&paths.apply).unwrap()).unwrap();
-    let error = validate_repair(
+    let error = finalize_repair(
         &base,
         &donation.one,
         &donation.two,

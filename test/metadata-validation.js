@@ -4,9 +4,10 @@ import { pack } from 'msgpackr'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 import { readDatabase } from '../src/storage.js'
 import * as sql from '../src/utils.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../src/utilm.js'
 import * as Err from '../src/error.js'
 
-const digest = Buffer.alloc(16, 7)
+const digest = digestWireCmd(1n, 1n, EMPTY_PATCHSET_HASH, [[0, 'ok']])
 function command(f) {
   const r = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, cmd())], commitSeq: 1n }))
   f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)
@@ -60,6 +61,8 @@ test('startup rejects malformed protocol meta without executing Apply', (t) => {
     ...[-1, 1, 2, 3, 5000, 10_018, 10_022].map((state) => [`repair_state = ${state}`]),
     ['pending_cmd_seq = -1'],
     ['pending_cmd_seq = applied_seq + 1'], ["pending_cmd_seq = 'bad'"],
+    ['receipt_seq = -1'], ['receipt_seq = applied_seq + 1'], ["receipt_seq = 'bad'"],
+    ['receipt_entry_hash = NULL'], ["receipt_entry_hash = 'bad'"],
     ['applied_entry_hash = NULL'], ["applied_entry_hash = 'bad'"],
     ['applied_local_digest = NULL'], ["applied_local_digest = 'bad'"],
     ['applied_seq = -2'], ["applied_seq = 'bad'"], ['applied_seq = -1'],
@@ -68,7 +71,9 @@ test('startup rejects malformed protocol meta without executing Apply', (t) => {
     ['scrub_next_page = 5, scrub_cycle_end = 4'],
     ...[Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE].map((state) => [`repair_state = ${state}`, true]),
     ...[0, 8, 15, 17, 32].flatMap((size) => [
-      [`applied_entry_hash = zeroblob(${size})`], [`applied_local_digest = zeroblob(${size})`],
+      [`applied_entry_hash = zeroblob(${size})`],
+      [`receipt_entry_hash = zeroblob(${size})`],
+      [`applied_local_digest = zeroblob(${size})`],
     ]),
   ]
   for (const [mutation, initial] of cases) {
@@ -117,22 +122,26 @@ test('damaged Apply meta is never reseeded beside established user state', (t) =
 })
 
 test('older retained receipts must match their own entry and pending sequence', (t) => {
-  for (const damage of ['hash', 'missing interior', 'pending', 'initial receipt']) {
+  for (const damage of ['hash', 'seq', 'missing interior', 'pending', 'initial receipt']) {
     const f = protocol().setup()
     try {
       command(f)
       sync(f)
       if (damage === 'hash') f.db2.exec('UPDATE monsterft_meta_apply SET entry_hash = zeroblob(16)')
+      if (damage === 'seq') f.db2.exec('UPDATE monsterft_meta_apply SET seq = 0')
       if (damage === 'initial receipt') f.db2.exec(`
         UPDATE monsterft_meta_apply SET seq = -1, entry_hash = NULL, local_digest = NULL
       `)
       for (const proc of f.procs) {
         if (damage === 'missing interior') proc.db.exec('DELETE FROM raft_log WHERE seq = 1')
-        if (damage === 'pending') proc.db.exec('UPDATE monsterft_meta SET pending_cmd_seq = 2')
+        if (damage === 'pending') {
+          proc.db.exec('PRAGMA ignore_check_constraints = ON; UPDATE monsterft_meta SET pending_cmd_seq = 2')
+        }
       }
       const before = sql.readApply(f.db2)
       f.stop()
-      t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_CORRUPT, damage)
+      const expected = damage === 'pending' ? Err.MONSTER_CORRUPT : Err.REPAIR_CORRUPT
+      t.throws(() => f.reopen(), (err) => err.code === expected, damage)
       t.deepEqual(readDatabase(f.paths.apply, sql.readApply), before)
     } finally { f.close() }
   }
@@ -186,7 +195,8 @@ test('failed checkpoint and repair updates cannot publish a decision or clear pe
           BEGIN SELECT RAISE(${zeroRows ? 'IGNORE' : "ABORT, 'meta failed'"}); END
         `)
         const data = stage === 'noop' ? record() : record(1n, pack({
-          type: 'sync', cmdSeq: 1n, quorum: true, digest,
+          type: 'sync', cmdSeq: 1n, quorum: true,
+          digest: stage === 'fence' ? Buffer.alloc(16, 9) : digest,
           agree: stage === 'fence' ? ['b', 'c'] : ['a', 'b'],
           disagree: stage === 'fence' ? ['a'] : [],
         }))

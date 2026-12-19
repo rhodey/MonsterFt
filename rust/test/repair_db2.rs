@@ -4,7 +4,7 @@ use monsterft::{
     repair::{
         db2::RepairDb2,
         pages::{Inventory, RepairImage, RepairPage, repair_group_digest},
-        types::{RepairApplyRequest, RepairInput, RepairSession},
+        types::{RepairApplyRequest, RepairSession},
     },
     storage::{self, ProcRole, ProtocolStore, Receipt},
 };
@@ -69,11 +69,9 @@ async fn inventory(helper: &RepairDb2, s: &RepairSession) -> Inventory {
         false,
     );
     assert_eq!(field(&dispatch.reply, "accepted").as_bool(), Some(true));
-    let completed: RepairInput =
+    let completed: monsterft::repair::types::RepairInventoryNotice =
         rmpv::ext::from_value(dispatch.completion.unwrap().await.unwrap()).unwrap();
-    let RepairInput::RepairDb2InventoryResult { reply } = completed else {
-        panic!()
-    };
+    let reply = completed.reply;
     assert!(reply.error.is_none(), "{:?}", reply.error);
     rmpv::ext::from_value(reply.result.unwrap()).unwrap()
 }
@@ -265,7 +263,10 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
                 cid: 11,
                 seed: [1; 16],
             },
-            StartupRequest::Open { cid: 12 },
+            StartupRequest::Open {
+                cid: 12,
+                first_ever: None,
+            },
             StartupRequest::Ready { cid: 13 },
         ] {
             send(wire::encode_frame(&request).unwrap().to_vec()).await;

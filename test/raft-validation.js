@@ -146,7 +146,7 @@ test('append schema rejects MAX_INT seqP and undefined options fall back to defa
     electionTimeout: undefined, appendTimeout: undefined, rpcMax: undefined, rpcMaxBytes: undefined,
   })
   t.equal(opts.electionTimeout, 1500)
-  t.equal(opts.appendTimeout, 1500)
+  t.equal(opts.appendTimeout, 3000)
   t.ok(opts.rpcMax > 0)
   t.ok(opts.rpcMaxBytes > 0)
   t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)

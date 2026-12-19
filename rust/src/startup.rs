@@ -81,8 +81,8 @@ impl Startup {
         }
         let seed = self.seed()?;
         match (request, self.step) {
-            (StartupRequest::Open { .. }, Step::Hello) => {
-                store.open(&seed)?;
+            (StartupRequest::Open { first_ever, .. }, Step::Hello) => {
+                store.open_with_first_ever(&seed, first_ever.unwrap_or(true))?;
                 self.step = Step::Opened;
                 Ok(StartupAction::Ack)
             }

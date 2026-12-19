@@ -85,9 +85,7 @@ Produces the digest used for command agreement.
 ### findings
 
 - **Accepted: patchsets are hashed as opaque buffers.** Cluster members must
-  use the same Node.js version; normalizing patchset contents is deferred.
-- **Accepted encoding requirement:** outcomes must encode identically across
-  nodes, including object key order. Agreement excludes error stacks.
+  use the same Node.js version; normalizing patchset contents is not planned.
 
 ## `normalizeKeepOptions`
 

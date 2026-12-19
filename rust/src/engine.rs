@@ -39,8 +39,8 @@ pub struct Retention {
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            target: 100_000,
-            trigger: 102_000,
+            target: 400_000,
+            trigger: 410_000,
         }
     }
 }
@@ -53,9 +53,9 @@ pub struct Scrub {
 impl Default for Scrub {
     fn default() -> Self {
         Self {
-            pages: 1024,
-            interval_cmd: 100,
-            interval_ms: 30_000,
+            pages: 4_096,
+            interval_cmd: 0,
+            interval_ms: 4_000,
         }
     }
 }
@@ -66,7 +66,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             election_timeout: 1500,
-            append_timeout: 1500,
+            append_timeout: 3000,
             rpc_max: DEFAULT_RPL_MAX,
             rpc_max_bytes: DEFAULT_RPL_MAX_BYTES,
             quorum: None,
