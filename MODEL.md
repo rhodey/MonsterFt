@@ -1,6 +1,6 @@
 # MonsterFt Reliability & Fault-Tolerance Analysis
 
-> **7-Node, 5-Node & 3-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, Physical-Core CPU Pinning):**
+> **7-Node, 5-Node & 3-Node Rust Verdict (100 GiB `DB2`, Library Defaults, Hardened User Contract, 4-Physical-Core CPU Pinning):**
 > MonsterFt separates **Integrity (Safety)** and **Data Durability** from **Operational Availability** (analogous to AWS S3's 11-nines durability vs. 4–5-nines uptime):
 > - **Integrity (No Silent Data Corruption):** **`< 7e-15` / cluster-year** (`> 14 nines`; `< 1e-15` / server-year) across **7-, 5-, and 3-node** clusters — exceeding `1 in 100 Billion` (`1e-11`, 11 nines) by over 3 orders of magnitude. Even if quorum is lost, MonsterFt fails closed (`REPAIR_NO_QUORUM`) and never commits silent corruption.
 > - **Data Durability (No Unrecoverable Quorum Loss):**
@@ -11,7 +11,7 @@
 
 ---
 
-## 1. Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, Physical-Core Pinning)
+## 1. Headline Quantitative Summary (100 GiB `DB2`, Library Defaults, Rust Runtime, Hardened User Contract, 4-Core Pinning)
 
 Library scrub defaults (`scrubPages = 4_096` = 16 MiB/step, `scrubIntervalCmd = 0`, `scrubIntervalMs = 4_000` = 4 s; `4.0 MiB/s` background read I/O; $T_{\text{scrub}} = 7.14\text{ hr}$; `repairTimeout = 1_800_000` = 30 min, `keepTarget = 400_000` / `keepTrigger = 410_000`). Software online repairs use a **90% partial (`5 min`) / 10% full (`20–30 min`)** mixture with per-group (`1,024`-page) voting (`25,600` groups in 100 GiB); persistent hardware swaps use conservative **exponential serial** replacement (`MTTR_HW` = `6 / 12 / 24 hr`).
 
@@ -46,7 +46,7 @@ Achieving `< 5e-15` / cluster-year integrity assumes high-assurance callers enfo
 1. **Authenticated Command Inputs:** Every command payload carries an application-level checksum (≥ 64-bit recommended, e.g., XXH3-64 / BLAKE3), plus an application idempotency key for non-idempotent mutations. `apply()` verifies it and rejects corrupted (or duplicate) commands before mutating `DB2`.
    - *Closes:* `Gate` ingress payload corruption (`Client → Gate → wire.encodeFrame`) and duplicate submission — otherwise a $\sim 4 \times 10^{-7}$ / cluster-year Size-1 SDC cut-set on the active leader where all 3 Procs and all cluster nodes unanimously commit corrupted input bytes.
 2. **Authenticated Command Outputs:** `apply()` embeds an application-level checksum (≥ 64-bit recommended, e.g., XXH3-64 / BLAKE3) bound to the caller's `(requestId, cmdSeq)` in its return value; callers of `append()` / `appendBatch()` — and any consumers of `GateEvent::Sync { outcomes }` — verify both the checksum and identity before trusting the result.
-   - *Closes:* `Gate` egress payload corruption and `client_id` misrouting (`Gate → Client`) where no library verifier exists past `Gate`. For strict single-core isolation on egress, run the output-CRC verifier **off Core 3** (e.g., on a remote client or pinned to a 5th physical core rather than sharing `Gate`'s `LocalSet` on Core 3; §5).
+   - *Closes:* `Gate` egress payload corruption and `client_id` misrouting (`Gate → Client`) where no library verifier exists past `Gate`. For strict single-core isolation on egress, keep the output-CRC verifier **off Core 3** (e.g., on a remote client, sharing Core 0/1/2 with `procA`/`procB`/`procC`, or on a separate core; §5).
 3. **Defensive Callback & Schema Hygiene:**
    - Follow the `db.isTransaction` / `db.is_autocommit()` guidance in [PRODUCTION.md](PRODUCTION.md#4-final-notes).
    - Give every replicated `DB2` table an explicit `PRIMARY KEY` (avoiding silent omission by SQLite's patchsets).
@@ -164,14 +164,14 @@ Suppose 5 nodes $\{A, B, C, D, E\}$ (quorum 3) are running, leader `A` is in ter
 
 ---
 
-## 5. Physical-Core CPU Pinning (Linux: 4 Cores + Off-Core-3 Caller)
+## 5. 4-Physical-Core CPU Pinning (Linux)
 
 ### Why It Is Required for Full-Hardware $10^{-11}$
 - Under a deterministic single-core CPU defect ("mercurial core" — defective ALU/SIMD/branch-predictor/L1 on one physical core), if `procA`, `procB`, and `procC` can be scheduled onto the same defective physical core, *every* deterministic protocol path loses 3-Proc TMR independence (Raft elections, `matchIndex` commitment, log matching, `XXH3-128`, `MonsterEngine`, and `DB1` writes). Similarly, if `Gate` can share a defective core with `procA` and `Apply`, the single core covers the leader's local `ClientReply` comparison (`procA` vs. `procB`/`procC` at `Gate`). Without physical-core pinning, silent deterministic single-core CPU faults limit a cluster to roughly $\sim 10^{-5}$ / cluster-year under Full Hardware regardless of cluster size.
-- Pinning `procA`, `procB`, `procC`, and `Gate` onto **4 distinct physical cores** (never SMT/Hyper-Threading siblings sharing a physical core; `Apply` may share a core or take a separate core because remote quorum `SYNC` always cross-checks `Apply`) guarantees:
+- Pinning `procA`, `procB`, `procC`, and `Gate` onto **4 distinct physical cores** (never SMT/Hyper-Threading siblings sharing a physical core; `Apply` may share a `Proc` core or take a separate core because remote quorum `SYNC` always cross-checks `Apply`) guarantees:
   - At most **1** `Proc` runs on any defective core — preserving **100%** runtime fail-stop detection at `Gate` (3-of-3 split checksum) and **100%** safe local 2-of-3 `DB1` healing on restart.
   - `Gate` never shares a defective core with any `Proc`, keeping the local `ClientReply` TMR check independent even if `Apply` and one `Proc` share a core.
-- **Keeping the output-CRC verifier off Core 3 (5th core or remote client):** If `Gate` is pinned to Core 3 and the caller runs in-process on `Gate`'s `LocalSet`, keep the Hardened User Contract's output-CRC verification off Core 3 — either on a remote client or on a **5th physical core** (`taskset -c 4`) — so a single deterministic defect on Core 3 cannot cover both `Gate` egress and output-CRC checking.
+- **Keeping the output-CRC verifier off Core 3:** For strict single-core isolation on egress, do not share `Gate`'s core (Core 3) with the caller's output-CRC verification — run the output-CRC consumer on a remote client, on a separate core, or sharing Core 0/1/2 with `procA`/`procB`/`procC`.
 - **Eliminating shared userspace `.text` DRAM frames:** On Linux, running `procA`, `procB`, and `procC` from the same binary inode maps their read-only `.text`/`.rodata` pages to the same physical DRAM frames. For high-assurance deployments, deploy `procA`, `procB`, and `procC` as **3 separate binary copies on disk (distinct inodes)** — ideally statically linked (e.g., `musl`) — so a single userspace code-page DRAM flip cannot affect all 3 Procs identically. (Common-mode Linux kernel and CPU uncore/L3/memory-controller faults remain outside the independent-component fault model.)
 
 ### Operator Configuration (Outside the Library)
