@@ -59,7 +59,6 @@ function cluster(options = {}) {
     const members = {}
     const base = path.join(directory, id)
     const firstEver = settings.firstEver ?? !bootstrapped.has(id)
-    bootstrapped.add(id)
     const localSend = (from) => (to, frame) => {
       if (stopped) { return }
       const receiver = members[to]
@@ -77,6 +76,12 @@ function cluster(options = {}) {
       return schedule(deliver, options.delay ?? 0)
     }
     members.gate = new Gate(id, ids, send, localSend('gate'), { ...settings, firstEver })
+    const openGate = members.gate.open.bind(members.gate)
+    members.gate.open = async (...args) => {
+      const result = await openGate(...args)
+      bootstrapped.add(id)
+      return result
+    }
     for (const role of roles) {
       members[role] = new MonsterProc(role, id, ids, localSend(role), base, settings)
     }
