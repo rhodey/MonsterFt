@@ -362,8 +362,8 @@ def main():
     p.add_argument("--remote-root", required=True, help="e.g. /mnt/monsterft/repair-bench/10g")
     p.add_argument("--artifacts", required=True, type=Path)
     p.add_argument("--size-mib", type=int, required=True, help="target DB2 size in MiB (e.g. 10240 or 102400)")
-    p.add_argument("--trials", nargs="+", default=["idle-partial", "idle-full"],
-                   choices=["idle-partial", "idle-full", "active-localized", "active-uniform",
+    p.add_argument("--trials", nargs="+", default=["idle", "idle-full"],
+                   choices=["idle", "idle-full", "active-localized", "active-uniform",
                             "active-localized-full", "active-uniform-full"])
     p.add_argument("--base-port", type=int, default=44000)
     p.add_argument("--repair-timeout-ms", type=int, default=7_200_000,
@@ -445,9 +445,9 @@ def main():
         repair_timeout = args.repair_timeout_ms
         wait_limit_s = (repair_timeout // 1000 if repair_timeout else 1800) + 300
 
-        if trial_name in ("idle-partial", "idle-full"):
+        if trial_name in ("idle", "idle-full"):
             target_host = hosts[2]  # node 3
-            if trial_name == "idle-partial":
+            if trial_name == "idle":
                 corrupt_group = max(1, num_groups // 2)
                 c_out = json.loads(target_host.run(
                     f"{shlex.quote(target_host.binary)} corrupt {shlex.quote(f'{data_dir}/{target_host.id}')} {corrupt_group}"

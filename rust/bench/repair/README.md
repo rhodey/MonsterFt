@@ -6,7 +6,7 @@ Linux hosts using private TCP and local NVMe.
 
 ## Scenarios
 
-1. `idle-partial`: flips 1 bit inside a single leaf page in the middle group of
+1. `idle`: flips 1 bit inside a single leaf page in the middle group of
    `DB2` on node 3 and fences `DB1a/b/c` with `REPAIR_OUTSIDE`, measuring
    single-group partial repair end-to-end.
 2. `idle-full`: deletes all four database files (`1a`, `1b`, `1c`, `2`) on
@@ -44,5 +44,5 @@ python3 bench/repair/remote.py \
   --remote-root /mnt/monsterft/repair-bench/100g \
   --artifacts bench/results/repair-100g \
   --size-mib 102400 \
-  --trials idle-partial idle-full active-localized active-uniform
+  --trials idle idle-full active-localized active-uniform
 ```
