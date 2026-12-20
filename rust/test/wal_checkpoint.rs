@@ -146,6 +146,95 @@ fn wal_checkpointer_drains_passively_around_pinned_reader() {
 }
 
 #[test]
+fn wal_checkpointer_converges_and_truncates_post_pin_wal() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let prev_bytes = std::env::var("FT_WAL_JOURNAL_BYTES").ok();
+    unsafe {
+        std::env::set_var("FT_WAL_JOURNAL_BYTES", "1048576");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("managed.db");
+    let wal_path = dir.path().join("managed.db-wal");
+
+    let writer = Connection::open(&db_path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        .unwrap();
+    configure_managed_wal(&writer).unwrap();
+    writer
+        .execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, x BLOB);")
+        .unwrap();
+
+    let (mut ckpt, mut failed) =
+        WalCheckpointer::start(&db_path, Some(Duration::from_millis(25))).unwrap();
+
+    // Pin a reader snapshot so WAL grows well beyond 1 MiB.
+    let reader = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    {
+        let mut ins = writer.prepare("INSERT INTO t VALUES (?, ?)").unwrap();
+        let buf = vec![0x22u8; 4096];
+        for i in 0..1200i64 {
+            ins.execute((i, &buf)).unwrap();
+        }
+    }
+    writer.execute_batch("COMMIT").unwrap();
+    assert!(
+        std::fs::metadata(&wal_path).unwrap().len() > 1_048_576,
+        "pinned WAL grew past 1 MiB limit"
+    );
+
+    // Release reader; background PASSIVE converges and writer-side maybe_finish_reset wraps & truncates to 1 MiB.
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut truncated = false;
+    let mut next_id = 1200i64;
+    let tiny = vec![0x33u8; 64];
+    while Instant::now() < deadline {
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .prepare_cached("INSERT INTO t VALUES (?, ?)")
+            .unwrap()
+            .execute((next_id, &tiny))
+            .unwrap();
+        writer.execute_batch("COMMIT").unwrap();
+        next_id += 1;
+        ckpt.maybe_finish_reset(&writer).unwrap();
+        if std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) <= 1_048_576 {
+            truncated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        truncated,
+        "post-pin WAL drained off-thread, reset, and truncated to journal_size_limit"
+    );
+    assert!(failed.try_recv().is_err());
+
+    ckpt.close();
+    drop(writer);
+
+    unsafe {
+        match prev_bytes {
+            Some(v) => std::env::set_var("FT_WAL_JOURNAL_BYTES", v),
+            None => std::env::remove_var("FT_WAL_JOURNAL_BYTES"),
+        }
+    }
+}
+
+#[test]
 fn wal_checkpointer_reports_corrupt_database_failure() {
     let _guard = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();

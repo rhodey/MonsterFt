@@ -157,6 +157,62 @@ test('WalCheckpointer propagates worker errors, unexpected exits, and corruption
   t.end()
 })
 
+test('WalCheckpointer converges under active writes and truncates post-pin WAL to journal_size_limit', async (t) => {
+  const dir = tempDir('ft-wal-conv-')
+  const dbPath = path.join(dir, 'managed.db')
+  const errors = []
+  let writer = null
+  let reader = null
+  let ckpt = null
+  try {
+    writer = new DatabaseSync(dbPath, { readBigInts: true })
+    writer.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;')
+    configureManagedWal(writer, 1_048_576)
+    writer.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, x BLOB);')
+
+    ckpt = new WalCheckpointer(dbPath, {
+      intervalMs: 25,
+      journalBytes: 1_048_576,
+      onError: (err) => errors.push(err),
+    })
+
+    // Pin a reader snapshot so WAL grows well beyond 1 MiB.
+    reader = new DatabaseSync(dbPath, { readOnly: true, readBigInts: true })
+    reader.exec('BEGIN')
+    reader.prepare('SELECT count(*) FROM t').get()
+
+    const ins = writer.prepare('INSERT INTO t VALUES (?, ?)')
+    writer.exec('BEGIN IMMEDIATE')
+    for (let i = 0; i < 1200; i++) { ins.run(i, Buffer.alloc(4096, i & 0xff)) }
+    writer.exec('COMMIT')
+
+    const pinnedSize = fs.statSync(`${dbPath}-wal`).size
+    t.ok(pinnedSize > 1_048_576, `pinned WAL grew beyond 1 MiB limit (${pinnedSize} bytes)`)
+
+    // Release reader; background PASSIVE converges and writer-side maybeFinishReset wraps & truncates to 1 MiB.
+    reader.exec('COMMIT')
+    reader.close()
+    reader = null
+
+    let nextId = 1200
+    const truncated = await waitFor(() => {
+      writer.exec('BEGIN IMMEDIATE')
+      ins.run(nextId++, Buffer.alloc(64, 0x77))
+      writer.exec('COMMIT')
+      ckpt.maybeFinishReset(writer)
+      return fs.statSync(`${dbPath}-wal`).size <= 1_048_576
+    }, 5_000)
+    t.ok(truncated, 'post-pin WAL drained off-thread, reset, and truncated to journal_size_limit')
+    t.deepEqual(errors, [])
+  } finally {
+    if (reader !== null) { try { reader.close() } catch { } }
+    if (ckpt !== null) { await ckpt.close() }
+    if (writer !== null) { try { writer.close() } catch { } }
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  t.end()
+})
+
 test('Apply and Proc fail fatally when their background WAL checkpointer fails', async (t) => {
   const dir = tempDir('ft-wal-fatal-')
   const base = path.join(dir, 'node')

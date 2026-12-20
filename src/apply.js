@@ -269,6 +269,7 @@ class MonsterApply extends EventEmitter {
     this._writeReceipt(receipt)
     this._throwIfStopped()
     db.exec('COMMIT')
+    this._checkpointer?.maybeFinishReset(db)
     return { receipt, outcomes: outcomesWire(outcomes), patchsetHash }
   }
 

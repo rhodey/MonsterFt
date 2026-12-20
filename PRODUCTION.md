@@ -130,7 +130,7 @@ Environment variables cover defaults kept out of the main option structs.
 | `FT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::SendError` capacity rejection above limit). |
 | `FT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
 | `FT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `FT_IPC_POLL_US=60` for low-latency Linux). |
-| `FT_WAL_CHECKPOINT_MS` | `1,000` | `Proc` / `Apply` | Background `PRAGMA wal_checkpoint(PASSIVE)` cadence in milliseconds. |
+| `FT_WAL_CHECKPOINT_MS` | `100` | `Proc` / `Apply` | Background `PRAGMA wal_checkpoint(PASSIVE)` cadence in milliseconds. |
 | `FT_WAL_JOURNAL_BYTES` | `67,108,864` (`64 MiB`) | `Proc` / `Apply` | SQLite `PRAGMA journal_size_limit` in bytes; allows `-wal` to grow freely during pinned repair snapshots and truncates it back after checkpoint reset. |
 
 ---

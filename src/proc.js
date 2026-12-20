@@ -208,6 +208,9 @@ class MonsterProc extends EventEmitter {
       }
     })
     this.db.exec('COMMIT')
+    if (!this.engine.fatalError) {
+      this._checkpointer?.maybeFinishReset(this.db)
+    }
     this.engine.afterCommit?.()
     const outputs = this._outputs
     const localEvents = this._localEvents

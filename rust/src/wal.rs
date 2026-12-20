@@ -6,14 +6,34 @@ use crate::{
 use rusqlite::Connection;
 use std::{
     path::Path,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
 use tokio::sync::oneshot;
 
-pub const DEFAULT_WAL_CHECKPOINT_MS: usize = 1_000;
+pub const DEFAULT_WAL_CHECKPOINT_MS: usize = 100;
 pub const DEFAULT_WAL_JOURNAL_BYTES: usize = 67_108_864;
+const RESET_THRESHOLD_FRAMES: i64 = 1_000;
+const CONVERGE_DELTA_FRAMES: i64 = 1_000;
+const MAX_CONVERGE_PASSES: usize = 8;
+
+fn is_stopped(stop: &(Mutex<bool>, Condvar)) -> bool {
+    *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn run_checkpoint(
+    stmt: &mut rusqlite::Statement<'_>,
+) -> std::result::Result<(i64, i64, i64), rusqlite::Error> {
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        None => Ok((0, 0, 0)),
+    }
+}
 
 pub fn wal_checkpoint_interval() -> Result<Duration> {
     let ms = protocol::env_positive_usize("FT_WAL_CHECKPOINT_MS", DEFAULT_WAL_CHECKPOINT_MS)?;
@@ -44,6 +64,7 @@ fn format_worker_error(err: rusqlite::Error) -> Error {
 
 pub struct WalCheckpointer {
     stop: Arc<(Mutex<bool>, Condvar)>,
+    reset_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -72,6 +93,8 @@ impl WalCheckpointer {
         let journal_bytes = wal_journal_bytes()?;
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = stop.clone();
+        let reset_requested = Arc::new(AtomicBool::new(false));
+        let reset_bg = reset_requested.clone();
         let (tx, rx) = oneshot::channel();
         let handle = thread::Builder::new()
             .name("ft-wal-ckpt".into())
@@ -85,7 +108,7 @@ impl WalCheckpointer {
                     }
                     let db = Connection::open(&path)?;
                     db.execute_batch(&format!("PRAGMA journal_size_limit={journal_bytes};"))?;
-                    let mut stmt = db.prepare("PRAGMA wal_checkpoint(PASSIVE)")?;
+                    let mut passive_stmt = db.prepare("PRAGMA wal_checkpoint(PASSIVE)")?;
                     loop {
                         {
                             let guard = stop_bg.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,10 +123,37 @@ impl WalCheckpointer {
                                 break;
                             }
                         }
-                        let mut rows = stmt.query([])?;
-                        let _ = rows.next()?;
+                        let (busy, log, ckpt) = run_checkpoint(&mut passive_stmt)?;
+                        if busy != 0 || ckpt < log {
+                            reset_bg.store(false, Ordering::Release);
+                        } else if log >= RESET_THRESHOLD_FRAMES {
+                            let mut prev_log = log;
+                            let mut converged = false;
+                            for _ in 0..MAX_CONVERGE_PASSES {
+                                if is_stopped(&stop_bg) {
+                                    break;
+                                }
+                                let (b2, l2, c2) = run_checkpoint(&mut passive_stmt)?;
+                                if b2 != 0 || c2 < l2 {
+                                    reset_bg.store(false, Ordering::Release);
+                                    break;
+                                }
+                                if l2 <= prev_log {
+                                    break;
+                                }
+                                let delta = l2 - prev_log;
+                                prev_log = l2;
+                                if delta <= CONVERGE_DELTA_FRAMES {
+                                    converged = true;
+                                    break;
+                                }
+                            }
+                            if converged && !is_stopped(&stop_bg) {
+                                reset_bg.store(true, Ordering::Release);
+                            }
+                        }
                     }
-                    drop(stmt);
+                    drop(passive_stmt);
                     let _ = db.close();
                     Ok(())
                 };
@@ -123,10 +173,22 @@ impl WalCheckpointer {
         Ok((
             Self {
                 stop,
+                reset_requested,
                 thread: Some(handle),
             },
             rx,
         ))
+    }
+
+    /// Finish a converged background PASSIVE pass on the sole writer connection
+    /// so `nBackfill` reaches `mxFrame` and the next commit wraps `-wal` in-place.
+    pub fn maybe_finish_reset(&self, db: &Connection) -> Result<()> {
+        if !self.reset_requested.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let mut stmt = db.prepare_cached("PRAGMA wal_checkpoint(PASSIVE)")?;
+        let _ = run_checkpoint(&mut stmt)?;
+        Ok(())
     }
 
     pub fn close(&mut self) {

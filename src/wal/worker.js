@@ -4,6 +4,9 @@ import { DatabaseSync } from 'node:sqlite'
 const INIT = 0
 const OPEN = 1
 const CLOSED = 4
+const RESET_THRESHOLD_FRAMES = 1_000n
+const CONVERGE_DELTA_FRAMES = 1_000n
+const MAX_CONVERGE_PASSES = 8
 
 const { path, intervalMs, journalSizeLimit, state } = workerData
 
@@ -16,7 +19,31 @@ try {
     while (Atomics.load(state, 0) === OPEN) {
       Atomics.wait(state, 0, OPEN, intervalMs)
       if (Atomics.load(state, 0) !== OPEN) { break }
-      checkpoint.get()
+      const { busy, log, checkpointed } = checkpoint.get()
+      if (busy !== 0n || checkpointed < log) {
+        Atomics.store(state, 1, 0)
+      } else if (log >= RESET_THRESHOLD_FRAMES) {
+        let prevLog = log
+        let converged = false
+        for (let i = 0; i < MAX_CONVERGE_PASSES; i++) {
+          if (Atomics.load(state, 0) !== OPEN) { break }
+          const next = checkpoint.get()
+          if (next.busy !== 0n || next.checkpointed < next.log) {
+            Atomics.store(state, 1, 0)
+            break
+          }
+          if (next.log <= prevLog) { break }
+          const delta = next.log - prevLog
+          prevLog = next.log
+          if (delta <= CONVERGE_DELTA_FRAMES) {
+            converged = true
+            break
+          }
+        }
+        if (converged && Atomics.load(state, 0) === OPEN) {
+          Atomics.store(state, 1, 1)
+        }
+      }
     }
   }
 } catch (err) {

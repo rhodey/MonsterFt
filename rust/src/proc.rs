@@ -518,6 +518,11 @@ impl Proc {
             })
             .collect::<Result<Vec<_>>>()?;
         self.store.db()?.prepare_cached("COMMIT")?.execute([])?;
+        if fatal_error.is_none()
+            && let Some(checkpointer) = &self.checkpointer
+        {
+            checkpointer.maybe_finish_reset(self.store.db()?)?;
+        }
         self.engine.as_mut().unwrap().after_commit(&self.repair1)?;
         if let Some(error) = fatal_error {
             if repair_code.is_none() {

@@ -2,7 +2,7 @@ import { Worker } from 'node:worker_threads'
 import * as Err from '../error.js'
 import { envPositiveInt, oneShot } from '../util.js'
 
-const DEFAULT_WAL_CHECKPOINT_MS = 1_000
+const DEFAULT_WAL_CHECKPOINT_MS = 100
 const DEFAULT_WAL_JOURNAL_BYTES = 67_108_864
 const DEFAULT_WORKER_URL = new URL('./worker.js', import.meta.url)
 
@@ -61,7 +61,7 @@ class WalCheckpointer {
     this._failed = false
     this._exited = false
     this._exitWait = oneShot()
-    this._state = new Int32Array(new SharedArrayBuffer(4))
+    this._state = new Int32Array(new SharedArrayBuffer(8))
     this._worker = new Worker(workerUrl, {
       execArgv: [],
       workerData: {
@@ -114,6 +114,11 @@ class WalCheckpointer {
     while (Atomics.load(this._state, 0) === STOP_OPEN) {
       Atomics.wait(this._state, 0, STOP_OPEN, 50)
     }
+  }
+
+  maybeFinishReset(db) {
+    if (Atomics.exchange(this._state, 1, 0) !== 1) { return }
+    db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()
   }
 
   close() {

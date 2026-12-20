@@ -621,6 +621,9 @@ impl<C: ApplyCallback> Apply<C> {
         storage::write_receipt(db, &receipt)?;
         check_transaction(db, &self.stop)?;
         db.prepare_cached("COMMIT")?.execute([])?;
+        if let Some(checkpointer) = &self.checkpointer {
+            checkpointer.maybe_finish_reset(db)?;
+        }
         Ok(ApplyCompletion {
             cid: request.cid,
             tick_count: request.tick_count,

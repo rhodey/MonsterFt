@@ -4,7 +4,7 @@ Function notes for [src/wal/checkpoint.js](../src/wal/checkpoint.js) and [src/wa
 
 ## `walCheckpointIntervalMs`
 
-Reads and validates `FT_WAL_CHECKPOINT_MS` (default `1_000` ms).
+Reads and validates `FT_WAL_CHECKPOINT_MS` (default `100` ms).
 
 ### findings
 
@@ -28,7 +28,7 @@ no findings
 
 ## `WalCheckpointer`
 
-Runs periodic `PRAGMA wal_checkpoint(PASSIVE)` on a dedicated background worker/thread and reports any worker failure or unexpected exit into the parent owner's fatal path.
+Runs periodic converging `PRAGMA wal_checkpoint(PASSIVE)` on a dedicated background worker/thread, signals the writer via `maybeFinishReset` to close the final frame gap for WAL wrap-around, and reports worker failures or unexpected exits into the parent owner's fatal path.
 
 ### findings
 
