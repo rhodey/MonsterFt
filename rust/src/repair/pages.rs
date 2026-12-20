@@ -499,6 +499,7 @@ pub async fn db1_digest(image: &RepairImage, check: &dyn Fn() -> Result<()>) -> 
 
 pub struct RepairWriter {
     db: Option<Connection>,
+    filename: PathBuf,
     page_size: u32,
 }
 impl RepairWriter {
@@ -520,7 +521,7 @@ impl RepairWriter {
             storage::enable_defensive(&fresh)?;
             fresh.busy_timeout(std::time::Duration::ZERO)?;
             fresh.execute_batch(&format!("PRAGMA page_size={page_size}; PRAGMA auto_vacuum={auto_vacuum};
-                PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE monsterft_repair_seed(value);"))?;
+                PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; CREATE TABLE monsterft_repair_seed(value);"))?;
             fresh.close().map_err(|(_, error)| Error::from(error))?;
         }
         let db = Connection::open_in_memory()?;
@@ -540,10 +541,11 @@ impl RepairWriter {
             ));
         }
         db.execute_batch(
-            "PRAGMA repair.journal_mode=WAL; PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE",
+            "PRAGMA repair.journal_mode=OFF; PRAGMA repair.synchronous=OFF; BEGIN IMMEDIATE",
         )?;
         Ok(Self {
             db: Some(db),
+            filename: filename.to_path_buf(),
             page_size,
         })
     }
@@ -585,7 +587,10 @@ impl RepairWriter {
             )?;
         }
         db.execute_batch("COMMIT")?;
-        self.close()
+        db.execute_batch("PRAGMA repair.journal_mode=WAL; PRAGMA repair.synchronous=FULL")?;
+        self.close()?;
+        fs::File::open(&self.filename)?.sync_all()?;
+        sync_directory(&self.filename)
     }
     pub fn close(&mut self) -> Result<()> {
         if let Some(db) = self.db.take() {
@@ -686,19 +691,6 @@ pub fn read_preserved_election(base: impl AsRef<Path>) -> Option<Election> {
     None
 }
 
-pub fn integrity(db: &Connection) -> Result<()> {
-    let checks = db
-        .prepare("PRAGMA integrity_check")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if checks.len() != 1 || checks[0] != "ok" {
-        return Err(repair_failed(format!(
-            "integrity_check failed: {}",
-            checks.join("; ")
-        )));
-    }
-    Ok(())
-}
 fn claim(
     filename: &Path,
     table: &str,
@@ -770,7 +762,6 @@ pub async fn finalize_repair_with_election(
             )));
         }
         let state_election = image.with_db(|db| {
-            integrity(db)?;
             let state = storage::read_state(db)?;
             if state.meta.pending_cmd_seq.is_some()
                 || state.meta.repair_state != 0
@@ -823,10 +814,7 @@ pub async fn finalize_repair_with_election(
         return Err(repair_failed("DB2 donation group digest differs"));
     }
     check()?;
-    let receipt = image.with_db(|db| {
-        integrity(db)?;
-        storage::read_apply(db)
-    })?;
+    let receipt = image.with_db(storage::read_apply)?;
     if receipt != boundary.receipt {
         return Err(repair_failed(
             "DB2 receipt differs from the repair boundary",

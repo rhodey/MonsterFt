@@ -4,11 +4,12 @@ import { isCid, HASH_BYTES, hash } from './util.js'
 import {
   asBuffer, assertEncodable, digestCmd, outcomesWire, validateApplyRequest,
 } from './utilm.js'
-import { openApplyDatabase } from './storage.js'
+import { databasePaths, openApplyDatabase } from './storage.js'
 import { readApply, checkGeneration } from './utils.js'
 import { decodeFrame, encodeFrame, errorToWire } from './wire.js'
 import { readDb2Range } from './dbpage.js'
 import { RepairDb2 } from './repair/repair-db2.js'
+import { WalCheckpointer } from './wal/checkpoint.js'
 
 const noop = () => {}
 
@@ -41,6 +42,7 @@ class MonsterApply extends EventEmitter {
     this._closeWork = null
     this._work = null
     this._fatalError = null
+    this._checkpointer = null
     this._repair = new RepairDb2(this)
   }
 
@@ -66,6 +68,8 @@ class MonsterApply extends EventEmitter {
   }
 
   _closeResources() {
+    this._checkpointer?.stopSync()
+    this._checkpointer = null
     let repairErr = null
     try {
       this._repair.close()
@@ -97,6 +101,8 @@ class MonsterApply extends EventEmitter {
     this._stopped = true
     this._ready = false
     const active = this._work
+    const checkpointer = this._checkpointer
+    this._checkpointer = null
     this._closeWork = Promise.resolve().then(() => {
       let repairErr = null
       try {
@@ -104,7 +110,10 @@ class MonsterApply extends EventEmitter {
       } catch (err) {
         repairErr = Err.wrapError(err)
       }
-      return Promise.resolve(active).catch(noop).then(() => repairErr)
+      return Promise.all([
+        Promise.resolve(active).catch(noop),
+        checkpointer ? checkpointer.close().catch(noop) : Promise.resolve(),
+      ]).then(() => repairErr)
     }).then((repairErr) => {
       let dbErr = null
       if (this.db !== null) {
@@ -318,6 +327,9 @@ class MonsterApply extends EventEmitter {
           throw Err.wrapError(err, Err.SQLITE_ERROR, 'DB2 page count ')
         }
         this._ready = true
+        this._checkpointer = new WalCheckpointer(databasePaths(this._databasePath).apply, {
+          onError: (err) => this._fatal(err),
+        })
         this._ack(msg, { pageCount })
         return
       }

@@ -197,6 +197,10 @@ path = "example3/server.rs"
 name = "monsterft-bench"
 path = "bench/entry.rs"
 
+[[example]]
+name = "monsterft-repair-bench"
+path = "bench/repair/entry.rs"
+
 [[test]]
 name = "repair_pages"
 path = "test/repair_pages.rs"
@@ -220,3 +224,7 @@ path = "test/repair_engine.rs"
 [[test]]
 name = "repair_crash"
 path = "test/repair_crash.rs"
+
+[[test]]
+name = "wal_checkpoint"
+path = "test/wal_checkpoint.rs"

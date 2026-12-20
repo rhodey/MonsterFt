@@ -184,7 +184,7 @@ impl Default for SupervisorOptions {
     fn default() -> Self {
         Self {
             restart_delay: Duration::from_millis(1000),
-            startup_timeout: Duration::from_secs(10),
+            startup_timeout: Duration::from_secs(60),
         }
     }
 }

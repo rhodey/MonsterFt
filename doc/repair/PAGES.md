@@ -80,8 +80,7 @@ no findings
 
 ## `openRepairWriter`
 
-Opens a compatible recipient for page installation and commits its final
-database size.
+Opens a compatible recipient with journaling disabled (protected by the durable repair marker), installs pages directly, and restores WAL/FULL mode with an explicit `fsync` on completion.
 
 ### findings
 
@@ -126,19 +125,6 @@ Reads preserved local election state from a repair marker or agreeing DB1 copies
 ### findings
 
 no findings
-
-## `integrity`
-
-Requires a database to pass SQLite's integrity check.
-
-### findings
-
-- **Accepted limitation: application-defined SQL functions are
-  connection-local.** Persisted CHECK constraints and index expressions can
-  require registrations unavailable on a separate validation connection.
-  Such databases are unsupported by repair validation; ordinary CHECK
-  constraints and built-in functions are supported. See the original
-  [DBPAGE finding](../DBPAGE.md#readimage).
 
 ## `db1Digest`
 

@@ -55,6 +55,7 @@ pub struct GateOptions {
     pub tick_interval: Duration,
     pub local_timeout: Duration,
     pub apply_timeout: Option<Duration>,
+    pub startup_timeout: Option<Duration>,
     pub before_repair: Option<BeforeRepair>,
     pub first_ever: Option<bool>,
 }
@@ -64,6 +65,7 @@ impl Default for GateOptions {
             tick_interval: Duration::from_millis(10),
             local_timeout: Duration::from_millis(1000),
             apply_timeout: None,
+            startup_timeout: None,
             before_repair: None,
             first_ever: None,
         }
@@ -77,6 +79,7 @@ impl std::fmt::Debug for GateOptions {
             .field("tick_interval", &self.tick_interval)
             .field("local_timeout", &self.local_timeout)
             .field("apply_timeout", &self.apply_timeout)
+            .field("startup_timeout", &self.startup_timeout)
             .field("before_repair", &self.before_repair.is_some())
             .field("first_ever", &self.first_ever)
             .finish()
@@ -196,6 +199,9 @@ impl Gate {
             || options.local_timeout.is_zero()
             || options
                 .apply_timeout
+                .is_some_and(|timeout| timeout.is_zero())
+            || options
+                .startup_timeout
                 .is_some_and(|timeout| timeout.is_zero())
         {
             return Err(Error::new(
@@ -591,7 +597,7 @@ impl Component {
 #[derive(Clone)]
 enum Purpose {
     Hello,
-    Startup,
+    Startup(bool),
     Input(i64),
     Apply(Execute),
     RepairApply(RepairApplyRequest),
@@ -1121,12 +1127,20 @@ impl GateRunner {
                 "duplicate local request cid",
             ));
         }
-        let timeout = if matches!(purpose, Purpose::Apply(_)) {
-            self.options
+        let timeout = match purpose {
+            Purpose::Apply(_) => self
+                .options
                 .apply_timeout
-                .expect("startup resolves Apply timeout")
-        } else {
-            self.options.local_timeout
+                .expect("startup resolves Apply timeout"),
+            Purpose::Startup(true) => self
+                .options
+                .startup_timeout
+                .expect("startup resolves startup timeout"),
+            Purpose::Close => self
+                .options
+                .startup_timeout
+                .unwrap_or(self.options.local_timeout),
+            _ => self.options.local_timeout,
         };
         let is_close = matches!(purpose, Purpose::Close);
         self.requests.insert(
@@ -1173,10 +1187,14 @@ impl GateRunner {
                 Stage::Ready => StartupRequest::Ready { cid },
                 _ => return Err(Error::new(Code::MonsterIllegal, "startup stage is illegal")),
             };
+            let long_timeout = matches!(
+                stage,
+                Stage::Open(_) | Stage::Capture(_) | Stage::Adopt | Stage::Reconcile
+            );
             self.request(
                 component,
                 cid,
-                Purpose::Startup,
+                Purpose::Startup(long_timeout),
                 wire::encode_frame(&message)?,
             )?;
         }
@@ -1765,9 +1783,13 @@ impl GateRunner {
                             ));
                         }
                         self.append_timeout = Duration::from_millis(settings.0);
-                        self.options
+                        let apply_timeout = *self
+                            .options
                             .apply_timeout
                             .get_or_insert(self.append_timeout.saturating_mul(2));
+                        self.options
+                            .startup_timeout
+                            .get_or_insert(apply_timeout.saturating_mul(10));
                         self.view.borrow_mut().repair_settings = settings.1.clone();
                         if let Some(settings) = settings.1 {
                             match pages::read_repair_marker(&settings.database_path) {
@@ -1806,7 +1828,9 @@ impl GateRunner {
                     }
                     Ok(())
                 }
-                Purpose::Startup => self.startup_reply(&from, selection, state, page_count, frame),
+                Purpose::Startup(_) => {
+                    self.startup_reply(&from, selection, state, page_count, frame)
+                }
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
                 Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::RepairPrepare => Ok(()),

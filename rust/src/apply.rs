@@ -11,7 +11,9 @@ use crate::{
         types::RepairApplyRequest,
     },
     rpc::ApplyRequest,
-    storage, wire,
+    storage,
+    wal::{self, WalCheckpointer},
+    wire,
 };
 use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
 use rusqlite::{Connection, session::Session};
@@ -245,6 +247,8 @@ pub struct Apply<C> {
     diagnostics: Diagnostics,
     repair: RepairDb2,
     scrub_fds: ScrubFds,
+    checkpointer: Option<WalCheckpointer>,
+    checkpoint_failed: Option<tokio::sync::oneshot::Receiver<Error>>,
 }
 impl<C: ApplyCallback> Apply<C> {
     pub fn new(id: impl Into<String>, path: impl AsRef<Path>, callback: C) -> Result<Self> {
@@ -278,6 +282,8 @@ impl<C: ApplyCallback> Apply<C> {
             diagnostics: Diagnostics::default(),
             repair,
             scrub_fds: ScrubFds::new(),
+            checkpointer: None,
+            checkpoint_failed: None,
         })
     }
     pub fn id(&self) -> &str {
@@ -369,7 +375,11 @@ impl<C: ApplyCallback> Apply<C> {
             let count = db
                 .query_row("PRAGMA page_count", [], |row| row.get::<_, u32>(0))
                 .map_err(Error::from)?;
+            let apply_path = storage::database_paths(&self.path)?.apply;
+            let (checkpointer, checkpoint_failed) = WalCheckpointer::start(apply_path, None)?;
             self.ready = true;
+            self.checkpointer = Some(checkpointer);
+            self.checkpoint_failed = Some(checkpoint_failed);
             Ok(count)
         })();
         result.map_err(startup_error)
@@ -626,6 +636,10 @@ impl<C: ApplyCallback> Apply<C> {
         self.stop.stop();
         self.ready = false;
         self.scrub_fds.clear();
+        self.checkpoint_failed = None;
+        if let Some(mut checkpointer) = self.checkpointer.take() {
+            checkpointer.close();
+        }
         let repair_result = self.repair.close();
         let db_result = match self.db.take() {
             None => Ok(()),
@@ -674,6 +688,19 @@ impl<C: ApplyCallback> Apply<C> {
             let message = tokio::select! {
                 biased;
                 _=owner_stop.stopped()=>None,
+                failed=async {
+                    match &mut self.checkpoint_failed {
+                        Some(rx)=>rx.await,
+                        None=>std::future::pending().await,
+                    }
+                }=>{
+                    self.checkpoint_failed = None;
+                    if !self.is_stopped() {
+                        let error = failed.unwrap_or_else(|_| wal::unexpected_exit_error());
+                        let _ = self.fail::<()>(error);
+                    }
+                    continue;
+                },
                 reply=repair_work.next(),if !repair_work.is_empty()=>{
                     if let Some(Some(reply))=reply && let Err(error)=send_reply(&mut send,reply) {let _=self.fail::<()>(error);}
                     continue;
@@ -792,6 +819,7 @@ impl<C: ApplyCallback> Apply<C> {
                     let is_scrub = request.scrub.is_some();
                     // Only these owner-local handles remain accessible while the
                     // callback borrows DB2. Control never touches that connection.
+                    let mut checkpoint_failed = self.checkpoint_failed.take();
                     let result = {
                         let execution = self.execute_run(&request);
                         tokio::pin!(execution);
@@ -801,6 +829,18 @@ impl<C: ApplyCallback> Apply<C> {
                                 _=stop.stopped(),if !readers_closed=>{
                                     if let Err(error)=repair.close() {control_failure.get_or_insert(error);}
                                     readers_closed=true;
+                                },
+                                failed=async {
+                                    match &mut checkpoint_failed {
+                                        Some(rx)=>rx.await,
+                                        None=>std::future::pending().await,
+                                    }
+                                }=>{
+                                    checkpoint_failed = None;
+                                    if !stop.is_stopped() {
+                                        let error = failed.unwrap_or_else(|_| wal::unexpected_exit_error());
+                                        control_fatal(&stop,&diagnostics,&mut control_failure,error);
+                                    }
                                 },
                                 reply=repair_work.next(),if !repair_work.is_empty()=>{
                                     if let Some(Some(reply))=reply && let Err(error)=send_reply(&mut send,reply) {
@@ -856,6 +896,9 @@ impl<C: ApplyCallback> Apply<C> {
                     };
                     if let Some(error) = control_failure {
                         self.fatal_error.get_or_insert(error);
+                    }
+                    if !self.is_stopped() {
+                        self.checkpoint_failed = checkpoint_failed;
                     }
                     if self.is_stopped() {
                         let closed = self.close();

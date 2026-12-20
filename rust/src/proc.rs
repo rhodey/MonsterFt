@@ -11,6 +11,7 @@ use crate::{
     rpc::{Diagnostic, GateNotice, Output, OutputMessage},
     startup::{Startup, StartupAction},
     storage::{ProcRole, ProtocolStore},
+    wal::{self, WalCheckpointer},
     wire,
 };
 use bytes::Bytes;
@@ -58,6 +59,8 @@ pub struct Proc {
     fatal_error: Option<Error>,
     repair1: RepairDb1,
     preparation: Option<(RepairIdentity, LocalBoxFuture<'static, bool>)>,
+    checkpointer: Option<WalCheckpointer>,
+    checkpoint_failed: Option<tokio::sync::oneshot::Receiver<Error>>,
 }
 
 struct InputContext<'a> {
@@ -117,6 +120,8 @@ impl Proc {
             fatal_error: None,
             repair1,
             preparation: None,
+            checkpointer: None,
+            checkpoint_failed: None,
         })
     }
 
@@ -152,6 +157,10 @@ impl Proc {
         }
         self.executor.clear();
         self.preparation = None;
+        self.checkpoint_failed = None;
+        if let Some(mut checkpointer) = self.checkpointer.take() {
+            checkpointer.close();
+        }
         self.close_error = self.repair1.close().err();
         let store_error = self.store.close().err();
         if self.close_error.is_none() {
@@ -537,6 +546,12 @@ impl Proc {
         }
         if starting {
             self.startup = None;
+            if !self.stopped && !self.fenced {
+                let (checkpointer, checkpoint_failed) =
+                    WalCheckpointer::start(self.store.paths.proc(self.role), None)?;
+                self.checkpointer = Some(checkpointer);
+                self.checkpoint_failed = Some(checkpoint_failed);
+            }
         }
         self.watchdog = Some(tokio::time::Instant::now() + self.options.local_timeout);
         self.send_reply(LocalReply::Ack {
@@ -677,6 +692,18 @@ impl Proc {
             let deadline = self.watchdog;
             tokio::select! {
                 _=stop.stopped()=>{self.close()?;break;},
+                failed=async {
+                    match &mut self.checkpoint_failed {
+                        Some(rx)=>rx.await,
+                        None=>std::future::pending().await,
+                    }
+                }=>{
+                    self.checkpoint_failed = None;
+                    if !self.stopped {
+                        let error = failed.unwrap_or_else(|_| wal::unexpected_exit_error());
+                        self.fatal(error);
+                    }
+                },
                 message=received.recv()=>match message {
                     Some(message)=>self.on_receive(message.frame, &message.from),
                     None=>{self.close()?;break;},

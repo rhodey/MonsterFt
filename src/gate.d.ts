@@ -25,6 +25,8 @@ export interface GateOptions {
   localTimeout?: number
   /** Local execution watchdog in milliseconds; defaults to twice Proc's appendTimeout. */
   applyTimeout?: number
+  /** Startup/close DB lifecycle watchdog in milliseconds; defaults to ten times applyTimeout. */
+  startupTimeout?: number
   /** Runs after owner cleanup. Omission or true permits repair; false leaves the node stopped. */
   beforeRepair?: (context: RepairContext) => boolean | Promise<boolean>
   /** Test/programmatic override for FT_FIRST_EVER; when omitted, reads FT_FIRST_EVER (default false). */
@@ -83,6 +85,8 @@ export class Gate<Result = unknown> extends EventEmitter<GateEvents<Result>> {
   localTimeout: number
   /** Null until startup resolves the inherited timeout, unless explicitly configured. */
   applyTimeout: number | null
+  /** Null until startup resolves the inherited timeout, unless explicitly configured. */
+  startupTimeout: number | null
   tickCount: bigint
   timems: number
   state: ChangeEvent['state']

@@ -159,7 +159,7 @@ const opts = {
   scrubIntervalCmd: 0,
   scrubIntervalMs: 4_000,
   repairPages: 1_024,
-  repairTimeout: 1_800_000,
+  repairTimeout: 3_600_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts

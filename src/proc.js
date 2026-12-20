@@ -7,6 +7,7 @@ import { Executor } from './executor.js'
 import { ProcStartup } from './startup.js'
 import * as wire from './wire.js'
 import { RepairDb1 } from './repair/repair-db1.js'
+import { WalCheckpointer } from './wal/checkpoint.js'
 
 class MonsterProc extends EventEmitter {
   constructor(role, id, nodes, localSend, databasePath, opts={}) {
@@ -50,6 +51,7 @@ class MonsterProc extends EventEmitter {
     this._fenced = false
     this._closeError = null
     this._fatalError = null
+    this._checkpointer = null
     this._repair1 = new RepairDb1(this)
   }
 
@@ -140,6 +142,8 @@ class MonsterProc extends EventEmitter {
     this._watchdog = null
     this._outputs = null
     this._localEvents = null
+    this._checkpointer?.stopSync()
+    this._checkpointer = null
     const failures = []
     try { this._repair1.close() } catch (err) { failures.push(Err.wrapError(err)) }
     try {
@@ -228,7 +232,14 @@ class MonsterProc extends EventEmitter {
       this.executor.clear()
     }
     // Complete startup after commit, before synchronous ACK delivery can reenter.
-    if (message.type === 'start') { this._startup = null }
+    if (message.type === 'start') {
+      this._startup = null
+      if (!this._stopped && !this._fenced) {
+        this._checkpointer = new WalCheckpointer(this.store.paths[this.role], {
+          onError: (err) => this._fatal(err),
+        })
+      }
+    }
     this._armWatchdog()
     // After commit, attempt the completion ACK before running local listeners,
     // which may throw or close Proc.

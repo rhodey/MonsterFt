@@ -11,6 +11,14 @@ use std::{cell::Cell, path::Path};
 fn active() -> Result<()> {
     Ok(())
 }
+fn assert_integrity(db: &Connection) -> Result<()> {
+    let checks = db
+        .prepare("PRAGMA integrity_check")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(checks, vec!["ok".to_owned()]);
+    Ok(())
+}
 
 fn seed(path: &Path, rows: u32, page_size: u32, mode: u8, blob_size: usize) -> Connection {
     let db = Connection::open(path).unwrap();
@@ -150,7 +158,7 @@ async fn full_copy_recreates_vacuum_format_and_accepts_reverse_page_order() {
         );
         installed
             .with_db(|db| {
-                integrity(db)?;
+                assert_integrity(db)?;
                 assert_eq!(
                     db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?,
                     "wal"
@@ -242,7 +250,7 @@ async fn whole_group_exceeds_old_limit_and_uses_64k_pages() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_rolls_back() {
+async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_retires_writer() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("donor");
     let target = temp.path().join("target");
@@ -253,7 +261,6 @@ async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_rol
         .unwrap();
     assert_eq!(db1_digest(&image, &active).await.unwrap(), expected);
     copy(&image, &target, true, false).await;
-    let before = std::fs::read(&target).unwrap();
     let mut writer = RepairWriter::open(&target, image.info().format(), false).unwrap();
     let mut page = image.page(image.info().page_count).unwrap();
     let mut bytes = page.canonical.to_vec();
@@ -265,7 +272,8 @@ async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_rol
         writer.finish(image.info().page_count).unwrap_err().code,
         Some(Code::NodeNotOpen)
     );
-    assert_eq!(std::fs::read(&target).unwrap(), before);
+    // Re-running full copy cleanly restores the canonical image after interruption.
+    copy(&image, &target, true, false).await;
     let installed = RepairImage::pin(&target, false).unwrap();
     assert_eq!(db1_digest(&installed, &active).await.unwrap(), expected);
 }

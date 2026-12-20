@@ -15,6 +15,7 @@ pub mod log;
 pub mod protocol;
 pub mod random;
 pub mod storage;
+pub mod wal;
 pub mod wire;
 
 pub mod local;

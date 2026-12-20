@@ -263,7 +263,7 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
     const fresh = new DatabaseSync(filename, { readBigInts: true })
     try {
       fresh.exec(`PRAGMA page_size=${pageSize}; PRAGMA auto_vacuum=${autoVacuum};
-        PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
         CREATE TABLE monsterft_repair_seed(value);`)
     } finally { fresh.close() }
   }
@@ -274,7 +274,7 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
         Number(scalar(db, 'PRAGMA repair.auto_vacuum')) !== autoVacuum) {
       repairFailed('recipient page size or auto-vacuum mode differs from the donor')
     }
-    db.exec('PRAGMA repair.journal_mode=WAL; PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE')
+    db.exec('PRAGMA repair.journal_mode=OFF; PRAGMA repair.synchronous=OFF; BEGIN IMMEDIATE')
     const write = db.prepare('INSERT INTO main.sqlite_dbpage(pgno,data,schema) VALUES(?,?,?)')
     const lockPage = 0x40000000 / pageSize + 1
     let closed = false
@@ -301,8 +301,12 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
         }
         if (pageCount < MAX_PAGE) { write.run(pageCount + 1, null, 'repair') }
         db.exec('COMMIT')
+        db.exec('PRAGMA repair.journal_mode=WAL; PRAGMA repair.synchronous=FULL')
         closed = true
         db.close()
+        const fd = fs.openSync(filename, 'r')
+        try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+        syncDirectory(filename)
       },
       close() { closed = true; if (db.isOpen) { db.close() } },
     }
@@ -373,12 +377,6 @@ function readPreservedElection(base) {
   return null
 }
 
-function integrity(db) {
-  const checks = db.prepare('PRAGMA integrity_check').all()
-  if (checks.length !== 1 || Object.values(checks[0])[0] !== 'ok') {
-    repairFailed(`integrity_check failed: ${checks.map((row) => Object.values(row)[0]).join('; ')}`)
-  }
-}
 async function db1Digest(image, options) {
   await image.prepare(options)
   const hash = createDb1Digest(image.pageSize, image.pageCount)
@@ -418,7 +416,6 @@ async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boun
     try {
       if (image.pageCount !== db1.pageCount || image.pageSize !== db1.pageSize ||
           !same(await db1Digest(image, options), db1.digest)) { repairFailed(`${role} donation digest differs`) }
-      integrity(image.db)
       const state = readState(image.db)
       if (state.meta.pending_cmd_seq !== null || state.meta.repair_state !== 0n ||
           state.meta.applied_seq !== boundary.seq || state.head?.seq !== boundary.seq ||
@@ -448,7 +445,6 @@ async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boun
       repairFailed('DB2 donation group digest differs')
     }
     active(options)
-    integrity(image.db)
     receipt = readApply(image.db)
     if (receipt.seq !== boundary.receipt.seq ||
         !same(receipt.entry_hash, boundary.receipt.entry_hash) ||

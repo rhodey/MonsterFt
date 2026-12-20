@@ -810,7 +810,9 @@ pub fn open_apply_database_with_first_ever(
     let db = Connection::open(paths.apply)?;
     enable_defensive(&db)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+    crate::wal::configure_managed_wal(&db)?;
+    db.execute_batch("BEGIN IMMEDIATE;")?;
     if schema(&db)?.is_empty() {
         create_apply(&db, generation)?;
     }
@@ -1043,6 +1045,7 @@ impl ProtocolStore {
                 reset_damaged_db1(self.paths.proc(self.role), format)?;
             }
             self.log.open(|db| create_meta(db, generation))?;
+            crate::wal::configure_managed_wal(self.db()?)?;
             self.db()?.execute_batch("BEGIN IMMEDIATE")?;
             read_meta(self.db()?)?;
             claim_generation(self.db()?, "monsterft_meta", generation)?;
@@ -1179,6 +1182,7 @@ impl ProtocolStore {
                 // Discard schema, prepared statements and log caches after page replacement.
                 self.log.close()?;
                 self.log.open(|_| Ok(()))?;
+                crate::wal::configure_managed_wal(self.db()?)?;
                 self.db()?
                     .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
                 if self.page_digest()? != selected_digest {
