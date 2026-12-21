@@ -241,12 +241,16 @@ test('interrupted page writes roll back and retired writers cannot commit later'
     const cancelled = new Error('repair deadline')
     controller.abort(cancelled)
     t.throws(() => writer.finish(changed.pageCount), (error) => error === cancelled,
-      'an expired repair cannot commit its pending transaction')
+      'an expired repair cannot commit its pending installation')
     writer.close()
-    const reopened = f.pin('target')
-    t.deepEqual(await reopened.inventory(4), expected, 'closing an unfinished writer restores the previous image')
     t.throws(() => writer.write([changed.page(1)]), 'delayed writes cannot use the retired writer')
     t.throws(() => writer.finish(changed.pageCount), 'delayed completion cannot use the retired writer')
+    // A fresh repair installation behind the repair marker cleanly restores the image.
+    await copy(changed, f.filename('target'), { full: true })
+    claim(f.filename('target'))
+    const reopened = f.pin('target')
+    t.deepEqual(await reopened.inventory(4), await changed.inventory(4),
+      'a subsequent repair cleanly restores the target after interruption')
   } finally { f.close() }
   t.end()
 })

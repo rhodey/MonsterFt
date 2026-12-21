@@ -10,7 +10,7 @@ and the return value.
 [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 reveals that even ECC RAM has an error rate of 1 error per 100 server-years
 (Earth). Thus a 100 server fleet is 1 error per 1 year. [Our modeling](MODEL.md)
-has Ft at 1 error per 100 Billion years 🚨!!
+has Ft at 1 error per 100 Billion years.
 
 
 See also [MonsterXt](https://github.com/rhodey/MonsterXt)
@@ -159,7 +159,7 @@ const opts = {
   scrubIntervalCmd: 0,
   scrubIntervalMs: 4_000,
   repairPages: 1_024,
-  repairTimeout: 1_800_000,
+  repairTimeout: 3_600_000,
 }
 const proc = new MonsterProc(
   'procA', id, nodeIds, localSend, databasePath, opts
@@ -171,7 +171,7 @@ entries remain, and then again after the next `10,000`. Also every `4s`
 the next `4,096` SQLite pages will be scrubbed (and setting a positive
 `scrubIntervalCmd` can additionally trigger scrubs by command count). Also at
 repair time SQLite pages will be compared in groups of `1,024` and a total repair
-budget of `30min` is allowed.
+budget of `60min` is allowed.
 
 Repair is an online protocol and commands don't stop being accepted or
 applied. SQLite `WAL` mode allows a reader to keep a read-only view of
@@ -200,8 +200,8 @@ Nix.
 A thorough reading of [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
-Our original goal for MonsterFt was 1 in 100 Billion years and
-[Our Modeling](MODEL.md) says we've unlocked this 🚨!!
+Our original goal was 1 in 100 Billion and [Our Modeling](MODEL.md) says
+we've unlocked this.
 
 The next frontier for MonsterFT is to expand on roughly 15k test cases and
 to include the best of new testing methodologies, especially deterministic
@@ -212,19 +212,19 @@ defense, fintech, ai (autonomy).
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.830ms | 1.563ms |
-| 256 | 1.835ms | 2.625ms |
-| 512 | 2.910ms | 3.741ms |
-| 1024 | 5.102ms | 5.766ms |
+| 1 | 0.818ms | 1.545ms |
+| 256 | 2.111ms | 2.707ms |
+| 512 | 3.094ms | 3.868ms |
+| 1024 | 5.440ms | 6.172ms |
 
 #### Throughput (rust)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,958/s | 1,001/s |
-| 256 | 161,172/s | 123,373/s |
-| 512 | 193,955/s | 161,142/s |
-| 1024 | 211,767/s | 194,083/s |
+| 1 | 1,882/s | 1,008/s |
+| 256 | 151,963/s | 115,891/s |
+| 512 | 182,582/s | 154,768/s |
+| 1024 | 200,054/s | 181,796/s |
 
 ### Collaborations
 
@@ -237,7 +237,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 ### Install
 
 
-The software is on NPM with version `0.9.5`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.6`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 

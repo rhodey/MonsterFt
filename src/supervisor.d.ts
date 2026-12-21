@@ -24,7 +24,7 @@ export interface SupervisorSetup<Result = unknown> {
 export interface SupervisorOptions {
   /** Milliseconds; defaults to 1,000. */
   restartDelay?: number
-  /** Milliseconds; defaults to 10,000. */
+  /** Milliseconds; defaults to 60,000. */
   startupTimeout?: number
 }
 

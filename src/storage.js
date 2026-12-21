@@ -6,6 +6,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as sql from './utils.js'
 import { readDb1Image, writeDb1Image } from './dbpage.js'
+import { configureManagedWal } from './wal/checkpoint.js'
 
 const PROCS = ['procA', 'procB', 'procC']
 const TABLES = ['raft_log', 'raft_election', 'monsterft_meta']
@@ -220,6 +221,7 @@ function openApplyDatabase(base, generation, firstEver = true) {
   try {
     db.exec('PRAGMA journal_mode = WAL')
     db.exec('PRAGMA synchronous = FULL')
+    configureManagedWal(db)
     db.exec('BEGIN IMMEDIATE')
     if (schema(db).length === 0) { sql.createApply(db, generation) }
     sql.readApply(db)
@@ -327,6 +329,7 @@ class ProtocolStore {
     try {
       if (local.heal === this.role) { resetDamagedDb1(this.paths[this.role], local.format) }
       this.log.open({ initialize: (db1) => sql.createMeta(db1, generation) })
+      configureManagedWal(this.db)
       this.db.exec('BEGIN IMMEDIATE')
       sql.readMeta(this.db)
       sql.claimGeneration(this.db, 'monsterft_meta', generation)
@@ -419,6 +422,7 @@ class ProtocolStore {
         this.log.close()
         this._generationGet = null
         this.log.open()
+        configureManagedWal(this.db)
         this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
         if (!this.pageDigest().equals(selectedDigest)) {
           corrupt('adopted DB1 state does not match majority')

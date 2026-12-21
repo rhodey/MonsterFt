@@ -22,6 +22,16 @@ fn runtime() -> tokio::runtime::Runtime {
 fn active() -> Result<()> {
     Ok(())
 }
+fn assert_integrity(db: &Connection) {
+    let checks: Vec<String> = db
+        .prepare("PRAGMA integrity_check")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(checks, vec!["ok".to_owned()]);
+}
 fn seed(directory: &Path) {
     let db = Connection::open(directory.join("donor-db2")).unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
@@ -165,7 +175,7 @@ fn assert_completed(base: &Path, donation: &Donation) {
     let paths = storage::database_paths(base).unwrap();
     assert!(read_repair_marker(base).unwrap().is_none());
     let apply = Connection::open(&paths.apply).unwrap();
-    integrity(&apply).unwrap();
+    assert_integrity(&apply);
     assert_eq!(
         storage::read_apply(&apply).unwrap(),
         donation.boundary.receipt
@@ -178,7 +188,7 @@ fn assert_completed(base: &Path, donation: &Donation) {
     assert_ne!(token, [1; 16]);
     for role in ProcRole::ALL {
         let db = Connection::open(paths.proc(role)).unwrap();
-        integrity(&db).unwrap();
+        assert_integrity(&db);
         assert_eq!(
             storage::read_meta(&db).unwrap().applied_seq,
             donation.boundary.seq
@@ -335,7 +345,7 @@ async fn a_checksummed_bad_page_commits_then_fails_final_install_validation() {
     }
     assert!(changed);
     writer.finish(donation.two.page_count).unwrap();
-    integrity(&Connection::open(&paths.apply).unwrap()).unwrap();
+    assert_integrity(&Connection::open(&paths.apply).unwrap());
     let error = finalize_repair(
         &base,
         &donation.one,

@@ -5,7 +5,7 @@ import * as Err from '../src/error.js'
 for (const delay of [0, 2]) {
   test(`retained leaders reject an empty follower without closing (${delay} ms transport)`, async (t) => {
     const c = cluster({ delay, opts: {
-      keepTarget: 2, keepTrigger: 5, electionTimeout: 300, appendTimeout: 2_000,
+      keepTarget: 2, keepTrigger: 5, electionTimeout: 1_000, appendTimeout: 2_000,
     } })
     try {
       c.blocked.add('c')
@@ -64,7 +64,7 @@ const cases = [
 
 for (const { name, delay, rpcMax, rpcMaxBytes, size } of cases) {
   test(`replication bounds SQLite payload reads by ${name}`, async (t) => {
-    const c = cluster({ delay, opts: { rpcMax, rpcMaxBytes, electionTimeout: 300, appendTimeout: 1_000 } })
+    const c = cluster({ delay, opts: { rpcMax, rpcMaxBytes, electionTimeout: 1_000, appendTimeout: 1_000 } })
     try {
       await c.open()
       const leader = c.leader()

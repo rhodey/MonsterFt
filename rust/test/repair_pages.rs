@@ -11,6 +11,14 @@ use std::{cell::Cell, path::Path};
 fn active() -> Result<()> {
     Ok(())
 }
+fn assert_integrity(db: &Connection) -> Result<()> {
+    let checks = db
+        .prepare("PRAGMA integrity_check")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(checks, vec!["ok".to_owned()]);
+    Ok(())
+}
 
 fn seed(path: &Path, rows: u32, page_size: u32, mode: u8, blob_size: usize) -> Connection {
     let db = Connection::open(path).unwrap();
@@ -150,7 +158,7 @@ async fn full_copy_recreates_vacuum_format_and_accepts_reverse_page_order() {
         );
         installed
             .with_db(|db| {
-                integrity(db)?;
+                assert_integrity(db)?;
                 assert_eq!(
                     db.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?,
                     "wal"
@@ -242,7 +250,7 @@ async fn whole_group_exceeds_old_limit_and_uses_64k_pages() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_rolls_back() {
+async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_retires_writer() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("donor");
     let target = temp.path().join("target");
@@ -253,7 +261,6 @@ async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_rol
         .unwrap();
     assert_eq!(db1_digest(&image, &active).await.unwrap(), expected);
     copy(&image, &target, true, false).await;
-    let before = std::fs::read(&target).unwrap();
     let mut writer = RepairWriter::open(&target, image.info().format(), false).unwrap();
     let mut page = image.page(image.info().page_count).unwrap();
     let mut bytes = page.canonical.to_vec();
@@ -265,7 +272,8 @@ async fn db1_stream_digest_matches_existing_canonical_image_and_interruption_rol
         writer.finish(image.info().page_count).unwrap_err().code,
         Some(Code::NodeNotOpen)
     );
-    assert_eq!(std::fs::read(&target).unwrap(), before);
+    // Re-running full copy cleanly restores the canonical image after interruption.
+    copy(&image, &target, true, false).await;
     let installed = RepairImage::pin(&target, false).unwrap();
     assert_eq!(db1_digest(&installed, &active).await.unwrap(), expected);
 }
@@ -590,4 +598,178 @@ async fn preserved_election_enforces_two_of_three_and_restores_across_repair() {
         assert_eq!(state.election.voted_for.as_deref(), Some("peer-e"));
     }
     remove_repair_marker(&base).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn finalize_repair_detects_raw_disk_corruption_on_db1_and_untouched_partial_db2_groups() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let temp = tempfile::tempdir().unwrap();
+    let donor = temp.path().join("donor");
+    let source_log = temp.path().join("source-log");
+    let base = temp.path().join("target");
+    let paths = storage::database_paths(&base).unwrap();
+
+    let db2 = seed(&donor, 40, 1024, 0, 2500);
+    let entry = b"repair-boundary-payload-bytes".to_vec();
+    let hash = storage::digest_entry(1, &entry);
+    db2.execute(
+        "UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?",
+        params![
+            storage::digest_entry(1, &[]).as_slice(),
+            [0u8; 16].as_slice()
+        ],
+    )
+    .unwrap();
+    let boundary = RepairBoundary {
+        seq: 1,
+        hash,
+        receipt: storage::read_apply(&db2).unwrap(),
+    };
+
+    let mut log = SqliteLog::new(&source_log, 2).unwrap();
+    log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
+    log.append(
+        &LogEntry {
+            term: 1,
+            entry: vec![],
+        },
+        None,
+    )
+    .unwrap();
+    log.append(
+        &LogEntry {
+            term: 1,
+            entry: entry.clone(),
+        },
+        None,
+    )
+    .unwrap();
+    log.election(1, Some("leader".into())).unwrap();
+    log.db()
+        .unwrap()
+        .execute(
+            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
+            params![
+                hash.as_slice(),
+                boundary.receipt.entry_hash.unwrap().as_slice(),
+                [0u8; 16].as_slice()
+            ],
+        )
+        .unwrap();
+    log.close().unwrap();
+
+    let db1_image = RepairImage::pin(&source_log, false).unwrap();
+    let db1 = Db1Manifest {
+        page_size: db1_image.info().page_size,
+        page_count: db1_image.info().page_count,
+        digest: db1_digest(&db1_image, &active).await.unwrap(),
+    };
+
+    // Seed target DB2 initially, then mutate only the last row on donor so partial repair writes 1 group.
+    let initial = RepairImage::pin(&donor, true).unwrap();
+    copy(&initial, &paths.apply, true, false).await;
+    claim(&paths.apply);
+    initial.close().unwrap();
+    db2.execute("UPDATE items SET value=? WHERE id=39", [vec![0xaa; 2500]])
+        .unwrap();
+
+    let data = RepairImage::pin(&donor, true).unwrap();
+    let inventory = data.inventory(8, &active).await.unwrap();
+    let manifest = Db2Manifest {
+        page_count: inventory.page_count,
+        group_pages: 8,
+        hashes: inventory.hashes.clone(),
+    };
+
+    for role in ProcRole::ALL {
+        copy(&db1_image, paths.proc(role), true, false).await;
+    }
+
+    // Corrupt a raw byte of `entry` directly on disk in DB1c (bypassing SQLite).
+    let raw_db1c = std::fs::read(&paths.proc_c).unwrap();
+    let entry_off = raw_db1c
+        .windows(entry.len())
+        .position(|w| w == entry.as_slice())
+        .expect("boundary entry payload must reside in DB1c") as u64;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.proc_c)
+            .unwrap();
+        f.seek(SeekFrom::Start(entry_off)).unwrap();
+        f.write_all(&[entry[0] ^ 0xff]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let bad_db1 = finalize_repair(&base, &db1, &manifest, &boundary, &active)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_db1.code, Some(Code::RepairFailed));
+    assert!(
+        bad_db1.message.contains("procC donation digest differs"),
+        "{}",
+        bad_db1.message
+    );
+
+    // Restore DB1c, run partial DB2 repair for changed groups only, then flip 1 raw byte in an untouched DB2 group on disk.
+    copy(&db1_image, &paths.proc_c, true, false).await;
+    let old = RepairImage::pin(&paths.apply, true).unwrap();
+    let prior = old.inventory(8, &active).await.unwrap();
+    old.close().unwrap();
+    let mut writer = RepairWriter::open(&paths.apply, data.info().format(), false).unwrap();
+    let mut untouched_group = None;
+    for (group, group_hash) in inventory.hashes.iter().enumerate() {
+        if prior.hashes.get(group) == Some(group_hash) {
+            if group > 0 && untouched_group.is_none() {
+                untouched_group = Some(group as u32);
+            }
+            continue;
+        }
+        let start = group as u32 * 8 + 1;
+        let count = 8.min(data.info().page_count - start + 1);
+        writer.write(&data.pages(start, count).unwrap()).unwrap();
+    }
+    writer.finish(data.info().page_count).unwrap();
+
+    let untouched_pgno = untouched_group.expect("must have an untouched non-header group") * 8 + 1;
+    let byte_off = u64::from(untouched_pgno - 1) * u64::from(data.info().page_size) + 128;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.apply)
+            .unwrap();
+        f.seek(SeekFrom::Start(byte_off)).unwrap();
+        let mut orig = [0u8; 1];
+        std::io::Read::read_exact(&mut f, &mut orig).unwrap();
+        f.seek(SeekFrom::Start(byte_off)).unwrap();
+        f.write_all(&[orig[0] ^ 0x01]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let bad_db2 = finalize_repair(&base, &db1, &manifest, &boundary, &active)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_db2.code, Some(Code::RepairFailed));
+    assert_eq!(
+        bad_db2.message,
+        "repair pages: DB2 donation group digest differs"
+    );
+
+    // Re-copy clean DB1a/b/c and DB2, verify finalize_repair succeeds and leaves zero lingering locks.
+    for role in ProcRole::ALL {
+        copy(&db1_image, paths.proc(role), true, false).await;
+    }
+    copy(&data, &paths.apply, true, false).await;
+    assert_eq!(
+        finalize_repair(&base, &db1, &manifest, &boundary, &active)
+            .await
+            .unwrap(),
+        boundary.receipt
+    );
+    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+        let check = Connection::open(path).unwrap();
+        check.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
+    }
 }

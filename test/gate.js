@@ -2404,3 +2404,73 @@ test('commandBytes accounts for max node ID length and worst-case append/fwd_cmd
   }
   t.end()
 })
+
+test('Gate startupTimeout defaults to 10x applyTimeout, validates overrides, and applies only to DB lifecycle stages', async (t) => {
+  for (const bad of [0, -1, 1.5, NaN, '100']) {
+    t.throws(() => new Gate('a', ['a', 'b', 'c'], () => {}, () => {}, { startupTimeout: bad }),
+      { code: Err.ARGUMENT_ILLEGAL }, `rejects startupTimeout=${String(bad)}`)
+  }
+
+  // Default inheritance: appendTimeout=1500 -> applyTimeout=3000 -> startupTimeout=30000
+  const hDefault = harness({ appendTimeout: 1_500, opts: { applyTimeout: undefined } })
+  try {
+    t.equal(hDefault.gate.startupTimeout, null, 'startupTimeout starts null until hello resolves')
+    await hDefault.gate.open()
+    t.equal(hDefault.gate.applyTimeout, 3_000)
+    t.equal(hDefault.gate.startupTimeout, 30_000, 'startupTimeout defaults to 10x applyTimeout')
+  } finally { await hDefault.gate.close() }
+
+  // Explicit applyTimeout still derives startupTimeout = 10x applyTimeout unless overridden
+  const hExplicitApply = harness({ opts: { applyTimeout: 400 } })
+  try {
+    await hExplicitApply.gate.open()
+    t.equal(hExplicitApply.gate.startupTimeout, 4_000)
+  } finally { await hExplicitApply.gate.close() }
+
+  // Explicit startupTimeout override is preserved
+  const hOverride = harness({ opts: { applyTimeout: 400, startupTimeout: 123 } })
+  try {
+    t.equal(hOverride.gate.startupTimeout, 123)
+    await hOverride.gate.open()
+    t.equal(hOverride.gate.startupTimeout, 123)
+  } finally { await hOverride.gate.close() }
+
+  // Delayed open/capture/adopt/reconcile/close (> localTimeout, < startupTimeout) succeed
+  const delayed = ['open', 'capture', 'adopt', 'reconcile', 'close']
+  const hSlowLifecycle = harness({
+    opts: { localTimeout: 40, applyTimeout: 100, startupTimeout: 300 },
+    local({ to, message, reply }) {
+      if (!delayed.includes(message.type)) { return false }
+      setTimeout(() => {
+        if (message.type === 'capture') {
+          reply(to, {
+            type: 'ack', cid: message.cid,
+            selection: { state: Buffer.alloc(16), receipt: Buffer.alloc(16), donor: 'procA' },
+          })
+        } else if (message.type === 'reconcile') {
+          reply(to, { type: 'ack', cid: message.cid, state: Buffer.alloc(16) })
+        } else {
+          reply(to, { type: 'ack', cid: message.cid })
+        }
+      }, 75)
+      return true
+    },
+  })
+  await hSlowLifecycle.gate.open()
+  await hSlowLifecycle.gate.close()
+  t.pass('open, capture, adopt, reconcile, and close honor startupTimeout above localTimeout')
+
+  // Ready remains on localTimeout (fails when delayed > localTimeout even with large startupTimeout)
+  const hSlowReady = harness({
+    opts: { localTimeout: 40, applyTimeout: 100, startupTimeout: 500 },
+    local({ to, message, reply }) {
+      if (message.type !== 'ready') { return false }
+      setTimeout(() => reply(to, { type: 'ack', cid: message.cid, pageCount: 4 }), 120)
+      return true
+    },
+  })
+  await assert.rejects(hSlowReady.gate.open(), { code: Err.LOCAL_TIMEOUT },
+    'ready stays on localTimeout rather than startupTimeout')
+  await hSlowReady.gate.close().catch(() => {})
+  t.end()
+})

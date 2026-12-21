@@ -29,7 +29,7 @@ export interface ProcOptions {
   scrubIntervalMs?: number
   /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 1,024. Both repair settings must be zero to disable. */
   repairPages?: number
-  /** Total milliseconds per repair attempt; defaults to 1,800,000. Retries do not extend this deadline. */
+  /** Total milliseconds per repair attempt; defaults to 3,600,000. Retries do not extend this deadline. */
   repairTimeout?: number
 }
 

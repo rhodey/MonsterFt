@@ -2739,7 +2739,10 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
                 let (err, repair_needed, requests) = {
                     let _lock = INBOX_ENV_LOCK.write().unwrap();
                     let _env = FirstEverEnvGuard::set(Some("0"));
-                    run_startup(GateOptions::default())
+                    run_startup(GateOptions {
+                        startup_timeout: Some(Duration::from_millis(100)),
+                        ..Default::default()
+                    })
                 }
                 .await;
                 assert_eq!(err.code, Some(Code::RepairOutside));
@@ -2758,7 +2761,10 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
                 let (err, repair_needed, requests) = {
                     let _lock = INBOX_ENV_LOCK.write().unwrap();
                     let _env = FirstEverEnvGuard::set(Some("1"));
-                    run_startup(GateOptions::default())
+                    run_startup(GateOptions {
+                        startup_timeout: Some(Duration::from_millis(100)),
+                        ..Default::default()
+                    })
                 }
                 .await;
                 assert_eq!(err.code, Some(Code::MonsterIllegal));
@@ -2771,6 +2777,7 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
             }
             let (err, repair_needed, _) = run_startup(GateOptions {
                 first_ever: Some(true),
+                startup_timeout: Some(Duration::from_millis(100)),
                 ..Default::default()
             })
             .await;
@@ -2823,6 +2830,7 @@ async fn partial_empty_files_without_first_ever_request_repair() {
                     }),
                     GateOptions {
                         first_ever: Some(false),
+                        startup_timeout: Some(Duration::from_millis(200)),
                         ..Default::default()
                     },
                 )

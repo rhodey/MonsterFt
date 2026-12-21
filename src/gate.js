@@ -62,6 +62,7 @@ class Gate extends EventEmitter {
     this.tickInterval = opts.tickInterval ?? 10
     this.localTimeout = opts.localTimeout ?? 1_000
     this.applyTimeout = opts.applyTimeout ?? null
+    this.startupTimeout = opts.startupTimeout ?? null
     this.maxInbox = envPositiveInt('FT_MAX_INBOX', DEFAULT_MAX_INBOX)
     this.maxWaiters = envPositiveInt('FT_MAX_WAITERS', 1_024)
     this._appendTimeout = null
@@ -73,8 +74,8 @@ class Gate extends EventEmitter {
       throw illegal('firstEver must be a boolean')
     }
     this._firstEver = opts.firstEver ?? envFlag('FT_FIRST_EVER', false)
-    for (const name of ['tickInterval', 'localTimeout', 'applyTimeout']) {
-      if (name === 'applyTimeout' && this.applyTimeout === null) { continue }
+    for (const name of ['tickInterval', 'localTimeout', 'applyTimeout', 'startupTimeout']) {
+      if ((name === 'applyTimeout' || name === 'startupTimeout') && this[name] === null) { continue }
       if (!Number.isSafeInteger(this[name]) || this[name] < 1) {
         throw illegal(`${name} must be a positive safe integer`)
       }
@@ -448,8 +449,8 @@ class Gate extends EventEmitter {
     })
   }
 
-  _startupRequest(type, components = PROCS) {
-    return Promise.all(components.map((to) => this._request(to, { type })))
+  _startupRequest(type, components = PROCS, timeout = this.localTimeout) {
+    return Promise.all(components.map((to) => this._request(to, { type }, timeout)))
   }
 
   async _hello(to) {
@@ -474,7 +475,7 @@ class Gate extends EventEmitter {
     this._closeWork = Promise.resolve().then(async () => {
       if (this._repairWork !== null) { await this._repairWork.catch(noop) }
       const results = await Promise.allSettled([...this._helloDone].map((to) =>
-        this._request(to, { type: 'close' })))
+        this._request(to, { type: 'close' }, this.startupTimeout ?? this.localTimeout)))
       const rejected = results.find((result) => result.status === 'rejected')
       if (rejected) { throw rejected.reason }
       this._closed = true
@@ -779,6 +780,7 @@ class Gate extends EventEmitter {
       }
       this._appendTimeout = settings[0].appendTimeout
       this.applyTimeout ??= 2 * this._appendTimeout
+      this.startupTimeout ??= 10 * this.applyTimeout
       if (settings[0].repair !== undefined) {
         this._repairSettings = settings[0].repair
         let marker
@@ -810,17 +812,19 @@ class Gate extends EventEmitter {
       // Opening inspects peer files; do not overlap those reads with fresh
       // schema creation or another owner's switch into WAL mode.
       for (const to of COMPONENTS) {
-        await this._request(to, { type: 'open', firstEver: this._firstEver })
+        await this._request(to, { type: 'open', firstEver: this._firstEver }, this.startupTimeout)
       }
       // New readers can contend while SQLite recovers the shared WAL index.
       const captured = []
-      for (const to of PROCS) { captured.push(await this._request(to, { type: 'capture' })) }
+      for (const to of PROCS) {
+        captured.push(await this._request(to, { type: 'capture' }, this.startupTimeout))
+      }
       const selections = captured.map((reply) => wire.encodePayload(reply.selection))
       if (!selections.every((selection) => selection.equals(selections[0]))) {
         throw new Err.ErrorWithCode('startup selections disagree', Err.LOCAL_DISAGREE)
       }
-      await this._startupRequest('adopt')
-      const reconciled = await this._startupRequest('reconcile')
+      await this._startupRequest('adopt', PROCS, this.startupTimeout)
+      const reconciled = await this._startupRequest('reconcile', PROCS, this.startupTimeout)
       if (!reconciled.every((reply) => reply.state.equals(reconciled[0].state))) {
         throw new Err.ErrorWithCode('reconciled DB1 pages disagree', Err.LOCAL_DISAGREE)
       }

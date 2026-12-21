@@ -26,7 +26,7 @@ const send: Send = (_to, _frame) => {}
 const queued: Send = (_to, _frame) => true
 const asynchronous: Send = async (_to, _frame) => false
 const gateOptions: GateOptions = {
-  tickInterval: 10, localTimeout: 1000, applyTimeout: 5000,
+  tickInterval: 10, localTimeout: 1000, applyTimeout: 5000, startupTimeout: 50000,
   beforeRepair: async context => {
     expect<Equal<typeof context, RepairContext>>(true)
     expect<string>(context.id)
@@ -55,6 +55,7 @@ expect<string>(preparedRepair.databasePath)
 expect<number>(preparedRepair.rpcTimeout)
 expect<number>(preparedRepair.retryms)
 expect<number | null>(gate.applyTimeout)
+expect<number | null>(gate.startupTimeout)
 // @ts-expect-error Prepared repair carries the resolved retry delay.
 preparedRepair.electionTimeout
 // @ts-expect-error beforeRepair must explicitly allow or decline the attempt.

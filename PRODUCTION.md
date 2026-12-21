@@ -22,27 +22,28 @@ proc_opts.protocol.scrub = Some(monsterft::engine::Scrub {
     interval_ms: 4_000,
 });
 proc_opts.protocol.repair = monsterft::repair::types::RepairOptions {
-    pages: 1_024,                            // 4 MiB/group -> 25,600 groups (400 KiB hash list); ~10-20 ms per RPC
-    timeout: 1_800_000,                      // 30 min: covers partial (~5 min) and full 100 GiB rebuild (~15-25 min)
+    pages: 1_024,                            // 4 MiB/group -> 25,600 groups (400 KiB hash list); ~16-69 ms per RPC
+    timeout: 3_600_000,                      // 60 min: covers idle/active-localized (~3-5 min), idle-full (~11-20 min), and active-uniform-full (~36.3 min)
 };
 
 let gate_opts = monsterft::gate::GateOptions {
     tick_interval: Duration::from_millis(10),
     local_timeout: Duration::from_millis(1_000),
-    apply_timeout: Some(Duration::from_millis(6_000)), // default: 2 x append_timeout
+    apply_timeout: Some(Duration::from_millis(6_000)),   // default: 2 x append_timeout
+    startup_timeout: Some(Duration::from_secs(60)),      // default: 10 x apply_timeout
     ..Default::default()
 };
 
 let supervisor_opts = monsterft::supervisor::SupervisorOptions {
     restart_delay: Duration::from_millis(1_000),
-    startup_timeout: Duration::from_secs(10),
+    startup_timeout: Duration::from_secs(60),
 };
 ```
 
 Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch):
 - **Repair inventory & RPC budget:** `repair.pages = 1_024` yields `25,600` groups × 16 B (`400 KiB`), well below the `64 MiB` `FT_MAX_FRAME_BYTES` ceiling. Do not push `repair.pages` so high that a single group transfer approaches `rpc_timeout` (`0.3 × election_timeout`, default `450 ms`), or repair RPCs will time out and retry whole groups.
 - **Scrub cycle:** The library defaults (`pages = 4_096`, `interval_cmd = 0`, `interval_ms = 4_000`) are already tuned for a 100 GiB DB2 — keeping background reads at a steady `4.0 MiB/s` decoupled from traffic bursts and completing a full 100 GiB pass (`6,400` scrubs) in ≈ `7.14` hours (with `PRAGMA shrink_memory` and Linux `posix_fadvise(POSIX_FADV_DONTNEED)` forcing media readback). For smaller 10 GiB DBs you can dial this down (e.g., `2_048` pages every `10_000` ms = `0.8 MiB/s`); for 1 TiB DBs, raise it (e.g., `16_384` pages every `5_000` ms = `12.8 MiB/s`, ≈ 23 h cycle, or `16_384` pages every `1_000` ms = `64 MiB/s` for 1 in 100B cluster-years). See [MODEL.md](MODEL.md) for the exact 3-node and 5-node numbers.
-- **WAL growth during repair:** Donors hold a read snapshot on `DB2` (followers do not pin `DB1`) until repair finishes or `repair.timeout` expires, pausing WAL checkpointing. Partial repairs (~5 min) accumulate ≈ `6–12 GiB` in donor `db2-wal`; a worst-case 30-minute (`1,800 s`) full rebuild at `100` batches/s touching 50–100 dirty 4 KiB pages per batch can accumulate ≈ `35–70 GiB`.
+- **WAL growth during repair:** Donors hold a read snapshot on `DB2` (followers do not pin `DB1`) until repair finishes or `repair.timeout` expires, pausing WAL checkpointing. Measured peak donor `db2-wal` is ≈ `7 GiB` under `active-localized` (`~3.4 min`, `9,238 CMD/s`), ≈ `1.5–16 GiB` under `active-uniform` (`8.1–19.7 min`), and ≈ `12.5 GiB` under `active-uniform-full` (`36.3 min`, `3,128 CMD/s`), with worst-case full rebuilds at high sustained write rates budgeting up to ≈ `35–70 GiB`. Once the repair snapshot closes, the dedicated background `PASSIVE` checkpointer (`FT_WAL_CHECKPOINT_MS`) drains the donor WAL concurrently without blocking `Apply` or `Proc`, and `FT_WAL_JOURNAL_BYTES` (`64 MiB`) truncates the `-wal` file back down after WAL reset.
 - **Total disk budget:** Each node holds 3 copies of DB1 (`procA`, `procB`, `procC`) + 1 copy of DB2 (`apply`), plus WAL files and repair headroom. At ≈ 200 B/CMD (≈ 20 KiB per 100-CMD batch; ≈ 10 KiB average entry with SYNCs), `keep.target = 400_000` is ≈ `11.2 GiB` across all three Procs, retains `33.3` minutes of Raft history at `200` entries/s (covering a full 100 GiB rebuild before `Code::RepairNoRepl`), and puts per-node local NVMe sizing at **≈ 200 GiB** (`100 GiB` DB2 + `≈ 11.2 GiB` DB1 + up to `≈ 70 GiB` worst-case full-rebuild WAL + safety margin). A **7-node** cluster clears 11-nines durability directly on single unmirrored NVMe drives without RAID-1; **5-node** deployments needing 11-nines through manual drive swaps should pair with RAID-1 NVMe or replicated cloud volumes.
 
 ---
@@ -61,7 +62,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `scrub.interval_cmd` | `0` | Application CMD batches between scrubs (`0` disables command trigger; default is time-driven only). |
 | `scrub.interval_ms` | `4,000` ms | Milliseconds between scrubs (`0` disables timer trigger). |
 | `repair.pages` | `1,024` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
-| `repair.timeout` | `1,800,000` ms | Total wall-clock budget per repair attempt (`0` disables repair). |
+| `repair.timeout` | `3,600,000` ms | Total wall-clock budget per repair attempt (`0` disables repair). |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
 
@@ -80,6 +81,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `tick_interval` | `10` ms | Protocol clock cadence. Drives timers. Not throughput. |
 | `local_timeout` | `1,000` ms | Handshake/local RPC deadline to workers (`procA`/`B`/`C`, `apply`). |
 | `apply_timeout` | `None` (`2 × append_timeout`) | Local `apply` execution watchdog; defaults to twice Proc's resolved `append_timeout`. |
+| `startup_timeout` | `None` (`10 × apply_timeout`) | Local DB startup deadline (`open`, `capture`, `adopt`, `reconcile`, `close`). |
 | `before_repair` | `None` (`true`) | Return `Ok(false)` to block automatic repair and keep the node stopped. |
 
 #### `net::tcpcluster::TcpOptions`
@@ -109,7 +111,7 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | Option | Default | Notes |
 | --- | --- | --- |
 | `restart_delay` | `1,000` ms | Backoff between supervision restart attempts. |
-| `startup_timeout` | `10,000` ms | Maximum wait for `Gate` + all 4 workers to open cleanly. |
+| `startup_timeout` | `60,000` ms | Maximum wait for `Gate` + all 4 workers to open cleanly. |
 
 ---
 
@@ -128,6 +130,8 @@ Environment variables cover defaults kept out of the main option structs.
 | `FT_MAX_COMMANDS` | `1,024` | `Engine` | Maximum queued pending commands in `Engine` (`Code::SendError` capacity rejection above limit). |
 | `FT_MAX_REQUESTS` | `1,024` | `Engine` | Maximum concurrent in-flight Raft/replication requests tracked by `Engine`. |
 | `FT_IPC_POLL_US` | `0` | Linux `shmem-ipc` | Cooperative reply poll window in microseconds before sleeping (set e.g. `FT_IPC_POLL_US=60` for low-latency Linux). |
+| `FT_WAL_CHECKPOINT_MS` | `100` | `Proc` / `Apply` | Background `PRAGMA wal_checkpoint(PASSIVE)` cadence in milliseconds. |
+| `FT_WAL_JOURNAL_BYTES` | `67,108,864` (`64 MiB`) | `Proc` / `Apply` | SQLite `PRAGMA journal_size_limit` in bytes; allows `-wal` to grow freely during pinned repair snapshots and truncates it back after checkpoint reset. |
 
 ---
 
