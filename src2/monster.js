@@ -22,7 +22,12 @@ function encodeCmdEntry(items, extra = {}) {
 
 function decodeEntry(buf) {
   if (!buf || buf.length === 0) { return null }
-  const entry = wire.decodePayload(util.asBuffer(buf))
+  let entry
+  try {
+    entry = wire.decodePayload(util.asBuffer(buf))
+  } catch (err) {
+    throw Err.wrapError(err, Err.MONSTER_CORRUPT, 'log entry decode ')
+  }
   if (!entry || typeof entry !== 'object' || typeof entry.type !== 'string') {
     throw failure('log entry payload is corrupt', Err.MONSTER_CORRUPT)
   }
@@ -201,7 +206,9 @@ class MonsterEngine extends BftEngine {
   onPreparedControl(_row, _entry, _prepareQc) {}
   onApplyControl(_row, _entry, _syncQc) { return false }
   onCommandSynced(_row, _cmd, _syncQc) {}
-  onRepairMessage(_msg) {}
+  onRepairMessage(msg) {
+    this.warn(failure(`unknown message type '${msg.type}' from ${msg.from}`, Err.RPC_ILLEGAL))
+  }
 
   // --- Lifecycle ---
   start() {
@@ -771,7 +778,10 @@ class MonsterEngine extends BftEngine {
   }
 
   _onForwardAck(msg) {
-    if (!util.isCid(msg.cid)) { return }
+    if (!util.isCid(msg.cid)) {
+      this.warn(failure(`forward_ack from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
     const pending = this.forwarded.get(msg.cid)
     if (!pending) { return }
 
@@ -824,7 +834,10 @@ class MonsterEngine extends BftEngine {
   }
 
   _onForwardErr(msg) {
-    if (!util.isCid(msg.cid)) { return }
+    if (!util.isCid(msg.cid)) {
+      this.warn(failure(`forward_err from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
     const pending = this.forwarded.get(msg.cid)
     if (!pending) { return }
     // Only accept forward_err from the view leader (prevents spoofed errors from random peers).

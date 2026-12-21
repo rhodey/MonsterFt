@@ -4,12 +4,15 @@ Function notes for [src/error.js](../src/error.js), in source order.
 
 `ARGUMENT_ILLEGAL` is reserved for caller mistakes on public APIs, public
 constructors and options, and user-configured environment variables.
-`RPC_ILLEGAL` guards receive boundaries (invalid message formats, unsupported
-types, inconsistent fields, and fixed routing contracts). `RAFT_ILLEGAL` covers
-internal Raft state, log operation, or transaction invariants. `MONSTER_ILLEGAL`
-covers internal startup, execution order, pending work, or local coordination
-invariants, including the Proc executor. These categories do not determine warn
-or fatal handling.
+`FRAME_CORRUPT` covers transport, framing, checksum, size/depth, and MessagePack
+codec errors below the RPC layer (stream read timeouts, header or frame checksum
+mismatches, incomplete or oversize frames, and invalid MessagePack payloads).
+`RPC_ILLEGAL` guards decoded RPC receive boundaries (invalid message formats,
+unsupported types, inconsistent fields, and fixed routing contracts).
+`RAFT_ILLEGAL` (v1) / `BFT_ILLEGAL` (v2) covers internal consensus state, log
+operation, or transaction invariants. `MONSTER_ILLEGAL` covers internal startup,
+execution order, pending work, or local coordination invariants, including the
+Proc executor. These categories do not determine warn or fatal handling.
 
 `RPC_TIMEOUT` covers individual peer request deadlines. Append waits and data
 replication retain `APPEND_TIMEOUT`; heartbeats retain `HEARTBEAT_TIMEOUT`.

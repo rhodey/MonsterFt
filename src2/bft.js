@@ -80,6 +80,10 @@ class BftEngine {
 
   warn(err) { this.host.warn(Err.wrapError(err)) }
 
+  _warnRpc(message, code = Err.RPC_ILLEGAL) {
+    this.warn(new Err.ErrorWithCode(message, code))
+  }
+
   status() {
     return {
       state: this.state,
@@ -325,9 +329,13 @@ class BftEngine {
   onMessage(msg) {
     if (this.stopped) { return }
     if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string' || typeof msg.from !== 'string') {
+      this._warnRpc('cluster message envelope is illegal')
       return
     }
-    if (msg.from === this.id || !this.pubKeys.has(msg.from)) { return }
+    if (msg.from === this.id || !this.pubKeys.has(msg.from)) {
+      this._warnRpc(`cluster message from unknown or self sender '${msg.from}'`)
+      return
+    }
     switch (msg.type) {
       case 'propose': return this._onPropose(msg)
       case 'prepare_vote': return this._onPrepareVote(msg)
@@ -344,7 +352,9 @@ class BftEngine {
     }
   }
 
-  onExtensionMessage(_msg) {}
+  onExtensionMessage(msg) {
+    this._warnRpc(`unknown message type '${msg.type}' from ${msg.from}`)
+  }
 
   _markSeen(from) {
     this.peerSeen.set(from, this.now)
@@ -352,25 +362,38 @@ class BftEngine {
 
   // --- Round 1: Propose & PrepareVote ---
   _onPropose(msg) {
-    if (!util.isView(msg.view) || !util.isNonNegSeq(msg.seq) || !util.isView(msg.entryView)) { return }
-    if (!util.isHash(msg.prevHash) || !util.isHash(msg.prevDigest) || !util.isHash(msg.entryHash)) { return }
-    if (!(msg.entry instanceof Uint8Array)) { return }
-    if (msg.from !== util.leaderOf(this.nodes, msg.view)) { return }
+    if (!util.isView(msg.view) || !util.isNonNegSeq(msg.seq) || !util.isView(msg.entryView) ||
+        !util.isHash(msg.prevHash) || !util.isHash(msg.prevDigest) || !util.isHash(msg.entryHash) ||
+        !(msg.entry instanceof Uint8Array)) {
+      this._warnRpc(`propose from ${msg.from} has illegal fields`)
+      return
+    }
+    if (msg.from !== util.leaderOf(this.nodes, msg.view)) {
+      this._warnRpc(`propose from non-leader ${msg.from} for view ${msg.view}`)
+      return
+    }
 
     const pk = this.pubKeys.get(msg.from)
     if (!C.verifyPropose(
       msg.view, msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, msg.entryHash, msg.sig, pk,
-    )) { return }
+    )) {
+      this._warnRpc(`invalid propose signature from ${msg.from}`, Err.SIG_INVALID)
+      return
+    }
 
     const entryBuf = util.asBuffer(msg.entry)
     const computed = C.entryHash(msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, entryBuf)
-    if (!computed.equals(util.asBuffer(msg.entryHash))) { return }
+    if (!computed.equals(util.asBuffer(msg.entryHash))) {
+      this._warnRpc(`propose entryHash mismatch from ${msg.from}`)
+      return
+    }
 
     // Validate newView TimeoutQC if supplied or required for view > 0.
     let validNewView = null
     if (msg.newView !== null && msg.newView !== undefined) {
       if (msg.view === 0n || msg.newView.view !== msg.view - 1n ||
           !C.verifyTimeoutQc(msg.newView, this.pubKeys, this.quorum)) {
+        this._warnRpc(`invalid newView TimeoutQC in propose from ${msg.from}`, Err.QC_INVALID)
         return
       }
       validNewView = msg.newView
@@ -380,6 +403,7 @@ class BftEngine {
     if (msg.seq > 0n) {
       if (!msg.parentQc || msg.parentQc.seq !== msg.seq - 1n ||
           !C.verifySyncQc(msg.parentQc, this.pubKeys, this.quorum)) {
+        this._warnRpc(`invalid parentQc in propose from ${msg.from}`, Err.QC_INVALID)
         return
       }
     }
@@ -471,14 +495,19 @@ class BftEngine {
   }
 
   _onPrepareVote(msg) {
+    if (!util.isView(msg.view) || !util.isNonNegSeq(msg.seq) || !util.isHash(msg.entryHash)) {
+      this._warnRpc(`prepare_vote from ${msg.from} has illegal fields`)
+      return
+    }
     const p = this.activeProposal
     if (!p || this.state !== LEADER || p.prepareQc !== null) { return }
-    if (msg.view !== p.view || msg.seq !== p.seq || !util.isHash(msg.entryHash)) { return }
+    if (msg.view !== p.view || msg.seq !== p.seq) { return }
     if (!util.asBuffer(msg.entryHash).equals(p.entryHash)) { return }
     if (p.prepareSigs.has(msg.from)) { return }
 
     const pk = this.pubKeys.get(msg.from)
     if (!C.verifyPrepareVote(p.view, p.seq, p.prevHash, p.prevDigest, p.entryHash, msg.sig, pk)) {
+      this._warnRpc(`invalid prepare_vote signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
     this._markSeen(msg.from)
@@ -492,7 +521,10 @@ class BftEngine {
 
   _onPrepare(msg) {
     const qc = msg.prepareQc
-    if (!C.verifyPrepareQc(qc, this.pubKeys, this.quorum)) { return }
+    if (!C.verifyPrepareQc(qc, this.pubKeys, this.quorum)) {
+      this._warnRpc(`invalid PrepareQC from ${msg.from}`, Err.QC_INVALID)
+      return
+    }
     if (qc.view < this.view) { return }
     if (qc.view > this.view) { return } // Wait for propose/newView to advance view & deliver entry.
     this._markSeen(msg.from)
@@ -541,15 +573,22 @@ class BftEngine {
   }
 
   _onSyncVote(msg) {
+    if (!util.isView(msg.view) || !util.isNonNegSeq(msg.seq) || !util.isHash(msg.entryHash) ||
+        (msg.localDigest !== null && !util.isHash(msg.localDigest))) {
+      this._warnRpc(`sync_vote from ${msg.from} has illegal fields`)
+      return
+    }
     const p = this.activeProposal
     if (!p || this.state !== LEADER || p.prepareQc === null) { return }
-    if (msg.view !== p.view || msg.seq !== p.seq || !util.isHash(msg.entryHash)) { return }
+    if (msg.view !== p.view || msg.seq !== p.seq) { return }
     if (!util.asBuffer(msg.entryHash).equals(p.entryHash)) { return }
-    if (msg.localDigest !== null && !util.isHash(msg.localDigest)) { return }
     if (p.syncVotes.has(msg.from)) { return }
 
     const pk = this.pubKeys.get(msg.from)
-    if (!C.verifySyncVote(p.view, p.seq, p.entryHash, msg.localDigest, msg.sig, pk)) { return }
+    if (!C.verifySyncVote(p.view, p.seq, p.entryHash, msg.localDigest, msg.sig, pk)) {
+      this._warnRpc(`invalid sync_vote signature from ${msg.from}`, Err.SIG_INVALID)
+      return
+    }
     this._markSeen(msg.from)
     this._recordSyncVote(
       msg.from, p.view, p.seq, p.entryHash,
@@ -602,7 +641,10 @@ class BftEngine {
 
   _onCommit(msg) {
     const qc = msg.syncQc
-    if (!C.verifySyncQc(qc, this.pubKeys, this.quorum)) { return }
+    if (!C.verifySyncQc(qc, this.pubKeys, this.quorum)) {
+      this._warnRpc(`invalid SyncQC in commit from ${msg.from}`, Err.QC_INVALID)
+      return
+    }
     this._markSeen(msg.from)
     if (qc.view > this.view) {
       this._enterView(qc.view, null, null)
@@ -612,7 +654,10 @@ class BftEngine {
 
   _onNoQuorum(msg) {
     const proof = msg.proof
-    if (!C.verifyNoQuorumProof(proof, this.pubKeys, this.quorum)) { return }
+    if (!C.verifyNoQuorumProof(proof, this.pubKeys, this.quorum)) {
+      this._warnRpc(`invalid NoQuorumProof from ${msg.from}`, Err.QC_INVALID)
+      return
+    }
     if (proof.seq <= this.commitSeq) { return }
     this._markSeen(msg.from)
     this.onNoQuorum(proof)
@@ -700,7 +745,10 @@ class BftEngine {
   }
 
   _onTimeout(msg) {
-    if (!util.isView(msg.view)) { return }
+    if (!util.isView(msg.view)) {
+      this._warnRpc(`timeout from ${msg.from} has illegal view`)
+      return
+    }
     if (msg.view < this.view) {
       // Help lagging peer catch up to our view!
       if (this.lastTimeoutQc && this.lastTimeoutQc.view + 1n === this.view) {
@@ -719,8 +767,10 @@ class BftEngine {
     let highQc = null
     let highEntry = null
     if (msg.highQc !== null && msg.highQc !== undefined) {
-      if (!C.verifyPrepareQc(msg.highQc, this.pubKeys, this.quorum)) { return }
-      if (msg.highQc.view > msg.view) { return }
+      if (!C.verifyPrepareQc(msg.highQc, this.pubKeys, this.quorum) || msg.highQc.view > msg.view) {
+        this._warnRpc(`invalid highQc in timeout from ${msg.from}`, Err.QC_INVALID)
+        return
+      }
       highQc = msg.highQc
       if (msg.highEntry && util.isView(msg.highEntry.entryView) && msg.highEntry.entry instanceof Uint8Array) {
         const buf = util.asBuffer(msg.highEntry.entry)
@@ -730,7 +780,10 @@ class BftEngine {
         }
       }
     }
-    if (!C.verifyTimeoutVote(msg.view, C.highQcRef(highQc), msg.sig, pk)) { return }
+    if (!C.verifyTimeoutVote(msg.view, C.highQcRef(highQc), msg.sig, pk)) {
+      this._warnRpc(`invalid timeout signature from ${msg.from}`, Err.SIG_INVALID)
+      return
+    }
     this._markSeen(msg.from)
     this._recordTimeoutVote(msg.from, msg.view, highQc, highEntry, Buffer.from(util.asBuffer(msg.sig)))
   }
@@ -810,9 +863,16 @@ class BftEngine {
   }
 
   _onNewView(msg) {
-    if (!util.isView(msg.view) || msg.view === 0n || msg.view <= this.view) { return }
-    if (!msg.timeoutQc || msg.timeoutQc.view !== msg.view - 1n) { return }
-    if (!C.verifyTimeoutQc(msg.timeoutQc, this.pubKeys, this.quorum)) { return }
+    if (!util.isView(msg.view) || msg.view === 0n) {
+      this._warnRpc(`new_view from ${msg.from} has illegal view`)
+      return
+    }
+    if (msg.view <= this.view) { return }
+    if (!msg.timeoutQc || msg.timeoutQc.view !== msg.view - 1n ||
+        !C.verifyTimeoutQc(msg.timeoutQc, this.pubKeys, this.quorum)) {
+      this._warnRpc(`invalid TimeoutQC in new_view from ${msg.from}`, Err.QC_INVALID)
+      return
+    }
     let highEntry = null
     const hqc = msg.timeoutQc.highQc
     if (hqc && msg.highEntry && util.isView(msg.highEntry.entryView) && msg.highEntry.entry instanceof Uint8Array) {
@@ -874,18 +934,28 @@ class BftEngine {
 
   // --- Heartbeat ---
   _onHeartbeat(msg) {
-    if (!util.isView(msg.view) || !util.isSeq(msg.commitSeq)) { return }
-    if (msg.from !== util.leaderOf(this.nodes, msg.view)) { return }
+    if (!util.isView(msg.view) || !util.isSeq(msg.commitSeq)) {
+      this._warnRpc(`heartbeat from ${msg.from} has illegal fields`)
+      return
+    }
+    if (msg.from !== util.leaderOf(this.nodes, msg.view)) {
+      this._warnRpc(`heartbeat from non-leader ${msg.from} for view ${msg.view}`)
+      return
+    }
     let commitHash = null
     if (msg.commitSeq >= 0n) {
       if (!msg.commitQc || msg.commitQc.seq !== msg.commitSeq ||
           !C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum)) {
+        this._warnRpc(`invalid commitQc in heartbeat from ${msg.from}`, Err.QC_INVALID)
         return
       }
       commitHash = msg.commitQc.entryHash
     }
     const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyHeartbeat(msg.view, msg.commitSeq, commitHash, msg.sig, pk)) { return }
+    if (!C.verifyHeartbeat(msg.view, msg.commitSeq, commitHash, msg.sig, pk)) {
+      this._warnRpc(`invalid heartbeat signature from ${msg.from}`, Err.SIG_INVALID)
+      return
+    }
 
     if (msg.view > this.view) {
       // Only jump ahead on heartbeat if it carries a valid commitQc proving the higher view.
@@ -962,7 +1032,10 @@ class BftEngine {
   }
 
   _onCatchupReq(msg) {
-    if (!util.isCid(msg.cid) || !util.isNonNegSeq(msg.toSeq)) { return }
+    if (!util.isCid(msg.cid) || !util.isNonNegSeq(msg.toSeq)) {
+      this._warnRpc(`catchup_req from ${msg.from} has illegal fields`)
+      return
+    }
     const maxEntries = Math.min(
       Number.isSafeInteger(msg.maxEntries) && msg.maxEntries > 0 ? msg.maxEntries : this.opts.rpcMax,
       this.opts.rpcMax,
@@ -1026,11 +1099,13 @@ class BftEngine {
       if (!raw || !util.isNonNegSeq(raw.seq) || !util.isView(raw.entryView) ||
           !util.isHash(raw.prevHash) || !util.isHash(raw.prevDigest) ||
           !(raw.entry instanceof Uint8Array) || !util.isHash(raw.entryHash)) {
+        this._warnRpc(`catchup_res from ${msg.from} contains malformed entry`)
         cu.peerIndex++
         this._requestNextCatchupPage()
         return
       }
       if (raw.seq !== expSeq) {
+        this._warnRpc(`catchup_res from ${msg.from} returned out-of-order seq ${raw.seq}`, Err.QC_INVALID)
         cu.peerIndex++
         this._requestNextCatchupPage()
         return
@@ -1040,6 +1115,7 @@ class BftEngine {
       const prevDigest = Buffer.from(util.asBuffer(raw.prevDigest))
       const computed = C.entryHash(raw.seq, raw.entryView, prevHash, prevDigest, entryBuf)
       if (!computed.equals(expHash)) {
+        this._warnRpc(`catchup_res from ${msg.from} failed entryHash check at seq ${raw.seq}`, Err.QC_INVALID)
         cu.peerIndex++
         this._requestNextCatchupPage()
         return

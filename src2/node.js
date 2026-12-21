@@ -488,8 +488,7 @@ class MonsterNode extends EventEmitter {
             case 'tick':
               break
             case 'cluster_message': {
-              const msg = wire.decodeFrame(input.frame)
-              this.engine.onMessage(msg)
+              this.engine.onMessage(input.msg)
               break
             }
             case 'append':
@@ -611,13 +610,14 @@ class MonsterNode extends EventEmitter {
       return
     }
     if (this._stopped || !this._open) { return }
+    let msg
     try {
-      wire.verifyFrame(frame)
+      msg = wire.decodeFrame(frame)
     } catch (err) {
       this._emitSafe('warn', Err.wrapError(err, null, 'cluster frame: '))
       return
     }
-    this._enqueue({ type: 'cluster_message', frame })
+    this._enqueue({ type: 'cluster_message', msg })
   }
 
   // --- Client APIs ---

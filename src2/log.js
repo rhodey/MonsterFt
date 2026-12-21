@@ -62,8 +62,18 @@ class BftLog {
     }
     const gen = util.asBuffer(row.generation)
     const votedHash = row.voted_hash === null ? null : Buffer.from(util.asBuffer(row.voted_hash))
-    const lockedQc = row.locked_qc === null ? null : wire.decodePayload(Buffer.from(util.asBuffer(row.locked_qc)))
-    const commitQc = row.commit_qc === null ? null : wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
+    let lockedQc = null
+    let commitQc = null
+    try {
+      if (row.locked_qc !== null) {
+        lockedQc = wire.decodePayload(Buffer.from(util.asBuffer(row.locked_qc)))
+      }
+      if (row.commit_qc !== null) {
+        commitQc = wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
+      }
+    } catch (err) {
+      throw Err.wrapError(err, Err.LOG_CORRUPT, 'bft_state qc decode ')
+    }
     if (!util.isHash(gen) || !util.isView(row.current_view) ||
         !util.isSeq(row.voted_view) || !util.isSeq(row.voted_seq) ||
         !util.isSeq(row.timeout_view) || !util.isSeq(row.commit_seq) || !util.isSeq(row.commit_view)) {

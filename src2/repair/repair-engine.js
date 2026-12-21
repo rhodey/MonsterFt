@@ -494,7 +494,12 @@ class RepairEngine extends MonsterEngine {
       case 'repair_installed': return this._onRepairInstalled(msg)
       case 'repair_cancel': return this._onRepairCancel(msg)
       case 'repair_release': return this._onRepairRelease(msg)
-      default: return
+      case 'repair_ack':
+      case 'repair_err':
+        return // Benign late repair reply after RepairTarget/RepairInstalled closed.
+      default:
+        this.warn(failed(`unknown message type '${msg.type}' from ${msg.from}`, Err.RPC_ILLEGAL))
+        return
     }
   }
 
@@ -507,7 +512,10 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairDiscover(msg) {
-    if (!util.isCid(msg.cid)) { return }
+    if (!util.isCid(msg.cid)) {
+      this.warn(failed(`repair_discover from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
     this.send(msg.from, {
       type: 'repair_ack',
       cid: msg.cid,
@@ -520,7 +528,10 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairRequest(msg) {
-    if (!util.isCid(msg.cid)) { return }
+    if (!util.isCid(msg.cid)) {
+      this.warn(failed(`repair_request from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
     const pk = this.pubKeys.get(msg.from)
     if (!C.verifyRepairRequest(msg.view, msg.attempt, msg.repairPages, msg.sig, pk)) {
       this._repairErr(msg.from, msg.cid, failed('invalid repair_request signature', Err.SIG_INVALID))
@@ -580,12 +591,18 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairReport(msg) {
-    if (!util.isCid(msg.cid) || !msg.session || !msg.report) { return }
+    if (!util.isCid(msg.cid) || !msg.session || !msg.report) {
+      this.warn(failed(`repair_report from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
+      return
+    }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
       this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: true })
       return
     }
-    if (msg.report.from !== msg.from) { return }
+    if (msg.report.from !== msg.from) {
+      this.warn(failed(`repair_report from ${msg.from} spoofed sender ${msg.report.from}`, Err.RPC_ILLEGAL))
+      return
+    }
     this._recordSignedReport(msg.report)
     this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: false })
   }
@@ -603,7 +620,10 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairStatus(msg) {
-    if (!util.isCid(msg.cid)) { return }
+    if (!util.isCid(msg.cid)) {
+      this.warn(failed(`repair_status from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
     if (this.state !== LEADER) {
       this._repairErr(msg.from, msg.cid, failed('node not leader', Err.NOT_LEADER))
       return
@@ -634,7 +654,10 @@ class RepairEngine extends MonsterEngine {
 
   // Direct Target -> Survivor logical bft_log read (signed by Target, hash-chain verified by Target!)
   _onRepairReadDb1Log(msg) {
-    if (!util.isCid(msg.cid) || !msg.session) { return }
+    if (!util.isCid(msg.cid) || !msg.session) {
+      this.warn(failed(`repair_read_db1_log from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
+      return
+    }
     const local = this.localRepair
     if (!local || !utilr.sameSession(local.session, msg.session)) {
       this._repairErr(msg.from, msg.cid, failed('DB1 snapshot not found', Err.REPAIR_FAILED))
@@ -661,7 +684,10 @@ class RepairEngine extends MonsterEngine {
 
   // Direct Target -> Agreeing Donor DB2 group read (signed by Target!)
   _onRepairReadDb2(msg) {
-    if (!util.isCid(msg.cid) || !msg.session) { return }
+    if (!util.isCid(msg.cid) || !msg.session) {
+      this.warn(failed(`repair_read_db2 from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
+      return
+    }
     const local = this.localRepair
     if (!local || !utilr.sameSession(local.session, msg.session)) {
       this._repairErr(msg.from, msg.cid, failed('DB2 snapshot not found', Err.REPAIR_FAILED))
@@ -685,7 +711,10 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairInstalled(msg) {
-    if (!util.isCid(msg.cid) || !msg.session) { return }
+    if (!util.isCid(msg.cid) || !msg.session) {
+      this.warn(failed(`repair_installed from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
+      return
+    }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
       this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
       return
@@ -701,23 +730,31 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairCancel(msg) {
-    if (!msg.session) { return }
+    if (!msg.session) {
+      this.warn(failed(`repair_cancel from ${msg.from} missing session`, Err.RPC_ILLEGAL))
+      return
+    }
     if (this.state !== LEADER || !this.donor || !utilr.sameAttempt(this.donor.session, msg.session)) {
       return
     }
     const pk = this.pubKeys.get(msg.from)
     if (msg.from !== this.donor.session.target ||
         !C.verifyRepairControl('repair_cancel', msg.session, msg.sig, pk)) {
+      this.warn(failed(`invalid repair_cancel signature from ${msg.from}`, Err.SIG_INVALID))
       return
     }
     this._endDonorSession(false)
   }
 
   _onRepairRelease(msg) {
-    if (!msg.session) { return }
+    if (!msg.session) {
+      this.warn(failed(`repair_release from ${msg.from} missing session`, Err.RPC_ILLEGAL))
+      return
+    }
     const pk = this.pubKeys.get(msg.from)
     if (msg.from !== msg.session.leader ||
         !C.verifyRepairControl('repair_release', msg.session, msg.sig, pk)) {
+      this.warn(failed(`invalid repair_release signature from ${msg.from}`, Err.SIG_INVALID))
       return
     }
     this._releaseLocal(msg.session)

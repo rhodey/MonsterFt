@@ -5,8 +5,10 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'tape'
 import * as api from '../src2/index.js'
 import * as C from '../src2/crypto.js'
+import * as wire from '../src2/wire.js'
 import { ApplyRunner } from '../src2/apply.js'
-import { randomGeneration, databasePaths } from '../src2/storage.js'
+import { decodeEntry } from '../src2/monster.js'
+import { ProtocolStore, randomGeneration, databasePaths } from '../src2/storage.js'
 import { RepairDb1 } from '../src2/repair/repair-db1.js'
 
 test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) => {
@@ -203,6 +205,87 @@ test('generation fencing: DB2 generation change fences ApplyRunner with GENERATI
     }
   } finally {
     await runner.close().catch(() => {})
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  t.end()
+})
+
+test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; stored BLOB corruption triggers REPAIR_CORRUPT', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-frame-'))
+  const dbPath = path.join(dir, 'node.db')
+  const peers = {}
+  const kps = []
+  for (let i = 0; i < 4; i++) {
+    const kp = api.generateKeyPair()
+    peers[`n${i}`] = kp.publicKey
+    kps.push(kp)
+  }
+
+  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+    firstEver: true,
+    walCheckpoint: false,
+    tickInterval: 20,
+  })
+  const warnings = []
+  const errors = []
+  node.on('warn', (err) => warnings.push(err))
+  node.on('error', (err) => errors.push(err))
+
+  try {
+    await node.open()
+
+    // 1. Valid XXH3-128 checksum wrapping truncated/invalid MessagePack payload -> warn(FRAME_CORRUPT), NO crash!
+    const badPayload = Buffer.from([0xc4, 0x05, 0x01]) // bin8 declaring 5 bytes, only 1 present
+    const badFrame = Buffer.concat([wire.checksum(badPayload), badPayload])
+    node.onReceive(badFrame)
+
+    // 2. Valid framed MessagePack with unknown RPC type and malformed propose -> warn(RPC_ILLEGAL), NO crash!
+    node.onReceive(wire.encodeFrame({ from: 'n1', type: 'not_a_real_rpc' }))
+    node.onReceive(wire.encodeFrame({ from: 'n1', type: 'propose', view: 'bad' }))
+
+    // Flush queued turns.
+    await new Promise((r) => setTimeout(r, 30))
+
+    t.equal(errors.length, 0, 'bad network frames never cause fatal error')
+    t.equal(node.isOpen, true, 'node stays open after bad network frames')
+    t.equal(warnings.some((w) => w.code === api.ErrorCodes.FRAME_CORRUPT), true, 'invalid msgpack frame emitted warn(FRAME_CORRUPT)')
+    t.equal(
+      warnings.filter((w) => w.code === api.ErrorCodes.RPC_ILLEGAL).length >= 2,
+      true,
+      'unknown type and malformed propose emitted warn(RPC_ILLEGAL)',
+    )
+    await node.close()
+
+    // 3. Stored bft_log.entry invalid MessagePack -> MONSTER_CORRUPT (not FRAME_CORRUPT).
+    let entryErr = null
+    try { decodeEntry(badPayload) } catch (err) { entryErr = err }
+    t.equal(entryErr?.code, api.ErrorCodes.MONSTER_CORRUPT, 'corrupt stored entry BLOB throws MONSTER_CORRUPT')
+
+    // 4. Stored bft_state.commit_qc invalid MessagePack -> LOG_CORRUPT -> startup REPAIR_CORRUPT (repairNeeded = true).
+    const ext = new DatabaseSync(databasePaths(dbPath).db1, { readBigInts: true })
+    try {
+      ext.prepare('UPDATE bft_state SET commit_qc = ? WHERE id = 1').run(badPayload)
+    } finally {
+      ext.close()
+    }
+
+    const store = new ProtocolStore(dbPath)
+    let logErr = null
+    try { store.open() } catch (err) { logErr = err }
+    t.equal(logErr?.code, api.ErrorCodes.LOG_CORRUPT, 'corrupt stored bft_state QC BLOB throws LOG_CORRUPT')
+
+    const reopened = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+      firstEver: false,
+      walCheckpoint: false,
+    })
+    reopened.on('error', () => {})
+    let openErr = null
+    try { await reopened.open() } catch (err) { openErr = err }
+    t.equal(openErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'corrupt bft_state QC BLOB classifies as startup REPAIR_CORRUPT')
+    t.equal(reopened.repairNeeded, true, 'node marks repairNeeded for auto-repair on corrupt bft_state QC BLOB')
+    await reopened.close().catch(() => {})
+  } finally {
+    await node.close().catch(() => {})
     fs.rmSync(dir, { recursive: true, force: true })
   }
   t.end()
