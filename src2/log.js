@@ -1,0 +1,316 @@
+import crypto from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import * as Err from './error.js'
+import * as wire from './wire.js'
+import * as util from './util.js'
+import { entryHash } from './crypto.js'
+
+const EMPTY_ENTRY = Buffer.alloc(0)
+
+// Single-owner hash-chained BFT log (DB1).
+// `bft_log` stores ZERO per-row SyncQCs so canonical DB1 pages stay 100%
+// identical across all honest replicas even after view changes.
+class BftLog {
+  constructor(databasePath) {
+    if (typeof databasePath !== 'string' || databasePath.length === 0 || databasePath === ':memory:') {
+      throw new Err.ErrorWithCode('BftLog requires a non-empty file path', Err.ARGUMENT_ILLEGAL)
+    }
+    this.path = databasePath
+    this.db = null
+    this._stmts = null
+    this._open = false
+    this.seq = -1n
+    this.begin = -1n
+    this.headHash = util.ZERO_HASH
+    this.headView = -1n
+    this.state = null
+  }
+
+  get isOpen() { return this._open }
+
+  _assertOpen() {
+    if (!this._open) { throw new Err.ErrorWithCode('log not open', Err.LOG_NOT_OPEN) }
+  }
+
+  _decodeRow(row) {
+    if (!row) { return null }
+    const prevHash = util.asBuffer(row.prev_hash)
+    const prevDigest = util.asBuffer(row.prev_digest)
+    const entry = util.asBuffer(row.entry)
+    const hashBuf = util.asBuffer(row.entry_hash)
+    if (!util.isNonNegSeq(row.seq) || !util.isView(row.entry_view) ||
+        !util.isHash(prevHash) || !util.isHash(prevDigest) || !util.isHash(hashBuf)) {
+      throw new Err.ErrorWithCode('stored bft_log row is corrupt', Err.LOG_CORRUPT)
+    }
+    const expected = entryHash(row.seq, row.entry_view, prevHash, prevDigest, entry)
+    if (!expected.equals(hashBuf)) {
+      throw new Err.ErrorWithCode(`stored bft_log hash mismatch at seq ${row.seq}`, Err.LOG_CORRUPT)
+    }
+    return {
+      seq: row.seq,
+      entryView: row.entry_view,
+      prevHash: Buffer.from(prevHash),
+      prevDigest: Buffer.from(prevDigest),
+      entry: Buffer.from(entry),
+      entryHash: Buffer.from(hashBuf),
+    }
+  }
+
+  _decodeState(row) {
+    if (!row || row.id !== 1n) {
+      throw new Err.ErrorWithCode('bft_state row is missing', Err.LOG_CORRUPT)
+    }
+    const gen = util.asBuffer(row.generation)
+    const votedHash = row.voted_hash === null ? null : Buffer.from(util.asBuffer(row.voted_hash))
+    const lockedQc = row.locked_qc === null ? null : wire.decodePayload(Buffer.from(util.asBuffer(row.locked_qc)))
+    const commitQc = row.commit_qc === null ? null : wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
+    if (!util.isHash(gen) || !util.isView(row.current_view) ||
+        !util.isSeq(row.voted_view) || !util.isSeq(row.voted_seq) ||
+        !util.isSeq(row.timeout_view) || !util.isSeq(row.commit_seq) || !util.isSeq(row.commit_view)) {
+      throw new Err.ErrorWithCode('bft_state row is corrupt', Err.LOG_CORRUPT)
+    }
+    return {
+      generation: Buffer.from(gen),
+      currentView: row.current_view,
+      votedView: row.voted_view,
+      votedSeq: row.voted_seq,
+      votedHash,
+      timeoutView: row.timeout_view,
+      lockedQc,
+      commitSeq: row.commit_seq,
+      commitView: row.commit_view,
+      commitQc,
+    }
+  }
+
+  open(initTables = null) {
+    if (this._open) { throw new Err.ErrorWithCode('log already open', Err.LOG_OPEN) }
+    util.createSQLiteDirectory(this.path)
+    const db = new DatabaseSync(this.path, { readBigInts: true })
+    try {
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0;')
+      db.exec('BEGIN IMMEDIATE')
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bft_log (
+          seq INTEGER PRIMARY KEY,
+          entry_view INTEGER NOT NULL,
+          prev_hash BLOB NOT NULL,
+          prev_digest BLOB NOT NULL,
+          entry BLOB NOT NULL,
+          entry_hash BLOB NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS bft_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          generation BLOB NOT NULL,
+          current_view INTEGER NOT NULL,
+          voted_view INTEGER NOT NULL,
+          voted_seq INTEGER NOT NULL,
+          voted_hash BLOB,
+          timeout_view INTEGER NOT NULL,
+          locked_qc BLOB,
+          commit_seq INTEGER NOT NULL,
+          commit_view INTEGER NOT NULL,
+          commit_qc BLOB
+        ) STRICT;
+      `)
+      const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
+      if (!existing) {
+        const gen = crypto.randomBytes(16)
+        if (!gen.some((b) => b !== 0)) { gen[0] = 1 }
+        db.prepare(`
+          INSERT INTO bft_state (
+            id, generation, current_view, voted_view, voted_seq, voted_hash,
+            timeout_view, locked_qc, commit_seq, commit_view, commit_qc
+          ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL)
+        `).run(gen)
+      }
+      if (initTables) { initTables(db) }
+      db.exec('COMMIT')
+    } catch (err) {
+      try { if (db.isTransaction) { db.exec('ROLLBACK') } } catch {}
+      try { db.close() } catch {}
+      throw Err.wrapError(err, null, '(bft_log open) ')
+    }
+
+    this.db = db
+    this._stmts = {
+      head: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log ORDER BY seq DESC LIMIT 1'),
+      begin: db.prepare('SELECT seq FROM bft_log ORDER BY seq ASC LIMIT 1'),
+      get: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq = ?'),
+      rangeAsc: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?'),
+      rangeDesc: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq <= ? ORDER BY seq DESC LIMIT ?'),
+      insert: db.prepare('INSERT OR REPLACE INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
+      trimAfter: db.prepare('DELETE FROM bft_log WHERE seq > ?'),
+      pruneBefore: db.prepare('DELETE FROM bft_log WHERE seq < ?'),
+      stateGet: db.prepare('SELECT * FROM bft_state WHERE id = 1'),
+      statePut: db.prepare(`
+        UPDATE bft_state SET
+          current_view = ?, voted_view = ?, voted_seq = ?, voted_hash = ?,
+          timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?
+        WHERE id = 1
+      `),
+    }
+    this._open = true
+    this.readHead()
+  }
+
+  readHead() {
+    this._assertOpen()
+    const head = this._decodeRow(this._stmts.head.get())
+    const begin = this._stmts.begin.get()
+    this.state = this._decodeState(this._stmts.stateGet.get())
+    if (head) {
+      this.seq = head.seq
+      this.headView = head.entryView
+      this.headHash = head.entryHash
+      this.begin = begin ? begin.seq : head.seq
+    } else {
+      this.seq = -1n
+      this.headView = -1n
+      this.headHash = util.ZERO_HASH
+      this.begin = -1n
+    }
+  }
+
+  get(seq) {
+    this._assertOpen()
+    if (!util.isNonNegSeq(seq)) { return null }
+    return this._decodeRow(this._stmts.get.get(seq))
+  }
+
+  rangeAsc(fromSeq, toSeq, limit) {
+    this._assertOpen()
+    return this._stmts.rangeAsc.all(fromSeq, toSeq, limit).map((r) => this._decodeRow(r))
+  }
+
+  // Backward hash-chain catch-up page query: returns rows in descending seq order
+  // starting at `toSeq`, capped by both `maxEntries` and `maxBytes` (at least 1 row).
+  rangeReverse(toSeq, maxEntries, maxBytes) {
+    this._assertOpen()
+    if (!util.isNonNegSeq(toSeq) || !Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+      return []
+    }
+    const raw = this._stmts.rangeDesc.all(toSeq, maxEntries)
+    const rows = []
+    let bytes = 0
+    for (let i = 0; i < raw.length; i++) {
+      const row = this._decodeRow(raw[i])
+      const expectedSeq = toSeq - BigInt(i)
+      if (row.seq !== expectedSeq) {
+        if (i === 0) { return [] }
+        break
+      }
+      const size = row.entry.length + 64
+      if (rows.length > 0 && bytes + size > maxBytes) { break }
+      bytes += size
+      rows.push(row)
+    }
+    return rows
+  }
+
+  putEntry(record) {
+    this._assertOpen()
+    const entryBuf = record.entry.length === 0 ? EMPTY_ENTRY : util.asBuffer(record.entry)
+    const computed = entryHash(
+      record.seq, record.entryView, record.prevHash, record.prevDigest, entryBuf,
+    )
+    if (record.entryHash && !computed.equals(util.asBuffer(record.entryHash))) {
+      throw new Err.ErrorWithCode('entryHash does not match record contents', Err.BFT_ILLEGAL)
+    }
+    if (record.seq === this.seq + 1n) {
+      if (this.seq >= 0n && !util.asBuffer(record.prevHash).equals(this.headHash)) {
+        throw new Err.ErrorWithCode('prevHash breaks hash chain', Err.BFT_ILLEGAL)
+      }
+    } else if (record.seq <= this.seq) {
+      if (record.seq <= this.state.commitSeq) {
+        const existing = this.get(record.seq)
+        if (existing && existing.entryHash.equals(computed)) { return existing }
+        throw new Err.ErrorWithCode('cannot overwrite committed log slot', Err.BFT_ILLEGAL)
+      }
+      this._stmts.trimAfter.run(record.seq - 1n)
+    } else {
+      throw new Err.ErrorWithCode(`gap in log append: seq ${record.seq} > head ${this.seq} + 1`, Err.BFT_ILLEGAL)
+    }
+    this._stmts.insert.run(
+      record.seq, record.entryView, util.asBuffer(record.prevHash),
+      util.asBuffer(record.prevDigest), entryBuf, computed,
+    )
+    this.seq = record.seq
+    this.headView = record.entryView
+    this.headHash = computed
+    if (this.begin < 0n) { this.begin = record.seq }
+    return {
+      seq: record.seq,
+      entryView: record.entryView,
+      prevHash: Buffer.from(util.asBuffer(record.prevHash)),
+      prevDigest: Buffer.from(util.asBuffer(record.prevDigest)),
+      entry: Buffer.from(entryBuf),
+      entryHash: computed,
+    }
+  }
+
+  // Atomically trims any uncommitted entries above `fromSeq - 1` and installs a
+  // contiguous ascending array of already-verified entries.
+  installVerifiedSlice(entries) {
+    this._assertOpen()
+    if (entries.length === 0) { return }
+    const firstSeq = entries[0].seq
+    if (firstSeq <= this.state.commitSeq) {
+      throw new Err.ErrorWithCode('cannot replace committed prefix', Err.BFT_ILLEGAL)
+    }
+    if (this.seq >= firstSeq) {
+      this._stmts.trimAfter.run(firstSeq - 1n)
+    }
+    for (const row of entries) {
+      const entryBuf = row.entry.length === 0 ? EMPTY_ENTRY : util.asBuffer(row.entry)
+      this._stmts.insert.run(
+        row.seq, row.entryView, util.asBuffer(row.prevHash),
+        util.asBuffer(row.prevDigest), entryBuf, util.asBuffer(row.entryHash),
+      )
+    }
+    this.readHead()
+  }
+
+  pruneBefore(minSeq) {
+    this._assertOpen()
+    if (!util.isNonNegSeq(minSeq)) { return }
+    this._stmts.pruneBefore.run(minSeq)
+    const begin = this._stmts.begin.get()
+    this.begin = begin ? begin.seq : -1n
+  }
+
+  saveState(patch) {
+    this._assertOpen()
+    const next = { ...this.state, ...patch }
+    if (next.currentView < this.state.currentView) {
+      throw new Err.ErrorWithCode('currentView cannot regress', Err.BFT_ILLEGAL)
+    }
+    if (next.timeoutView < this.state.timeoutView) {
+      throw new Err.ErrorWithCode('timeoutView cannot regress', Err.BFT_ILLEGAL)
+    }
+    if (next.commitSeq < this.state.commitSeq) {
+      throw new Err.ErrorWithCode('commitSeq cannot regress', Err.BFT_ILLEGAL)
+    }
+    this._stmts.statePut.run(
+      next.currentView,
+      next.votedView,
+      next.votedSeq,
+      next.votedHash === null ? null : util.asBuffer(next.votedHash),
+      next.timeoutView,
+      next.lockedQc === null ? null : wire.encodePayload(next.lockedQc),
+      next.commitSeq,
+      next.commitView,
+      next.commitQc === null ? null : wire.encodePayload(next.commitQc),
+    )
+    this.state = next
+  }
+
+  close() {
+    if (!this._open) { return }
+    this._open = false
+    this._stmts = null
+    try { this.db.close() } finally { this.db = null }
+  }
+}
+
+export { BftLog }

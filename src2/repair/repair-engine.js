@@ -1,0 +1,718 @@
+import * as Err from '../error.js'
+import * as util from '../util.js'
+import * as wire from '../wire.js'
+import * as C from '../crypto.js'
+import { LEADER } from '../bft.js'
+import { MonsterEngine, encodeCmdEntry } from '../monster.js'
+import { databasePaths } from '../storage.js'
+import * as utilr from './utilr.js'
+import { RepairDb1 } from './repair-db1.js'
+import { RepairDb2 } from './repair-db2.js'
+
+const PHASE_DRAINING = 'draining'
+const PHASE_COMMITTING = 'committing'
+const PHASE_VOTING = 'voting'
+const PHASE_READY = 'ready'
+
+const failed = (message, code = Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
+
+// Layer 3: Background DB2 scrubbing + BFT quorum-verified (>= f+1) online repair
+// coordinator and direct survivor donor serving.
+class RepairEngine extends MonsterEngine {
+  constructor(host, opts = {}) {
+    super(host, opts)
+    const meta = this.store.loadMeta()
+    this.scrub = utilr.normalizeScrubOptions(this.opts)
+    this.scrubNextPage = meta.scrub_next_page
+    this.scrubCycleEnd = meta.scrub_cycle_end
+    this.scrubCmdCount = meta.scrub_cmd_count
+    this.scrubPageCount = meta.scrub_page_count
+    this.scrubTimer = null
+    this.scrubDue = false
+
+    this.repair = utilr.normalizeRepairOptions(this.opts)
+    const paths = databasePaths(host.databasePath)
+    this.repairDb1 = new RepairDb1(paths.db1)
+    this.repairDb2 = new RepairDb2(paths.db2)
+
+    this.donor = null // Leader repair coordination state
+    this.localRepair = null // Survivor pinned snapshot & signed report state
+    this.pendingPin = null // Set during onApplyControl, pinned synchronously in afterCommit()
+    this.retiredAttempts = new Set()
+    this.nextRepairNominee = null
+    this.reportRetryTimer = null
+  }
+
+  start() {
+    if (this.repairState === Err.REPAIR_NONE && Number.isInteger(this.host.initialPageCount)) {
+      this._cacheScrubPageCount(this.host.initialPageCount)
+    }
+    super.start()
+  }
+
+  stop() {
+    this.executor.cancel(this.scrubTimer)
+    this.executor.cancel(this.reportRetryTimer)
+    this.scrubTimer = null
+    this.reportRetryTimer = null
+    if (this.donor?.timer) { this.executor.cancel(this.donor.timer) }
+    if (this.localRepair?.timer) { this.executor.cancel(this.localRepair.timer) }
+    this.repairDb1.close()
+    this.repairDb2.close()
+    this.donor = null
+    this.localRepair = null
+    this.pendingPin = null
+    super.stop()
+  }
+
+  drain(clientId) {
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = false
+    super.drain(clientId)
+  }
+
+  applyBlocked() {
+    return this.localRepair?.blocked === true
+  }
+
+  isRepairSessionActive() {
+    return this.donor !== null || this.localRepair !== null
+  }
+
+  _cacheScrubPageCount(pageCount) {
+    if (!Number.isInteger(pageCount) || pageCount < 1) { return }
+    this.writeMetaOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1', [pageCount], 'cache scrub page count')
+    this.scrubPageCount = pageCount
+  }
+
+  _restartScrubTimer() {
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = false
+    if (this.state === LEADER && !this.draining && this.scrub && this.scrub.intervalMs !== null) {
+      this.scrubTimer = this.executor.after(this.scrub.intervalMs, () => {
+        this.scrubTimer = null
+        this.scrubDue = true
+        this.pumpLeader()
+      })
+    }
+  }
+
+  onLeaderChanged() {
+    if (this.donor && (this.state !== LEADER || this.donor.session.view !== this.view)) {
+      this._endDonorSession(false)
+    }
+    if (this.localRepair && (this.localRepair.session.view !== this.view ||
+        this.leader !== this.localRepair.session.leader)) {
+      this._releaseLocal(this.localRepair.session)
+    }
+    if (this.state !== LEADER) {
+      this.nextRepairNominee = null
+    }
+    this.executor.cancel(this.scrubTimer)
+    this.scrubTimer = null
+    this.scrubDue = this.state === LEADER && !this.draining &&
+      this.scrub !== null && this.scrub.intervalMs !== null
+    super.onLeaderChanged()
+  }
+
+  nextControlEntryToPropose() {
+    // 1. If admitting a repair session and drained, propose RepairBegin!
+    if (this.donor?.phase === PHASE_DRAINING) {
+      this.donor.phase = PHASE_COMMITTING
+      return wire.encodePayload({
+        type: 'repair_begin',
+        session: this.donor.session,
+        repairPages: this.donor.pages,
+      })
+    }
+    // Hold new commands only while RepairBegin is in flight (milliseconds).
+    if (this.donor?.phase === PHASE_COMMITTING) { return null }
+
+    // 2. Nominee chaining: trigger repairComplete CMD for a disagreeing survivor once previous repair finishes.
+    if (this.nextRepairNominee !== null && !this.draining) {
+      const nominee = this.nextRepairNominee
+      this.nextRepairNominee = null
+      return encodeCmdEntry([], { repairComplete: nominee })
+    }
+
+    // 3. Background DB2 scrubbing cadence.
+    if (!this.draining && this.scrub && (this.scrubDue ||
+        (this.scrub.intervalCmd !== null && this.scrubCmdCount >= this.scrub.intervalCmd))) {
+      const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
+      const start = this.scrubNextPage
+      if (cycleEnd < start) {
+        this.fatal(failed('scrub progress is corrupt', Err.MONSTER_CORRUPT))
+        return null
+      }
+      this.scrubDue = false
+      return encodeCmdEntry([], {
+        scrub: { start, count: Math.min(this.scrub.pages, cycleEnd - start + 1), cycleEnd },
+      })
+    }
+    return null
+  }
+
+  onCommandSynced(_row, cmd, _syncQc) {
+    if (cmd.scrub) {
+      if (cmd.outcomes && cmd.outcomes[0]?.[0] === 0 &&
+          Number.isInteger(cmd.outcomes[0][1]?.pageCount)) {
+        this._cacheScrubPageCount(cmd.outcomes[0][1].pageCount)
+      }
+      const next = cmd.scrub.start + cmd.scrub.count
+      this.scrubNextPage = next > cmd.scrub.cycleEnd ? 1 : next
+      this.scrubCycleEnd = next > cmd.scrub.cycleEnd ? 0 : cmd.scrub.cycleEnd
+      this.scrubCmdCount = 0n
+      this.writeMetaOne(
+        'UPDATE monsterft_meta SET scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ? WHERE id = 1',
+        [this.scrubNextPage, this.scrubCycleEnd, this.scrubCmdCount],
+        'advance scrub progress',
+      )
+      this._restartScrubTimer()
+    } else if (cmd.repairComplete === null) {
+      this.scrubCmdCount++
+      this.writeMetaOne(
+        'UPDATE monsterft_meta SET scrub_cmd_count = ? WHERE id = 1',
+        [this.scrubCmdCount],
+        'increment scrub_cmd_count',
+      )
+    }
+  }
+
+  // --- RepairBegin Control Entry Execution ---
+  onPreparedControl(row, entry, prepareQc) {
+    if (entry.type !== 'repair_begin') {
+      this.fatal(failed(`unknown control entry ${entry.type}`, Err.MONSTER_CORRUPT))
+      return
+    }
+    if (!utilr.isValidRepairBegin(entry, this.nodes, row.entryView)) {
+      this.fatal(failed('repair_begin entry is corrupt', Err.MONSTER_CORRUPT))
+      return
+    }
+    // Control entry touches no DB2 rows; vote SyncVote with ZERO_HASH immediately.
+    this.submitSyncVote(prepareQc.view, row.seq, row.entryHash, util.ZERO_HASH)
+  }
+
+  onApplyControl(row, entry, syncQc) {
+    if (entry.type !== 'repair_begin') { return false }
+    if (!utilr.isValidRepairBegin(entry, this.nodes, row.entryView)) {
+      this.fatal(failed('repair_begin entry is corrupt', Err.MONSTER_CORRUPT))
+      return true
+    }
+    if (row.seq === 0n || this.receiptSeq < 0n) {
+      this.fatal(failed('repair boundary precedes genesis setup', Err.MONSTER_CORRUPT))
+      return true
+    }
+    if (this.pendingCommand !== null) {
+      this.fatal(failed('repair boundary while CMD is pending', Err.MONSTER_CORRUPT))
+      return true
+    }
+
+    // Advance appliedSeq inside this DB1 transaction before pinning snapshots.
+    this._advanceApplied(row.seq, row.entryHash)
+    const session = { ...entry.session, seq: row.seq, hash: Buffer.from(row.entryHash) }
+
+    // Skip pinning if we are the target, view already moved on, or session already retired.
+    if (session.target === this.id || session.view !== this.view ||
+        session.leader !== this.leader || this.retiredAttempts.has(utilr.attemptKey(session))) {
+      this.executor.enqueue(() => this.applyNextReady())
+      return true
+    }
+
+    if (this.localRepair) {
+      this._releaseLocal(this.localRepair.session)
+    }
+
+    const meta = this.store.loadMeta()
+    const receipt = {
+      seq: this.receiptSeq,
+      entryHash: Buffer.from(this.receiptEntryHash),
+      localDigest: meta.applied_local_digest ? Buffer.from(meta.applied_local_digest) : util.ZERO_HASH,
+    }
+    const local = {
+      session,
+      pages: entry.repairPages,
+      receipt,
+      boundarySyncQc: syncQc,
+      blocked: true,
+      report: null,
+      timer: null,
+    }
+    this.localRepair = local
+    this.pendingPin = local
+
+    if (session.leader !== this.id) {
+      local.timer = this.executor.after(this.repair.repairTimeout, () => {
+        if (this.localRepair === local) { this._releaseLocal(local.session) }
+      })
+    }
+
+    if (this.donor && utilr.sameAttempt(this.donor.session, session)) {
+      this.donor.session = session
+      this.donor.phase = PHASE_VOTING
+      this.donor.boundary = { seq: row.seq, hash: Buffer.from(row.entryHash), receipt }
+      this.donor.boundarySyncQc = syncQc
+    }
+    return true
+  }
+
+  // Runs synchronously in MonsterNode right after DB1 COMMIT of RepairBegin (zero race window!).
+  afterCommit() {
+    const local = this.pendingPin
+    if (!local) { return }
+    this.pendingPin = null
+    if (this.localRepair !== local || this.stopped || this.fatalError) { return }
+
+    try {
+      this.repairDb1.pin(local.session)
+      this.repairDb2.pin(local.session, local.receipt, local.pages)
+    } catch (err) {
+      const wrapped = Err.wrapError(err)
+      this.repairDb1.close()
+      this.repairDb2.close()
+      local.blocked = false
+      if (Err.isCorruptionError(wrapped)) {
+        this.host.enqueueInternal({ type: 'repair_pin_failed', session: local.session, error: wrapped, corrupt: true })
+      } else {
+        this.host.enqueueInternal({ type: 'repair_pin_failed', session: local.session, error: wrapped, corrupt: false })
+      }
+      return
+    }
+
+    // Snapshots are pinned cleanly at exact boundary! Unblock normal cluster operation immediately
+    // and compute canonical db1Digest + db2 group inventory asynchronously in background.
+    local.blocked = false
+    this.host.enqueueInternal({ type: 'repair_pinned_local', session: local.session })
+
+    const session = local.session
+    this.host.runAsync(async () => {
+      try {
+        const [db1Res, db2Res] = await Promise.all([
+          this.repairDb1.prepareDigest(session),
+          this.repairDb2.prepareInventory(session),
+        ])
+        this.host.enqueueInternal({
+          type: 'repair_inventory_ready',
+          session,
+          db1Info: db1Res.info,
+          db1Digest: db1Res.digest,
+          receipt: db2Res.receipt,
+          db2Info: db2Res.info,
+          db2GroupHashes: db2Res.hashes,
+        })
+      } catch (err) {
+        const wrapped = Err.wrapError(err)
+        if (this.localRepair === local && !this.stopped) {
+          this.host.enqueueInternal({
+            type: 'repair_pin_failed',
+            session,
+            error: wrapped,
+            corrupt: Err.isCorruptionError(wrapped),
+          })
+        }
+      }
+    })
+  }
+
+  onInternalInput(input) {
+    if (this.stopped || this.fatalError) { return }
+    if (input.type === 'repair_pinned_local') {
+      this.applyNextReady()
+      if (this.state === LEADER) { this.pumpLeader() }
+      return
+    }
+    if (input.type === 'repair_pin_failed') {
+      if (input.corrupt) {
+        this.fatal(Err.wrapError(input.error, Err.REPAIR_CORRUPT))
+        return
+      }
+      if (this.localRepair && utilr.sameSession(this.localRepair.session, input.session)) {
+        this.warn(input.error)
+        this._releaseLocal(input.session)
+      }
+      this.applyNextReady()
+      return
+    }
+    if (input.type === 'repair_inventory_ready') {
+      const local = this.localRepair
+      if (!local || !utilr.sameSession(local.session, input.session)) { return }
+      const sig = C.signRepairReport(
+        local.session,
+        input.receipt,
+        input.db1Info,
+        input.db1Digest,
+        input.db2Info,
+        input.db2GroupHashes,
+        this.secretKey,
+      )
+      const signedReport = {
+        from: this.id,
+        receipt: input.receipt,
+        db1Info: input.db1Info,
+        db1Digest: input.db1Digest,
+        db2Info: input.db2Info,
+        db2GroupHashes: input.db2GroupHashes,
+        sig,
+      }
+      local.report = signedReport
+
+      if (local.session.leader === this.id) {
+        this._recordSignedReport(signedReport)
+      } else {
+        this._sendSignedReportToLeader(local)
+      }
+    }
+  }
+
+  _sendSignedReportToLeader(local) {
+    const transmit = () => {
+      if (this.stopped || this.localRepair !== local ||
+          this.view !== local.session.view || this.leader !== local.session.leader) {
+        return
+      }
+      this.send(local.session.leader, {
+        type: 'repair_report',
+        cid: this.nextRpcCid(),
+        session: local.session,
+        report: local.report,
+      })
+    }
+    transmit()
+    this.executor.cancel(this.reportRetryTimer)
+    this.reportRetryTimer = this.executor.after(this.opts.retryMs * 4, () => {
+      if (this.localRepair === local && !local.reportAcked) { transmit() }
+      else {
+        this.executor.cancel(this.reportRetryTimer)
+        this.reportRetryTimer = null
+      }
+    }, this.opts.retryMs * 4)
+  }
+
+  _recordSignedReport(signedReport) {
+    const donor = this.donor
+    if (!donor || !donor.session.hash) { return }
+    if (signedReport.from === donor.session.target) { return }
+    if (donor.reports.has(signedReport.from)) { return }
+    const pk = this.pubKeys.get(signedReport.from)
+    if (!pk) { return }
+    if (!C.verifyRepairReport(
+      donor.session,
+      signedReport.receipt,
+      signedReport.db1Info,
+      signedReport.db1Digest,
+      signedReport.db2Info,
+      signedReport.db2GroupHashes,
+      signedReport.sig,
+      pk,
+    )) {
+      this.warn(failed(`invalid RepairReport signature from ${signedReport.from}`, Err.SIG_INVALID))
+      return
+    }
+    donor.reports.set(signedReport.from, signedReport)
+    this._evaluateManifest()
+  }
+
+  _evaluateManifest() {
+    const donor = this.donor
+    if (!donor || !donor.boundarySyncQc) { return }
+    const manifestQc = { reports: [...donor.reports.values()] }
+    const verified = C.verifyRepairManifestQc(
+      manifestQc,
+      donor.session,
+      donor.boundarySyncQc,
+      this.pubKeys,
+      this.quorum,
+    )
+    if (!verified) { return }
+    donor.manifestQc = manifestQc
+    donor.verified = verified
+    donor.phase = PHASE_READY
+
+    // Identify any survivor whose signed report disagrees with >= f+1 consensus (nominee chaining).
+    donor.nominee = null
+    for (const [id, r] of donor.reports) {
+      const db1Match = util.asBuffer(r.db1Digest).equals(verified.db1.digest)
+      const db2Match = r.db2Info.pageCount === verified.db2.pageCount &&
+        util.asBuffer(r.db2GroupHashes).equals(verified.db2.hashes)
+      if (!db1Match || !db2Match) {
+        donor.nominee = id
+        break
+      }
+    }
+  }
+
+  _releaseLocal(session) {
+    this.retiredAttempts.add(utilr.attemptKey(session))
+    this.repairDb1.release(session)
+    this.repairDb2.release(session)
+    if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) {
+      this.executor.cancel(this.localRepair.timer)
+      this.executor.cancel(this.reportRetryTimer)
+      this.reportRetryTimer = null
+      this.localRepair.blocked = false
+      this.localRepair = null
+    }
+  }
+
+  _endDonorSession(installed) {
+    const donor = this.donor
+    if (!donor) { return }
+    this.donor = null
+    this.executor.cancel(donor.timer)
+    const sig = C.signRepairControl('repair_release', donor.session, this.secretKey)
+    this.broadcast({
+      type: 'repair_release',
+      cid: this.nextRpcCid(),
+      session: donor.session,
+      sig,
+    })
+    this._releaseLocal(donor.session)
+    if (installed && donor.nominee !== null && this.state === LEADER) {
+      this.nextRepairNominee = donor.nominee
+      this.executor.enqueue(() => this.pumpLeader())
+    }
+  }
+
+  // --- Repair Network RPC Dispatch ---
+  onRepairMessage(msg) {
+    switch (msg.type) {
+      case 'repair_discover': return this._onRepairDiscover(msg)
+      case 'repair_request': return this._onRepairRequest(msg)
+      case 'repair_report': return this._onRepairReport(msg)
+      case 'repair_report_ack': return this._onRepairReportAck(msg)
+      case 'repair_status': return this._onRepairStatus(msg)
+      case 'repair_read_db1': return this._onRepairReadDb1(msg)
+      case 'repair_read_db2': return this._onRepairReadDb2(msg)
+      case 'repair_installed': return this._onRepairInstalled(msg)
+      case 'repair_cancel': return this._onRepairCancel(msg)
+      case 'repair_release': return this._onRepairRelease(msg)
+      default: return
+    }
+  }
+
+  _repairErr(to, cid, err) {
+    this.send(to, {
+      type: 'repair_err',
+      cid,
+      error: wire.errorToWire(err, false),
+    })
+  }
+
+  _onRepairDiscover(msg) {
+    if (!util.isCid(msg.cid)) { return }
+    this.send(msg.from, {
+      type: 'repair_ack',
+      cid: msg.cid,
+      view: this.view,
+      leader: this.leader,
+      commitSeq: this.commitSeq,
+      commitQc: this.commitQc,
+      timeoutQc: this.lastTimeoutQc,
+    })
+  }
+
+  _onRepairRequest(msg) {
+    if (!util.isCid(msg.cid)) { return }
+    const pk = this.pubKeys.get(msg.from)
+    if (!C.verifyRepairRequest(msg.view, msg.attempt, msg.repairPages, msg.sig, pk)) {
+      this._repairErr(msg.from, msg.cid, failed('invalid repair_request signature', Err.SIG_INVALID))
+      return
+    }
+    if (this.repair.repairPages === 0) {
+      this._repairErr(msg.from, msg.cid, failed('online repair is disabled', Err.REPAIR_FAILED))
+      return
+    }
+    if (this.state !== LEADER) {
+      this._repairErr(msg.from, msg.cid, failed('node not leader', Err.NOT_LEADER))
+      return
+    }
+    if (msg.view !== this.view) {
+      this._repairErr(msg.from, msg.cid, failed('view differs', Err.VIEW_DIFF))
+      return
+    }
+    if (this.commitView !== this.view || this.commitSeq < 0n || this.receiptSeq < 0n) {
+      this._repairErr(msg.from, msg.cid, failed('leader not committed in view', Err.NOT_COMMIT))
+      return
+    }
+    const candidate = { target: msg.from, attempt: msg.attempt, leader: this.id, view: this.view }
+    if (this.donor !== null) {
+      if (utilr.sameAttempt(this.donor.session, candidate) && this.donor.pages === msg.repairPages) {
+        this.send(msg.from, {
+          type: 'repair_ack', cid: msg.cid, accepted: true,
+          attempt: msg.attempt, leader: this.id, view: this.view,
+        })
+        return
+      }
+      this._repairErr(msg.from, msg.cid, failed('another repair session is active', Err.REPAIR_BUSY))
+      return
+    }
+
+    const timer = this.executor.after(this.repair.repairTimeout, () => {
+      if (this.donor && utilr.sameAttempt(this.donor.session, candidate)) {
+        this._endDonorSession(false)
+      }
+    })
+    this.donor = {
+      session: candidate,
+      pages: msg.repairPages,
+      phase: PHASE_DRAINING,
+      boundary: null,
+      boundarySyncQc: null,
+      reports: new Map(),
+      manifestQc: null,
+      verified: null,
+      nominee: null,
+      timer,
+    }
+    this.send(msg.from, {
+      type: 'repair_ack', cid: msg.cid, accepted: true,
+      attempt: msg.attempt, leader: this.id, view: this.view,
+    })
+    this.pumpLeader()
+  }
+
+  _onRepairReport(msg) {
+    if (!util.isCid(msg.cid) || !msg.session || !msg.report) { return }
+    if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
+      this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: true })
+      return
+    }
+    if (msg.report.from !== msg.from) { return }
+    this._recordSignedReport(msg.report)
+    this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: false })
+  }
+
+  _onRepairReportAck(msg) {
+    if (!this.localRepair || !msg.session || !utilr.sameSession(this.localRepair.session, msg.session)) { return }
+    if (msg.from !== this.localRepair.session.leader) { return }
+    if (msg.stale) {
+      this._releaseLocal(this.localRepair.session)
+      return
+    }
+    this.localRepair.reportAcked = true
+    this.executor.cancel(this.reportRetryTimer)
+    this.reportRetryTimer = null
+  }
+
+  _onRepairStatus(msg) {
+    if (!util.isCid(msg.cid)) { return }
+    if (this.state !== LEADER) {
+      this._repairErr(msg.from, msg.cid, failed('node not leader', Err.NOT_LEADER))
+      return
+    }
+    if (msg.view !== this.view) {
+      this._repairErr(msg.from, msg.cid, failed('view differs', Err.VIEW_DIFF))
+      return
+    }
+    const candidate = { target: msg.from, attempt: msg.attempt, leader: this.id, view: this.view }
+    if (!this.donor || !utilr.sameAttempt(this.donor.session, candidate)) {
+      this._repairErr(msg.from, msg.cid, failed('repair session not found', Err.REPAIR_FAILED))
+      return
+    }
+    if (this.donor.phase !== PHASE_READY) {
+      this.send(msg.from, { type: 'repair_ack', cid: msg.cid, pending: true })
+      return
+    }
+    this.send(msg.from, {
+      type: 'repair_ack',
+      cid: msg.cid,
+      pending: false,
+      session: this.donor.session,
+      boundary: this.donor.boundary,
+      boundarySyncQc: this.donor.boundarySyncQc,
+      manifestQc: this.donor.manifestQc,
+    })
+  }
+
+  // Direct Target -> Agreeing Donor DB1 page read (signed by Target!)
+  _onRepairReadDb1(msg) {
+    if (!util.isCid(msg.cid) || !msg.session) { return }
+    const local = this.localRepair
+    if (!local || !utilr.sameSession(local.session, msg.session)) {
+      this._repairErr(msg.from, msg.cid, failed('DB1 snapshot not found', Err.REPAIR_FAILED))
+      return
+    }
+    if (msg.from !== local.session.target) {
+      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db1 caller', Err.SIG_INVALID))
+      return
+    }
+    const pk = this.pubKeys.get(msg.from)
+    if (!C.verifyRepairReadDb1(msg.session, msg.start, msg.count, msg.sig, pk)) {
+      this._repairErr(msg.from, msg.cid, failed('invalid repair_read_db1 signature', Err.SIG_INVALID))
+      return
+    }
+    try {
+      const { pages } = this.repairDb1.read(msg.session, msg.start, msg.count)
+      this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, pages })
+    } catch (err) {
+      this._repairErr(msg.from, msg.cid, Err.wrapError(err))
+    }
+  }
+
+  // Direct Target -> Agreeing Donor DB2 group read (signed by Target!)
+  _onRepairReadDb2(msg) {
+    if (!util.isCid(msg.cid) || !msg.session) { return }
+    const local = this.localRepair
+    if (!local || !utilr.sameSession(local.session, msg.session)) {
+      this._repairErr(msg.from, msg.cid, failed('DB2 snapshot not found', Err.REPAIR_FAILED))
+      return
+    }
+    if (msg.from !== local.session.target) {
+      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db2 caller', Err.SIG_INVALID))
+      return
+    }
+    const pk = this.pubKeys.get(msg.from)
+    if (!C.verifyRepairReadDb2(msg.session, msg.group, msg.sig, pk)) {
+      this._repairErr(msg.from, msg.cid, failed('invalid repair_read_db2 signature', Err.SIG_INVALID))
+      return
+    }
+    try {
+      const { pages } = this.repairDb2.read(msg.session, msg.group)
+      this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, pages })
+    } catch (err) {
+      this._repairErr(msg.from, msg.cid, Err.wrapError(err))
+    }
+  }
+
+  _onRepairInstalled(msg) {
+    if (!util.isCid(msg.cid) || !msg.session) { return }
+    if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
+      this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
+      return
+    }
+    const pk = this.pubKeys.get(msg.from)
+    if (msg.from !== this.donor.session.target ||
+        !C.verifyRepairControl('repair_installed', msg.session, msg.sig, pk)) {
+      this._repairErr(msg.from, msg.cid, failed('invalid repair_installed signature', Err.SIG_INVALID))
+      return
+    }
+    this._endDonorSession(true)
+    this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
+  }
+
+  _onRepairCancel(msg) {
+    if (!msg.session) { return }
+    if (this.state !== LEADER || !this.donor || !utilr.sameAttempt(this.donor.session, msg.session)) {
+      return
+    }
+    const pk = this.pubKeys.get(msg.from)
+    if (msg.from !== this.donor.session.target ||
+        !C.verifyRepairControl('repair_cancel', msg.session, msg.sig, pk)) {
+      return
+    }
+    this._endDonorSession(false)
+  }
+
+  _onRepairRelease(msg) {
+    if (!msg.session) { return }
+    const pk = this.pubKeys.get(msg.from)
+    if (msg.from !== msg.session.leader ||
+        !C.verifyRepairControl('repair_release', msg.session, msg.sig, pk)) {
+      return
+    }
+    this._releaseLocal(msg.session)
+  }
+}
+
+export { RepairEngine }

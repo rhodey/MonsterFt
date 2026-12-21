@@ -1,0 +1,519 @@
+import crypto from 'node:crypto'
+import * as Err from '../error.js'
+import * as util from '../util.js'
+import * as wire from '../wire.js'
+import * as C from '../crypto.js'
+import * as utilr from './utilr.js'
+import { databasePaths } from '../storage.js'
+import {
+  pinRepairImage,
+  createDb1Digest,
+  repairGroupDigest,
+  openRepairWriter,
+  writeRepairMarker,
+  removeRepairMarker,
+  readPreservedBftState,
+  finalizeRepair,
+} from './repair-pages.js'
+
+const fail = (message, code) => new Err.ErrorWithCode(message, code)
+const noop = () => {}
+const randomRpcCid = () => {
+  const v = crypto.randomBytes(8).readBigUInt64LE(0)
+  return v === 0n ? 1n : v
+}
+
+// Offline BFT RepairTarget:
+// 1. Discovers view leader using verified QCs (never trusts a single Byzantine peer).
+// 2. Receives RepairManifestQC from leader and independently verifies >= f+1 signed
+//    RepairReports + Q-signed boundarySyncQc before touching disk.
+// 3. Fetches DB1 and differing DB2 groups DIRECTLY from agreeing donors (with per-group
+//    XXH3-128 verification & automatic failover if any Byzantine donor serves bad bytes!).
+class RepairTarget {
+  constructor(node, settings) {
+    this.node = node
+    this.settings = settings
+    this.attempt = crypto.randomUUID()
+    this.session = null
+    this.admission = null
+    this.observedView = -1n
+    this.active = true
+    this.requests = new Map()
+    this.waiters = new Set()
+    this.writers = []
+    this.failure = null
+    this.nextCid = randomRpcCid()
+    this.retryMs = Math.max(10, Math.min(200, Math.floor((settings.rpcTimeout ?? 500) / 3)))
+    this.timer = setTimeout(() => this.close(
+      fail('online repair deadline expired', Err.REPAIR_TIMEOUT),
+    ), Math.max(0, settings.deadline - Date.now()))
+  }
+
+  nextRpcCid() {
+    const cid = this.nextCid
+    this.nextCid = cid === util.MAX_UINT64 ? 1n : cid + 1n
+    return cid
+  }
+
+  checkActive = () => {
+    if (!this.active) { throw this.failure ?? fail('repair is retired', Err.NODE_NOT_OPEN) }
+    if (Date.now() >= this.settings.deadline) {
+      const err = fail('online repair deadline expired', Err.REPAIR_TIMEOUT)
+      this.close(err)
+      throw err
+    }
+  }
+
+  close(reason = null) {
+    if (!this.active) { return }
+    this.active = false
+    this.failure = reason ?? fail('repair is retired', Err.NODE_NOT_OPEN)
+    clearTimeout(this.timer)
+    for (const req of [...this.requests.values()]) { req.finish(this.failure) }
+    for (const finish of [...this.waiters]) { finish(this.failure) }
+    for (const writer of this.writers.splice(0)) {
+      try { writer.close() } catch (err) { this.node._emitSafe('warn', Err.wrapError(err)) }
+    }
+  }
+
+  wait(ms = this.retryMs) {
+    this.checkActive()
+    return new Promise((resolve, reject) => {
+      const finish = (err) => {
+        if (!this.waiters.delete(finish)) { return }
+        clearTimeout(timer)
+        err ? reject(err) : resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      this.waiters.add(finish)
+    })
+  }
+
+  receive(frame) {
+    if (!this.active) { return }
+    let msg
+    try { msg = wire.decodeFrame(frame) }
+    catch (err) { this.node._emitSafe('warn', Err.wrapError(err)); return }
+    if (!msg || typeof msg.from !== 'string' || !this.node.pubKeys.has(msg.from) || msg.from === this.node.id) {
+      return
+    }
+    // Track verified higher views from ambient cluster QCs so we abort stale sessions quickly.
+    if (msg.type === 'commit' && C.verifySyncQc(msg.syncQc, this.node.pubKeys, this.node.quorum)) {
+      if (msg.syncQc.view > this.observedView) { this.observedView = msg.syncQc.view }
+    } else if (msg.type === 'new_view' && C.verifyTimeoutQc(msg.timeoutQc, this.node.pubKeys, this.node.quorum)) {
+      const v = msg.timeoutQc.view + 1n
+      if (v > this.observedView) { this.observedView = v }
+    }
+    const session = this.session ?? this.admission
+    if (session && this.observedView > session.view) {
+      this.close(fail('repair view changed', Err.VIEW_DIFF))
+      return
+    }
+    if (!util.isCid(msg.cid)) { return }
+    const req = this.requests.get(msg.cid)
+    if (!req || req.to !== msg.from) { return }
+    if (msg.type === 'repair_ack') {
+      req.finish(null, msg)
+    } else if (msg.type === 'repair_err') {
+      req.finish(wire.errorFromWire(msg.error ?? msg))
+    }
+  }
+
+  async requestOnce(to, type, fields, timeoutMs = null) {
+    this.checkActive()
+    const timeout = timeoutMs ?? (this.settings.rpcTimeout ?? 500)
+    return new Promise((resolve, reject) => {
+      const cid = this.nextRpcCid()
+      const finish = (err, reply) => {
+        const pending = this.requests.get(cid)
+        if (!pending) { return }
+        this.requests.delete(cid)
+        clearTimeout(pending.timer)
+        err ? reject(err) : resolve(reply)
+      }
+      const timer = setTimeout(
+        () => finish(fail(`${type} timeout`, Err.RPC_TIMEOUT)),
+        Math.max(1, Math.min(timeout, this.settings.deadline - Date.now())),
+      )
+      this.requests.set(cid, { to, finish, timer })
+      try {
+        const frame = wire.encodeFrame({ from: this.node.id, type, cid, ...fields })
+        Promise.resolve(this.node._send(to, frame)).catch((err) => finish(Err.wrapError(err, Err.SEND_ERROR)))
+      } catch (err) {
+        finish(Err.wrapError(err, Err.SEND_ERROR))
+      }
+    })
+  }
+
+  async request(to, type, fields, retry = true) {
+    while (true) {
+      this.checkActive()
+      try {
+        return await this.requestOnce(to, type, fields)
+      } catch (err) {
+        if (!retry || ![Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code)) { throw err }
+        await this.wait()
+      }
+    }
+  }
+
+  async localInventory() {
+    let image = null
+    try {
+      image = pinRepairImage(databasePaths(this.settings.databasePath).db2, 'db2')
+      const result = await image.inventory(this.settings.repairPages, { checkActive: this.checkActive })
+      return { ...result, pageSize: image.pageSize, autoVacuum: image.autoVacuum }
+    } catch {
+      this.checkActive()
+      return null
+    } finally {
+      image?.close()
+    }
+  }
+
+  async admit() {
+    const peers = this.node.nodes.filter((id) => id !== this.node.id)
+    while (true) {
+      this.checkActive()
+      const responses = await Promise.allSettled(
+        peers.map((id) => this.requestOnce(id, 'repair_discover', {})),
+      )
+      const candidates = new Map() // viewStr -> { view, leader, verifiedWeight }
+      for (const res of responses) {
+        if (res.status !== 'fulfilled') { continue }
+        const r = res.value
+        let view = null
+        let verified = false
+        if (r.commitQc && C.verifySyncQc(r.commitQc, this.node.pubKeys, this.node.quorum)) {
+          view = r.commitQc.view
+          verified = true
+        }
+        if (r.timeoutQc && C.verifyTimeoutQc(r.timeoutQc, this.node.pubKeys, this.node.quorum)) {
+          const tv = r.timeoutQc.view + 1n
+          if (view === null || tv > view) { view = tv; verified = true }
+        }
+        if (view === null && util.isView(r.view)) {
+          view = r.view
+        }
+        if (view === null) { continue }
+        if (verified && view > this.observedView) { this.observedView = view }
+        const leader = util.leaderOf(this.node.nodes, view)
+        if (leader === this.node.id) { continue }
+        const key = `${view}`
+        const existing = candidates.get(key)
+        if (!existing) {
+          candidates.set(key, { view, leader, verified, votes: 1 })
+        } else {
+          existing.verified = existing.verified || verified
+          existing.votes++
+        }
+      }
+
+      const sorted = [...candidates.values()].sort((a, b) => {
+        if (a.verified !== b.verified) { return a.verified ? -1 : 1 }
+        if (a.view !== b.view) { return a.view > b.view ? -1 : 1 }
+        return b.votes - a.votes
+      })
+
+      for (const { view, leader } of sorted) {
+        if (view < this.observedView) { continue }
+        try {
+          const sig = C.signRepairRequest(view, this.attempt, this.settings.repairPages, this.node.secretKey)
+          const reply = await this.requestOnce(leader, 'repair_request', {
+            view,
+            attempt: this.attempt,
+            repairPages: this.settings.repairPages,
+            sig,
+          })
+          this.checkActive()
+          if (reply.accepted === true && reply.attempt === this.attempt &&
+              reply.leader === leader && reply.view === view) {
+            this.admission = { target: this.node.id, attempt: this.attempt, leader, view }
+            return this.admission
+          }
+        } catch (err) {
+          if (![Err.NOT_LEADER, Err.VIEW_DIFF, Err.NOT_COMMIT, Err.REPAIR_BUSY, Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code)) {
+            throw err
+          }
+        }
+      }
+      await this.wait()
+    }
+  }
+
+  async awaitManifest(admission) {
+    while (true) {
+      const reply = await this.request(admission.leader, 'repair_status', {
+        attempt: this.attempt,
+        view: admission.view,
+      })
+      if (reply.pending === true) {
+        await this.wait()
+        continue
+      }
+      const { session, boundary, boundarySyncQc, manifestQc } = reply
+      if (!session || !utilr.sameAttempt(session, admission) ||
+          !util.isNonNegSeq(session.seq) || !util.isHash(session.hash) ||
+          !boundary || boundary.seq !== session.seq ||
+          !util.asBuffer(boundary.hash).equals(util.asBuffer(session.hash))) {
+        throw fail('repair_status session or boundary is illegal', Err.RPC_ILLEGAL)
+      }
+
+      // Independently verify >= f+1 signed RepairReports + Q-signed boundarySyncQc!
+      const verified = C.verifyRepairManifestQc(
+        manifestQc,
+        session,
+        boundarySyncQc,
+        this.node.pubKeys,
+        this.node.quorum,
+      )
+      if (!verified) {
+        throw fail('RepairManifestQC failed cryptographic >= f+1 verification', Err.QC_INVALID)
+      }
+      if (verified.db2.repairPages !== this.settings.repairPages) {
+        throw fail('RepairManifestQC repairPages mismatch', Err.RPC_ILLEGAL)
+      }
+      this.session = session
+      return {
+        session,
+        boundary: { ...boundary, receipt: verified.receipt },
+        boundarySyncQc,
+        db1: verified.db1,
+        db2: verified.db2,
+      }
+    }
+  }
+
+  // Direct Target -> Agreeing Donor DB1 fetch with full db1Digest verification & donor failover!
+  async fetchAndInstallDb1(db1, writer) {
+    const donors = [...db1.donors]
+    let lastErr = null
+    for (const donor of donors) {
+      this.checkActive()
+      const hasher = createDb1Digest(db1.pageSize, db1.pageCount)
+      const allPages = []
+      let ok = true
+      try {
+        for (let start = 1; start <= db1.pageCount; start += this.settings.repairPages) {
+          this.checkActive()
+          const count = Math.min(this.settings.repairPages, db1.pageCount - start + 1)
+          const sig = C.signRepairReadDb1(this.session, start, count, this.node.secretKey)
+          const reply = await this.requestOnce(donor, 'repair_read_db1', {
+            session: this.session, start, count, sig,
+          })
+          if (!utilr.sameSession(reply.session, this.session) ||
+              !utilr.isValidPageTupleList(reply.pages, start, count, db1.pageSize)) {
+            throw fail(`donor ${donor} returned invalid DB1 pages`, Err.RPC_ILLEGAL)
+          }
+          for (const page of reply.pages) { hasher.update(page) }
+          allPages.push(reply.pages)
+        }
+        if (!hasher.digest().equals(db1.digest)) {
+          throw fail(`donor ${donor} served DB1 image failing certified db1Digest`, Err.QC_INVALID)
+        }
+      } catch (err) {
+        this.checkActive()
+        ok = false
+        lastErr = Err.wrapError(err)
+        this.node._emitSafe('warn', lastErr)
+      }
+      if (ok) {
+        for (const batch of allPages) { writer.write(batch) }
+        writer.finish(db1.pageCount)
+        return
+      }
+    }
+    throw lastErr ?? fail('all agreeing DB1 donors failed', Err.REPAIR_FAILED)
+  }
+
+  // Direct Target -> Agreeing Donor DB2 group fetch with per-group XXH3-128 verification & failover!
+  async fetchDb2Group(db2, group, donorOffset) {
+    const donors = db2.groupDonors[group]
+    const start = group * db2.repairPages + 1
+    const count = Math.min(db2.repairPages, db2.pageCount - start + 1)
+    const expectedHash = utilr.hashSlice(db2.hashes, group)
+    let lastErr = null
+
+    for (let i = 0; i < donors.length; i++) {
+      this.checkActive()
+      const donor = donors[(donorOffset + i) % donors.length]
+      try {
+        const sig = C.signRepairReadDb2(this.session, group, this.node.secretKey)
+        const reply = await this.requestOnce(donor, 'repair_read_db2', {
+          session: this.session, group, sig,
+        })
+        if (!utilr.sameSession(reply.session, this.session) ||
+            !utilr.isValidPageTupleList(reply.pages, start, count, db2.pageSize)) {
+          throw fail(`donor ${donor} returned invalid DB2 group ${group} pages`, Err.RPC_ILLEGAL)
+        }
+        const computed = repairGroupDigest(start, reply.pages)
+        if (!computed.equals(expectedHash)) {
+          throw fail(`donor ${donor} served corrupted DB2 group ${group} (hash mismatch)`, Err.QC_INVALID)
+        }
+        return reply.pages
+      } catch (err) {
+        this.checkActive()
+        lastErr = Err.wrapError(err)
+        this.node._emitSafe('warn', lastErr)
+      }
+    }
+    throw lastErr ?? fail(`all agreeing donors failed for DB2 group ${group}`, Err.REPAIR_FAILED)
+  }
+
+  async install(inventory, manifest) {
+    const { db1, db2, boundary, boundarySyncQc } = manifest
+    this.checkActive()
+    const preservedState = readPreservedBftState(this.settings.databasePath)
+    writeRepairMarker(this.settings.databasePath, {
+      session: this.session,
+      boundary,
+      preservedState,
+    })
+
+    const paths = databasePaths(this.settings.databasePath)
+    const options = { checkActive: this.checkActive }
+    const db1Writer = openRepairWriter(paths.db1, db1, { full: true, ...options })
+    this.writers.push(db1Writer)
+
+    const fullDb2 = inventory === null ||
+      inventory.pageSize !== db2.pageSize ||
+      inventory.autoVacuum !== db2.autoVacuum
+    const db2Writer = openRepairWriter(paths.db2, db2, { full: fullDb2, ...options })
+    this.writers.push(db2Writer)
+
+    await this.fetchAndInstallDb1(db1, db1Writer)
+
+    const groupCount = utilr.hashCount(db2.hashes)
+    const oldCount = fullDb2 ? 0 : utilr.hashCount(inventory.hashes)
+    const neededGroups = []
+    for (let g = 0; g < groupCount; g++) {
+      if (fullDb2 || g >= oldCount || !utilr.hashEqualsAt(inventory.hashes, db2.hashes, g)) {
+        neededGroups.push(g)
+      }
+    }
+
+    // Stripe differing DB2 groups across agreeing donors!
+    for (let i = 0; i < neededGroups.length; i++) {
+      const group = neededGroups[i]
+      const pages = await this.fetchDb2Group(db2, group, i)
+      db2Writer.write(pages)
+    }
+    db2Writer.finish(db2.pageCount)
+    this.writers.length = 0
+
+    await finalizeRepair(this.settings.databasePath, {
+      db1,
+      db2,
+      boundary,
+      boundarySyncQc,
+      preservedState,
+    }, options)
+    this.checkActive()
+    this.close()
+    removeRepairMarker(this.settings.databasePath)
+  }
+
+  async run() {
+    let invPromise = null
+    try {
+      const admission = await this.admit()
+      invPromise = this.localInventory()
+      const [inventory, manifest] = await Promise.all([invPromise, this.awaitManifest(admission)])
+      await this.install(inventory, manifest)
+      return this.session
+    } catch (err) {
+      const session = this.session ?? this.admission
+      if (session !== null) {
+        try {
+          const sig = C.signRepairControl('repair_cancel', session, this.node.secretKey)
+          Promise.resolve(this.node._send(session.leader, wire.encodeFrame({
+            from: this.node.id,
+            type: 'repair_cancel',
+            cid: this.nextRpcCid(),
+            session,
+            sig,
+          }))).catch(noop)
+        } catch {}
+      }
+      this.close(err)
+      if (invPromise !== null) { await invPromise.catch(noop) }
+      throw err
+    }
+  }
+}
+
+class RepairInstalled {
+  constructor(node, session, opts = {}) {
+    this.node = node
+    this.session = session
+    this.rpcTimeout = opts.rpcTimeout ?? 500
+    this.retryMs = opts.retryMs ?? 100
+    this.cid = null
+    this.nextCid = randomRpcCid()
+    this.timer = null
+    this.active = true
+    this._onChange = (st) => {
+      if (st.view > session.view || (st.view === session.view && st.leader !== null && st.leader !== session.leader)) {
+        this.close()
+      }
+    }
+  }
+
+  start() {
+    this.node.on('change', this._onChange)
+    this._onChange(this.node)
+    this.send()
+  }
+
+  send() {
+    if (!this.active || !this.node.isOpen) { return }
+    const cid = this.cid = this.nextCid === util.MAX_UINT64 ? 1n : this.nextCid++
+    const retry = () => { if (this.cid === cid) { this.retry() } }
+    this.timer = setTimeout(retry, this.rpcTimeout)
+    try {
+      const sig = C.signRepairControl('repair_installed', this.session, this.node.secretKey)
+      Promise.resolve(this.node._send(this.session.leader, wire.encodeFrame({
+        from: this.node.id,
+        type: 'repair_installed',
+        cid,
+        session: this.session,
+        sig,
+      }))).catch(retry)
+    } catch { retry() }
+  }
+
+  retry() {
+    if (!this.active) { return }
+    clearTimeout(this.timer)
+    this.cid = null
+    this.timer = setTimeout(() => this.send(), this.retryMs)
+  }
+
+  receive(frame) {
+    if (!this.active) { return false }
+    let msg
+    try { msg = wire.decodeFrame(frame) } catch { return false }
+    if (msg.cid !== this.cid || msg.from !== this.session.leader) { return false }
+    if (msg.type === 'repair_ack') {
+      this.close()
+      return true
+    }
+    if (msg.type === 'repair_err') {
+      const code = (msg.error ?? msg).code
+      if ([Err.NOT_LEADER, Err.VIEW_DIFF, Err.REPAIR_FAILED].includes(code)) { this.close() }
+      else { this.retry() }
+      return true
+    }
+    return false
+  }
+
+  close() {
+    if (!this.active) { return }
+    this.active = false
+    this.cid = null
+    clearTimeout(this.timer)
+    this.node.removeListener('change', this._onChange)
+  }
+}
+
+export { RepairTarget, RepairInstalled }

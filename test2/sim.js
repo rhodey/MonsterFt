@@ -1,0 +1,244 @@
+import test from 'tape'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import * as C from '../src2/crypto.js'
+import * as util from '../src2/util.js'
+import * as wire from '../src2/wire.js'
+import { Executor } from '../src2/executor.js'
+import { ProtocolStore } from '../src2/storage.js'
+import { BftEngine, LEADER } from '../src2/bft.js'
+
+function mulberry32(seed) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function runSimulation({ n, byzantineIds, seed, steps = 250, dropRate = 0.08 }) {
+  const rng = mulberry32(seed)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `monsterft2-sim-${n}-${seed}-`))
+  const peers = {}
+  const keys = new Map()
+  for (let i = 0; i < n; i++) {
+    const id = `n${i}`
+    const kp = C.generateKeyPair(Buffer.alloc(32, i + seed + 1))
+    peers[id] = kp.publicKey
+    keys.set(id, kp)
+  }
+  const { nodes: nodeIds, pubKeys } = C.normalizePeers(peers)
+  const byzSet = new Set(byzantineIds)
+  const honestIds = nodeIds.filter((id) => !byzSet.has(id))
+
+  const engines = new Map()
+  const stores = new Map()
+  const executors = new Map()
+  const offline = new Set()
+  const inFlight = [] // { deliverAt, from, to, frame }
+  let now = 0
+  let safetyViolations = 0
+  const committedTruth = new Map() // seq -> entryHash hex
+
+  const checkSafety = () => {
+    for (const id of honestIds) {
+      if (offline.has(id)) { continue }
+      const eng = engines.get(id)
+      if (!eng) { continue }
+      for (let s = 0n; s <= eng.commitSeq; s++) {
+        const row = eng.log.get(s)
+        if (!row) { safetyViolations++; continue }
+        const hex = row.entryHash.toString('hex')
+        const prev = committedTruth.get(s)
+        if (prev === undefined) { committedTruth.set(s, hex) }
+        else if (prev !== hex) { safetyViolations++ }
+      }
+    }
+  }
+
+  const spawnNode = (id, timems) => {
+    const store = new ProtocolStore(path.join(dir, id))
+    store.open()
+    const executor = new Executor()
+    executor.timems = timems
+    const eng = new BftEngine({
+      id,
+      nodes: nodeIds,
+      pubKeys,
+      secretKey: keys.get(id).secretKey,
+      store,
+      executor,
+      output(to, msg) {
+        if (offline.has(id)) { return }
+        // Byzantine behavior: when a Byzantine node proposes, equivocate to half the peers!
+        if (byzSet.has(id) && msg.type === 'propose' && rng() < 0.7) {
+          const halfIdx = nodeIds.indexOf(to)
+          if (halfIdx % 2 === 1) {
+            const altEntry = Buffer.from(`byz-fork-${msg.view}-${msg.seq}`)
+            const altHash = C.entryHash(msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, altEntry)
+            const altSig = C.signPropose(msg.view, msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, altHash, keys.get(id).secretKey)
+            msg = { ...msg, entry: altEntry, entryHash: altHash, sig: altSig }
+          }
+        }
+        // Byzantine behavior: occasionally corrupt vote signatures or send bogus digest.
+        if (byzSet.has(id) && (msg.type === 'prepare_vote' || msg.type === 'sync_vote') && rng() < 0.5) {
+          const badSig = Buffer.from(msg.sig)
+          badSig[0] ^= 0x80
+          msg = { ...msg, sig: badSig }
+        }
+        if (rng() < dropRate) { return }
+        const delay = 1 + Math.floor(rng() * 35)
+        inFlight.push({ deliverAt: now + delay, from: id, to, frame: wire.encodeFrame(msg) })
+      },
+      emitEvent() {},
+      warn() {},
+    }, {
+      viewTimeout: 120,
+      viewChangeTimeout: 60,
+      heartbeatInterval: 30,
+      retryMs: 20,
+      rpcTimeout: 50,
+      rpcMax: 4,
+    })
+    stores.set(id, store)
+    executors.set(id, executor)
+    engines.set(id, eng)
+    store.inTransaction(() => executor.run(timems, () => eng.start()))
+  }
+
+  try {
+    for (const id of nodeIds) { spawnNode(id, 0) }
+
+    let nextCmd = 1
+    const tickAll = (dt, faultsActive) => {
+      now += dt
+      // Deliver due messages in randomized order to stress reordering!
+      const due = []
+      let writeIdx = 0
+      for (let i = 0; i < inFlight.length; i++) {
+        if (inFlight[i].deliverAt <= now) { due.push(inFlight[i]) }
+        else { inFlight[writeIdx++] = inFlight[i] }
+      }
+      inFlight.length = writeIdx
+
+      for (const pkt of due) {
+        if (offline.has(pkt.to)) { continue }
+        const eng = engines.get(pkt.to)
+        const store = stores.get(pkt.to)
+        const exec = executors.get(pkt.to)
+        if (!eng || !store || !exec) { continue }
+        const msg = wire.decodeFrame(pkt.frame)
+        store.inTransaction(() => exec.run(now, () => eng.onMessage(msg)))
+      }
+
+      for (const id of nodeIds) {
+        if (offline.has(id)) { continue }
+        const store = stores.get(id)
+        const exec = executors.get(id)
+        store.inTransaction(() => exec.run(now, () => {}))
+      }
+
+      // Propose client commands on whoever is currently an honest leader.
+      for (const id of honestIds) {
+        if (offline.has(id)) { continue }
+        const eng = engines.get(id)
+        if (eng.state === LEADER && eng.canPropose() && eng.commitView === eng.view) {
+          const payload = Buffer.from(`sim-cmd-${nextCmd++}`)
+          stores.get(id).inTransaction(() => executors.get(id).run(now, () => eng.proposeEntry(payload)))
+        }
+      }
+
+      // Fault injection phase: transient node crash-restarts (never exceeding f total faulty/offline).
+      if (faultsActive && rng() < 0.06) {
+        const candidate = honestIds[Math.floor(rng() * honestIds.length)]
+        if (offline.has(candidate)) {
+          // Restart crashed honest node from persistent DB1 on disk!
+          offline.delete(candidate)
+          spawnNode(candidate, now)
+        } else if (offline.size + byzSet.size < util.crashTolerance(n, util.defaultQuorum(n))) {
+          // Crash honest node cleanly (only if offline + byzantine <= f, or transiently during partition).
+          offline.add(candidate)
+          engines.get(candidate).stop()
+          stores.get(candidate).close()
+        } else if (offline.size === 0 && rng() < 0.4) {
+          // Temporary brief stall of 1 honest node even alongside byzantine nodes to trigger view changes!
+          offline.add(candidate)
+          engines.get(candidate).stop()
+          stores.get(candidate).close()
+        }
+      }
+
+      checkSafety()
+    }
+
+    // Phase A: Active chaos (drops + reordering + Byzantine equivocation + crashes).
+    for (let step = 0; step < steps; step++) {
+      tickAll(10, true)
+    }
+
+    // Phase B: Heal network drops & bring all crashed honest nodes back online (Byzantine nodes remain active!).
+    dropRate = 0
+    for (const id of [...offline]) {
+      offline.delete(id)
+      spawnNode(id, now)
+    }
+    const beforeHealMax = Math.max(...honestIds.map((id) => Number(engines.get(id).commitSeq)))
+
+    for (let step = 0; step < 180; step++) {
+      tickAll(10, false)
+    }
+
+    const commitSeqs = honestIds.map((id) => engines.get(id).commitSeq)
+    const minCommit = commitSeqs.reduce((a, b) => (a < b ? a : b))
+    const maxCommit = commitSeqs.reduce((a, b) => (a > b ? a : b))
+
+    // Verify all honest nodes have identical log entries up to minCommit.
+    let logMatches = true
+    const ref = engines.get(honestIds[0])
+    for (let s = 0n; s <= minCommit; s++) {
+      const refHash = ref.log.get(s).entryHash
+      for (const id of honestIds.slice(1)) {
+        const row = engines.get(id).log.get(s)
+        if (!row || !row.entryHash.equals(refHash)) { logMatches = false }
+      }
+    }
+
+    return {
+      safetyViolations,
+      logMatches,
+      beforeHealMax,
+      minCommit: Number(minCommit),
+      maxCommit: Number(maxCommit),
+      totalCommittedTruth: committedTruth.size,
+    }
+  } finally {
+    for (const eng of engines.values()) { try { eng.stop() } catch {} }
+    for (const store of stores.values()) { try { store.close() } catch {} }
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('sim: deterministic BFT chaos simulation on N=4 (f=1 Byzantine) maintains zero safety violations and converges', (t) => {
+  for (const seed of [101, 202, 303]) {
+    const res = runSimulation({ n: 4, byzantineIds: ['n0'], seed, steps: 200, dropRate: 0.08 })
+    t.equal(res.safetyViolations, 0, `N=4 seed=${seed}: ZERO safety violations despite Byzantine n0`)
+    t.equal(res.logMatches, true, `N=4 seed=${seed}: all honest logs identical`)
+    t.ok(res.minCommit >= 5, `N=4 seed=${seed}: committed ${res.minCommit} entries (max ${res.maxCommit})`)
+    t.ok(res.maxCommit - res.minCommit <= 1, `N=4 seed=${seed}: honest replicas converged (${res.minCommit}..${res.maxCommit})`)
+  }
+  t.end()
+})
+
+test('sim: deterministic BFT chaos simulation on N=7 (f=2 Byzantine) maintains zero safety violations and converges', (t) => {
+  for (const seed of [404, 505]) {
+    const res = runSimulation({ n: 7, byzantineIds: ['n0', 'n1'], seed, steps: 220, dropRate: 0.08 })
+    t.equal(res.safetyViolations, 0, `N=7 seed=${seed}: ZERO safety violations despite 2 Byzantine hosts (n0, n1)`)
+    t.equal(res.logMatches, true, `N=7 seed=${seed}: all 5 honest logs identical`)
+    t.ok(res.minCommit >= 5, `N=7 seed=${seed}: committed ${res.minCommit} entries (max ${res.maxCommit})`)
+    t.ok(res.maxCommit - res.minCommit <= 1, `N=7 seed=${seed}: all 5 honest replicas converged (${res.minCommit}..${res.maxCommit})`)
+  }
+  t.end()
+})

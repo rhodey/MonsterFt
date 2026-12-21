@@ -18,10 +18,13 @@
   "scripts": {
     "test": "tape test/*.js",
     "testnix": "./nix/run.sh npm run test",
+    "test2": "tape test2/*.js",
+    "test2nix": "./nix/run.sh npm run test2",
     "test:types": "node test/types/run.js"
   },
   "dependencies": {
     "@types/node": "24.19.2",
+    "libsodium-wrappers": "^0.8.4",
     "msgpackr": "^1.11.2",
     "pure-rand": "8.4.2",
     "xxhash-addon": "2.1.0",

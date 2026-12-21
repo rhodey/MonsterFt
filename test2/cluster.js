@@ -1,0 +1,323 @@
+import test from 'tape'
+import fs from 'node:fs'
+import os from 'node:os'
+import net from 'node:net'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import {
+  MonsterNode,
+  Supervisor,
+  TcpCluster,
+  generateKeyPair,
+  verifySyncQc,
+  ErrorCodes,
+} from '../src2/index.js'
+import { databasePaths } from '../src2/storage.js'
+
+function hasDbpage() {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.prepare('SELECT pgno FROM sqlite_dbpage LIMIT 1').all()
+    return true
+  } catch {
+    return false
+  } finally {
+    db.close()
+  }
+}
+
+const DBPAGE_OK = hasDbpage()
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+async function waitUntil(pred, timeoutMs = 12_000) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (pred()) { return true }
+    await sleep(25)
+  }
+  return false
+}
+
+async function reservePorts(count) {
+  const servers = []
+  const ports = []
+  try {
+    for (let i = 0; i < count; i++) {
+      const srv = net.createServer()
+      await new Promise((resolve, reject) => {
+        srv.once('error', reject)
+        srv.listen(0, '127.0.0.1', resolve)
+      })
+      servers.push(srv)
+      ports.push(srv.address().port)
+    }
+  } finally {
+    await Promise.all(servers.map((s) => new Promise((r) => s.close(() => r()))))
+  }
+  return ports
+}
+
+async function createTcpCluster(n, applyFn, nodeOpts = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `monsterft2-tcp-${n}-`))
+  const ports = await reservePorts(n)
+  const peers = {}
+  const tcpPeers = {}
+  const keys = new Map()
+  for (let i = 0; i < n; i++) {
+    const id = `n${i}`
+    const kp = generateKeyPair(Buffer.alloc(32, i + 150))
+    peers[id] = kp.publicKey
+    tcpPeers[id] = { host: '127.0.0.1', port: ports[i] }
+    keys.set(id, kp)
+  }
+
+  const members = new Map()
+  const buildMember = async (id, firstEver, extraOpts = {}) => {
+    const transport = new TcpCluster(id, tcpPeers, { bindHost: '127.0.0.1', reconnectDelay: 40 })
+    transport.on('error', () => {})
+    transport.on('warn', () => {})
+    const node = new MonsterNode(
+      id, peers, keys.get(id).secretKey,
+      (to, frame) => { transport.send(to, frame) },
+      path.join(dir, id),
+      applyFn(id),
+      {
+        firstEver,
+        walCheckpoint: false,
+        viewTimeout: 600,
+        viewChangeTimeout: 250,
+        heartbeatInterval: 100,
+        retryMs: 40,
+        rpcTimeout: 300,
+        appendTimeout: 5_000,
+        tickInterval: 15,
+        scrubPages: 0,
+        repairPages: 4,
+        repairTimeout: 15_000,
+        ...nodeOpts,
+        ...extraOpts,
+      },
+    )
+    node.on('error', () => {})
+    transport.on('message', (frame) => node.onReceive(frame))
+    await transport.open()
+    const member = { id, transport, node }
+    members.set(id, member)
+    return member
+  }
+
+  return {
+    dir,
+    peers,
+    tcpPeers,
+    keys,
+    members,
+    buildMember,
+    async closeAll() {
+      await Promise.allSettled([...members.values()].flatMap((m) => [m.node.close(), m.transport.close()]))
+      fs.rmSync(dir, { recursive: true, force: true })
+    },
+  }
+}
+
+const simpleKvApply = () => (db, data, _view, seq) => {
+  if (seq === 0n) {
+    db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT')
+    return null
+  }
+  const op = JSON.parse(data.toString('utf8'))
+  db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, op.v)
+  return `${op.k}=${op.v}`
+}
+
+test('cluster: end-to-end TcpCluster N=4 with leader failover, proofs, and restart catch-up', async (t) => {
+  const c = await createTcpCluster(4, simpleKvApply)
+  try {
+    for (let i = 0; i < 4; i++) { await c.buildMember(`n${i}`, true) }
+    await Promise.all([...c.members.values()].map((m) => m.node.open()))
+    await c.members.get('n0').node.awaitLeader(true)
+    await c.members.get('n1').node.awaitLeader(true)
+
+    const [s1, v1, qc1] = await c.members.get('n0').node.appendWithProof(
+      Buffer.from(JSON.stringify({ k: 'tcp1', v: 'ok' })),
+    )
+    t.equal(v1, 'tcp1=ok', 'N=4 TCP leader appendWithProof succeeded')
+    t.equal(verifySyncQc(c.peers, 3, s1, [{ status: 'fulfilled', value: v1 }], qc1), true, 'TCP SyncQC verified off-host')
+
+    const [s2, v2, qc2] = await c.members.get('n2').node.appendWithProof(
+      Buffer.from(JSON.stringify({ k: 'tcp2', v: 'fwd' })),
+    )
+    t.equal(v2, 'tcp2=fwd', 'N=4 TCP forwarded appendWithProof succeeded')
+    t.equal(verifySyncQc(c.peers, 3, s2, [{ status: 'fulfilled', value: v2 }], qc2), true, 'forwarded TCP SyncQC verified')
+
+    // Crash leader n0 over real TCP and verify n1 takes over view 1!
+    await c.members.get('n0').node.close()
+    await c.members.get('n0').transport.close()
+
+    const rotated = await waitUntil(() => c.members.get('n1').node.state === 'leader' && c.members.get('n1').node.commitView >= 1n)
+    t.equal(rotated, true, 'n1 took over leadership over real TCP after n0 crashed')
+
+    const [, v3] = await c.members.get('n1').node.append(Buffer.from(JSON.stringify({ k: 'tcp3', v: 'view1' })))
+    t.equal(v3, 'tcp3=view1', 'new view leader committed over real TCP')
+
+    // Restart n0 from disk (firstEver=false) and verify it catches up over TCP!
+    const n0 = await c.buildMember('n0', false)
+    await n0.node.open()
+    const caught = await waitUntil(() => n0.node.engine.appliedSeq === c.members.get('n1').node.engine.appliedSeq)
+    t.equal(caught, true, 'restarted n0 caught up over real TCP')
+
+    const rows0 = n0.node.applyRunner.db.prepare('SELECT k, v FROM kv ORDER BY k').all().map((r) => ({ k: r.k, v: r.v }))
+    t.deepEqual(rows0, [
+      { k: 'tcp1', v: 'ok' },
+      { k: 'tcp2', v: 'fwd' },
+      { k: 'tcp3', v: 'view1' },
+    ], 'n0 SQLite DB2 matches all committed writes after restart')
+  } finally {
+    await c.closeAll()
+  }
+})
+
+test('cluster: end-to-end TcpCluster N=7 (Q=5, f=2) survives 2 simultaneous offline leaders', async (t) => {
+  const c = await createTcpCluster(7, simpleKvApply)
+  try {
+    for (let i = 0; i < 7; i++) { await c.buildMember(`n${i}`, true) }
+    await Promise.all([...c.members.values()].map((m) => m.node.open()))
+    await c.members.get('n0').node.awaitLeader(true)
+
+    const [, v1] = await c.members.get('n0').node.append(Buffer.from(JSON.stringify({ k: 'seven', v: 'start' })))
+    t.equal(v1, 'seven=start', 'N=7 committed initial write over TCP')
+
+    // Simultaneously kill BOTH n0 AND n1 (f=2 crashes)! Round-robin skips view 1 -> lands on n2 (view 2)!
+    await Promise.all([
+      c.members.get('n0').node.close(),
+      c.members.get('n0').transport.close(),
+      c.members.get('n1').node.close(),
+      c.members.get('n1').transport.close(),
+    ])
+
+    const elected = await waitUntil(() => c.members.get('n2').node.state === 'leader' && c.members.get('n2').node.commitView >= 2n)
+    t.equal(elected, true, 'N=7 skipped offline n0 & n1 and elected n2 over real TCP')
+
+    const [seq2, v2, qc2] = await c.members.get('n2').node.appendWithProof(
+      Buffer.from(JSON.stringify({ k: 'seven2', v: 'survived-f2' })),
+    )
+    t.equal(v2, 'seven2=survived-f2', 'N=7 committed with 2 nodes dead')
+    t.equal(qc2.signatures.length >= 5, true, 'N=7 SyncQC carries >= Q=5 Ed25519 signatures')
+    t.equal(verifySyncQc(c.peers, 5, seq2, [{ status: 'fulfilled', value: v2 }], qc2), true, 'N=7 SyncQC verifies off-host')
+  } finally {
+    await c.closeAll()
+  }
+})
+
+test('cluster: Supervisor automatically detects REPAIR_OUTSIDE and completes quorum-verified online repair over TCP', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+  const c = await createTcpCluster(4, () => () => {})
+  let supervisor = null
+  try {
+    let corruptN3Once = true
+    const applyFor = (id) => (db, data, _view, seq) => {
+      if (seq === 0n) {
+        db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT')
+        return null
+      }
+      const op = JSON.parse(data.toString('utf8'))
+      if (id === 'n3' && op.k === 'trigger_flip' && corruptN3Once) {
+        corruptN3Once = false
+        db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, 'CORRUPT_BITFLIP')
+        return 'BAD'
+      }
+      db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, op.v)
+      return `${op.k}=${op.v}`
+    }
+
+    // Boot n0, n1, n2 directly on TcpCluster.
+    for (const id of ['n0', 'n1', 'n2']) {
+      const transport = new TcpCluster(id, c.tcpPeers, { bindHost: '127.0.0.1', reconnectDelay: 40 })
+      transport.on('error', () => {})
+      transport.on('warn', () => {})
+      const node = new MonsterNode(
+        id, c.peers, c.keys.get(id).secretKey,
+        (to, frame) => { transport.send(to, frame) },
+        path.join(c.dir, id),
+        applyFor(id),
+        {
+          firstEver: true, walCheckpoint: false, viewTimeout: 600, viewChangeTimeout: 250,
+          heartbeatInterval: 100, retryMs: 40, rpcTimeout: 300, appendTimeout: 5_000,
+          tickInterval: 15, scrubPages: 0, repairPages: 4, repairTimeout: 15_000,
+        },
+      )
+      node.on('error', () => {})
+      transport.on('message', (frame) => node.onReceive(frame))
+      await transport.open()
+      c.members.set(id, { id, transport, node })
+    }
+
+    // Boot n3 under Supervisor!
+    let repairedCount = 0
+    let readyCount = 0
+    let n3Base = path.join(c.dir, 'n3')
+    supervisor = new Supervisor(async (attempt) => {
+      const transport = new TcpCluster('n3', c.tcpPeers, { bindHost: '127.0.0.1', reconnectDelay: 40 })
+      transport.on('error', () => {})
+      transport.on('warn', () => {})
+      const node = new MonsterNode(
+        'n3', c.peers, c.keys.get('n3').secretKey,
+        (to, frame) => { transport.send(to, frame) },
+        n3Base,
+        applyFor('n3'),
+        {
+          firstEver: attempt === 1,
+          walCheckpoint: false, viewTimeout: 600, viewChangeTimeout: 250,
+          heartbeatInterval: 100, retryMs: 40, rpcTimeout: 300, appendTimeout: 5_000,
+          tickInterval: 15, scrubPages: 0, repairPages: 4, repairTimeout: 15_000,
+        },
+      )
+      transport.on('message', (frame) => node.onReceive(frame))
+      await transport.open()
+      return {
+        node,
+        failed: transport.failed,
+        stop: () => transport.stop(),
+        cleanup: () => transport.close(),
+      }
+    }, { restartDelay: 50, startupTimeout: 15_000 })
+
+    supervisor.on('error', () => {})
+    supervisor.on('repair', () => { repairedCount++ })
+    supervisor.on('ready', () => { readyCount++ })
+
+    await Promise.all([
+      c.members.get('n0').node.open(),
+      c.members.get('n1').node.open(),
+      c.members.get('n2').node.open(),
+      supervisor.open(),
+    ])
+    await c.members.get('n0').node.awaitLeader(true)
+    t.equal(readyCount, 1, 'Supervisor opened n3 cleanly on attempt 1')
+
+    // Trigger silent DB2 bit-flip on n3 -> n3 halts with REPAIR_OUTSIDE -> Supervisor auto-repairs!
+    await c.members.get('n0').node.append(Buffer.from(JSON.stringify({ k: 'before', v: '1' })))
+    await c.members.get('n0').node.append(Buffer.from(JSON.stringify({ k: 'trigger_flip', v: 'GOOD' })))
+
+    const autoRepaired = await waitUntil(() => repairedCount >= 1 && readyCount >= 2 && supervisor.node?.isOpen)
+    t.equal(autoRepaired, true, 'Supervisor detected REPAIR_OUTSIDE, ran online repair over TCP, and reopened n3!')
+
+    await c.members.get('n0').node.append(Buffer.from(JSON.stringify({ k: 'after', v: '2' })))
+    const caught = await waitUntil(() => supervisor.node?.engine?.appliedSeq === c.members.get('n0').node.engine.appliedSeq)
+    t.equal(caught, true, 'auto-repaired n3 caught up to post-repair writes')
+
+    const rows = supervisor.node.applyRunner.db.prepare('SELECT k, v FROM kv ORDER BY k').all().map((r) => ({ k: r.k, v: r.v }))
+    t.deepEqual(rows, [
+      { k: 'after', v: '2' },
+      { k: 'before', v: '1' },
+      { k: 'trigger_flip', v: 'GOOD' },
+    ], 'auto-repaired n3 replaced corrupted row with authentic cluster state!')
+    void databasePaths
+    void ErrorCodes
+  } finally {
+    if (supervisor) { await supervisor.close() }
+    await c.closeAll()
+  }
+})

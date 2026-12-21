@@ -1,0 +1,206 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import xxhash from 'xxhash-addon'
+import * as Err from './error.js'
+
+const { XXHash128 } = xxhash
+const HASH_BYTES = 16
+const ZERO_HASH = Buffer.alloc(HASH_BYTES)
+const MAX_INT = 9_223_372_036_854_775_807n
+const MAX_UINT64 = 18_446_744_073_709_551_615n
+
+const DEFAULT_RPL_MAX = 1_024
+const DEFAULT_RPL_MAX_BYTES = 32 * 1024 * 1024
+
+const isCid = (cid) => typeof cid === 'bigint' && cid >= 1n && cid <= MAX_UINT64
+const isView = (view) => typeof view === 'bigint' && view >= 0n && view <= MAX_INT
+const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
+const isNonNegSeq = (seq) => typeof seq === 'bigint' && seq >= 0n && seq <= MAX_INT
+const isHash = (buf) => buf instanceof Uint8Array && buf.length === HASH_BYTES
+const isAttempt = (attempt) => typeof attempt === 'string' && attempt.length >= 16
+
+const asBuffer = (bytes) => {
+  if (bytes === null || bytes === undefined) { return null }
+  return Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+}
+
+// XXH3-128, seed zero, canonical big-endian 16-byte Buffer output.
+const hash = (bytes) => XXHash128.hash(asBuffer(bytes))
+
+function hashParts(...parts) {
+  const hasher = new XXHash128(Buffer.alloc(8))
+  for (const part of parts) { hasher.update(asBuffer(part)) }
+  return hasher.digest()
+}
+
+function defaultQuorum(n) {
+  if (!Number.isSafeInteger(n) || n < 4) {
+    throw new Err.ErrorWithCode('cluster must contain at least 4 nodes', Err.ARGUMENT_ILLEGAL)
+  }
+  return n - Math.floor((n - 1) / 3)
+}
+
+function validateQuorum(n, quorum) {
+  const minSafe = Math.floor(n / 2) + 1
+  if (!Number.isSafeInteger(quorum) || quorum < minSafe || quorum > n || 2 * quorum - n < 2) {
+    throw new Err.ErrorWithCode(
+      `quorum must satisfy 2*quorum - N >= 2 and quorum <= N (got Q=${quorum} for N=${n})`,
+      Err.ARGUMENT_ILLEGAL,
+    )
+  }
+  return quorum
+}
+
+const leaderOf = (nodes, view) => nodes[Number(view % BigInt(nodes.length))]
+
+const byzantineTolerance = (n, quorum) => 2 * quorum - n - 1
+const crashTolerance = (n, quorum) => n - quorum
+
+function normalizeBftOptions(opts = {}) {
+  const viewTimeout = opts.viewTimeout ?? 1_500
+  const viewChangeTimeout = opts.viewChangeTimeout ?? Math.max(100, Math.floor(viewTimeout / 3))
+  const appendTimeout = opts.appendTimeout ?? 3_000
+  const rpcMax = opts.rpcMax ?? DEFAULT_RPL_MAX
+  const rpcMaxBytes = opts.rpcMaxBytes ?? DEFAULT_RPL_MAX_BYTES
+  const heartbeatInterval = opts.heartbeatInterval ?? Math.max(10, Math.floor(viewTimeout * 0.3))
+  const retryMs = opts.retryMs ?? Math.max(5, Math.floor(viewTimeout * 0.1))
+  const rpcTimeout = opts.rpcTimeout ?? Math.max(10, Math.floor(viewTimeout * 0.3))
+
+  const normalized = {
+    ...opts,
+    viewTimeout,
+    viewChangeTimeout,
+    appendTimeout,
+    rpcMax,
+    rpcMaxBytes,
+    heartbeatInterval,
+    retryMs,
+    rpcTimeout,
+  }
+  for (const name of [
+    'viewTimeout', 'viewChangeTimeout', 'appendTimeout',
+    'rpcMax', 'rpcMaxBytes', 'heartbeatInterval', 'retryMs', 'rpcTimeout',
+  ]) {
+    if (!Number.isSafeInteger(normalized[name]) || normalized[name] < 1) {
+      throw new Err.ErrorWithCode(`${name} is illegal`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  return normalized
+}
+
+function normalizeKeepOptions(opts = {}) {
+  const target = opts.keepTarget === undefined ? 400_000 : opts.keepTarget
+  if (!Number.isSafeInteger(target) || target < 0) {
+    throw new Err.ErrorWithCode('keepTarget is illegal', Err.ARGUMENT_ILLEGAL)
+  }
+  if (target === 0) { return null }
+  if (target < 2) {
+    throw new Err.ErrorWithCode('keepTarget must be 0 or >= 2', Err.ARGUMENT_ILLEGAL)
+  }
+  const trigger = opts.keepTrigger === undefined ? target + 10_000 : opts.keepTrigger
+  if (!Number.isSafeInteger(trigger) || trigger <= target) {
+    throw new Err.ErrorWithCode('keepTrigger must exceed keepTarget', Err.ARGUMENT_ILLEGAL)
+  }
+  return { target: BigInt(target), trigger: BigInt(trigger) }
+}
+
+const oneShot = () => {
+  let resolvePromise = null
+  let rejectPromise = null
+  let settled = false
+  const promise = new Promise((resolve, reject) => {
+    resolvePromise = resolve
+    rejectPromise = reject
+  })
+  return {
+    get settled() { return settled },
+    resolve(value) {
+      if (settled) { return false }
+      settled = true
+      resolvePromise(value)
+      return true
+    },
+    reject(err) {
+      if (settled) { return false }
+      settled = true
+      rejectPromise(err)
+      return true
+    },
+    promise,
+  }
+}
+
+const createSQLiteDirectory = (databasePath) => {
+  try {
+    fs.mkdirSync(path.dirname(databasePath), { recursive: true })
+  } catch (err) {
+    throw Err.wrapError(err, Err.FS_ERROR)
+  }
+}
+
+const deleteSQLiteFiles = (databasePath) => {
+  const files = [
+    databasePath,
+    `${databasePath}-journal`,
+    `${databasePath}-wal`,
+    `${databasePath}-shm`,
+  ]
+  try {
+    for (const file of files) { fs.rmSync(file, { force: true }) }
+  } catch (err) {
+    throw Err.wrapError(err, Err.FS_ERROR)
+  }
+}
+
+function envFlag(name, fallback = false) {
+  const value = process.env[name]
+  if (value === undefined) { return fallback }
+  if (value === '0') { return false }
+  if (value === '1') { return true }
+  throw new Err.ErrorWithCode(`${name} must be 0 or 1`, Err.ARGUMENT_ILLEGAL)
+}
+
+function envPositiveInt(name, fallback) {
+  const value = process.env[name]
+  if (value === undefined) { return fallback }
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Err.ErrorWithCode(`${name} must be a positive safe integer`, Err.ARGUMENT_ILLEGAL)
+  }
+  return parsed
+}
+
+export {
+  HASH_BYTES,
+  ZERO_HASH,
+  MAX_INT,
+  MAX_UINT64,
+  DEFAULT_RPL_MAX,
+  DEFAULT_RPL_MAX_BYTES,
+  isCid,
+  isView,
+  isSeq,
+  isNonNegSeq,
+  isHash,
+  isAttempt,
+  asBuffer,
+  hash,
+  hashParts,
+  defaultQuorum,
+  validateQuorum,
+  leaderOf,
+  byzantineTolerance,
+  crashTolerance,
+  normalizeBftOptions,
+  normalizeKeepOptions,
+  oneShot,
+  createSQLiteDirectory,
+  deleteSQLiteFiles,
+  envFlag,
+  envPositiveInt,
+}
