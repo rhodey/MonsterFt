@@ -46,8 +46,9 @@ class RepairTarget {
     this.writers = []
     this.failure = null
     this.nextCid = randomRpcCid()
-    this.retryMs = settings.retryMs ?? Math.max(10, Math.min(200, Math.floor((settings.rpcTimeout ?? 500) / 3)))
-    this.bulkTimeout = Math.max((settings.rpcTimeout ?? 500) * node.nodes.length, 10_000)
+    this.rpcTimeout = settings.rpcTimeout ?? 500
+    this.retryMs = settings.retryMs ?? Math.max(10, Math.min(200, Math.floor(this.rpcTimeout / 3)))
+    this.bulkTimeout = this.rpcTimeout * 20
     this.timer = setTimeout(() => this.close(
       fail('online repair deadline expired', Err.REPAIR_TIMEOUT),
     ), Math.max(0, settings.deadline - Date.now()))
@@ -124,7 +125,7 @@ class RepairTarget {
 
   async requestOnce(to, type, fields, timeoutMs = null) {
     this.checkActive()
-    const timeout = timeoutMs ?? (this.settings.rpcTimeout ?? 500)
+    const timeout = timeoutMs ?? this.rpcTimeout
     return new Promise((resolve, reject) => {
       const cid = this.nextRpcCid()
       const finish = (err, reply) => {
