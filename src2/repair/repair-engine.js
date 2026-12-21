@@ -38,9 +38,9 @@ class RepairEngine extends MonsterEngine {
 
     this.donor = null // Leader repair coordination state
     this.localRepair = null // Survivor pinned snapshot & signed report state
+    this.lastLocalReport = null // Cached last completed RepairReport for repair_nominee verification
     this.pendingPin = null // Set during onApplyControl, pinned synchronously in afterCommit()
     this.retiredAttempts = new util.BoundedSet(1_024)
-    this.nextRepairNominee = null
     this.reportRetryTimer = null
   }
 
@@ -108,14 +108,36 @@ class RepairEngine extends MonsterEngine {
         this.leader !== this.localRepair.session.leader)) {
       this._releaseLocal(this.localRepair.session)
     }
-    if (this.state !== LEADER) {
-      this.nextRepairNominee = null
-    }
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
     this.scrubDue = this.state === LEADER && !this.draining &&
       this.scrub !== null && this.scrub.intervalMs !== null
     super.onLeaderChanged()
+  }
+
+  isValidScrubProposal(msg, scrub, _isLockedReproposal) {
+    if (this.scrub === null) {
+      this.warn(failed(`propose from ${msg.from} contains scrub CMD while scrubbing is disabled`, Err.RPC_ILLEGAL))
+      return false
+    }
+    if (scrub.count > this.scrub.pages || scrub.start !== this.scrubNextPage ||
+        (this.scrubCycleEnd > 0 && scrub.cycleEnd !== this.scrubCycleEnd)) {
+      this.warn(failed(`propose from ${msg.from} contains out-of-bounds scrub range`, Err.RPC_ILLEGAL))
+      return false
+    }
+    return true
+  }
+
+  isValidControlEntry(msg, entry, _isLockedReproposal) {
+    if (entry.type !== 'repair_begin') {
+      this.warn(failed(`unknown control entry '${entry.type}' in propose from ${msg.from}`, Err.RPC_ILLEGAL))
+      return false
+    }
+    if (!utilr.isValidRepairBegin(entry, this.nodes, msg.entryView, this.pubKeys, this.repair.repairPages)) {
+      this.warn(failed(`invalid or unauthorized repair_begin in propose from ${msg.from}`, Err.RPC_ILLEGAL))
+      return false
+    }
+    return true
   }
 
   nextControlEntryToPropose() {
@@ -125,15 +147,10 @@ class RepairEngine extends MonsterEngine {
         type: 'repair_begin',
         session: this.donor.session,
         repairPages: this.donor.pages,
+        requestSig: this.donor.requestSig,
       })
     }
     if (this.donor?.phase === PHASE_COMMITTING) { return null }
-
-    if (this.nextRepairNominee !== null && !this.draining) {
-      const nominee = this.nextRepairNominee
-      this.nextRepairNominee = null
-      return encodeCmdEntry([], { repairComplete: nominee })
-    }
 
     if (!this.draining && this.scrub && (this.scrubDue ||
         (this.scrub.intervalCmd !== null && this.scrubCmdCount >= this.scrub.intervalCmd))) {
@@ -167,7 +184,7 @@ class RepairEngine extends MonsterEngine {
         'advance scrub progress',
       )
       this._restartScrubTimer()
-    } else if (cmd.repairComplete === null) {
+    } else {
       this.scrubCmdCount++
       this.writeMetaOne(
         'UPDATE monsterft_meta SET scrub_cmd_count = ? WHERE id = 1',
@@ -183,7 +200,7 @@ class RepairEngine extends MonsterEngine {
       this.fatal(failed(`unknown control entry ${entry.type}`, Err.MONSTER_CORRUPT))
       return
     }
-    if (!utilr.isValidRepairBegin(entry, this.nodes, row.entryView)) {
+    if (!utilr.isValidRepairBegin(entry, this.nodes, row.entryView, this.pubKeys)) {
       this.fatal(failed('repair_begin entry is corrupt', Err.MONSTER_CORRUPT))
       return
     }
@@ -192,7 +209,7 @@ class RepairEngine extends MonsterEngine {
 
   onApplyControl(row, entry, syncQc) {
     if (entry.type !== 'repair_begin') { return false }
-    if (!utilr.isValidRepairBegin(entry, this.nodes, row.entryView)) {
+    if (!utilr.isValidRepairBegin(entry, this.nodes, row.entryView, this.pubKeys)) {
       this.fatal(failed('repair_begin entry is corrupt', Err.MONSTER_CORRUPT))
       return true
     }
@@ -224,11 +241,11 @@ class RepairEngine extends MonsterEngine {
       entryHash: Buffer.from(this.receiptEntryHash),
       localDigest: meta.applied_local_digest ? Buffer.from(meta.applied_local_digest) : util.ZERO_HASH,
     }
+    // Exclude scrubMeta.pageCount (restart-dependent); canonical pageCount comes from db2Info.
     const scrubMeta = {
       nextPage: this.scrubNextPage,
       cycleEnd: this.scrubCycleEnd,
       cmdCount: this.scrubCmdCount,
-      pageCount: this.scrubPageCount,
     }
     const local = {
       session,
@@ -238,6 +255,8 @@ class RepairEngine extends MonsterEngine {
       boundarySyncQc: syncQc,
       blocked: true,
       report: null,
+      reportCids: new Set(),
+      reportAcked: false,
       timer: null,
     }
     this.localRepair = local
@@ -372,9 +391,15 @@ class RepairEngine extends MonsterEngine {
           this.view !== local.session.view || this.leader !== local.session.leader) {
         return
       }
+      const cid = this.nextRpcCid()
+      local.reportCids.add(cid)
+      if (local.reportCids.size > 32) {
+        const oldest = local.reportCids.values().next().value
+        local.reportCids.delete(oldest)
+      }
       this.send(local.session.leader, {
         type: 'repair_report',
-        cid: this.nextRpcCid(),
+        cid,
         session: local.session,
         report: local.report,
       })
@@ -413,6 +438,33 @@ class RepairEngine extends MonsterEngine {
     this._evaluateManifest()
   }
 
+  _reportMatchesVerified(r, verified) {
+    return r.receipt.seq === verified.receipt.seq &&
+      util.asBuffer(r.receipt.entryHash).equals(verified.receipt.entryHash) &&
+      util.asBuffer(r.receipt.localDigest).equals(verified.receipt.localDigest) &&
+      r.scrubMeta.nextPage === verified.scrubMeta.nextPage &&
+      r.scrubMeta.cycleEnd === verified.scrubMeta.cycleEnd &&
+      r.scrubMeta.cmdCount === verified.scrubMeta.cmdCount &&
+      r.db2Info.pageCount === verified.db2.pageCount &&
+      r.db2Info.pageSize === verified.db2.pageSize &&
+      r.db2Info.autoVacuum === verified.db2.autoVacuum &&
+      util.asBuffer(r.db2GroupHashes).equals(verified.db2.hashes)
+  }
+
+  _notifyDissenter(donor, peerId) {
+    const proof = {
+      type: 'repair_nominee',
+      session: donor.session,
+      boundarySyncQc: donor.boundarySyncQc,
+      manifestQc: donor.manifestQc,
+    }
+    if (peerId === this.id) {
+      this._handleRepairNominee(proof)
+    } else {
+      this.send(peerId, proof)
+    }
+  }
+
   _evaluateManifest() {
     const donor = this.donor
     if (!donor || !donor.boundarySyncQc) { return }
@@ -435,16 +487,15 @@ class RepairEngine extends MonsterEngine {
     donor.verified = verified
     donor.phase = PHASE_READY
 
-    // Identify any survivor whose signed report disagreed with >= f+1 DB2 consensus (nominee chaining).
-    donor.nominee = null
+    // Notify EVERY survivor whose signed report disagreed with >= b+1 consensus using a
+    // self-verifiable RepairManifestQC proof (prevents Byzantine kill-switch and nominee masking!).
     for (const [id, r] of donor.reports) {
-      const db2Match = r.db2Info.pageCount === verified.db2.pageCount &&
-        r.db2Info.pageSize === verified.db2.pageSize &&
-        r.db2Info.autoVacuum === verified.db2.autoVacuum &&
-        util.asBuffer(r.db2GroupHashes).equals(verified.db2.hashes)
-      if (!db2Match) {
-        donor.nominee = id
-        break
+      if (!this._reportMatchesVerified(r, verified)) {
+        donor.dissenters.add(id)
+        if (!donor.notifiedDissenters.has(id)) {
+          donor.notifiedDissenters.add(id)
+          this._notifyDissenter(donor, id)
+        }
       }
     }
   }
@@ -454,6 +505,9 @@ class RepairEngine extends MonsterEngine {
     this.repairDb1.release(session)
     this.repairDb2.release(session)
     if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) {
+      if (this.localRepair.report) {
+        this.lastLocalReport = { session: this.localRepair.session, report: this.localRepair.report }
+      }
       this.executor.cancel(this.localRepair.timer)
       this.executor.cancel(this.reportRetryTimer)
       this.reportRetryTimer = null
@@ -467,6 +521,11 @@ class RepairEngine extends MonsterEngine {
     if (!donor) { return }
     this.donor = null
     this.executor.cancel(donor.timer)
+    if (installed && donor.manifestQc && donor.dissenters.size > 0) {
+      for (const peerId of donor.dissenters) {
+        this._notifyDissenter(donor, peerId)
+      }
+    }
     const sig = C.signRepairControl('repair_release', donor.session, this.secretKey)
     this.broadcast({
       type: 'repair_release',
@@ -475,10 +534,6 @@ class RepairEngine extends MonsterEngine {
       sig,
     })
     this._releaseLocal(donor.session)
-    if (installed && donor.nominee !== null && this.state === LEADER) {
-      this.nextRepairNominee = donor.nominee
-      this.executor.enqueue(() => this.pumpLeader())
-    }
   }
 
   // --- Repair Network RPC Dispatch ---
@@ -494,6 +549,7 @@ class RepairEngine extends MonsterEngine {
       case 'repair_installed': return this._onRepairInstalled(msg)
       case 'repair_cancel': return this._onRepairCancel(msg)
       case 'repair_release': return this._onRepairRelease(msg)
+      case 'repair_nominee': return this._onRepairNominee(msg)
       case 'repair_ack':
       case 'repair_err':
         return // Benign late repair reply after RepairTarget/RepairInstalled closed.
@@ -537,8 +593,8 @@ class RepairEngine extends MonsterEngine {
       this._repairErr(msg.from, msg.cid, failed('invalid repair_request signature', Err.SIG_INVALID))
       return
     }
-    if (this.repair.repairPages === 0) {
-      this._repairErr(msg.from, msg.cid, failed('online repair is disabled', Err.REPAIR_FAILED))
+    if (this.repair.repairPages === 0 || msg.repairPages !== this.repair.repairPages) {
+      this._repairErr(msg.from, msg.cid, failed('online repair disabled or repairPages mismatch', Err.REPAIR_FAILED))
       return
     }
     if (this.state !== LEADER) {
@@ -574,13 +630,15 @@ class RepairEngine extends MonsterEngine {
     this.donor = {
       session: candidate,
       pages: msg.repairPages,
+      requestSig: Buffer.from(util.asBuffer(msg.sig)),
       phase: PHASE_DRAINING,
       boundary: null,
       boundarySyncQc: null,
       reports: new Map(),
       manifestQc: null,
       verified: null,
-      nominee: null,
+      dissenters: new Set(),
+      notifiedDissenters: new Set(),
       timer,
     }
     this.send(msg.from, {
@@ -596,7 +654,8 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
-      this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: true })
+      const sig = C.signRepairReportAck(msg.cid, msg.session, true, this.secretKey)
+      this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: true, sig })
       return
     }
     if (msg.report.from !== msg.from) {
@@ -604,12 +663,25 @@ class RepairEngine extends MonsterEngine {
       return
     }
     this._recordSignedReport(msg.report)
-    this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: false })
+    const sig = C.signRepairReportAck(msg.cid, msg.session, false, this.secretKey)
+    this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: false, sig })
   }
 
   _onRepairReportAck(msg) {
-    if (!this.localRepair || !msg.session || !utilr.sameSession(this.localRepair.session, msg.session)) { return }
-    if (msg.from !== this.localRepair.session.leader) { return }
+    if (!util.isCid(msg.cid) || !msg.session || typeof msg.stale !== 'boolean') {
+      this.warn(failed(`repair_report_ack from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
+      return
+    }
+    if (!this.localRepair || !utilr.sameSession(this.localRepair.session, msg.session)) { return }
+    if (msg.from !== this.localRepair.session.leader || !this.localRepair.reportCids.has(msg.cid)) {
+      this.warn(failed(`repair_report_ack from ${msg.from} failed sender or cid check`, Err.RPC_ILLEGAL))
+      return
+    }
+    const pk = this.pubKeys.get(msg.from)
+    if (!C.verifyRepairReportAck(msg.cid, msg.session, msg.stale, msg.sig, pk)) {
+      this.warn(failed(`invalid repair_report_ack signature from ${msg.from}`, Err.SIG_INVALID))
+      return
+    }
     if (msg.stale) {
       this._releaseLocal(this.localRepair.session)
       return
@@ -622,6 +694,11 @@ class RepairEngine extends MonsterEngine {
   _onRepairStatus(msg) {
     if (!util.isCid(msg.cid)) {
       this.warn(failed(`repair_status from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
+    const pk = this.pubKeys.get(msg.from)
+    if (!C.verifyRepairStatus(msg.view, msg.attempt, msg.sig, pk)) {
+      this._repairErr(msg.from, msg.cid, failed('invalid repair_status signature', Err.SIG_INVALID))
       return
     }
     if (this.state !== LEADER) {
@@ -758,6 +835,37 @@ class RepairEngine extends MonsterEngine {
       return
     }
     this._releaseLocal(msg.session)
+  }
+
+  _onRepairNominee(msg) {
+    if (!msg.session || !msg.boundarySyncQc || !msg.manifestQc) {
+      this.warn(failed(`repair_nominee from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
+      return
+    }
+    this._handleRepairNominee(msg)
+  }
+
+  _handleRepairNominee(msg) {
+    if (this.stopped || this.fatalError || this.repairState !== Err.REPAIR_NONE) { return }
+    const verified = C.verifyRepairManifestQc(
+      msg.manifestQc, msg.session, msg.boundarySyncQc, this.pubKeys, this.quorum,
+    )
+    if (!verified) {
+      this.warn(failed('invalid RepairManifestQC in repair_nominee', Err.QC_INVALID))
+      return
+    }
+    let myReport = null
+    if (this.localRepair && utilr.sameSession(this.localRepair.session, msg.session) && this.localRepair.report) {
+      myReport = this.localRepair.report
+    } else if (this.lastLocalReport && utilr.sameSession(this.lastLocalReport.session, msg.session)) {
+      myReport = this.lastLocalReport.report
+    }
+    if (!myReport) { return }
+    // Only self-fence if our OWN locally computed RepairReport truly disagreed with >= b+1 survivors!
+    if (this._reportMatchesVerified(myReport, verified)) { return }
+    this._releaseLocal(msg.session)
+    this._persistRepairState(Err.REPAIR_OUTSIDE)
+    this.fatal(this.repairError(Err.REPAIR_OUTSIDE))
   }
 }
 

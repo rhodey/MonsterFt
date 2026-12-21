@@ -39,7 +39,34 @@ export interface SyncQC {
   localDigest: Buffer | null
   signatures: Array<[string, Buffer]>
   entryView?: bigint
+  prevHash?: Buffer
+  prevDigest?: Buffer
   patchsetHash?: Buffer
+}
+
+export interface PrepareQC {
+  kind: 'prepare'
+  view: bigint
+  seq: bigint
+  prevHash: Buffer
+  prevDigest: Buffer
+  entryHash: Buffer
+  signatures: Array<[string, Buffer]>
+}
+
+export interface TimeoutQC {
+  kind: 'timeout'
+  view: bigint
+  highQc: PrepareQC | null
+  votes: Array<[string, [bigint, bigint, Buffer] | null, Buffer]>
+}
+
+export interface RepairManifestQC {
+  receipt: { seq: bigint; entryHash: Buffer; localDigest: Buffer }
+  scrubMeta: { nextPage: number; cycleEnd: number; cmdCount: bigint }
+  db2Info: { pageSize: number; pageCount: number; autoVacuum: number; repairPages: number }
+  sharedHashes: Buffer
+  signers: Array<{ from: string; sig: Buffer; diffs: Array<[number, Buffer]> }>
 }
 
 export interface NoQuorumProof {
@@ -252,9 +279,55 @@ export declare function verifySyncQc(
   cmdSeq: bigint,
   outcomes: Array<PromiseSettledResult<unknown>>,
   syncQc: SyncQC,
+  items?: Uint8Array[] | null,
 ): boolean
+export declare function verifyPrepareQc(qc: PrepareQC, pubKeys: Map<string, Buffer>, quorum: number): boolean
+export declare function verifyTimeoutQc(tqc: TimeoutQC, pubKeys: Map<string, Buffer>, quorum: number): boolean
+export declare function verifyNoQuorumProof(proof: NoQuorumProof, pubKeys: Map<string, Buffer>, quorum: number): boolean
+export declare function buildRepairManifestQc(
+  signedReports: unknown[],
+  session: Record<string, unknown>,
+  pubKeys: Map<string, Buffer>,
+  quorum: number,
+): RepairManifestQC | null
+export declare function verifyRepairManifestQc(
+  manifestQc: RepairManifestQC,
+  session: Record<string, unknown>,
+  boundarySyncQc: SyncQC,
+  pubKeys: Map<string, Buffer>,
+  quorum: number,
+): {
+  receipt: { seq: bigint; entryHash: Buffer; localDigest: Buffer }
+  scrubMeta: { nextPage: number; cycleEnd: number; cmdCount: bigint }
+  db1Donors: string[]
+  db2: {
+    pageSize: number
+    pageCount: number
+    autoVacuum: number
+    repairPages: number
+    hashes: Buffer
+    groupDonors: string[][]
+  }
+} | null
 export declare function defaultQuorum(n: number): number
 export declare function validateQuorum(n: number, quorum: number): number
 export declare function byzantineTolerance(n: number, quorum: number): number
 export declare function crashTolerance(n: number, quorum: number): number
 export declare function leaderOf(nodes: string[], view: bigint): string
+
+export declare class BftEngine {
+  constructor(host: Record<string, unknown>, opts?: Record<string, unknown>)
+}
+export declare class MonsterEngine extends BftEngine {
+  constructor(host: Record<string, unknown>, opts?: Record<string, unknown>)
+}
+export declare class RepairEngine extends MonsterEngine {
+  constructor(host: Record<string, unknown>, opts?: Record<string, unknown>)
+}
+
+export declare function tcpServer(
+  options: Record<string, unknown>,
+  onConnection: (conn: unknown) => void,
+  onError?: (err: Error, conn: unknown) => void,
+): Promise<unknown>
+export declare function tcpClient(options: Record<string, unknown>): Promise<unknown>

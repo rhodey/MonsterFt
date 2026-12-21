@@ -342,6 +342,12 @@ class MonsterNode extends EventEmitter {
         if (this._activeTurn) { this._activeTurn.applyTasks.push(task) }
         else { this._launchApply(task) }
       },
+      commitApply: (seq, entryHash) => {
+        this.applyRunner.commitStaged(seq, entryHash)
+      },
+      rollbackApply: () => {
+        this.applyRunner.rollbackStaged()
+      },
       runAsync: (fn) => {
         if (this._activeTurn) { this._activeTurn.asyncTasks.push(fn) }
         else { this._launchAsync(fn) }
@@ -656,7 +662,7 @@ class MonsterNode extends EventEmitter {
         throw illegal('data must be non-empty array of buffers')
       }
     }
-    if (commandBytes(items) > wire.maxFrameBytes()) {
+    if (commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
       throw illegal('command items exceed frame limit')
     }
     return this._clientCall('append', { items })

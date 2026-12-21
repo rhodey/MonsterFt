@@ -4,7 +4,9 @@ import * as wire from './wire.js'
 import {
   HASH_BYTES,
   asBuffer,
+  defaultQuorum,
   hash,
+  isCid,
   isHash,
   isNonNegSeq,
   isSeq,
@@ -21,6 +23,46 @@ const SIGNATURE_BYTES = sodium.crypto_sign_BYTES // 64
 const DOMAIN_PREFIX = 'monsterft:bft:v1:'
 const ENTRY_DOMAIN = Buffer.from('monsterft:entry:v1\0')
 const CMD_DIGEST_DOMAIN = Buffer.from('monsterft:cmd:v1\0')
+const OUTCOMES_DOMAIN = Buffer.from('monsterft:outcomes:v1\0')
+
+function isSafeQuorum(pubKeys, quorum) {
+  return Boolean(
+    pubKeys instanceof Map &&
+    pubKeys.size >= 4 &&
+    Number.isSafeInteger(quorum) &&
+    quorum <= pubKeys.size &&
+    2 * quorum - pubKeys.size >= 2,
+  )
+}
+
+function canonicalizeValue(value) {
+  if (value === null || typeof value !== 'object' ||
+      value instanceof Uint8Array || value instanceof Date || value instanceof RegExp) {
+    return value
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue)
+  }
+  if (value instanceof Map) {
+    const out = new Map()
+    for (const [k, v] of value.entries()) {
+      out.set(canonicalizeValue(k), canonicalizeValue(v))
+    }
+    return out
+  }
+  if (value instanceof Set) {
+    const out = new Set()
+    for (const item of value.values()) {
+      out.add(canonicalizeValue(item))
+    }
+    return out
+  }
+  const sorted = {}
+  for (const key of Object.keys(value).sort()) {
+    sorted[key] = canonicalizeValue(value[key])
+  }
+  return sorted
+}
 
 function generateKeyPair(seed = null) {
   let kp
@@ -92,7 +134,7 @@ function entryHash(seq, entryView, prevHash, prevDigest, entry) {
 }
 
 function digestOutcomes(outcomesWire) {
-  return hash(wire.encodePayload(outcomesWire))
+  return hash(Buffer.concat([OUTCOMES_DOMAIN, wire.encodePayload(canonicalizeValue(outcomesWire))]))
 }
 
 function digestCmd(entryView, seq, hashOfEntry, patchsetHash, outcomesHash) {
@@ -214,6 +256,7 @@ function buildPrepareQc(view, seq, prevHash, prevDigest, hashOfEntry, sigMap) {
 }
 
 function verifyPrepareQc(qc, pubKeys, quorum) {
+  if (!isSafeQuorum(pubKeys, quorum)) { return false }
   if (!qc || typeof qc !== 'object' || qc.kind !== 'prepare') { return false }
   if (!isView(qc.view) || !isNonNegSeq(qc.seq) || !isHash(qc.prevHash) ||
       !isHash(qc.prevDigest) || !isHash(qc.entryHash)) { return false }
@@ -248,6 +291,7 @@ function buildSyncQc(view, seq, hashOfEntry, localDigest, sigMap) {
 }
 
 function verifySyncQc(qc, pubKeys, quorum) {
+  if (!isSafeQuorum(pubKeys, quorum)) { return false }
   if (!qc || typeof qc !== 'object' || qc.kind !== 'sync') { return false }
   if (!isView(qc.view) || !isNonNegSeq(qc.seq) || !isHash(qc.entryHash)) { return false }
   if (qc.localDigest !== null && !isHash(qc.localDigest)) { return false }
@@ -258,6 +302,7 @@ function verifySyncQc(qc, pubKeys, quorum) {
 }
 
 function verifyNoQuorumProof(proof, pubKeys, quorum) {
+  if (!isSafeQuorum(pubKeys, quorum)) { return false }
   if (!proof || typeof proof !== 'object' || proof.kind !== 'no_quorum') { return false }
   if (!isView(proof.view) || !isNonNegSeq(proof.seq) || !isHash(proof.entryHash)) { return false }
   if (!Array.isArray(proof.votes)) { return false }
@@ -311,6 +356,7 @@ function buildTimeoutQc(view, voteEntries, highestQc) {
 }
 
 function verifyTimeoutQc(tqc, pubKeys, quorum) {
+  if (!isSafeQuorum(pubKeys, quorum)) { return false }
   if (!tqc || typeof tqc !== 'object' || tqc.kind !== 'timeout') { return false }
   if (!isView(tqc.view) || !Array.isArray(tqc.votes) || tqc.votes.length < quorum) { return false }
   const seen = new Set()
@@ -384,7 +430,8 @@ function outcomesToCanonicalWire(outcomes) {
 
 function verifyClientSyncQc(peers, quorum, cmdSeq, entryView, entryHashBuf, patchsetHash, outcomesWire, syncQc) {
   const { nodes, pubKeys } = normalizePeers(peers)
-  const q = quorum ?? (nodes.length - Math.floor((nodes.length - 1) / 3))
+  const q = quorum ?? defaultQuorum(nodes.length)
+  if (!isSafeQuorum(pubKeys, q)) { return false }
   if (!verifySyncQc(syncQc, pubKeys, q)) { return false }
   if (syncQc.seq !== cmdSeq) { return false }
   if (!asBuffer(syncQc.entryHash).equals(asBuffer(entryHashBuf))) { return false }
@@ -393,16 +440,32 @@ function verifyClientSyncQc(peers, quorum, cmdSeq, entryView, entryHashBuf, patc
   return syncQc.localDigest !== null && asBuffer(syncQc.localDigest).equals(expected)
 }
 
-function verifyClientReceipt(peers, quorum, cmdSeq, outcomes, syncQc) {
+function verifyClientReceipt(peers, quorum, cmdSeq, outcomes, syncQc, items = null) {
   try {
     if (!syncQc || typeof syncQc !== 'object') { return false }
     if (!isNonNegSeq(cmdSeq) || !isView(syncQc.entryView) || !isHash(syncQc.patchsetHash)) {
       return false
     }
     const { nodes, pubKeys } = normalizePeers(peers)
-    const q = quorum ?? (nodes.length - Math.floor((nodes.length - 1) / 3))
+    const q = quorum ?? defaultQuorum(nodes.length)
+    if (!isSafeQuorum(pubKeys, q)) { return false }
     if (!verifySyncQc(syncQc, pubKeys, q)) { return false }
     if (syncQc.seq !== cmdSeq) { return false }
+    if (items !== null && items !== undefined) {
+      if (!Array.isArray(items) || items.length === 0 ||
+          !items.every((item) => item instanceof Uint8Array)) {
+        return false
+      }
+      if (!isHash(syncQc.prevHash) || !isHash(syncQc.prevDigest)) { return false }
+      const expectedEntry = wire.encodePayload({
+        type: 'cmd',
+        items: items.map((b) => Buffer.from(asBuffer(b))),
+      })
+      const expectedEntryHash = entryHash(
+        cmdSeq, syncQc.entryView, syncQc.prevHash, syncQc.prevDigest, expectedEntry,
+      )
+      if (!asBuffer(syncQc.entryHash).equals(expectedEntryHash)) { return false }
+    }
     const canonical = outcomesToCanonicalWire(outcomes)
     if (canonical === null) { return false }
     const outHash = digestOutcomes(canonical)
@@ -441,6 +504,34 @@ function verifyHeartbeat(view, commitSeq, commitHash, sig, publicKey) {
   ], sig, publicKey)
 }
 
+function signHeartbeatAck(view, commitSeq, secretKey) {
+  return signPayload('heartbeat_ack', [view, commitSeq], secretKey)
+}
+
+function verifyHeartbeatAck(view, commitSeq, sig, publicKey) {
+  if (!isView(view) || !isSeq(commitSeq)) { return false }
+  return verifyPayload('heartbeat_ack', [view, commitSeq], sig, publicKey)
+}
+
+function signCatchupForgot(cid, toSeq, secretKey) {
+  return signPayload('catchup_forgot', [cid, toSeq], secretKey)
+}
+
+function verifyCatchupForgot(cid, toSeq, sig, publicKey) {
+  if (!isCid(cid) || !isNonNegSeq(toSeq)) { return false }
+  return verifyPayload('catchup_forgot', [cid, toSeq], sig, publicKey)
+}
+
+function signForwardErr(cid, view, code, secretKey) {
+  return signPayload('forward_err', [cid, view, code ?? null], secretKey)
+}
+
+function verifyForwardErr(cid, view, code, sig, publicKey) {
+  if (!isCid(cid) || !isView(view)) { return false }
+  if (code !== null && code !== undefined && !Number.isSafeInteger(code)) { return false }
+  return verifyPayload('forward_err', [cid, view, code ?? null], sig, publicKey)
+}
+
 // --- Layer 3: Repair Cryptographic Signatures & ManifestQC ---
 function sessionFields(session) {
   return [
@@ -464,11 +555,32 @@ function verifyRepairRequest(view, attempt, repairPages, sig, publicKey) {
   return verifyPayload('repair_request', [view, attempt, repairPages], sig, publicKey)
 }
 
+function signRepairStatus(view, attempt, secretKey) {
+  return signPayload('repair_status', [view, attempt], secretKey)
+}
+
+function verifyRepairStatus(view, attempt, sig, publicKey) {
+  if (!isView(view) || typeof attempt !== 'string') { return false }
+  return verifyPayload('repair_status', [view, attempt], sig, publicKey)
+}
+
+function signRepairReportAck(cid, session, stale, secretKey) {
+  return signPayload('repair_report_ack', [cid, sessionFields(session), Boolean(stale)], secretKey)
+}
+
+function verifyRepairReportAck(cid, session, stale, sig, publicKey) {
+  if (!isCid(cid) || !session || typeof session.target !== 'string' || typeof session.attempt !== 'string' ||
+      typeof session.leader !== 'string' || !isView(session.view) || typeof stale !== 'boolean') {
+    return false
+  }
+  return verifyPayload('repair_report_ack', [cid, sessionFields(session), stale], sig, publicKey)
+}
+
 function repairReportFields(session, receipt, scrubMeta, db2Info, db2GroupHashes) {
   return [
     sessionFields(session),
     [receipt.seq, asBuffer(receipt.entryHash), asBuffer(receipt.localDigest)],
-    [scrubMeta.nextPage, scrubMeta.cycleEnd, scrubMeta.cmdCount, scrubMeta.pageCount],
+    [scrubMeta.nextPage, scrubMeta.cycleEnd, scrubMeta.cmdCount],
     [db2Info.pageSize, db2Info.pageCount, db2Info.autoVacuum, db2Info.repairPages],
     asBuffer(db2GroupHashes),
   ]
@@ -479,8 +591,7 @@ function isValidScrubMeta(m) {
     m && typeof m === 'object' &&
     Number.isSafeInteger(m.nextPage) && m.nextPage >= 1 &&
     Number.isSafeInteger(m.cycleEnd) && m.cycleEnd >= 0 &&
-    typeof m.cmdCount === 'bigint' && m.cmdCount >= 0n &&
-    Number.isSafeInteger(m.pageCount) && m.pageCount >= 1,
+    typeof m.cmdCount === 'bigint' && m.cmdCount >= 0n,
   )
 }
 
@@ -544,9 +655,10 @@ function verifyRepairControl(tag, session, sig, publicKey) {
 }
 
 // Build a deduplicated RepairManifestQC (ONE shared db2GroupHashes buffer + per-signer
-// compact { from, sig, diffs } tuples) once >= f+1 signed reports agree on context and every group.
+// compact { from, sig, diffs } tuples) once >= b+1 (2Q - N) signed reports agree on context and every group.
 function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
-  const required = pubKeys.size - quorum + 1
+  if (!isSafeQuorum(pubKeys, quorum)) { return null }
+  const required = 2 * quorum - pubKeys.size
   const valid = []
   const seen = new Set()
   for (const r of signedReports) {
@@ -564,7 +676,11 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
         entryHash: Buffer.from(asBuffer(r.receipt.entryHash)),
         localDigest: Buffer.from(asBuffer(r.receipt.localDigest)),
       },
-      scrubMeta: { ...r.scrubMeta },
+      scrubMeta: {
+        nextPage: r.scrubMeta.nextPage,
+        cycleEnd: r.scrubMeta.cycleEnd,
+        cmdCount: r.scrubMeta.cmdCount,
+      },
       db2Info: { ...r.db2Info },
       db2GroupHashes: Buffer.from(asBuffer(r.db2GroupHashes)),
       sig: Buffer.from(asBuffer(r.sig)),
@@ -574,7 +690,7 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
 
   const ctxKey = (r) => wire.encodePayload([
     r.receipt.seq, r.receipt.entryHash, r.receipt.localDigest,
-    r.scrubMeta.nextPage, r.scrubMeta.cycleEnd, r.scrubMeta.cmdCount, r.scrubMeta.pageCount,
+    r.scrubMeta.nextPage, r.scrubMeta.cycleEnd, r.scrubMeta.cmdCount,
     r.db2Info.pageSize, r.db2Info.pageCount, r.db2Info.autoVacuum, r.db2Info.repairPages,
   ]).toString('hex')
 
@@ -585,57 +701,63 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
     if (!list) { list = []; byCtx.set(k, list) }
     list.push(r)
   }
-  let matching = null
-  for (const list of byCtx.values()) {
-    if (list.length >= required) { matching = list; break }
-  }
-  if (!matching) { return null }
 
-  const ref = matching[0]
-  const groupCount = Math.ceil(ref.db2Info.pageCount / ref.db2Info.repairPages)
-  const sharedHashes = Buffer.allocUnsafe(groupCount * HASH_BYTES)
+  // Sort candidate buckets descending by size and try every bucket with >= b + 1 reports.
+  const buckets = [...byCtx.values()]
+    .filter((list) => list.length >= required)
+    .sort((a, b) => b.length - a.length)
 
-  for (let g = 0; g < groupCount; g++) {
-    const counts = new Map()
-    for (const r of matching) {
-      const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
-      const hex = h.toString('hex')
-      let entry = counts.get(hex)
-      if (!entry) { entry = { hash: h, count: 0 }; counts.set(hex, entry) }
-      entry.count++
-    }
-    let winner = null
-    for (const entry of counts.values()) {
-      if (entry.count >= required) { winner = entry; break }
-    }
-    if (!winner) { return null }
-    winner.hash.copy(sharedHashes, g * HASH_BYTES)
-  }
+  for (const matching of buckets) {
+    const ref = matching[0]
+    const groupCount = Math.ceil(ref.db2Info.pageCount / ref.db2Info.repairPages)
+    const sharedHashes = Buffer.allocUnsafe(groupCount * HASH_BYTES)
+    let ok = true
 
-  const signers = [...matching]
-    .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))
-    .map((r) => {
-      const diffs = []
-      for (let g = 0; g < groupCount; g++) {
+    for (let g = 0; g < groupCount; g++) {
+      const counts = new Map()
+      for (const r of matching) {
         const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
-        const shared = sharedHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
-        if (!h.equals(shared)) {
-          diffs.push([g, Buffer.from(h)])
-        }
+        const hex = h.toString('hex')
+        let entry = counts.get(hex)
+        if (!entry) { entry = { hash: h, count: 0 }; counts.set(hex, entry) }
+        entry.count++
       }
-      return { from: r.from, sig: r.sig, diffs }
-    })
+      let winner = null
+      for (const entry of counts.values()) {
+        if (entry.count >= required) { winner = entry; break }
+      }
+      if (!winner) { ok = false; break }
+      winner.hash.copy(sharedHashes, g * HASH_BYTES)
+    }
+    if (!ok) { continue }
 
-  return {
-    receipt: ref.receipt,
-    scrubMeta: ref.scrubMeta,
-    db2Info: ref.db2Info,
-    sharedHashes,
-    signers,
+    const signers = [...matching]
+      .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))
+      .map((r) => {
+        const diffs = []
+        for (let g = 0; g < groupCount; g++) {
+          const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
+          const shared = sharedHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
+          if (!h.equals(shared)) {
+            diffs.push([g, Buffer.from(h)])
+          }
+        }
+        return { from: r.from, sig: r.sig, diffs }
+      })
+
+    return {
+      receipt: ref.receipt,
+      scrubMeta: ref.scrubMeta,
+      db2Info: ref.db2Info,
+      sharedHashes,
+      signers,
+    }
   }
+  return null
 }
 
 function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, quorum) {
+  if (!isSafeQuorum(pubKeys, quorum)) { return null }
   if (!manifestQc || typeof manifestQc !== 'object') { return null }
   if (!verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
   if (boundarySyncQc.seq !== session.seq || !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
@@ -654,7 +776,7 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
   if (!sharedBuf || sharedBuf.length !== groupCount * HASH_BYTES) { return null }
   if (!Array.isArray(signers)) { return null }
 
-  const required = pubKeys.size - quorum + 1
+  const required = 2 * quorum - pubKeys.size
   if (signers.length < required) { return null }
 
   const seen = new Set()
@@ -708,7 +830,11 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
       entryHash: Buffer.from(asBuffer(receipt.entryHash)),
       localDigest: Buffer.from(asBuffer(receipt.localDigest)),
     },
-    scrubMeta: { ...scrubMeta },
+    scrubMeta: {
+      nextPage: scrubMeta.nextPage,
+      cycleEnd: scrubMeta.cycleEnd,
+      cmdCount: scrubMeta.cmdCount,
+    },
     db1Donors: validDonors.sort(),
     db2: {
       ...db2Info,
@@ -757,8 +883,18 @@ export {
   verifyPropose,
   signHeartbeat,
   verifyHeartbeat,
+  signHeartbeatAck,
+  verifyHeartbeatAck,
+  signCatchupForgot,
+  verifyCatchupForgot,
+  signForwardErr,
+  verifyForwardErr,
   signRepairRequest,
   verifyRepairRequest,
+  signRepairStatus,
+  verifyRepairStatus,
+  signRepairReportAck,
+  verifyRepairReportAck,
   signRepairReport,
   verifyRepairReport,
   signRepairReadDb1Log,

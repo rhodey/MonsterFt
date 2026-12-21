@@ -351,29 +351,66 @@ function removeRepairMarker(base) {
   syncDirectory(filename)
 }
 
-function readPreservedBftState(base) {
+function isValidPreservedState(st, { pubKeys = null, quorum = null, boundaryView = null } = {}) {
+  if (!st || typeof st !== 'object') { return false }
+  if (!util.isView(st.currentView) || !util.isSeq(st.votedView) ||
+      !util.isSeq(st.votedSeq) || !util.isSeq(st.timeoutView)) {
+    return false
+  }
+  if (st.votedView > st.currentView || st.timeoutView > st.currentView) { return false }
+  if (st.votedView >= 0n) {
+    if (!util.isNonNegSeq(st.votedSeq) || !util.isHash(st.votedHash)) { return false }
+  } else if (st.votedHash !== null && st.votedHash !== undefined) {
+    return false
+  }
+  // Never preserve a corrupted high currentView above boundaryView without a verified QC justifying it.
+  if (boundaryView !== null && st.currentView > boundaryView && pubKeys && quorum) {
+    const qc = st.justifyQc
+    const justifiedByTimeout = Boolean(qc && C.verifyTimeoutQc(qc, pubKeys, quorum) && qc.view + 1n >= st.currentView)
+    const justifiedByCommit = Boolean(qc && C.verifySyncQc(qc, pubKeys, quorum) && qc.view >= st.currentView)
+    if (!justifiedByTimeout && !justifiedByCommit) { return false }
+  }
+  return true
+}
+
+function readPreservedBftState(base, opts = {}) {
   try {
     const marker = readRepairMarker(base)
     if (marker && typeof marker === 'object' && marker.preservedState) {
-      return marker.preservedState
+      if (isValidPreservedState(marker.preservedState, opts)) {
+        return marker.preservedState
+      }
+      return null
     }
   } catch {}
   const { db1 } = databasePaths(base)
   try {
     const db = new DatabaseSync(db1, { readOnly: true, readBigInts: true })
     try {
+      const check = db.prepare('PRAGMA quick_check').get()
+      if (!check || Object.values(check)[0] !== 'ok') { return null }
       const row = db.prepare(`
-        SELECT current_view, voted_view, voted_seq, voted_hash, timeout_view
+        SELECT current_view, voted_view, voted_seq, voted_hash, timeout_view, commit_qc, last_timeout_qc
         FROM bft_state WHERE id = 1
       `).get()
       if (!row) { return null }
-      return {
+      let justifyQc = null
+      try {
+        if (row.last_timeout_qc !== null && row.last_timeout_qc !== undefined) {
+          justifyQc = wire.decodePayload(Buffer.from(util.asBuffer(row.last_timeout_qc)))
+        } else if (row.commit_qc !== null && row.commit_qc !== undefined) {
+          justifyQc = wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
+        }
+      } catch {}
+      const candidate = {
         currentView: row.current_view,
         votedView: row.voted_view,
         votedSeq: row.voted_seq,
         votedHash: row.voted_hash === null ? null : Buffer.from(util.asBuffer(row.voted_hash)),
         timeoutView: row.timeout_view,
+        justifyQc,
       }
+      return isValidPreservedState(candidate, opts) ? candidate : null
     } finally { db.close() }
   } catch {
     return null
@@ -542,6 +579,7 @@ async function finalizeRepair(base, {
           repair_state = 0,
           pending_cmd_seq = NULL,
           applied_local_digest = ?,
+          applied_patchset_hash = NULL,
           scrub_next_page = ?,
           scrub_cycle_end = ?,
           scrub_cmd_count = ?,
@@ -556,17 +594,20 @@ async function finalizeRepair(base, {
         scrubMeta.nextPage,
         scrubMeta.cycleEnd,
         scrubMeta.cmdCount,
-        scrubMeta.pageCount,
+        db2.pageCount,
       ).changes
       if (metaChanges !== 1n) { repairFailed('DB1 monsterft_meta row is missing') }
 
-      const view = preservedState && preservedState.currentView > boundarySyncQc.view
-        ? preservedState.currentView
+      const safePreserved = isValidPreservedState(preservedState) ? preservedState : null
+      const view = safePreserved && safePreserved.currentView > boundarySyncQc.view
+        ? safePreserved.currentView
         : boundarySyncQc.view
-      const votedView = preservedState ? preservedState.votedView : -1n
-      const votedSeq = preservedState ? preservedState.votedSeq : -1n
-      const votedHash = preservedState?.votedHash ? util.asBuffer(preservedState.votedHash) : null
-      const timeoutView = preservedState ? preservedState.timeoutView : -1n
+      const votedView = safePreserved ? safePreserved.votedView : -1n
+      const votedSeq = safePreserved ? safePreserved.votedSeq : -1n
+      const votedHash = safePreserved?.votedHash ? util.asBuffer(safePreserved.votedHash) : null
+      // Blank-disk BFT safety: default timeout_view = boundarySyncQc.view so an amnesiac node
+      // cannot sign PrepareVote(v) after having broadcast Timeout(v) prior to disk death!
+      const timeoutView = safePreserved ? safePreserved.timeoutView : boundarySyncQc.view
       const commitQcBytes = wire.encodePayload(boundarySyncQc)
 
       const stateChanges = store.db.prepare(`
@@ -580,7 +621,9 @@ async function finalizeRepair(base, {
           locked_qc = NULL,
           commit_seq = ?,
           commit_view = ?,
-          commit_qc = ?
+          commit_qc = ?,
+          last_timeout_qc = NULL,
+          last_high_entry = NULL
         WHERE id = 1
       `).run(
         newGeneration, view, votedView, votedSeq, votedHash, timeoutView,

@@ -42,7 +42,6 @@ function makeRetentionCluster(n, opts = {}) {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: 400,
-      viewChangeTimeout: 200,
       heartbeatInterval: 60,
       retryMs: 30,
       rpcTimeout: 100,

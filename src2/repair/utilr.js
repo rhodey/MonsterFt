@@ -1,5 +1,6 @@
 import * as Err from '../error.js'
 import * as util from '../util.js'
+import * as C from '../crypto.js'
 
 const MAX_PAGE = 0xfffffffe
 
@@ -55,7 +56,7 @@ const hashCount = (hashes) => util.asBuffer(hashes).length / util.HASH_BYTES
 const hashSlice = (hashes, index) => util.asBuffer(hashes).subarray(index * 16, (index + 1) * 16)
 const hashEqualsAt = (left, right, index) => hashSlice(left, index).equals(hashSlice(right, index))
 
-function isValidRepairBegin(entry, nodes, entryView) {
+function isValidRepairBegin(entry, nodes, entryView, pubKeys = null, localRepairPages = null) {
   if (!entry || entry.type !== 'repair_begin') { return false }
   const s = entry.session
   if (!s || typeof s.target !== 'string' || typeof s.leader !== 'string' ||
@@ -67,6 +68,15 @@ function isValidRepairBegin(entry, nodes, entryView) {
   }
   if (!Number.isSafeInteger(entry.repairPages) || entry.repairPages < 1 || entry.repairPages > MAX_PAGE) {
     return false
+  }
+  if (localRepairPages !== null && (localRepairPages < 1 || entry.repairPages !== localRepairPages)) {
+    return false
+  }
+  if (pubKeys !== null) {
+    const pk = pubKeys.get(s.target)
+    if (!pk || !C.verifyRepairRequest(s.view, s.attempt, entry.repairPages, entry.requestSig, pk)) {
+      return false
+    }
   }
   return true
 }

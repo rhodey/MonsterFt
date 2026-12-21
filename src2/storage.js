@@ -35,6 +35,7 @@ function createMetaTable(db) {
       repair_state INTEGER NOT NULL,
       pending_cmd_seq INTEGER,
       applied_local_digest BLOB,
+      applied_patchset_hash BLOB,
       scrub_next_page INTEGER NOT NULL,
       scrub_cycle_end INTEGER NOT NULL,
       scrub_cmd_count INTEGER NOT NULL,
@@ -46,9 +47,9 @@ function createMetaTable(db) {
     db.prepare(`
       INSERT INTO monsterft_meta (
         id, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
-        repair_state, pending_cmd_seq, applied_local_digest,
+        repair_state, pending_cmd_seq, applied_local_digest, applied_patchset_hash,
         scrub_next_page, scrub_cycle_end, scrub_cmd_count, scrub_page_count
-      ) VALUES (1, -1, NULL, -1, NULL, 0, NULL, NULL, 1, 0, 0, 1)
+      ) VALUES (1, -1, NULL, -1, NULL, 0, NULL, NULL, NULL, 1, 0, 0, 1)
     `).run()
   }
 }
@@ -69,18 +70,41 @@ function readMeta(db) {
   if (!Number.isSafeInteger(repairState) || !VALID_STORED_REPAIR_STATES.has(repairState)) {
     throw new Err.ErrorWithCode(`monsterft_meta repair_state is corrupt (${row.repair_state})`, Err.MONSTER_CORRUPT)
   }
+  const appliedHash = row.applied_entry_hash === null ? null : util.asBuffer(row.applied_entry_hash)
+  const receiptHash = row.receipt_entry_hash === null ? null : util.asBuffer(row.receipt_entry_hash)
+  const appliedDigest = row.applied_local_digest === null ? null : util.asBuffer(row.applied_local_digest)
+  const appliedPatchset = row.applied_patchset_hash === null || row.applied_patchset_hash === undefined
+    ? null
+    : util.asBuffer(row.applied_patchset_hash)
+  const scrubNextPage = Number(row.scrub_next_page)
+  const scrubCycleEnd = Number(row.scrub_cycle_end)
+  const scrubPageCount = Number(row.scrub_page_count)
+
+  if (!util.isSeq(row.applied_seq) || !util.isSeq(row.receipt_seq) ||
+      (row.applied_seq >= 0n ? !util.isHash(appliedHash) : appliedHash !== null) ||
+      (row.receipt_seq >= 0n ? !util.isHash(receiptHash) : receiptHash !== null) ||
+      (row.pending_cmd_seq !== null && !util.isNonNegSeq(row.pending_cmd_seq)) ||
+      (appliedDigest !== null && !util.isHash(appliedDigest)) ||
+      (appliedPatchset !== null && !util.isHash(appliedPatchset)) ||
+      !Number.isSafeInteger(scrubNextPage) || scrubNextPage < 1 ||
+      !Number.isSafeInteger(scrubCycleEnd) || scrubCycleEnd < 0 ||
+      typeof row.scrub_cmd_count !== 'bigint' || row.scrub_cmd_count < 0n || row.scrub_cmd_count > util.MAX_INT ||
+      !Number.isSafeInteger(scrubPageCount) || scrubPageCount < 1) {
+    throw new Err.ErrorWithCode('monsterft_meta row has corrupt fields', Err.MONSTER_CORRUPT)
+  }
   return {
     applied_seq: row.applied_seq,
-    applied_entry_hash: util.asBuffer(row.applied_entry_hash),
+    applied_entry_hash: appliedHash,
     receipt_seq: row.receipt_seq,
-    receipt_entry_hash: util.asBuffer(row.receipt_entry_hash),
+    receipt_entry_hash: receiptHash,
     repair_state: repairState,
     pending_cmd_seq: row.pending_cmd_seq,
-    applied_local_digest: util.asBuffer(row.applied_local_digest),
-    scrub_next_page: Number(row.scrub_next_page),
-    scrub_cycle_end: Number(row.scrub_cycle_end),
+    applied_local_digest: appliedDigest,
+    applied_patchset_hash: appliedPatchset,
+    scrub_next_page: scrubNextPage,
+    scrub_cycle_end: scrubCycleEnd,
     scrub_cmd_count: row.scrub_cmd_count,
-    scrub_page_count: Number(row.scrub_page_count),
+    scrub_page_count: scrubPageCount,
   }
 }
 

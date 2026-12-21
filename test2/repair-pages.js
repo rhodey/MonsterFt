@@ -12,6 +12,7 @@ import {
   pinRepairImage,
   openRepairWriter,
   openDb1LogWriter,
+  readPreservedBftState,
   finalizeRepair,
 } from '../src2/repair/repair-pages.js'
 
@@ -146,6 +147,74 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
         rdb2.close()
       }
       t.equal(db2PinErr?.code, Err.GENERATION_DIFF, 'RepairDb2.pin rejects stale generation with GENERATION_DIFF')
+
+      // --- P5/C7: Blank-disk finalizeRepair MUST set timeout_view = boundarySyncQc.view (not -1)! ---
+      const baseBlank = path.join(dir, 'blank-target')
+      const blankPaths = databasePaths(baseBlank)
+      const bw2 = openRepairWriter(blankPaths.db2, { pageSize: imgA2.pageSize, autoVacuum: imgA2.autoVacuum }, { full: true })
+      bw2.write(imgA2.pages(1, imgA2.pageCount))
+      bw2.finish(imgA2.pageCount)
+      const sqcV4 = C.buildSyncQc(4n, 1n, h1, d1, new Map([
+        ['n0', C.signSyncVote(4n, 1n, h1, d1, kp0.secretKey)],
+        ['n1', C.signSyncVote(4n, 1n, h1, d1, kp1.secretKey)],
+        ['n2', C.signSyncVote(4n, 1n, h1, d1, kp2.secretKey)],
+      ]))
+      const blankLog = openDb1LogWriter(baseBlank)
+      blankLog.writeBatch([db1Rows[1], db1Rows[0]])
+      blankLog.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: null,
+      })
+      const blankStore = new ProtocolStore(baseBlank)
+      blankStore.open()
+      t.equal(blankStore.log.state.currentView, 4n, 'P5/C7: blank-disk currentView = boundarySyncQc.view')
+      t.equal(blankStore.log.state.timeoutView, 4n, 'P5/C7: blank-disk timeoutView = boundarySyncQc.view (prevents view-v equivocation!)')
+      t.equal(blankStore.loadMeta().scrub_page_count, imgA2.pageCount, 'C9: scrub_page_count derived canonically from db2.pageCount')
+      blankStore.close()
+
+      // --- P5/C7: readPreservedBftState rejects corrupted current_view / illegal timeout_view without QC justification! ---
+      const kp3 = C.generateKeyPair(Buffer.alloc(32, 4))
+      const { pubKeys } = C.normalizePeers({ n0: kp0.publicKey, n1: kp1.publicKey, n2: kp2.publicKey, n3: kp3.publicKey })
+
+      // 1) Corrupted current_view = 9e15 with no justifying QC -> discarded (returns null)
+      const rawDb1 = new DatabaseSync(blankPaths.db1, { readBigInts: true })
+      rawDb1.prepare('UPDATE bft_state SET current_view = ? WHERE id = 1').run(9_000_000_000_000_000n)
+      rawDb1.close()
+      t.equal(
+        readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n }),
+        null,
+        'P5/C7: corrupted current_view=9e15 without justifying QC discarded by readPreservedBftState',
+      )
+
+      // 2) Illegal timeout_view = -999 -> discarded (returns null)
+      const rawDb1b = new DatabaseSync(blankPaths.db1, { readBigInts: true })
+      rawDb1b.prepare('UPDATE bft_state SET current_view = 4, timeout_view = -999 WHERE id = 1').run()
+      rawDb1b.close()
+      t.equal(
+        readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n }),
+        null,
+        'P5/C7: illegal timeout_view=-999 discarded by readPreservedBftState',
+      )
+
+      // 3) Legitimate higher view (current_view = 5n) backed by verified TimeoutQC(4n) -> preserved!
+      const tqc4 = C.buildTimeoutQc(4n, [
+        ['n0', null, C.signTimeoutVote(4n, null, kp0.secretKey)],
+        ['n1', null, C.signTimeoutVote(4n, null, kp1.secretKey)],
+        ['n2', null, C.signTimeoutVote(4n, null, kp2.secretKey)],
+      ], null)
+      const validStore = new ProtocolStore(baseBlank)
+      const rawDb1c = new DatabaseSync(blankPaths.db1, { readBigInts: true })
+      rawDb1c.prepare('UPDATE bft_state SET current_view = 4, timeout_view = 4 WHERE id = 1').run()
+      rawDb1c.close()
+      validStore.open()
+      validStore.inTransaction(() => validStore.log.saveState({ currentView: 5n, timeoutView: 4n, lastTimeoutQc: tqc4 }))
+      validStore.close()
+      const preserved = readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n })
+      t.equal(preserved?.currentView, 5n, 'P5/C7: legitimate higher view backed by verified TimeoutQC(4) preserved')
     } finally {
       imgA2.close()
       imgB2.close()

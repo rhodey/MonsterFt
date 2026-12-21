@@ -114,6 +114,7 @@ class ApplyRunner {
     this.db = null
     this._generation = null
     this._generationGet = null
+    this._staged = null
     this._checkpointer = null
     this._work = null
     this._stopped = false
@@ -194,9 +195,22 @@ class ApplyRunner {
     }
   }
 
-  async _runTask({ entryView, seq, entryHash, items, scrub = null, repairComplete = null }) {
+  async _runTask({ entryView, seq, entryHash, items, scrub = null, deferCommit = false }) {
     const db = this.db
     const entryHashBuf = Buffer.from(util.asBuffer(entryHash))
+
+    if (this._staged !== null) {
+      if (this._staged.seq === seq && this._staged.entryHash.equals(entryHashBuf)) {
+        return {
+          receipt: this._staged.receipt,
+          outcomes: this._staged.outcomes,
+          patchsetHash: this._staged.patchsetHash,
+          alreadyApplied: false,
+          staged: true,
+        }
+      }
+      this.rollbackStaged()
+    }
 
     if (scrub) {
       // Drop clean SQLite PCache pages before BEGIN IMMEDIATE pins Page 1.
@@ -215,6 +229,7 @@ class ApplyRunner {
             outcomes: null,
             patchsetHash: null,
             alreadyApplied: true,
+            staged: false,
           }
         }
         throw new Err.ErrorWithCode('DB2 receipt hash conflicts with log entry', Err.MONSTER_CORRUPT)
@@ -252,8 +267,6 @@ class ApplyRunner {
               throw err
             }
             outcomes.push({ status: 'fulfilled', result })
-          } else if (repairComplete !== null && repairComplete !== undefined) {
-            outcomes.push({ status: 'fulfilled', result: this.id === repairComplete ? 1 : 0 })
           }
 
           const list = items ?? []
@@ -305,15 +318,37 @@ class ApplyRunner {
       const receipt = { seq, entryHash: entryHashBuf, localDigest }
       writeReceipt(db, receipt)
       this._throwIfStopped()
+
+      const wireOutcomes = outcomesToWire(outcomes, true)
+      if (deferCommit) {
+        // Hold SQLite DB2 write transaction open until SyncQC permanently commits (seq, entryHash, localDigest).
+        this._staged = {
+          seq,
+          entryHash: entryHashBuf,
+          receipt,
+          outcomes: wireOutcomes,
+          patchsetHash,
+        }
+        return {
+          receipt,
+          outcomes: wireOutcomes,
+          patchsetHash,
+          alreadyApplied: false,
+          staged: true,
+        }
+      }
+
       db.exec('COMMIT')
       this._checkpointer?.maybeFinishReset(db)
       return {
         receipt,
-        outcomes: outcomesToWire(outcomes, true),
+        outcomes: wireOutcomes,
         patchsetHash,
         alreadyApplied: false,
+        staged: false,
       }
     } catch (err) {
+      this._staged = null
       if (db.isTransaction) {
         try { db.exec('ROLLBACK') } catch {}
       }
@@ -323,6 +358,42 @@ class ApplyRunner {
       }
       throw err
     }
+  }
+
+  commitStaged(seq, entryHash) {
+    this._throwIfStopped()
+    if (!this.db) {
+      throw new Err.ErrorWithCode('ApplyRunner is not open', Err.NODE_NOT_OPEN)
+    }
+    const staged = this._staged
+    if (!staged || staged.seq !== seq || !staged.entryHash.equals(util.asBuffer(entryHash))) {
+      throw new Err.ErrorWithCode('no matching staged DB2 transaction to commit', Err.MONSTER_ILLEGAL)
+    }
+    try {
+      this.checkGeneration()
+      this.db.exec('COMMIT')
+      this._staged = null
+      this._checkpointer?.maybeFinishReset(this.db)
+    } catch (err) {
+      this._staged = null
+      if (this.db.isTransaction) {
+        try { this.db.exec('ROLLBACK') } catch {}
+      }
+      err = Err.wrapError(err)
+      if (Err.isCorruptionError(err)) {
+        throw Err.wrapError(err, Err.REPAIR_CORRUPT)
+      }
+      throw err
+    }
+  }
+
+  rollbackStaged() {
+    const staged = this._staged
+    this._staged = null
+    if (this.db && this.db.isTransaction) {
+      try { this.db.exec('ROLLBACK') } catch {}
+    }
+    return staged !== null
   }
 
   stop() {
@@ -343,6 +414,7 @@ class ApplyRunner {
       if (this.db !== null) {
         const db = this.db
         this.db = null
+        this._staged = null
         this._generation = null
         this._generationGet = null
         try {

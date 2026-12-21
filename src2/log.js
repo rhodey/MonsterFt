@@ -64,12 +64,20 @@ class BftLog {
     const votedHash = row.voted_hash === null ? null : Buffer.from(util.asBuffer(row.voted_hash))
     let lockedQc = null
     let commitQc = null
+    let lastTimeoutQc = null
+    let lastHighEntry = null
     try {
       if (row.locked_qc !== null) {
         lockedQc = wire.decodePayload(Buffer.from(util.asBuffer(row.locked_qc)))
       }
       if (row.commit_qc !== null) {
         commitQc = wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
+      }
+      if (row.last_timeout_qc !== null && row.last_timeout_qc !== undefined) {
+        lastTimeoutQc = wire.decodePayload(Buffer.from(util.asBuffer(row.last_timeout_qc)))
+      }
+      if (row.last_high_entry !== null && row.last_high_entry !== undefined) {
+        lastHighEntry = wire.decodePayload(Buffer.from(util.asBuffer(row.last_high_entry)))
       }
     } catch (err) {
       throw Err.wrapError(err, Err.LOG_CORRUPT, 'bft_state qc decode ')
@@ -78,6 +86,12 @@ class BftLog {
         !util.isSeq(row.voted_view) || !util.isSeq(row.voted_seq) ||
         !util.isSeq(row.timeout_view) || !util.isSeq(row.commit_seq) || !util.isSeq(row.commit_view)) {
       throw new Err.ErrorWithCode('bft_state row is corrupt', Err.LOG_CORRUPT)
+    }
+    if (row.voted_view >= 0n && (!util.isNonNegSeq(row.voted_seq) || !util.isHash(votedHash))) {
+      throw new Err.ErrorWithCode('bft_state voted fields are inconsistent', Err.LOG_CORRUPT)
+    }
+    if (row.commit_seq >= 0n && (!util.isView(row.commit_view) || commitQc === null)) {
+      throw new Err.ErrorWithCode('bft_state commit fields are inconsistent', Err.LOG_CORRUPT)
     }
     return {
       generation: Buffer.from(gen),
@@ -90,6 +104,8 @@ class BftLog {
       commitSeq: row.commit_seq,
       commitView: row.commit_view,
       commitQc,
+      lastTimeoutQc,
+      lastHighEntry,
     }
   }
 
@@ -120,7 +136,9 @@ class BftLog {
           locked_qc BLOB,
           commit_seq INTEGER NOT NULL,
           commit_view INTEGER NOT NULL,
-          commit_qc BLOB
+          commit_qc BLOB,
+          last_timeout_qc BLOB,
+          last_high_entry BLOB
         ) STRICT;
         CREATE TABLE IF NOT EXISTS bft_catchup_stage (
           seq INTEGER PRIMARY KEY,
@@ -139,8 +157,9 @@ class BftLog {
         db.prepare(`
           INSERT INTO bft_state (
             id, generation, current_view, voted_view, voted_seq, voted_hash,
-            timeout_view, locked_qc, commit_seq, commit_view, commit_qc
-          ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL)
+            timeout_view, locked_qc, commit_seq, commit_view, commit_qc,
+            last_timeout_qc, last_high_entry
+          ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL)
         `).run(gen)
       }
       if (initTables) { initTables(db) }
@@ -168,7 +187,8 @@ class BftLog {
       statePut: db.prepare(`
         UPDATE bft_state SET
           current_view = ?, voted_view = ?, voted_seq = ?, voted_hash = ?,
-          timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?
+          timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?,
+          last_timeout_qc = ?, last_high_entry = ?
         WHERE id = 1
       `),
     }
@@ -353,6 +373,8 @@ class BftLog {
       next.commitSeq,
       next.commitView,
       next.commitQc === null ? null : wire.encodePayload(next.commitQc),
+      next.lastTimeoutQc === null || next.lastTimeoutQc === undefined ? null : wire.encodePayload(next.lastTimeoutQc),
+      next.lastHighEntry === null || next.lastHighEntry === undefined ? null : wire.encodePayload(next.lastHighEntry),
     )
     this.state = next
   }

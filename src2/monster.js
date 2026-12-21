@@ -14,9 +14,6 @@ const failure = (message, code) => new Err.ErrorWithCode(message, code)
 function encodeCmdEntry(items, extra = {}) {
   const payload = { type: 'cmd', items }
   if (extra.scrub !== undefined && extra.scrub !== null) { payload.scrub = extra.scrub }
-  if (extra.repairComplete !== undefined && extra.repairComplete !== null) {
-    payload.repairComplete = extra.repairComplete
-  }
   return wire.encodePayload(payload)
 }
 
@@ -34,7 +31,7 @@ function decodeEntry(buf) {
   return entry
 }
 
-function validateCmdEntry(entry, nodes) {
+function validateCmdEntry(entry, _nodes) {
   if (!entry || entry.type !== 'cmd' || !Array.isArray(entry.items)) {
     throw failure('CMD entry is corrupt', Err.MONSTER_CORRUPT)
   }
@@ -44,38 +41,38 @@ function validateCmdEntry(entry, nodes) {
     }
   }
   const hasScrub = entry.scrub !== undefined && entry.scrub !== null
-  const hasRepairComplete = entry.repairComplete !== undefined && entry.repairComplete !== null
-  if (hasScrub && hasRepairComplete) {
-    throw failure('CMD entry cannot set both scrub and repairComplete', Err.MONSTER_CORRUPT)
+  if (entry.repairComplete !== undefined && entry.repairComplete !== null) {
+    throw failure('repairComplete CMD is unsupported', Err.MONSTER_CORRUPT)
   }
   if (hasScrub) {
     if (entry.items.length !== 0) { throw failure('scrub CMD must have no items', Err.MONSTER_CORRUPT) }
-    if (typeof entry.scrub !== 'object' ||
+    if (!entry.scrub || typeof entry.scrub !== 'object' ||
         !Number.isSafeInteger(entry.scrub.start) || entry.scrub.start < 1 ||
         !Number.isSafeInteger(entry.scrub.count) || entry.scrub.count < 1 ||
         !Number.isSafeInteger(entry.scrub.cycleEnd) || entry.scrub.cycleEnd > 0xfffffffe ||
         entry.scrub.start + entry.scrub.count - 1 > entry.scrub.cycleEnd) {
       throw failure('scrub range is corrupt', Err.MONSTER_CORRUPT)
     }
-  } else if (hasRepairComplete) {
-    if (entry.items.length !== 0) { throw failure('repairComplete CMD must have no items', Err.MONSTER_CORRUPT) }
-    if (typeof entry.repairComplete !== 'string' || !nodes.includes(entry.repairComplete)) {
-      throw failure('repairComplete node id is corrupt', Err.MONSTER_CORRUPT)
-    }
   } else if (entry.items.length === 0) {
     throw failure('user CMD must have at least one item', Err.MONSTER_CORRUPT)
   }
 }
 
-function commandBytes(items) {
-  return items.reduce((total, item) => total + item.byteLength + 5, 256)
+function commandBytes(items, nodeCount = 10) {
+  const overhead = Math.max(16_384, 4_096 + 512 * nodeCount)
+  return items.reduce((total, item) => total + item.byteLength + 5, overhead)
 }
 
-// Layer 2: Deterministic SQLite CMD -> Apply -> SyncVote -> SyncQC execution agreement,
+// Layer 2: Deterministic SQLite CMD -> Apply (deferred DB2 COMMIT) -> SyncVote -> SyncQC,
 // unforgeable NoQuorumProof, client forwarding with SyncQC verification, retention, drain.
 class MonsterEngine extends BftEngine {
   constructor(host, opts = {}) {
     super(host, opts)
+    this.allowNullDigest = false
+    if (this.commitQc !== null && this.commitQc.localDigest === null) {
+      throw failure('stored commit_qc missing localDigest', Err.LOG_CORRUPT)
+    }
+
     const meta = this.store.loadMeta()
     this.appliedSeq = meta.applied_seq
     this.appliedEntryHash = meta.applied_entry_hash ? Buffer.from(meta.applied_entry_hash) : null
@@ -100,17 +97,17 @@ class MonsterEngine extends BftEngine {
         entryView: record.entryView,
         entryHash: record.entryHash,
         localDigest: Buffer.from(meta.applied_local_digest),
-        patchsetHash: null,
+        patchsetHash: meta.applied_patchset_hash ? Buffer.from(meta.applied_patchset_hash) : null,
         outcomes: null,
         scrub: decoded?.scrub ?? null,
-        repairComplete: decoded?.repairComplete ?? null,
+        staged: false,
       }
     }
 
     this.pendingApply = null
-    this.commands = [] // leader queue: { to, clientId?, cid?, items, scrub?, repairComplete?, replied }
+    this.commands = [] // leader queue: { to, clientId?, cid?, items, scrub?, replied }
     this.leaderRequest = null // { view, seq, request }
-    this.forwarded = new Map() // cid -> { clientId, items, timer }
+    this.forwarded = new Map() // cid -> { clientId, items, submittedCommitSeq, timer }
     this._commitMeta = new Map() // seq -> { syncQc, disagree }
     this.draining = false
     this.drainRequests = []
@@ -144,11 +141,19 @@ class MonsterEngine extends BftEngine {
   }
 
   stop() {
+    this._rollbackStagedIfAny()
     for (const fwd of this.forwarded.values()) {
       this.executor.cancel(fwd.timer)
     }
     this.forwarded.clear()
     super.stop()
+  }
+
+  _rollbackStagedIfAny() {
+    if (this.pendingCommand?.staged) {
+      this.host.rollbackApply?.()
+      this.pendingCommand = null
+    }
   }
 
   _rejectAllPending(err) {
@@ -180,6 +185,7 @@ class MonsterEngine extends BftEngine {
   }
 
   _persistRepairState(state) {
+    this._rollbackStagedIfAny()
     this.writeMetaOne(
       'UPDATE monsterft_meta SET repair_state = ?, pending_cmd_seq = NULL WHERE id = 1',
       [state],
@@ -189,12 +195,24 @@ class MonsterEngine extends BftEngine {
     this.pendingCommand = null
   }
 
-  _advanceApplied(seq, entryHash) {
-    this.writeMetaOne(
-      'UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?, pending_cmd_seq = NULL WHERE id = 1',
-      [seq, entryHash],
-      'advance applied',
-    )
+  _advanceApplied(seq, entryHash, receipt = null) {
+    if (receipt !== null) {
+      this.writeMetaOne(
+        `UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?,
+         receipt_seq = ?, receipt_entry_hash = ?, pending_cmd_seq = NULL,
+         applied_local_digest = ?, applied_patchset_hash = ? WHERE id = 1`,
+        [seq, entryHash, seq, entryHash, receipt.localDigest, receipt.patchsetHash ?? null],
+        'advance applied with receipt',
+      )
+      this.receiptSeq = seq
+      this.receiptEntryHash = Buffer.from(entryHash)
+    } else {
+      this.writeMetaOne(
+        'UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?, pending_cmd_seq = NULL WHERE id = 1',
+        [seq, entryHash],
+        'advance applied',
+      )
+    }
     this.appliedSeq = seq
     this.appliedEntryHash = Buffer.from(entryHash)
   }
@@ -203,11 +221,48 @@ class MonsterEngine extends BftEngine {
   applyBlocked() { return false }
   isRepairSessionActive() { return false }
   nextControlEntryToPropose() { return null }
+  isValidControlEntry(msg, entry, _isLockedReproposal) {
+    this.warn(failure(`unknown control entry '${entry.type}' in propose from ${msg.from}`, Err.RPC_ILLEGAL))
+    return false
+  }
+  isValidScrubProposal(msg, _scrub, _isLockedReproposal) {
+    this.warn(failure(`unexpected scrub CMD in propose from ${msg.from} (scrubbing disabled)`, Err.RPC_ILLEGAL))
+    return false
+  }
   onPreparedControl(_row, _entry, _prepareQc) {}
   onApplyControl(_row, _entry, _syncQc) { return false }
   onCommandSynced(_row, _cmd, _syncQc) {}
   onRepairMessage(msg) {
     this.warn(failure(`unknown message type '${msg.type}' from ${msg.from}`, Err.RPC_ILLEGAL))
+  }
+
+  hasStalledClientWork() {
+    return this.forwarded.size > 0
+  }
+
+  // Strictly validate proposal payloads BEFORE storing to DB1 or signing PrepareVote.
+  isValidProposedEntry(msg, entryBuf, isLockedReproposal) {
+    if (msg.seq === 0n || entryBuf.length === 0) { return true }
+    let entry
+    try {
+      entry = decodeEntry(entryBuf)
+    } catch (err) {
+      this.warn(failure(`propose from ${msg.from} has unreadable payload: ${err.message}`, Err.RPC_ILLEGAL))
+      return false
+    }
+    if (entry.type !== 'cmd') {
+      return this.isValidControlEntry(msg, entry, isLockedReproposal)
+    }
+    try {
+      validateCmdEntry(entry, this.nodes)
+    } catch (err) {
+      this.warn(failure(`propose from ${msg.from} has illegal CMD: ${err.message}`, Err.RPC_ILLEGAL))
+      return false
+    }
+    if (entry.scrub !== undefined && entry.scrub !== null) {
+      return this.isValidScrubProposal(msg, entry.scrub, isLockedReproposal)
+    }
+    return true
   }
 
   // --- Lifecycle ---
@@ -242,7 +297,6 @@ class MonsterEngine extends BftEngine {
     this.leaderRequest = { view: this.view, seq, request }
     return encodeCmdEntry(request.items, {
       scrub: request.scrub,
-      repairComplete: request.repairComplete,
     })
   }
 
@@ -305,6 +359,15 @@ class MonsterEngine extends BftEngine {
         this._replyRequest(request, err)
       }
     }
+    // Fail-fast pending forwarded commands on view rotation instead of waiting full appendTimeout.
+    if (this.forwarded.size > 0) {
+      const viewErr = failure('view changed while command forwarded', Err.VIEW_DIFF)
+      for (const fwd of this.forwarded.values()) {
+        this.executor.cancel(fwd.timer)
+        this.host.clientReply(fwd.clientId, viewErr, null)
+      }
+      this.forwarded.clear()
+    }
   }
 
   onPrepared(row, prepareQc) {
@@ -314,8 +377,16 @@ class MonsterEngine extends BftEngine {
     // Wait for committed backlog to replay first; applyNextReady() will re-invoke onPrepared.
     if (row.seq !== this.appliedSeq + 1n) { return }
 
-    // Post-view-change empty no-op: no DB2 Apply needed.
+    // Post-view-change empty no-op: roll back any aborted staged PrepareQC at this slot, no DB2 Apply needed.
     if (row.seq > 0n && row.entry.length === 0) {
+      if (this.pendingCommand !== null && this.pendingCommand.seq === row.seq) {
+        if (this.pendingCommand.staged) {
+          this._rollbackStagedIfAny()
+        } else {
+          this.fatal(failure('prepared empty no-op conflicts with non-staged DB2 receipt', Err.MONSTER_CORRUPT))
+          return
+        }
+      }
       this.submitSyncVote(prepareQc.view, row.seq, row.entryHash, util.ZERO_HASH)
       return
     }
@@ -324,21 +395,34 @@ class MonsterEngine extends BftEngine {
     if (row.entry.length > 0) {
       entry = decodeEntry(row.entry)
       if (entry.type !== 'cmd') {
+        if (this.pendingCommand !== null && this.pendingCommand.seq === row.seq) {
+          if (this.pendingCommand.staged) {
+            this._rollbackStagedIfAny()
+          } else {
+            this.fatal(failure('prepared control entry conflicts with non-staged DB2 receipt', Err.MONSTER_CORRUPT))
+            return
+          }
+        }
         this.onPreparedControl(row, entry, prepareQc)
         return
       }
       validateCmdEntry(entry, this.nodes)
     }
 
-    // View change mid-CMD once-only execution: if we already executed (seq, entryHash)
+    // View change mid-CMD once-only execution: if we already staged/executed (seq, entryHash)
     // in a previous view, re-sign SyncVote directly without running apply() again!
+    // If a new view superseded an aborted PrepareQC with a DIFFERENT entryHash, roll back cleanly!
     if (this.pendingCommand !== null && this.pendingCommand.seq === row.seq) {
-      if (!this.pendingCommand.entryHash.equals(row.entryHash)) {
+      if (this.pendingCommand.entryHash.equals(row.entryHash)) {
+        this.submitSyncVote(prepareQc.view, row.seq, row.entryHash, this.pendingCommand.localDigest)
+        return
+      }
+      if (this.pendingCommand.staged) {
+        this._rollbackStagedIfAny()
+      } else {
         this.fatal(failure('pending CMD entryHash disagrees with prepared QC', Err.MONSTER_CORRUPT))
         return
       }
-      this.submitSyncVote(prepareQc.view, row.seq, row.entryHash, this.pendingCommand.localDigest)
-      return
     }
 
     // Avoid launching a second concurrent Apply on duplicate Prepare retries.
@@ -386,10 +470,10 @@ class MonsterEngine extends BftEngine {
     this.fatal(this.repairError(Err.REPAIR_NO_REPL))
   }
 
-  // --- Apply Execution & Replay ---
+  // --- Apply Execution & Replay (Deferred DB2 COMMIT until SyncQC) ---
   _startApply(row, entry, isReplay) {
     const cid = this._nextApplyCid++
-    const isInternal = Boolean(entry?.scrub || entry?.repairComplete)
+    const isInternal = Boolean(entry?.scrub)
     const count = row.seq === 0n ? 0 : (isInternal ? 1 : entry.items.length)
     this.pendingApply = {
       cid,
@@ -398,7 +482,6 @@ class MonsterEngine extends BftEngine {
       entryHash: row.entryHash,
       count,
       scrub: entry?.scrub ?? null,
-      repairComplete: entry?.repairComplete ?? null,
       isReplay,
     }
     this.host.runApply({
@@ -408,7 +491,7 @@ class MonsterEngine extends BftEngine {
       entryHash: row.entryHash,
       items: entry ? entry.items.map((b) => Buffer.from(util.asBuffer(b))) : null,
       scrub: entry?.scrub ?? null,
-      repairComplete: entry?.repairComplete ?? null,
+      deferCommit: true,
     })
   }
 
@@ -432,10 +515,17 @@ class MonsterEngine extends BftEngine {
       return
     }
 
+    // If this speculative Apply finished after we already moved past pending.seq, roll it back!
+    if (pending.seq <= this.appliedSeq) {
+      if (result.staged) { this.host.rollbackApply?.() }
+      return
+    }
+
     const receipt = result.receipt
     if (!receipt || receipt.seq !== pending.seq ||
         !util.asBuffer(receipt.entryHash).equals(pending.entryHash) ||
         !util.isHash(receipt.localDigest)) {
+      if (result.staged) { this.host.rollbackApply?.() }
       this.fatal(failure('Apply receipt does not match execution', Err.MONSTER_CORRUPT))
       return
     }
@@ -444,6 +534,7 @@ class MonsterEngine extends BftEngine {
     let outcomes = null
     if (!result.alreadyApplied) {
       if (!util.isHash(result.patchsetHash) || !isValidWireOutcomes(result.outcomes, pending.count)) {
+        if (result.staged) { this.host.rollbackApply?.() }
         this.fatal(failure('Apply result payload is illegal', Err.MONSTER_ILLEGAL))
         return
       }
@@ -453,12 +544,13 @@ class MonsterEngine extends BftEngine {
       if (pending.seq === 0n) {
         if (!util.asBuffer(receipt.localDigest).equals(util.ZERO_HASH) ||
             !patchsetHash.equals(util.ZERO_HASH)) {
+          if (result.staged) { this.host.rollbackApply?.() }
           this.fatal(failure('Apply setup receipt digest is not zero', Err.MONSTER_CORRUPT))
           return
         }
       } else {
-        if ((pending.scrub || pending.repairComplete !== null) &&
-            !patchsetHash.equals(EMPTY_PATCHSET_HASH)) {
+        if (pending.scrub !== null && !patchsetHash.equals(EMPTY_PATCHSET_HASH)) {
+          if (result.staged) { this.host.rollbackApply?.() }
           this.fatal(failure('Apply internal command patchset hash is not empty', Err.MONSTER_ILLEGAL))
           return
         }
@@ -470,6 +562,7 @@ class MonsterEngine extends BftEngine {
           C.digestOutcomes(stripOutcomeStacks(outcomes)),
         )
         if (!util.asBuffer(receipt.localDigest).equals(expected)) {
+          if (result.staged) { this.host.rollbackApply?.() }
           this.fatal(failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_CORRUPT))
           return
         }
@@ -477,14 +570,19 @@ class MonsterEngine extends BftEngine {
     }
 
     const localDigest = Buffer.from(util.asBuffer(receipt.localDigest))
-    this.writeMetaOne(
-      `UPDATE monsterft_meta SET receipt_seq = ?, receipt_entry_hash = ?,
-       pending_cmd_seq = ?, applied_local_digest = ? WHERE id = 1`,
-      [pending.seq, pending.entryHash, pending.seq, localDigest],
-      'record apply receipt',
-    )
-    this.receiptSeq = pending.seq
-    this.receiptEntryHash = Buffer.from(pending.entryHash)
+    const staged = Boolean(result.staged)
+    if (!staged) {
+      // Already-committed DB2 receipt (Crash B recovery): keep DB1 metadata in sync.
+      this.writeMetaOne(
+        `UPDATE monsterft_meta SET receipt_seq = ?, receipt_entry_hash = ?,
+         pending_cmd_seq = ?, applied_local_digest = ?, applied_patchset_hash = ? WHERE id = 1`,
+        [pending.seq, pending.entryHash, pending.seq, localDigest, patchsetHash],
+        'record apply receipt',
+      )
+      this.receiptSeq = pending.seq
+      this.receiptEntryHash = Buffer.from(pending.entryHash)
+    }
+
     this.pendingCommand = {
       seq: pending.seq,
       entryView: pending.entryView,
@@ -493,15 +591,7 @@ class MonsterEngine extends BftEngine {
       patchsetHash,
       outcomes,
       scrub: pending.scrub,
-      repairComplete: pending.repairComplete,
-    }
-
-    if (pending.seq > 0n) {
-      const isInternal = pending.scrub !== null || pending.repairComplete !== null
-      this.host.emitEvent('cmd', {
-        cmdSeq: pending.seq,
-        cmdCount: isInternal ? 0 : pending.count,
-      })
+      staged,
     }
 
     // If not yet committed, submit Round 2 SyncVote for the current locked PrepareQC!
@@ -543,8 +633,16 @@ class MonsterEngine extends BftEngine {
         : (this.commitQc?.localDigest ?? util.ZERO_HASH)
       const meta = this._commitMeta.get(seq) ?? null
 
-      // Post-view-change empty no-op: no Apply needed.
+      // Post-view-change empty no-op: roll back any aborted staged PrepareQC at this slot!
       if (seq > 0n && row.entry.length === 0) {
+        if (this.pendingCommand !== null && this.pendingCommand.seq === seq) {
+          if (this.pendingCommand.staged) {
+            this._rollbackStagedIfAny()
+          } else {
+            this.fatal(failure('committed empty no-op conflicts with non-staged DB2 receipt', Err.MONSTER_CORRUPT))
+            return
+          }
+        }
         this._advanceApplied(seq, row.entryHash)
         this._commitMeta.delete(seq)
         this.prune()
@@ -555,19 +653,34 @@ class MonsterEngine extends BftEngine {
       if (row.entry.length > 0) {
         entry = decodeEntry(row.entry)
         if (entry.type !== 'cmd') {
+          if (this.pendingCommand !== null && this.pendingCommand.seq === seq) {
+            if (this.pendingCommand.staged) {
+              this._rollbackStagedIfAny()
+            } else {
+              this.fatal(failure('committed control entry conflicts with non-staged DB2 receipt', Err.MONSTER_CORRUPT))
+              return
+            }
+          }
           const ctrlQc = meta?.syncQc ?? (seq === this.commitSeq ? this.commitQc : null)
+          this._commitMeta.delete(seq)
           if (this.onApplyControl(row, entry, ctrlQc)) { return }
           this._advanceApplied(seq, row.entryHash)
-          this._commitMeta.delete(seq)
           this.prune()
           continue
         }
         validateCmdEntry(entry, this.nodes)
       }
 
-      // If Apply already ran for this slot (either via Round 2 onPrepared or replay), verify digest!
+      // If Apply already staged/executed this slot, verify entryHash & digest before DB2 COMMIT!
       if (this.pendingCommand !== null && this.pendingCommand.seq === seq) {
         if (!this.pendingCommand.entryHash.equals(row.entryHash)) {
+          if (this.pendingCommand.staged) {
+            // View change aborted previous PrepareQC and committed a different CMD at seq:
+            // cleanly roll back DB2 and replay the committed CMD!
+            this._rollbackStagedIfAny()
+            this._startApply(row, entry, true)
+            return
+          }
           this.fatal(failure('pending CMD entryHash disagrees with committed log', Err.MONSTER_CORRUPT))
           return
         }
@@ -579,6 +692,7 @@ class MonsterEngine extends BftEngine {
         this._commitMeta.delete(seq)
 
         if (!agrees) {
+          this._rollbackStagedIfAny()
           this._persistRepairState(Err.REPAIR_OUTSIDE)
           if (this.leaderRequest && this.leaderRequest.seq === seq) {
             this._replyRequest(this.leaderRequest.request, this.repairError(Err.REPAIR_OUTSIDE))
@@ -599,17 +713,30 @@ class MonsterEngine extends BftEngine {
           return
         }
 
-        this._advanceApplied(seq, row.entryHash)
+        // SyncQC verified agreement: NOW permanently COMMIT the staged DB2 transaction!
+        if (cmd.staged) {
+          this.host.commitApply?.(seq, row.entryHash)
+        }
+        this._advanceApplied(seq, row.entryHash, {
+          localDigest: cmd.localDigest,
+          patchsetHash: cmd.patchsetHash,
+        })
         this.pendingCommand = null
 
-        const clientSyncQc = syncQc ? {
+        const clientSyncQc = (syncQc && cmd.patchsetHash) ? {
           ...syncQc,
           entryView: row.entryView,
-          ...(cmd.patchsetHash ? { patchsetHash: cmd.patchsetHash } : {}),
+          prevHash: Buffer.from(row.prevHash),
+          prevDigest: Buffer.from(row.prevDigest),
+          patchsetHash: cmd.patchsetHash,
         } : null
 
         if (seq > 0n) {
-          const isInternal = cmd.scrub !== null || cmd.repairComplete !== null
+          const isInternal = cmd.scrub !== null
+          this.host.emitEvent('cmd', {
+            cmdSeq: seq,
+            cmdCount: isInternal ? 0 : (entry ? entry.items.length : 0),
+          })
           this.host.emitEvent('sync', {
             cmdSeq: seq,
             syncSeq: seq,
@@ -637,7 +764,7 @@ class MonsterEngine extends BftEngine {
         continue
       }
 
-      // Catch-up / missed-Prepare replay: run Apply forward for this committed slot.
+      // Catch-up / missed-Prepare replay: run Apply forward for this committed slot (staged -> verified -> COMMIT).
       this._startApply(row, entry, true)
       return
     }
@@ -662,16 +789,19 @@ class MonsterEngine extends BftEngine {
 
   // --- Client Submission & Forwarding ---
   _replyRequest(request, err, payload = null) {
-    if (!request || request.scrub || request.repairComplete || request.replied) { return }
+    if (!request || request.scrub || request.replied) { return }
     request.replied = true
     if (request.to === 'local') {
       this.host.clientReply(request.clientId, err, payload)
     } else if (err) {
+      const wireErr = wire.errorToWire(err, false)
+      const sig = C.signForwardErr(request.cid, this.view, wireErr.code, this.secretKey)
       this.send(request.to, {
         type: 'forward_err',
         cid: request.cid,
         view: this.view,
-        error: wire.errorToWire(err, false),
+        error: wireErr,
+        sig,
       })
     } else {
       this.send(request.to, {
@@ -693,7 +823,7 @@ class MonsterEngine extends BftEngine {
     const request = { to: 'local', clientId, items, replied: false }
     try {
       this.available()
-      if (!Array.isArray(items) || items.length === 0 || commandBytes(items) > wire.maxFrameBytes()) {
+      if (!Array.isArray(items) || items.length === 0 || commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
         throw failure('command items are illegal', Err.MONSTER_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
@@ -727,6 +857,7 @@ class MonsterEngine extends BftEngine {
     this.forwarded.set(cid, {
       clientId,
       items: items.map((b) => Buffer.from(util.asBuffer(b))),
+      submittedCommitSeq: this.commitSeq,
       timer,
     })
     this.send(this.leader, {
@@ -758,7 +889,7 @@ class MonsterEngine extends BftEngine {
         throw failure('forward items are illegal', Err.RPC_ILLEGAL)
       }
       const items = msg.items.map((b) => Buffer.from(util.asBuffer(b)))
-      if (commandBytes(items) > wire.maxFrameBytes()) {
+      if (commandBytes(items, this.nodes.length) > wire.maxFrameBytes()) {
         throw failure('forward CMD exceeds frame limit', Err.RPC_ILLEGAL)
       }
       request.items = items
@@ -785,14 +916,15 @@ class MonsterEngine extends BftEngine {
     const pending = this.forwarded.get(msg.cid)
     if (!pending) { return }
 
-    // Cryptographically verify SyncQC + exact forwarded items + exact returned outcomes!
-    if (!util.isNonNegSeq(msg.cmdSeq) || !util.isView(msg.entryView) ||
+    // Cryptographically verify SyncQC + freshness (> submittedCommitSeq) + exact items + outcomes!
+    if (!util.isNonNegSeq(msg.cmdSeq) || msg.cmdSeq <= pending.submittedCommitSeq ||
+        !util.isView(msg.entryView) ||
         !util.isHash(msg.prevHash) || !util.isHash(msg.prevDigest) ||
         !util.isHash(msg.patchsetHash) ||
         !isValidWireOutcomes(msg.results, pending.items.length) ||
         !C.verifySyncQc(msg.syncQc, this.pubKeys, this.quorum) ||
         msg.syncQc.seq !== msg.cmdSeq) {
-      this.warn(failure(`invalid SyncQC in forward_ack from ${msg.from}`, Err.QC_INVALID))
+      this.warn(failure(`invalid or stale SyncQC in forward_ack from ${msg.from}`, Err.QC_INVALID))
       return
     }
 
@@ -824,6 +956,8 @@ class MonsterEngine extends BftEngine {
     const clientSyncQc = {
       ...msg.syncQc,
       entryView: msg.entryView,
+      prevHash: Buffer.from(util.asBuffer(msg.prevHash)),
+      prevDigest: Buffer.from(util.asBuffer(msg.prevDigest)),
       patchsetHash: Buffer.from(util.asBuffer(msg.patchsetHash)),
     }
     this.host.clientReply(pending.clientId, null, {
@@ -840,8 +974,16 @@ class MonsterEngine extends BftEngine {
     }
     const pending = this.forwarded.get(msg.cid)
     if (!pending) { return }
-    // Only accept forward_err from the view leader (prevents spoofed errors from random peers).
-    if (msg.from !== this.leader && (!util.isView(msg.view) || msg.from !== util.leaderOf(this.nodes, msg.view))) {
+    if (!util.isView(msg.view)) {
+      this.warn(failure(`forward_err from ${msg.from} view is illegal`, Err.RPC_ILLEGAL))
+      return
+    }
+    // Only accept signed forward_err from the view leader (prevents spoofed abort errors!).
+    const pk = this.pubKeys.get(msg.from)
+    const errCode = msg.error?.code ?? null
+    if ((msg.from !== this.leader && msg.from !== util.leaderOf(this.nodes, msg.view)) ||
+        !C.verifyForwardErr(msg.cid, msg.view, errCode, msg.sig, pk)) {
+      this.warn(failure(`invalid forward_err signature from ${msg.from}`, Err.SIG_INVALID))
       return
     }
     this.forwarded.delete(msg.cid)

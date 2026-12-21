@@ -104,6 +104,7 @@ class Supervisor extends EventEmitter {
       const onError = (err) => {
         if (run.error === null) {
           run.error = Err.wrapError(err)
+          node.stop()
           run.failed.resolve(run.error)
           this._emitSafe('error', run.error)
         }
@@ -116,11 +117,14 @@ class Supervisor extends EventEmitter {
         )
       }
 
+      const failAbort = run.failed.promise.then((err) => { throw err })
+      failAbort.catch(noop)
+
       let timer = null
       try {
         if (pendingRepair !== null) {
           this._emitSafe('repair', pendingRepair)
-          await node.repair(pendingRepair)
+          await Promise.race([node.repair(pendingRepair), failAbort])
           if (this._stopped || run.error !== null) { throw run.error ?? closedErr() }
           pendingRepair = null
         }
@@ -129,7 +133,7 @@ class Supervisor extends EventEmitter {
         if (this._stopped || run.error !== null) { throw run.error ?? closedErr() }
 
         timer = setTimeout(() => onError(supErr('supervisor startup timeout')), this.startupTimeout)
-        await node.open()
+        await Promise.race([node.open(), failAbort])
         clearTimeout(timer)
         timer = null
 

@@ -6,7 +6,8 @@ import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
-import { MonsterEngine } from '../src2/monster.js'
+import { MonsterEngine, commandBytes } from '../src2/monster.js'
+import * as util from '../src2/util.js'
 
 function makeTestCluster(n, applyFactory, opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft2-m-'))
@@ -49,7 +50,6 @@ function makeTestCluster(n, applyFactory, opts = {}) {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: 300,
-      viewChangeTimeout: 150,
       heartbeatInterval: 60,
       retryMs: 30,
       rpcTimeout: 100,
@@ -284,6 +284,186 @@ test('monster: forged NoQuorumProof ignored; genuine f+1 divergence halts with R
     for (let i = 0; i < 4; i++) {
       t.equal(nodeErrs[i].code, Err.REPAIR_NO_QUORUM, `n${i} verified NoQuorumProof and halted`)
     }
+  } finally {
+    await cluster.closeAll()
+  }
+})
+
+test('monster: deferred DB2 COMMIT rolls back aborted PrepareQC cleanly on view change with zero phantom rows (P1/C1)', async (t) => {
+  const cluster = makeTestCluster(4, kvApply(), { viewTimeout: 250, heartbeatInterval: 50 })
+  try {
+    await cluster.openAll()
+    await cluster.nodes.get('n0').awaitLeader(true)
+    t.equal(await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine.appliedSeq === 0n)), true, 'all 4 synced genesis')
+
+    // Exact PoC 2 scenario: let n0 assemble PrepareQC(0, 1, CMD1) and stage Apply(CMD1) on DB2,
+    // while dropping ALL `prepare` and `sync_vote` frames so n1, n2, n3 NEVER lock PrepareQC(0, 1)!
+    cluster.setIntercept((from, to, msg) => {
+      if (msg.type === 'prepare' && msg.prepareQc?.seq === 1n) { return false }
+      if (msg.type === 'sync_vote' && msg.seq === 1n) { return false }
+      return true
+    })
+
+    const append1 = cluster.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'phantom', v: 'MUST_ROLLBACK' })))
+    append1.catch(() => {})
+
+    // Wait until n0 has staged CMD1 on DB2 via PrepareQC(0, 1)!
+    const staged = await waitUntil(() =>
+      cluster.nodes.get('n0').engine.pendingCommand?.seq === 1n &&
+      cluster.nodes.get('n0').applyRunner._staged !== null,
+    )
+    t.equal(staged, true, 'n0 staged CMD1 uncommitted in DB2 on PrepareQC(0, 1)')
+    t.equal(cluster.nodes.get('n1').engine.lockedQc.seq, 0n, 'n1 did not lock seq 1')
+
+    // Partition n0 and lift intercept: n1, n2, n3 view-change to view 1 and commit empty NOOP at seq 1!
+    cluster.dropped.add('n0')
+    cluster.setIntercept(null)
+
+    const view1Ready = await waitUntil(() =>
+      cluster.nodes.get('n1').state === 'leader' &&
+      cluster.nodes.get('n1').commitView === 1n &&
+      cluster.nodes.get('n1').commitSeq === 1n,
+    )
+    t.equal(view1Ready, true, 'n1, n2, n3 view-changed to view 1 and committed empty no-op at seq 1')
+
+    // Reconnect n0: n0 catches up to view 1 empty no-op -> MUST roll back uncommitted CMD1!
+    cluster.dropped.delete('n0')
+    const n0CaughtUp = await waitUntil(() =>
+      cluster.nodes.get('n0').commitSeq === 1n &&
+      cluster.nodes.get('n0').engine.appliedSeq === 1n &&
+      cluster.nodes.get('n0').applyRunner._staged === null,
+    )
+    t.equal(n0CaughtUp, true, 'n0 caught up to seq 1 empty no-op and rolled back staged CMD1!')
+
+    // Now commit CMD2 at seq 2 across all 4 nodes!
+    const [seq2] = await cluster.nodes.get('n1').append(Buffer.from(JSON.stringify({ k: 'real', v: 'committed' })))
+    t.equal(seq2, 2n, 'CMD2 committed at seq 2')
+    t.equal(await waitUntil(() => cluster.nodes.get('n0').engine.appliedSeq === 2n), true, 'n0 applied CMD2 cleanly')
+
+    // Restart n0 from disk (firstEver=false) and verify ZERO phantom rows in DB2!
+    const n0DbPath = cluster.nodes.get('n0').databasePath
+    await cluster.nodes.get('n0').close()
+    const sendN0 = (to, frame) => {
+      const target = cluster.nodes.get(to)
+      if (target) { setImmediate(() => target.onReceive(frame)) }
+    }
+    const reopenedN0 = new MonsterNode('n0', cluster.peers, cluster.keys.get('n0').secretKey, sendN0, n0DbPath, kvApply()('n0'), {
+      firstEver: false, walCheckpoint: false, viewTimeout: 250, heartbeatInterval: 50,
+      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
+    })
+    reopenedN0.on('error', () => {})
+    cluster.nodes.set('n0', reopenedN0)
+    await reopenedN0.open()
+
+    // Also verify applied_patchset_hash persisted across restart (C21)!
+    t.ok(reopenedN0.store.loadMeta().applied_patchset_hash !== null, 'C21: applied_patchset_hash persisted across restart')
+
+    for (const [id, node] of cluster.nodes) {
+      const rows = node.applyRunner.db.prepare('SELECT k, v FROM kv ORDER BY k').all().map((r) => ({ k: r.k, v: r.v }))
+      t.deepEqual(rows, [{ k: 'real', v: 'committed' }], `P1/C1: ${id} DB2 has ZERO phantom CMD1 rows!`)
+    }
+  } finally {
+    await cluster.closeAll()
+  }
+})
+
+test('monster: rejects malformed proposals (C2), forged repairComplete (C3), null-digest sync_vote (C11), illegal scrub (C12), and checks C19/C21', async (t) => {
+  // C19: commandBytes reserves sufficient headroom even for N=10!
+  t.ok(commandBytes([Buffer.alloc(100)], 10) >= 16_384 + 100, 'C19: commandBytes reserves >= 16 KiB headroom for N=10 QCs')
+
+  const cluster = makeTestCluster(4, kvApply(), { viewTimeout: 600, heartbeatInterval: 100 })
+  try {
+    await cluster.openAll()
+    await cluster.nodes.get('n0').awaitLeader(true)
+    t.equal(await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine.appliedSeq === 0n)), true, 'all 4 synced genesis')
+
+    const n0 = cluster.nodes.get('n0')
+    const n1 = cluster.nodes.get('n1')
+    const n1Warns = []
+    n1.on('warn', (err) => n1Warns.push(err))
+
+    const prevHash = n0.store.log.get(0n).entryHash
+    const prevDigest = n0.engine.commitQc.localDigest
+    const sendEvilPropose = (rawEntry) => {
+      const h = C.entryHash(1n, 0n, prevHash, prevDigest, rawEntry)
+      const msg = {
+        type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+        prevHash, prevDigest, entry: rawEntry, entryHash: h,
+        parentQc: n0.engine.commitQc, newView: null,
+        sig: C.signPropose(0n, 1n, 0n, prevHash, prevDigest, h, cluster.keys.get('n0').secretKey),
+      }
+      n1.onReceive(wire.encodeFrame(msg))
+    }
+
+    // C2: Corrupt MessagePack, empty cmd items, unknown control type
+    sendEvilPropose(Buffer.from([0xc4, 0x05, 0x01]))
+    sendEvilPropose(wire.encodePayload({ type: 'cmd', items: [] }))
+    sendEvilPropose(wire.encodePayload({ type: 'bogus_control' }))
+    // C3: Forged repairComplete kill-switch
+    sendEvilPropose(wire.encodePayload({ type: 'cmd', items: [], repairComplete: 'n1' }))
+    // C12: Unbounded scrub when disabled
+    sendEvilPropose(wire.encodePayload({ type: 'cmd', items: [], scrub: { start: 1, count: 999999, cycleEnd: 999999 } }))
+
+    await sleep(60)
+    t.equal(n1.isOpen, true, 'C2/C3/C12: honest replica survived all 5 malicious proposals without crashing')
+    t.ok(n1Warns.filter((w) => w.code === Err.RPC_ILLEGAL).length >= 5, 'C2/C3/C12: all 5 illegal proposals rejected with warn(RPC_ILLEGAL)')
+
+    // C11: Byzantine replica sends signed sync_vote(localDigest: null) WHILE leader's activeProposal is live ->
+    // leader MUST reject with warn(RPC_ILLEGAL), never poison NoQuorumProof, and commit cleanly!
+    const n0Warns = []
+    let heldN2Vote = null
+    const flushN2 = () => {
+      if (heldN2Vote) {
+        const msg = heldN2Vote
+        heldN2Vote = null
+        setImmediate(() => n0.onReceive(wire.encodeFrame(msg)))
+      }
+    }
+    n0.on('warn', (err) => {
+      n0Warns.push(err)
+      if (err.code === Err.RPC_ILLEGAL) { flushN2() }
+    })
+    cluster.setIntercept((from, to, msg) => {
+      if (from === 'n2' && to === 'n0' && msg.type === 'sync_vote' && !n0Warns.some((w) => w.code === Err.RPC_ILLEGAL)) {
+        heldN2Vote = msg
+        return false
+      }
+      if (from === 'n3' && to === 'n0' && msg.type === 'sync_vote') {
+        return {
+          ...msg,
+          localDigest: null,
+          sig: C.signSyncVote(msg.view, msg.seq, msg.entryHash, null, cluster.keys.get('n3').secretKey),
+        }
+      }
+      return true
+    })
+    const [seq1, val1] = await n0.append(Buffer.from(JSON.stringify({ k: 'c11', v: 'safe' })))
+    t.equal(seq1, 1n, 'C11: leader committed despite null-digest sync_vote from n3')
+    t.equal(val1, 'c11=safe@0:1', 'C11: outcome intact')
+    t.equal(n0.isOpen, true, 'C11: leader stayed open (did not self-halt with REPAIR_NO_QUORUM)')
+    t.equal(n0Warns.some((w) => w.code === Err.RPC_ILLEGAL), true, 'C11: null-digest sync_vote warned RPC_ILLEGAL')
+    cluster.setIntercept(null)
+
+    // C21: Forwarded append rejects promptly with VIEW_DIFF on leader change (and C6 silent-heartbeat defense)!
+    cluster.setIntercept((from, to, msg) => {
+      // Byzantine n0 drops all forwarded commands while still sending heartbeats!
+      if (to === 'n0' && msg.type === 'forward') { return false }
+      return true
+    })
+    const pFwd1 = n1.append(Buffer.from(JSON.stringify({ k: 'stall1', v: '1' })))
+    const pFwd2 = cluster.nodes.get('n2').append(Buffer.from(JSON.stringify({ k: 'stall2', v: '2' })))
+    const [r1, r2] = await Promise.allSettled([pFwd1, pFwd2])
+    t.equal(r1.status, 'rejected', 'forwarded append on n1 rejected when leader changed')
+    t.equal(r1.reason?.code, Err.VIEW_DIFF, 'C21: forwarded append rejected promptly with VIEW_DIFF (not APPEND_TIMEOUT)')
+    t.equal(r2.reason?.code, Err.VIEW_DIFF, 'C21: forwarded append on n2 rejected with VIEW_DIFF')
+
+    // C6: Stalled forwarded appends caused view rotation off silent-heartbeat n0 onto honest n1!
+    cluster.setIntercept(null)
+    const rotated = await waitUntil(() => n1.state === 'leader' && n1.commitView >= 1n)
+    t.equal(rotated, true, 'P4/C6: silent-heartbeat leader n0 was deposed by stalled replicas -> n1 elected!')
+    const [, vAfter] = await n1.append(Buffer.from(JSON.stringify({ k: 'recovered', v: 'ok' })))
+    t.equal(vAfter.startsWith('recovered=ok@1:'), true, 'new leader n1 serves writes cleanly')
+    void util
   } finally {
     await cluster.closeAll()
   }

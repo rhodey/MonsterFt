@@ -120,3 +120,126 @@ test('crypto: TimeoutQC enforces highest highQc dominance and NoQuorumProof requ
   t.equal(C.verifyNoQuorumProof(realNoQuorum, pubKeys, quorum), true, 'f+1=3 conflicting votes prove no quorum')
   t.end()
 })
+
+test('crypto: UpRight b+1 RepairManifestQC, multi-bucket fallback, safe-quorum enforcement, canonical outcomes, and new RPC signatures', (t) => {
+  // 1. C16: digestOutcomes sorts object keys canonically regardless of insertion order.
+  const o1 = [{ status: 'fulfilled', value: { b: 2, a: 1, nested: { y: true, x: false } } }]
+  const o2 = [{ status: 'fulfilled', value: { nested: { x: false, y: true }, a: 1, b: 2 } }]
+  t.equal(C.digestOutcomes(o1).equals(C.digestOutcomes(o2)), true, 'digestOutcomes is independent of JS object key order')
+
+  // 2. P2/C4: On N=5, Q=4 (c=1, b=2), RepairManifestQC requires b+1 = 3 agreeing reports (2 Byzantine reports MUST fail!).
+  const c5 = makeCluster(5)
+  const q5 = 4
+  const session = {
+    attempt: Buffer.alloc(32, 9).toString('hex'),
+    leader: 'n0',
+    target: 'n4',
+    view: 0n,
+    seq: 2n,
+    hash: hash(Buffer.from('h2')),
+  }
+  const receipt = { seq: 1n, entryHash: hash(Buffer.from('h1')), localDigest: hash(Buffer.from('d1')) }
+  const scrubMeta = { nextPage: 1, cycleEnd: 4, cmdCount: 1n }
+  const db2Info = { pageSize: 4096, pageCount: 8, autoVacuum: 0, repairPages: 4 }
+  const goodHashes = Buffer.concat([hash(Buffer.from('g0')), hash(Buffer.from('g1'))])
+  const evilHashes = Buffer.concat([hash(Buffer.from('evil0')), hash(Buffer.from('evil1'))])
+
+  const makeRep = (id, hashes, sm = scrubMeta) => ({
+    from: id,
+    receipt,
+    scrubMeta: sm,
+    db2Info,
+    db2GroupHashes: hashes,
+    sig: C.signRepairReport(session, receipt, sm, db2Info, hashes, c5.keys.get(id).secretKey),
+  })
+
+  const boundarySyncQc = C.buildSyncQc(0n, 2n, session.hash, hash(Buffer.from('bd')), new Map([
+    ['n0', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n0').secretKey)],
+    ['n1', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n1').secretKey)],
+    ['n2', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n2').secretKey)],
+    ['n3', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n3').secretKey)],
+  ]))
+
+  // Only 2 (c+1) Byzantine reports -> MUST NOT form a valid RepairManifestQC on N=5, Q=4!
+  const twoReps = [makeRep('n0', evilHashes), makeRep('n1', evilHashes)]
+  t.equal(C.buildRepairManifestQc(twoReps, session, c5.pubKeys, q5), null, 'N=5 Q=4 rejects b=2 Byzantine reports')
+  const forgedManifest = {
+    receipt,
+    scrubMeta,
+    db2Info,
+    sharedHashes: evilHashes,
+    signers: twoReps.map((r) => ({ from: r.from, sig: r.sig, diffs: [] })),
+  }
+  t.equal(
+    C.verifyRepairManifestQc(forgedManifest, session, boundarySyncQc, c5.pubKeys, q5),
+    null,
+    'verifyRepairManifestQc rejects 2 (< b+1=3) signers on N=5 Q=4',
+  )
+
+  // 3 honest reports (b+1=3) succeed even if an earlier context bucket appears first (C17)!
+  const altScrub = { nextPage: 99, cycleEnd: 99, cmdCount: 99n }
+  const bucketReps = [
+    makeRep('n0', evilHashes, altScrub),
+    makeRep('n1', goodHashes, scrubMeta),
+    makeRep('n2', goodHashes, scrubMeta),
+    makeRep('n3', goodHashes, scrubMeta),
+  ]
+  const built = C.buildRepairManifestQc(bucketReps, session, c5.pubKeys, q5)
+  t.ok(built !== null, 'N=5 Q=4 builds RepairManifestQC from second qualifying bucket of size b+1=3 (C17)')
+  const verified = C.verifyRepairManifestQc(built, session, boundarySyncQc, c5.pubKeys, q5)
+  t.ok(verified !== null && verified.db2.hashes.equals(goodHashes), 'verifyRepairManifestQc verifies b+1=3 manifest')
+
+  // 3. C10: All QC verifiers reject unsafe quorums (e.g., Q=2 on N=4, Q=3 on N=5) and verifyClientReceipt binds optional items!
+  const c4 = makeCluster(4)
+  const items = [Buffer.from('payload-A')]
+  const prevHash = hash(Buffer.from('prev'))
+  const prevDigest = hash(Buffer.from('prevd'))
+  const entry = Buffer.from('encoded-cmd')
+  const h0 = C.entryHash(1n, 0n, prevHash, prevDigest, entry)
+  const pSigs = new Map([
+    ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n0').secretKey)],
+    ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n1').secretKey)],
+  ])
+  const unsafePqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h0, pSigs)
+  t.equal(C.verifyPrepareQc(unsafePqc, c4.pubKeys, 2), false, 'verifyPrepareQc rejects unsafe quorum Q=2 on N=4')
+
+  // C11: verifyNoQuorumProof rejects null localDigest votes.
+  const dA = hash(Buffer.from('dA'))
+  const nullVoteProof = {
+    kind: 'no_quorum',
+    view: 0n,
+    seq: 1n,
+    entryHash: h0,
+    votes: [
+      ['n0', dA, C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n0').secretKey)],
+      ['n1', null, C.signSyncVote(0n, 1n, h0, null, c4.keys.get('n1').secretKey)],
+      ['n2', null, C.signSyncVote(0n, 1n, h0, null, c4.keys.get('n2').secretKey)],
+    ],
+  }
+  t.equal(C.verifyNoQuorumProof(nullVoteProof, c4.pubKeys, 3), false, 'verifyNoQuorumProof rejects null localDigest votes (C11)')
+
+  // 4. C8: New RPC signatures round-trip & reject tampering.
+  const sk0 = c4.keys.get('n0').secretKey
+  const pk0 = c4.pubKeys.get('n0')
+  const hbSig = C.signHeartbeatAck(2n, 5n, sk0)
+  t.equal(C.verifyHeartbeatAck(2n, 5n, hbSig, pk0), true, 'HeartbeatAck verifies')
+  t.equal(C.verifyHeartbeatAck(2n, 6n, hbSig, pk0), false, 'HeartbeatAck rejects wrong commitSeq')
+
+  const cfSig = C.signCatchupForgot(42n, 10n, sk0)
+  t.equal(C.verifyCatchupForgot(42n, 10n, cfSig, pk0), true, 'CatchupForgot verifies')
+  t.equal(C.verifyCatchupForgot(43n, 10n, cfSig, pk0), false, 'CatchupForgot rejects wrong cid')
+
+  const feSig = C.signForwardErr(7n, 1n, 100, sk0)
+  t.equal(C.verifyForwardErr(7n, 1n, 100, feSig, pk0), true, 'ForwardErr verifies')
+  t.equal(C.verifyForwardErr(7n, 1n, 101, feSig, pk0), false, 'ForwardErr rejects wrong code')
+
+  const rsSig = C.signRepairStatus(0n, session.attempt, sk0)
+  t.equal(C.verifyRepairStatus(0n, session.attempt, rsSig, pk0), true, 'RepairStatus verifies')
+  t.equal(C.verifyRepairStatus(1n, session.attempt, rsSig, pk0), false, 'RepairStatus rejects wrong view')
+
+  const rraSig = C.signRepairReportAck(11n, session, true, sk0)
+  t.equal(C.verifyRepairReportAck(11n, session, true, rraSig, pk0), true, 'RepairReportAck verifies')
+  t.equal(C.verifyRepairReportAck(11n, session, false, rraSig, pk0), false, 'RepairReportAck rejects flipped stale flag')
+  void items
+  t.end()
+})

@@ -1,10 +1,12 @@
 import test from 'tape'
 import * as C from '../src2/crypto.js'
+import * as Err from '../src2/error.js'
+import * as util from '../src2/util.js'
 import { ZERO_HASH } from '../src2/util.js'
 import { createBftCluster } from './bft.js'
 
 test('bft byzantine: equivocating leader cannot commit conflicting entries; replicas reject double-vote and forged QCs', (t) => {
-  const c = createBftCluster(4, { viewTimeout: 1_000, viewChangeTimeout: 300 })
+  const c = createBftCluster(4, { viewTimeout: 1_000 })
   try {
     c.start()
     const n0 = c.instances.get('n0')
@@ -88,13 +90,26 @@ test('bft byzantine: tampered catchup_res and single-peer fake forgot are reject
     t.ok(req1, 'n3 sent catchup_req to n1')
     const cid1 = lagging.engine.catchup.cid
 
-    // 1. Byzantine n1 lies with forgot: true -> MUST NOT trigger onReplicationForgotten (needs f+1=2 peers)!
+    // 1a. Unsigned catchup_res(forgot: true) rejected with SIG_INVALID (C8)!
+    const warnsBefore = lagging.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.SIG_INVALID).length
     lagging.store.inTransaction(() => {
       lagging.executor.run(c.now, () => lagging.engine.onMessage({
-        type: 'catchup_res', from: 'n1', cid: cid1, entries: [], forgot: true,
+        type: 'catchup_res', from: 'n1', cid: cid1, toSeq: 5n, entries: [], forgot: true,
       }))
     })
-    t.equal(forgotCalled, false, 'single Byzantine peer forgot=true does not halt replica')
+    t.ok(
+      lagging.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.SIG_INVALID).length > warnsBefore,
+      'C8: unsigned catchup_res(forgot: true) rejected with SIG_INVALID',
+    )
+
+    // 1b. Single signed Byzantine peer lying with forgot: true -> MUST NOT trigger onReplicationForgotten (needs b+1=2 peers)!
+    lagging.store.inTransaction(() => {
+      lagging.executor.run(c.now, () => lagging.engine.onMessage({
+        type: 'catchup_res', from: 'n1', cid: cid1, toSeq: 5n, entries: [], forgot: true,
+        sig: C.signCatchupForgot(cid1, 5n, c.secrets.get('n1')),
+      }))
+    })
+    t.equal(forgotCalled, false, 'single signed Byzantine peer forgot=true does not halt replica')
 
     // 2. Next peer (n0): inject a tampered entry byte -> hash-chain check rejects and rotates!
     const req2 = c.queue.shift()
@@ -148,6 +163,108 @@ test('bft byzantine: future-view timeout spam is bounded to O(N) memory per peer
     t.equal(victim.engine.futureTimeouts.get('n3').view, 509n, 'retained highest future timeout view for n3')
   } finally {
     c.close()
+  }
+  t.end()
+})
+
+test('bft byzantine: UpRight N=5 Q=4 (b=2) enforces b+1=3 for Bracha amplification & forgot, blocks MAX_INT overflow (P2/C4), and randomizes nextCid (C8)', (t) => {
+  const c = createBftCluster(5, { quorum: 4, viewTimeout: 1_000 })
+  try {
+    c.start()
+    const ldr = c.leader()
+    const victim = c.instances.get('n1')
+
+    // C8: nextCid initialized from CSPRNG (virtually never 1n).
+    t.ok(victim.engine.nextCid > 1n, 'C8: BftEngine.nextCid is CSPRNG-initialized')
+
+    // P2/C4: 2 Byzantine nodes (n3, n4) = b on N=5 Q=4 MUST NOT trigger Bracha amplification (requires b+1=3)!
+    victim.store.inTransaction(() => {
+      victim.executor.run(c.now, () => {
+        for (const byzId of ['n3', 'n4']) {
+          const sig = C.signTimeoutVote(50n, null, c.secrets.get(byzId))
+          victim.engine.onMessage({ type: 'timeout', from: byzId, view: 50n, highQc: null, highEntry: null, sig })
+        }
+      })
+    })
+    t.equal(victim.engine.view, 0n, 'P2/C4: b=2 Byzantine nodes cannot Bracha-amplify on N=5 Q=4')
+
+    // P2/C4: Even 3 nodes sending timeout(MAX_INT) MUST be rejected before overflowing MAX_INT + 1n!
+    const warnsBefore = victim.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length
+    victim.store.inTransaction(() => {
+      victim.executor.run(c.now, () => {
+        for (const id of ['n2', 'n3', 'n4']) {
+          const sig = C.signTimeoutVote(util.MAX_INT, null, c.secrets.get(id))
+          victim.engine.onMessage({ type: 'timeout', from: id, view: util.MAX_INT, highQc: null, highEntry: null, sig })
+        }
+      })
+    })
+    t.equal(victim.engine.view, 0n, 'P2/C4: timeout(MAX_INT) rejected without view jump or overflow')
+    t.ok(
+      victim.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length >= warnsBefore + 3,
+      'P2/C4: timeout(MAX_INT) warned RPC_ILLEGAL',
+    )
+
+    // P2/C4: Catchup forgot requires b+1=3 distinct signed peers on N=5 Q=4 (2 Byzantine peers MUST NOT halt!).
+    c.isolated.add('n1')
+    ldr.store.inTransaction(() => ldr.executor.run(c.now, () => ldr.engine.proposeEntry(Buffer.from('x1'))))
+    c.stepAll(10)
+    c.isolated.delete('n1')
+    c.queue.length = 0
+
+    let forgotCalled = false
+    victim.engine.onReplicationForgotten = () => { forgotCalled = true }
+    victim.store.inTransaction(() => victim.executor.run(c.now, () => victim.engine._startCatchup(ldr.engine.commitQc, 'n3')))
+    // Deliver 2 signed forgot=true from Byzantine n3 and n4 (reordering peers to query both).
+    const deliverForgot = (fromId) => {
+      victim.engine.catchup.peers = [fromId, 'n2', 'n0']
+      victim.engine.catchup.peerIndex = 0
+      const cid = victim.engine.catchup.cid
+      const toSeq = victim.engine.catchup.expectedSeq
+      victim.store.inTransaction(() => victim.executor.run(c.now, () => victim.engine.onMessage({
+        type: 'catchup_res', from: fromId, cid, toSeq, entries: [], forgot: true,
+        sig: C.signCatchupForgot(cid, toSeq, c.secrets.get(fromId)),
+      })))
+    }
+    deliverForgot('n3')
+    deliverForgot('n4')
+    t.equal(forgotCalled, false, 'P2/C4: b=2 signed forgot=true peers do NOT trigger REPAIR_NO_REPL on N=5 Q=4')
+
+    // 3rd distinct signed forgot=true (b+1=3) DOES trigger onReplicationForgotten!
+    deliverForgot('n2')
+    t.equal(forgotCalled, true, 'P2/C4: b+1=3 distinct signed forgot=true peers trigger REPAIR_NO_REPL on N=5 Q=4')
+  } finally {
+    c.close()
+  }
+  t.end()
+})
+
+test('bft byzantine: N=7 (f=2 Byzantine) and N=10 (f=3 Byzantine) survive equivocating/silent leaders and converge safely (F1)', (t) => {
+  for (const [n, f] of [[7, 2], [10, 3]]) {
+    const c = createBftCluster(n, { viewTimeout: 400 })
+    try {
+      c.start()
+      // Take f leaders (n0..n{f-1}) Byzantine/silent after genesis so round-robin must rotate f times to n{f}!
+      for (let i = 0; i < f; i++) { c.isolated.add(`n${i}`) }
+      // Step through f view changes (initial viewTimeout + (f-1) viewChangeTimeouts).
+      for (let step = 0; step < 30; step++) { c.stepAll(50) }
+      const ldr = c.leader()
+      t.ok(ldr && ldr.id === `n${f}`, `N=${n}: rotated past ${f} faulty leaders to honest n${f}`)
+      t.equal(ldr.engine.commitView, BigInt(f), `N=${n}: committed view ${f}`)
+
+      // Commit 3 entries with f nodes faulty, then verify all N-f honest nodes agree!
+      for (let k = 1; k <= 3; k++) {
+        ldr.store.inTransaction(() => ldr.executor.run(c.now, () => ldr.engine.proposeEntry(Buffer.from(`tier-${n}-${k}`))))
+        c.stepAll(10)
+      }
+      const refHash = ldr.engine.log.get(ldr.engine.commitSeq).entryHash
+      for (let i = f; i < n; i++) {
+        const eng = c.instances.get(`n${i}`).engine
+        t.equal(eng.commitSeq, ldr.engine.commitSeq, `N=${n} n${i}: converged commitSeq`)
+        t.equal(eng.log.get(eng.commitSeq).entryHash.equals(refHash), true, `N=${n} n${i}: identical entryHash`)
+      }
+    } finally {
+      c.close()
+    }
   }
   t.end()
 })

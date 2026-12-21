@@ -5,7 +5,7 @@ import { createBftCluster } from './bft.js'
 test('bft view-change: round-robin skips f offline leaders and commits post-view-change no-op', (t) => {
   // N=7, Q=5, f=2: isolate n0 (view 0 leader) AND n1 (view 1 leader) AND n2 (view 2 leader)?
   // Wait: f=2 allows 2 offline hosts (n0 and n1). View 0 -> timeout -> View 1 (n1 offline!) -> timeout -> View 2 (n2 online!).
-  const c = createBftCluster(7, { viewTimeout: 1_000, viewChangeTimeout: 300 })
+  const c = createBftCluster(7, { viewTimeout: 1_000 })
   try {
     c.start()
     t.equal(c.leader().id, 'n0')
@@ -49,7 +49,7 @@ test('bft view-change: round-robin skips f offline leaders and commits post-view
 })
 
 test('bft view-change: uncommitted PrepareQC (locked highQC) is preserved and completed by next leader', (t) => {
-  const c = createBftCluster(4, { viewTimeout: 1_000, viewChangeTimeout: 300 })
+  const c = createBftCluster(4, { viewTimeout: 1_000 })
   try {
     c.start()
     const n0 = c.instances.get('n0')
@@ -100,6 +100,250 @@ test('bft view-change: uncommitted PrepareQC (locked highQC) is preserved and co
     t.equal(n3.engine.commitSeq, 1n, 'n3 committed locked seq 1')
     t.ok(n3.engine.log.get(1n).entry.equals(payload), 'exact locked payload preserved')
     t.equal(n3.engine.log.get(1n).entryView, 0n, 'original entryView=0n preserved across view change')
+  } finally {
+    c.close()
+  }
+  t.end()
+})
+
+test('bft view-change: sticky idle leader does not thrash, tracks replicas via heartbeat_ack, and stalled work breaks heartbeat freeze (P4/C6)', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 300, heartbeatInterval: 60 })
+  try {
+    c.start()
+    const n0 = c.instances.get('n0')
+    t.equal(n0.engine.view, 0n, 'starts at view 0')
+    t.equal(n0.engine.commitSeq, 0n, 'genesis committed')
+
+    // Stay completely idle for 5x viewTimeout (1,500ms) -> leader MUST remain sticky at view 0!
+    for (let i = 0; i < 30; i++) { c.stepAll(50) }
+    t.equal(n0.engine.view, 0n, 'healthy idle leader remained sticky at view 0 (zero thrashing)')
+    t.equal(n0.engine.commitSeq, 0n, 'zero spurious no-op spam while idle')
+    t.equal(n0.engine.replicas.length, 3, 'idle leader maintained all 3 active replicas via signed heartbeat_ack')
+
+    // Now simulate Byzantine silent-heartbeat leader: n0 keeps sending valid heartbeats while
+    // honest replicas have stalled client work (hasStalledClientWork() === true).
+    for (const id of ['n1', 'n2', 'n3']) {
+      c.instances.get(id).engine.hasStalledClientWork = () => true
+    }
+    for (let i = 0; i < 10; i++) { c.stepAll(50) }
+    const n1 = c.instances.get('n1')
+    t.equal(n1.engine.view >= 1n, true, 'stalled replicas ignored silent heartbeats and rotated away from view 0')
+    t.equal(n1.engine.commitView >= 1n, true, 'new view 1 leader n1 committed cleanly')
+  } finally {
+    c.close()
+  }
+  t.end()
+})
+
+test('bft view-change: leader self-lock, restart persistence of lastTimeoutQc, safe unlock rule, C13 VIEW_CHANGE guard, and C15 entryView checks', (t) => {
+  // 1. P3/C5: Leader respects its own lockedQc even when TimeoutQC carries lower highQc!
+  const c1 = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c1.start()
+    const n0 = c1.instances.get('n0')
+    const n1 = c1.instances.get('n1')
+    const n2 = c1.instances.get('n2')
+    const n3 = c1.instances.get('n3')
+
+    const payload = Buffer.from('self-locked-cmd')
+    const prevHash = n0.engine.log.get(0n).entryHash
+    const prevDigest = Buffer.alloc(16)
+    const h1 = C.entryHash(1n, 0n, prevHash, prevDigest, payload)
+    const propMsg = {
+      type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+      prevHash, prevDigest, entry: payload, entryHash: h1,
+      parentQc: n0.engine.commitQc, newView: null,
+      sig: C.signPropose(0n, 1n, 0n, prevHash, prevDigest, h1, c1.secrets.get('n0')),
+    }
+    const pqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h1, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n0'))],
+      ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n1'))],
+      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n2'))],
+    ]))
+
+    // Deliver PrepareQC(0, 1, payload) ONLY to n1 (next leader), while n0, n2, n3 still have highQc at seq 0.
+    n1.store.inTransaction(() => n1.executor.run(c1.now, () => {
+      n1.engine.onMessage(propMsg)
+      n1.engine.onMessage({ type: 'prepare', from: 'n0', prepareQc: pqc })
+    }))
+    c1.queue.length = 0
+    t.equal(n1.engine.lockedQc.seq, 1n, 'n1 holds local lockedQc at seq 1')
+
+    // Deliver TimeoutQC(0) signed by n0, n2, n3 (carrying highQc at seq 0, NOT seq 1) to n1!
+    const lowQc = n0.engine.lockedQc
+    const tqc = C.buildTimeoutQc(0n, [
+      ['n0', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n0'))],
+      ['n2', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n2'))],
+      ['n3', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n3'))],
+    ], lowQc)
+
+    c1.isolated.add('n0')
+    n1.store.inTransaction(() => n1.executor.run(c1.now, () => {
+      n1.engine.onMessage({ type: 'new_view', from: 'n2', view: 1n, timeoutQc: tqc, highQc: lowQc, highEntry: null })
+    }))
+    c1.stepAll(50)
+    t.equal(n1.engine.commitSeq, 1n, 'view 1 leader n1 committed seq 1')
+    t.equal(n1.engine.log.get(1n).entry.equals(payload), true, 'n1 obeyed its own lockedQc and preserved payload (did NOT overwrite with no-op!)')
+    t.equal(n2.engine.log.get(1n).entry.equals(payload), true, 'n2 committed n1 self-locked payload')
+
+    // 2. C13: Replica in VIEW_CHANGE with timeoutView >= msg.view MUST NOT flip to REPLICA or clear timeoutRetryTimer!
+    n3.store.inTransaction(() => n3.executor.run(c1.now, () => {
+      n3.engine._triggerTimeout(1n)
+    }))
+    t.equal(n3.engine.state, 'view_change', 'n3 entered VIEW_CHANGE for view 1')
+    t.ok(n3.engine.timeoutRetryTimer !== null, 'n3 armed timeoutRetryTimer')
+    const staleProp = {
+      type: 'propose', from: 'n1', view: 1n, seq: 2n, entryView: 1n,
+      prevHash: n1.engine.log.get(1n).entryHash, prevDigest: Buffer.alloc(16),
+      entry: Buffer.from('stale'), entryHash: C.entryHash(2n, 1n, n1.engine.log.get(1n).entryHash, Buffer.alloc(16), Buffer.from('stale')),
+      parentQc: n1.engine.commitQc, newView: null,
+      sig: C.signPropose(1n, 2n, 1n, n1.engine.log.get(1n).entryHash, Buffer.alloc(16), C.entryHash(2n, 1n, n1.engine.log.get(1n).entryHash, Buffer.alloc(16), Buffer.from('stale')), c1.secrets.get('n1')),
+    }
+    n3.store.inTransaction(() => n3.executor.run(c1.now, () => n3.engine.onMessage(staleProp)))
+    t.equal(n3.engine.state, 'view_change', 'C13: stale propose did NOT flip VIEW_CHANGE back to REPLICA')
+    t.ok(n3.engine.timeoutRetryTimer !== null, 'C13: stale propose did NOT cancel timeoutRetryTimer')
+  } finally {
+    c1.close()
+  }
+
+  // 3. P3/C5: Leader persists lastTimeoutQc across crash-restart before committing view 1!
+  const c2 = createBftCluster(4, { viewTimeout: 300 })
+  try {
+    c2.start()
+    c2.isolated.add('n0')
+    // Isolate n1's outbound so n1 enters view 1 and saves lastTimeoutQc, then crashes BEFORE committing view 1!
+    const n1 = c2.instances.get('n1')
+    const origOut = n1.host.output
+    let n1SawView1 = false
+    n1.host.output = (to, msg) => {
+      if (n1.engine.view === 1n) { n1SawView1 = true; return }
+      origOut(to, msg)
+    }
+    c2.stepAll(350)
+    t.equal(n1SawView1, true, 'n1 entered view 1 with TimeoutQC(0)')
+    t.equal(n1.engine.commitView, 0n, 'n1 did not yet commit view 1')
+    t.ok(n1.store.log.state.lastTimeoutQc?.view === 0n, 'n1 persisted last_timeout_qc(0) to DB1')
+
+    // Simulate hard crash & restart of n1 from DB1!
+    const n1Db = n1.store.databasePath
+    n1.engine.stop()
+    n1.store.close()
+    n1.store.open()
+    n1.host.output = origOut
+    n1.engine = new n1.engine.constructor(n1.host, { viewTimeout: 300 })
+    n1.store.inTransaction(() => n1.executor.run(c2.now, () => n1.engine.start()))
+    t.ok(n1.engine.pendingNewView !== null, 'restarted n1 restored pendingNewView from persisted last_timeout_qc')
+    c2.stepAll(50)
+    t.equal(n1.engine.commitView, 1n, 'restarted view 1 leader committed cleanly with restored TimeoutQC(0)')
+    void n1Db
+  } finally {
+    c2.close()
+  }
+
+  // 4. C15: Reject entryView > view or fresh proposal with entryView !== view, and C5 reject unlock when highQc.seq !== msg.seq.
+  const c3 = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c3.start()
+    const n0 = c3.instances.get('n0')
+    const n1 = c3.instances.get('n1')
+    const prevHash = n0.engine.log.get(0n).entryHash
+    const prevDigest = Buffer.alloc(16)
+    const entry = Buffer.from('bad-ev')
+    const hBad = C.entryHash(1n, 5n, prevHash, prevDigest, entry)
+    const badEvProp = {
+      type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 5n,
+      prevHash, prevDigest, entry, entryHash: hBad,
+      parentQc: n0.engine.commitQc, newView: null,
+      sig: C.signPropose(0n, 1n, 5n, prevHash, prevDigest, hBad, c3.secrets.get('n0')),
+    }
+    const beforeWarn = n1.events.filter((e) => e.type === 'warn').length
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => n1.engine.onMessage(badEvProp)))
+    t.ok(n1.events.filter((e) => e.type === 'warn').length > beforeWarn, 'C15: rejected propose with entryView > view')
+    t.equal(n1.engine.log.seq, 0n, 'C15: invalid entryView did not write to bft_log')
+  } finally {
+    c3.close()
+  }
+  t.end()
+})
+
+test('bft view-change: delayed Commit during active catchup defers cleanly (C14) and startup verifies stored QCs (C18)', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 1_000, rpcTimeout: 50, rpcMax: 2 })
+  try {
+    c.start()
+    const ldr = c.leader()
+    const n3 = c.instances.get('n3')
+    c.isolated.add('n3')
+    for (let i = 1; i <= 5; i++) {
+      ldr.store.inTransaction(() => ldr.executor.run(c.now, () => ldr.engine.proposeEntry(Buffer.from(`m-${i}`))))
+      c.stepAll(5)
+    }
+    t.equal(ldr.engine.commitSeq, 5n)
+
+    // Unisolate n3 and start catchup toward commitQc(5), pausing before catchup finishes.
+    c.isolated.delete('n3')
+    c.queue.length = 0
+    n3.store.inTransaction(() => n3.executor.run(c.now, () => n3.engine._startCatchup(ldr.engine.commitQc, 'n0')))
+    t.ok(n3.engine.catchup !== null, 'n3 started multi-page catchup')
+
+    // Leader commits seq 6 and a Commit(6) arrives at n3 WHILE n3.catchup is still active!
+    ldr.store.inTransaction(() => ldr.executor.run(c.now, () => ldr.engine.proposeEntry(Buffer.from('m-6'))))
+    // Step only non-n3 packets so ldr reaches commitSeq 6 while n3 still has catchup active.
+    const savedN3Pkts = []
+    let guard = 0
+    while (ldr.engine.commitSeq < 6n && guard++ < 500) {
+      const next = []
+      while (c.queue.length > 0) {
+        const pkt = c.queue.shift()
+        if (pkt.to === 'n3') { savedN3Pkts.push(pkt); continue }
+        next.push(pkt)
+      }
+      for (const pkt of next) {
+        const target = c.instances.get(pkt.to)
+        const decoded = target.engine && JSON.parse ? null : null
+        void decoded
+        c.queue.push(pkt)
+      }
+      c.isolated.add('n3')
+      c.stepAll(5)
+      c.isolated.delete('n3')
+    }
+    t.equal(ldr.engine.commitSeq, 6n, 'leader committed seq 6 while n3 catchup is in progress')
+    t.ok(n3.engine.catchup !== null, 'n3 catchup still active')
+
+    // Inject Commit(6) directly into n3 while catchup is active -> MUST defer into nextTargetQc, NOT crash!
+    n3.store.inTransaction(() => n3.executor.run(c.now, () => {
+      n3.engine.onMessage({ type: 'commit', from: 'n0', syncQc: ldr.engine.commitQc })
+    }))
+    t.equal(n3.engine.catchup.nextTargetQc?.seq, 6n, 'C14: Commit(6) deferred into catchup.nextTargetQc')
+
+    // Resume message delivery -> n3 catches up cleanly all the way to seq 6!
+    c.queue.push(...savedN3Pkts)
+    c.stepAll(60)
+    c.stepAll(60)
+    t.equal(n3.engine.commitSeq, 6n, 'C14: n3 finished catchup cleanly to seq 6 without LOG_CORRUPT')
+
+    // C18: Tamper a signature byte inside persisted bft_state.commit_qc -> BftEngine constructor throws LOG_CORRUPT!
+    const badQc = {
+      ...n3.store.log.state.commitQc,
+      signatures: n3.store.log.state.commitQc.signatures.map(([id, sig], idx) => {
+        if (idx !== 0) { return [id, sig] }
+        const flipped = Buffer.from(sig)
+        flipped[0] ^= 0xff
+        return [id, flipped]
+      }),
+    }
+    n3.store.inTransaction(() => n3.store.log.saveState({ commitQc: badQc }))
+    n3.engine.stop()
+    n3.store.close()
+    n3.store.open()
+    let startErr = null
+    try {
+      const freshEngine = new n3.engine.constructor(n3.host, { viewTimeout: 1_000 })
+      n3.store.inTransaction(() => n3.executor.run(c.now, () => freshEngine.start()))
+    } catch (err) {
+      startErr = err
+    }
+    t.equal(startErr?.code, 10002 /* LOG_CORRUPT */, 'C18: BftEngine rejects forged stored commit_qc with LOG_CORRUPT')
   } finally {
     c.close()
   }

@@ -14,9 +14,15 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     const store = new ProtocolStore(base)
     store.open()
 
+    const kp0 = C.generateKeyPair(Buffer.alloc(32, 1))
+    const kp1 = C.generateKeyPair(Buffer.alloc(32, 2))
+    const kp2 = C.generateKeyPair(Buffer.alloc(32, 3))
+
     let prevHash = ZERO_HASH
     let prevDigest = ZERO_HASH
     const hashes = []
+    let commitQc5 = null
+    let timeoutQc0 = null
     store.inTransaction(() => {
       for (let i = 0n; i < 10n; i++) {
         const entry = Buffer.from(`cmd-${i}`)
@@ -26,7 +32,27 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
         prevHash = h
         prevDigest = hash(Buffer.from(`digest-${i}`))
       }
-      store.log.saveState({ currentView: 1n, commitSeq: 5n, commitView: 0n })
+      commitQc5 = C.buildSyncQc(0n, 5n, hashes[5], null, new Map([
+        ['n0', C.signSyncVote(0n, 5n, hashes[5], null, kp0.secretKey)],
+        ['n1', C.signSyncVote(0n, 5n, hashes[5], null, kp1.secretKey)],
+        ['n2', C.signSyncVote(0n, 5n, hashes[5], null, kp2.secretKey)],
+      ]))
+      timeoutQc0 = C.buildTimeoutQc(0n, [
+        ['n0', null, C.signTimeoutVote(0n, null, kp0.secretKey)],
+        ['n1', null, C.signTimeoutVote(0n, null, kp1.secretKey)],
+        ['n2', null, C.signTimeoutVote(0n, null, kp2.secretKey)],
+      ], null)
+      store.log.saveState({
+        currentView: 1n,
+        commitSeq: 5n,
+        commitView: 0n,
+        commitQc: commitQc5,
+        lastTimeoutQc: timeoutQc0,
+        lastHighEntry: { seq: 5n, entryView: 0n, prevHash: hashes[4], prevDigest: ZERO_HASH, entry: Buffer.from('cmd-5'), entryHash: hashes[5] },
+      })
+      store.db.prepare(
+        'UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?, applied_patchset_hash = ? WHERE id = 1',
+      ).run(5n, hashes[5], hash(Buffer.from('ps-5')))
     })
 
     // Backward catch-up query returns descending seq order with verified hash links.
@@ -56,13 +82,17 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     })
     t.equal(store.log.seq, 6n, 'uncommitted tail trimmed when seq 6 replaced in higher view')
 
-    // Reopen and verify persistence + hash verification.
+    // Reopen and verify persistence + hash verification + lastTimeoutQc/lastHighEntry + applied_patchset_hash.
     store.close()
     const reopened = new ProtocolStore(base)
     reopened.open()
     t.equal(reopened.log.seq, 6n)
     t.equal(reopened.log.state.currentView, 1n)
     t.equal(reopened.log.state.commitSeq, 5n)
+    t.equal(reopened.log.state.lastTimeoutQc?.view, 0n, 'lastTimeoutQc persisted across reopen')
+    t.equal(reopened.log.state.lastHighEntry?.seq, 5n, 'lastHighEntry persisted across reopen')
+    const meta = reopened.loadMeta()
+    t.ok(meta.applied_patchset_hash.equals(hash(Buffer.from('ps-5'))), 'applied_patchset_hash persisted across reopen')
     reopened.close()
 
     // Corrupt a byte in bft_log entry on disk -> readHead throws LOG_CORRUPT!
@@ -70,7 +100,21 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     raw.open()
     raw.db.prepare('UPDATE bft_log SET entry = ? WHERE seq = 6').run(Buffer.from('tampered'))
     t.throws(() => raw.log.get(6n), (err) => err.code === Err.LOG_CORRUPT, 'tampered log row triggers LOG_CORRUPT')
+
+    // Corrupt monsterft_meta bounds -> loadMeta() throws MONSTER_CORRUPT (C18)!
+    raw.db.prepare('UPDATE monsterft_meta SET scrub_next_page = 0 WHERE id = 1').run()
+    t.throws(() => raw.loadMeta(), (err) => err.code === Err.MONSTER_CORRUPT, 'invalid scrub_next_page triggers MONSTER_CORRUPT')
+    raw.db.prepare('UPDATE monsterft_meta SET scrub_next_page = 1, applied_seq = -5 WHERE id = 1').run()
+    t.throws(() => raw.loadMeta(), (err) => err.code === Err.MONSTER_CORRUPT, 'invalid applied_seq triggers MONSTER_CORRUPT')
+    raw.db.prepare('UPDATE monsterft_meta SET applied_seq = 5, applied_patchset_hash = ? WHERE id = 1').run(Buffer.from([1, 2, 3]))
+    t.throws(() => raw.loadMeta(), (err) => err.code === Err.MONSTER_CORRUPT, 'bad applied_patchset_hash length triggers MONSTER_CORRUPT')
+    raw.db.prepare('UPDATE monsterft_meta SET applied_patchset_hash = NULL WHERE id = 1').run()
+
+    // Corrupt bft_state consistency (commit_seq >= 0 with commit_qc = NULL) -> open() throws LOG_CORRUPT (C18)!
+    raw.db.prepare('UPDATE bft_state SET commit_qc = NULL WHERE id = 1').run()
     raw.close()
+    const badState = new ProtocolStore(base)
+    t.throws(() => badState.open(), (err) => err.code === Err.LOG_CORRUPT, 'commit_seq >= 0 without commit_qc triggers LOG_CORRUPT')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

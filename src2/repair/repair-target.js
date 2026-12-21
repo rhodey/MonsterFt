@@ -175,17 +175,50 @@ class RepairTarget {
     }
   }
 
+  async _discoverPeers(peers) {
+    // Collect repair_discover replies without waiting out full rpcTimeout for crashed peers:
+    // resolve once all peers reply, or once >= quorum - 1 reply, or shortly after a verified reply.
+    return new Promise((resolve) => {
+      const results = []
+      let settled = 0
+      let done = false
+      let graceTimer = null
+      const finish = () => {
+        if (done) { return }
+        done = true
+        if (graceTimer !== null) { clearTimeout(graceTimer); graceTimer = null }
+        resolve(results)
+      }
+      if (peers.length === 0) { finish(); return }
+      const targetCount = Math.min(peers.length, this.node.quorum)
+      for (const id of peers) {
+        this.requestOnce(id, 'repair_discover', {}).then(
+          (value) => {
+            results.push(value)
+            settled++
+            if (results.length >= targetCount || settled === peers.length) {
+              finish()
+            } else if (graceTimer === null) {
+              graceTimer = setTimeout(finish, Math.min(this.retryMs, 50))
+            }
+          },
+          () => {
+            settled++
+            if (settled === peers.length) { finish() }
+          },
+        )
+      }
+    })
+  }
+
   async admit() {
     const peers = this.node.nodes.filter((id) => id !== this.node.id)
     while (true) {
       this.checkActive()
-      const responses = await Promise.allSettled(
-        peers.map((id) => this.requestOnce(id, 'repair_discover', {})),
-      )
+      const responses = await this._discoverPeers(peers)
+      this.checkActive()
       const candidates = new Map()
-      for (const res of responses) {
-        if (res.status !== 'fulfilled') { continue }
-        const r = res.value
+      for (const r of responses) {
         let view = null
         let verified = false
         if (r.commitQc && C.verifySyncQc(r.commitQc, this.node.pubKeys, this.node.quorum)) {
@@ -247,9 +280,11 @@ class RepairTarget {
 
   async awaitManifest(admission) {
     while (true) {
+      const sig = C.signRepairStatus(admission.view, this.attempt, this.node.secretKey)
       const reply = await this.request(admission.leader, 'repair_status', {
         attempt: this.attempt,
         view: admission.view,
+        sig,
       })
       if (reply.pending === true) {
         await this.wait()
@@ -300,7 +335,7 @@ class RepairTarget {
     const maxRows = keepTarget === 0 ? Infinity : keepTarget
     const maxEntries = this.node.opts.rpcMax ?? util.DEFAULT_RPL_MAX
     const maxBytes = this.node.opts.rpcMaxBytes ?? util.DEFAULT_RPL_MAX_BYTES
-    const requiredDone = this.node.nodes.length - this.node.quorum + 1 // f + 1 honest confirmation
+    const requiredDone = 2 * this.node.quorum - this.node.nodes.length // b + 1 (UpRight-safe!)
 
     let expectedSeq = boundary.seq
     let expectedHash = Buffer.from(util.asBuffer(boundary.hash))
@@ -444,7 +479,11 @@ class RepairTarget {
   async install(inventory, manifest) {
     const { db1Donors, db2, boundary, boundarySyncQc, scrubMeta } = manifest
     this.checkActive()
-    const preservedState = readPreservedBftState(this.settings.databasePath)
+    const preservedState = readPreservedBftState(this.settings.databasePath, {
+      pubKeys: this.node.pubKeys,
+      quorum: this.node.quorum,
+      boundaryView: boundarySyncQc.view,
+    })
     writeRepairMarker(this.settings.databasePath, {
       session: this.session,
       boundary,

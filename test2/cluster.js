@@ -84,7 +84,6 @@ async function createTcpCluster(n, applyFn, nodeOpts = {}) {
         firstEver,
         walCheckpoint: false,
         viewTimeout: 600,
-        viewChangeTimeout: 250,
         heartbeatInterval: 100,
         retryMs: 40,
         rpcTimeout: 300,
@@ -243,7 +242,7 @@ test('cluster: Supervisor automatically detects REPAIR_OUTSIDE and completes quo
         path.join(c.dir, id),
         applyFor(id),
         {
-          firstEver: true, walCheckpoint: false, viewTimeout: 600, viewChangeTimeout: 250,
+          firstEver: true, walCheckpoint: false, viewTimeout: 600,
           heartbeatInterval: 100, retryMs: 40, rpcTimeout: 300, appendTimeout: 5_000,
           tickInterval: 15, scrubPages: 0, repairPages: 4, repairTimeout: 15_000,
         },
@@ -269,7 +268,7 @@ test('cluster: Supervisor automatically detects REPAIR_OUTSIDE and completes quo
         applyFor('n3'),
         {
           firstEver: attempt === 1,
-          walCheckpoint: false, viewTimeout: 600, viewChangeTimeout: 250,
+          walCheckpoint: false, viewTimeout: 600,
           heartbeatInterval: 100, retryMs: 40, rpcTimeout: 300, appendTimeout: 5_000,
           tickInterval: 15, scrubPages: 0, repairPages: 4, repairTimeout: 15_000,
         },
@@ -318,6 +317,87 @@ test('cluster: Supervisor automatically detects REPAIR_OUTSIDE and completes quo
     void ErrorCodes
   } finally {
     if (supervisor) { await supervisor.close() }
+    await c.closeAll()
+  }
+})
+
+test('cluster: Supervisor aborts hung open() and repair() immediately when transport cfg.failed rejects (C20)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft2-sup-c20-'))
+  const peers = {}
+  const kps = []
+  for (let i = 0; i < 4; i++) {
+    const kp = generateKeyPair(Buffer.alloc(32, i + 210))
+    peers[`n${i}`] = kp.publicKey
+    kps.push(kp)
+  }
+  let attempts = 0
+  let stoppedCount = 0
+  const startMs = Date.now()
+
+  const sup = new Supervisor(async (attempt) => {
+    attempts = attempt
+    let failTransport = null
+    const failed = new Promise((_res, rej) => { failTransport = rej })
+    failed.catch(() => {})
+
+    const node = new MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'n0'), () => {}, {
+      firstEver: true,
+      walCheckpoint: false,
+    })
+    const origStop = node.stop.bind(node)
+    node.stop = () => { stoppedCount++; return origStop() }
+    node.close = async () => {}
+    node.prepareAutoRepair = async () => ({ id: 'n0', deadline: Date.now() + 60_000 })
+
+    if (attempt === 1) {
+      // Hang open() forever while transport fails after 50ms!
+      node.open = () => new Promise(() => {})
+      setTimeout(() => failTransport(new Error('transport died during open')), 50)
+    } else if (attempt === 2) {
+      // Open fails with repairNeeded=true -> schedules pendingRepair for attempt 3.
+      node.open = async () => {
+        node._repairReason = new Error('needs repair')
+        throw node._repairReason
+      }
+    } else if (attempt === 3) {
+      // Hang repair() forever while transport fails after 50ms!
+      node.repair = () => new Promise(() => {})
+      setTimeout(() => failTransport(new Error('transport died during repair')), 50)
+    } else {
+      // Attempt 4 finishes repair() and open() cleanly!
+      node.repair = async () => {}
+      node.open = async () => { node._open = true }
+    }
+    return { node, failed, stop: () => {}, cleanup: async () => {} }
+  }, { restartDelay: 20, startupTimeout: 10_000 })
+
+  sup.on('error', () => {})
+  try {
+    await sup.open()
+    const elapsed = Date.now() - startMs
+    t.equal(attempts, 4, 'C20: Supervisor recovered on attempt 4 after aborting hung open() and hung repair()')
+    t.ok(stoppedCount >= 2, `C20: node.stop() called on transport abort (${stoppedCount} times)`)
+    t.ok(elapsed < 3_000, `C20: aborted rapidly in ${elapsed}ms (did not wait 10s startupTimeout / 1hr repairTimeout)`)
+  } finally {
+    await sup.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cluster: TcpCluster N=4 with walCheckpoint: true commits cleanly and shuts down worker threads (F1)', async (t) => {
+  const c = await createTcpCluster(4, simpleKvApply, { walCheckpoint: true })
+  try {
+    for (let i = 0; i < 4; i++) { await c.buildMember(`n${i}`, true) }
+    await Promise.all([...c.members.values()].map((m) => m.node.open()))
+    await c.members.get('n0').node.awaitLeader(true)
+
+    for (let k = 1; k <= 5; k++) {
+      const [, v] = await c.members.get('n0').node.append(Buffer.from(JSON.stringify({ k: `wal${k}`, v: `v${k}` })))
+      t.equal(v, `wal${k}=v${k}`, `walCheckpoint=true write ${k} committed`)
+    }
+    const synced = await waitUntil(() => [...c.members.values()].every((m) => m.node.engine.appliedSeq === 5n))
+    t.equal(synced, true, 'F1: all 4 nodes synced with walCheckpoint: true')
+  } finally {
     await c.closeAll()
   }
 })

@@ -61,7 +61,6 @@ function makeScrubCluster(n, opts = {}) {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: 400,
-      viewChangeTimeout: 200,
       heartbeatInterval: 80,
       retryMs: 30,
       rpcTimeout: 100,
@@ -129,8 +128,6 @@ test('scrub: command cadence runs DB2 scrubs and detects silent cold-page bit-fl
 
     // Trigger scrubs across the entire DB2 page range until the corrupted page is scrubbed!
     let k = 10
-    const detected = await waitUntil(async () => false, 10)
-    void detected
     for (let round = 0; round < 8 && n3.isOpen; round++) {
       await leader.append(Buffer.from(JSON.stringify({ id: k++, size: 64, fill: 0x43 })))
       await leader.append(Buffer.from(JSON.stringify({ id: k++, size: 64, fill: 0x44 })))
