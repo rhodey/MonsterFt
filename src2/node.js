@@ -5,7 +5,7 @@ import * as util from './util.js'
 import * as wire from './wire.js'
 import * as C from './crypto.js'
 import { Executor } from './executor.js'
-import { ProtocolStore, databasePaths } from './storage.js'
+import { ProtocolStore, databasePaths, fileExists, randomGeneration } from './storage.js'
 import { ApplyRunner, wireToPublicOutcomes } from './apply.js'
 import { MonsterEngine, commandBytes } from './monster.js'
 import { LEADER, REPLICA } from './bft.js'
@@ -147,6 +147,7 @@ class MonsterNode extends EventEmitter {
 
     this.store = null
     this.applyRunner = null
+    this._generation = null
     this.executor = null
     this.engine = null
     this._db1Checkpointer = null
@@ -285,8 +286,9 @@ class MonsterNode extends EventEmitter {
       )
     }
 
+    this._generation = randomGeneration()
     this.store = new ProtocolStore(this.databasePath)
-    this.store.open()
+    this.store.open(this._generation)
     if (this._useWalCheckpointer) {
       configureManagedWal(this.store.db)
       this._db1Checkpointer = new WalCheckpointer(this.store.paths.db1, {
@@ -300,7 +302,8 @@ class MonsterNode extends EventEmitter {
       onWarn: (err) => this._emitSafe('warn', err),
       onError: (err) => this._fatal(err),
     })
-    this.applyRunner.open()
+    this.applyRunner.open(this._generation)
+    this.store.checkGeneration()
 
     // Reconcile DB1 and DB2 receipts before starting protocol engine.
     this._reconcileReceipts()

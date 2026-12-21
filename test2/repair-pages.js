@@ -6,7 +6,8 @@ import { DatabaseSync } from 'node:sqlite'
 import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
 import * as Err from '../src2/error.js'
-import { ProtocolStore, openApplyDatabase, writeReceipt, databasePaths } from '../src2/storage.js'
+import { ProtocolStore, openApplyDatabase, writeReceipt, databasePaths, randomGeneration } from '../src2/storage.js'
+import { RepairDb2 } from '../src2/repair/repair-db2.js'
 import {
   pinRepairImage,
   openRepairWriter,
@@ -128,6 +129,23 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       t.equal(meta.scrub_next_page, 3, 'rebuilt DB1 preserved certified scrubMeta.nextPage')
       t.equal(meta.scrub_cycle_end, 10, 'rebuilt DB1 preserved certified scrubMeta.cycleEnd')
       restored.close()
+
+      // Verify RepairDb2.pin rejects a stale generation with GENERATION_DIFF.
+      const rdb2 = new RepairDb2(databasePaths(baseTarget).db2)
+      let db2PinErr = null
+      try {
+        rdb2.pin(
+          { attempt: Buffer.alloc(32, 2), leader: 'n0', target: 'n1', view: 1n, seq: 1n, hash: h1 },
+          { seq: 1n, entryHash: h1, localDigest: d1 },
+          4,
+          randomGeneration(),
+        )
+      } catch (err) {
+        db2PinErr = err
+      } finally {
+        rdb2.close()
+      }
+      t.equal(db2PinErr?.code, Err.GENERATION_DIFF, 'RepairDb2.pin rejects stale generation with GENERATION_DIFF')
     } finally {
       imgA2.close()
       imgB2.close()

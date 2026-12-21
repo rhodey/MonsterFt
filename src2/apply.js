@@ -2,7 +2,7 @@ import * as Err from './error.js'
 import * as util from './util.js'
 import * as wire from './wire.js'
 import * as C from './crypto.js'
-import { databasePaths, openApplyDatabase, readApply, writeReceipt } from './storage.js'
+import { databasePaths, openApplyDatabase, readApply, writeReceipt, checkGeneration } from './storage.js'
 import { WalCheckpointer, configureManagedWal } from './wal/checkpoint.js'
 
 const EMPTY_PATCHSET_HASH = util.hash(Buffer.alloc(0))
@@ -112,6 +112,8 @@ class ApplyRunner {
     this._onError = opts.onError ?? (() => {})
     this._useWalCheckpointer = opts.walCheckpoint !== false
     this.db = null
+    this._generation = null
+    this._generationGet = null
     this._checkpointer = null
     this._work = null
     this._stopped = false
@@ -119,19 +121,24 @@ class ApplyRunner {
   }
 
   get isOpen() { return this.db !== null && !this._stopped }
+  get generation() { return this._generation }
 
   setScrubReader(fn) {
     this._scrubReader = fn
   }
 
-  open() {
+  open(generation = null) {
     if (this._stopped) {
       throw new Err.ErrorWithCode('ApplyRunner is stopped', Err.NODE_NOT_OPEN)
     }
     if (this.db !== null) {
       throw new Err.ErrorWithCode('ApplyRunner is already open', Err.MONSTER_ILLEGAL)
     }
-    this.db = openApplyDatabase(this.db2Path)
+    this.db = openApplyDatabase(this.db2Path, generation)
+    this._generation = generation === null ? null : Buffer.from(generation)
+    this._generationGet = generation === null
+      ? null
+      : this.db.prepare('SELECT generation FROM monsterft_generation WHERE id = 1')
     if (this._useWalCheckpointer) {
       configureManagedWal(this.db)
       this._checkpointer = new WalCheckpointer(this.db2Path, {
@@ -140,10 +147,16 @@ class ApplyRunner {
     }
   }
 
+  checkGeneration() {
+    if (this._generation === null) { return }
+    checkGeneration(this.db, 'monsterft_generation', this._generation, this._generationGet)
+  }
+
   readReceipt() {
     if (!this.db) {
       throw new Err.ErrorWithCode('ApplyRunner is not open', Err.NODE_NOT_OPEN)
     }
+    this.checkGeneration()
     return readApply(this.db)
   }
 
@@ -192,6 +205,7 @@ class ApplyRunner {
 
     db.exec('BEGIN IMMEDIATE')
     try {
+      this.checkGeneration()
       const previous = readApply(db)
       if (previous.seq === seq) {
         if (previous.entryHash && previous.entryHash.equals(entryHashBuf)) {
@@ -287,6 +301,7 @@ class ApplyRunner {
       }
 
       this._throwIfStopped()
+      this.checkGeneration()
       const receipt = { seq, entryHash: entryHashBuf, localDigest }
       writeReceipt(db, receipt)
       this._throwIfStopped()
@@ -328,6 +343,8 @@ class ApplyRunner {
       if (this.db !== null) {
         const db = this.db
         this.db = null
+        this._generation = null
+        this._generationGet = null
         try {
           if (db.isTransaction) { try { db.exec('ROLLBACK') } catch {} }
           db.close()

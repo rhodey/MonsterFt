@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../error.js'
 import * as util from '../util.js'
 import * as utilr from './utilr.js'
+import { checkGeneration } from '../storage.js'
 
 // Pinned read-only logical snapshot of DB1's hash-chained bft_log at RepairBegin.
 // Live DB1 pruning continues normally; this read-only snapshot serves verified
@@ -13,13 +14,16 @@ class RepairDb1 {
     this.retired = new util.BoundedSet(1_024)
   }
 
-  pin(session) {
+  pin(session, expectedGeneration = null) {
     const key = utilr.attemptKey(session)
     if (this.retired.has(key)) { return null }
     this.close()
     const db = new DatabaseSync(this.db1Path, { readOnly: true, readBigInts: true })
     try {
       db.exec('BEGIN')
+      if (expectedGeneration !== null) {
+        checkGeneration(db, 'bft_state', expectedGeneration)
+      }
       const head = db.prepare('SELECT seq, entry_hash FROM bft_log WHERE seq = ?').get(session.seq)
       if (!head || !util.asBuffer(head.entry_hash).equals(util.asBuffer(session.hash))) {
         throw new Err.ErrorWithCode('DB1 snapshot missing repair boundary row', Err.MONSTER_CORRUPT)

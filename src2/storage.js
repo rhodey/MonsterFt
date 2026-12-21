@@ -73,6 +73,40 @@ function readMeta(db) {
   }
 }
 
+function randomGeneration() {
+  const gen = crypto.randomBytes(16)
+  if (!gen.some((b) => b !== 0)) { gen[0] = 1 }
+  return gen
+}
+
+function isGeneration(value) {
+  return Buffer.isBuffer(value) && value.length === 16 && value.some((b) => b !== 0)
+}
+
+function claimGeneration(db, table, generation) {
+  if (!isGeneration(generation)) {
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
+  }
+  if (!db.isTransaction) {
+    throw new Err.ErrorWithCode('generation claim requires a transaction', Err.MONSTER_ILLEGAL)
+  }
+  if (db.prepare(`UPDATE ${table} SET generation = ? WHERE id = 1`).run(generation).changes !== 1n) {
+    throw new Err.ErrorWithCode(`${table} row is missing`, Err.MONSTER_CORRUPT)
+  }
+}
+
+function checkGeneration(db, table, generation, statement = null) {
+  const row = (statement ?? db.prepare(`SELECT generation FROM ${table} WHERE id = 1`)).get()
+  const name = table === 'bft_state' ? 'DB1' : 'DB2'
+  const raw = row?.generation ? util.asBuffer(row.generation) : null
+  if (!raw || raw.length !== 16 || !raw.some((b) => b !== 0)) {
+    throw new Err.ErrorWithCode(`${name} generation is illegal`, Err.MONSTER_CORRUPT)
+  }
+  if (!raw.equals(generation)) {
+    throw new Err.ErrorWithCode(`${name} generation different`, Err.GENERATION_DIFF)
+  }
+}
+
 function createApplyTables(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS monsterft_generation (
@@ -87,9 +121,7 @@ function createApplyTables(db) {
     ) STRICT;
   `)
   if (!db.prepare('SELECT id FROM monsterft_generation WHERE id = 1').get()) {
-    const gen = crypto.randomBytes(16)
-    if (!gen.some((b) => b !== 0)) { gen[0] = 1 }
-    db.prepare('INSERT INTO monsterft_generation (id, generation) VALUES (1, ?)').run(gen)
+    db.prepare('INSERT INTO monsterft_generation (id, generation) VALUES (1, ?)').run(randomGeneration())
   }
   if (!db.prepare('SELECT id FROM monsterft_meta_apply WHERE id = 1').get()) {
     db.prepare('INSERT INTO monsterft_meta_apply (id, seq, entry_hash, local_digest) VALUES (1, -1, NULL, NULL)').run()
@@ -121,13 +153,19 @@ function writeReceipt(db, receipt) {
   }
 }
 
-function openApplyDatabase(db2Path) {
+function openApplyDatabase(db2Path, generation = null) {
+  if (generation !== null && !isGeneration(generation)) {
+    throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
+  }
   util.createSQLiteDirectory(db2Path)
   const db = new DatabaseSync(db2Path, { readBigInts: true })
   try {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0;')
     db.exec('BEGIN IMMEDIATE')
     createApplyTables(db)
+    if (generation !== null) {
+      claimGeneration(db, 'monsterft_generation', generation)
+    }
     db.exec('COMMIT')
     return db
   } catch (err) {
@@ -141,13 +179,33 @@ class ProtocolStore {
   constructor(databasePath) {
     this.paths = databasePaths(databasePath)
     this.log = new BftLog(this.paths.db1)
+    this._generation = null
+    this._generationGet = null
   }
 
   get db() { return this.log.db }
   get isOpen() { return this.log.isOpen }
+  get generation() { return this._generation }
 
-  open() {
-    this.log.open((db) => createMetaTable(db))
+  open(generation = null) {
+    if (generation !== null && !isGeneration(generation)) {
+      throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
+    }
+    this.log.open((db) => {
+      createMetaTable(db)
+      if (generation !== null) {
+        claimGeneration(db, 'bft_state', generation)
+      }
+    })
+    this._generation = generation === null ? null : Buffer.from(generation)
+    this._generationGet = generation === null
+      ? null
+      : this.db.prepare('SELECT generation FROM bft_state WHERE id = 1')
+  }
+
+  checkGeneration() {
+    if (this._generation === null) { return }
+    checkGeneration(this.db, 'bft_state', this._generation, this._generationGet)
   }
 
   loadMeta() {
@@ -158,6 +216,7 @@ class ProtocolStore {
     const db = this.db
     db.exec('BEGIN IMMEDIATE')
     try {
+      this.checkGeneration()
       const result = fn()
       db.exec('COMMIT')
       return result
@@ -170,6 +229,8 @@ class ProtocolStore {
   }
 
   close() {
+    this._generation = null
+    this._generationGet = null
     this.log.close()
   }
 }
@@ -177,6 +238,10 @@ class ProtocolStore {
 export {
   databasePaths,
   fileExists,
+  randomGeneration,
+  isGeneration,
+  claimGeneration,
+  checkGeneration,
   createMetaTable,
   readMeta,
   createApplyTables,

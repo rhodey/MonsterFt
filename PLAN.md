@@ -214,7 +214,7 @@ src2/
   wire.js               # Canonical MessagePack encode/decode, bounded depth & frame size
   executor.js           # Deterministic timer & task queue (enables deterministic simulation testing)
   log.js                # Hash-chained SQLite bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) — zero per-row QCs
-  storage.js            # Single DB1 (bft_log, normalized bft_state w/ locked_qc+commit_qc, monsterft_meta) + DB2 (monsterft_meta_apply)
+  storage.js            # Single DB1 (bft_log, bft_state w/ generation + locked_qc + commit_qc, monsterft_meta) + DB2 (monsterft_generation, monsterft_meta_apply); generation fencing -> GENERATION_DIFF
   bft.js                # Layer 1: BftEngine (log replication, locking, view change, catch-up)
   monster.js            # Layer 2: MonsterEngine extends BftEngine (CMD/Apply/SyncQC, retention, drain, forward)
   apply.js              # Internal DB2 runner (SQLite transactions, Session patchsets, scrub range + shrink_memory)

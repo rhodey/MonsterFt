@@ -1,7 +1,7 @@
 import * as Err from '../error.js'
 import * as util from '../util.js'
 import * as utilr from './utilr.js'
-import { readApply } from '../storage.js'
+import { readApply, checkGeneration } from '../storage.js'
 import { pinRepairImage } from './repair-pages.js'
 
 class RepairDb2 {
@@ -11,12 +11,15 @@ class RepairDb2 {
     this.retired = new util.BoundedSet(1_024)
   }
 
-  pin(session, expectedReceipt, repairPages) {
+  pin(session, expectedReceipt, repairPages, expectedGeneration = null) {
     const key = utilr.attemptKey(session)
     if (this.retired.has(key)) { return null }
     this.close()
     const image = pinRepairImage(this.db2Path)
     try {
+      if (expectedGeneration !== null) {
+        checkGeneration(image.db, 'monsterft_generation', expectedGeneration)
+      }
       const receipt = readApply(image.db)
       if (receipt.seq !== expectedReceipt.seq ||
           !util.asBuffer(receipt.entryHash).equals(util.asBuffer(expectedReceipt.entryHash))) {

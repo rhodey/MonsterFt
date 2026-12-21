@@ -266,13 +266,18 @@ class RepairEngine extends MonsterEngine {
     if (this.localRepair !== local || this.stopped || this.fatalError) { return }
 
     try {
-      this.repairDb1.pin(local.session)
-      this.repairDb2.pin(local.session, local.receipt, local.pages)
+      const gen = this.host.store.generation
+      this.repairDb1.pin(local.session, gen)
+      this.repairDb2.pin(local.session, local.receipt, local.pages, gen)
     } catch (err) {
       const wrapped = Err.wrapError(err)
       this.repairDb1.close()
       this.repairDb2.close()
       local.blocked = false
+      if (wrapped.code === Err.GENERATION_DIFF) {
+        this.host.onFatal(wrapped)
+        return
+      }
       this.host.enqueueInternal({
         type: 'repair_pin_failed',
         session: local.session,

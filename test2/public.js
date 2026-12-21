@@ -1,5 +1,13 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'tape'
 import * as api from '../src2/index.js'
+import * as C from '../src2/crypto.js'
+import { ApplyRunner } from '../src2/apply.js'
+import { randomGeneration, databasePaths } from '../src2/storage.js'
+import { RepairDb1 } from '../src2/repair/repair-db1.js'
 
 test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) => {
   t.equal(typeof api.MonsterNode, 'function', 'MonsterNode exported')
@@ -81,5 +89,121 @@ test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) =
     'mismatched repairPages=0 / repairTimeout>0 rejected',
   )
 
+  t.end()
+})
+
+test('generation fencing: duplicate process open fences stale node with GENERATION_DIFF without triggering repair', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-gen-'))
+  const dbPath = path.join(dir, 'node.db')
+  const peers = {}
+  const kps = []
+  for (let i = 0; i < 4; i++) {
+    const kp = api.generateKeyPair()
+    peers[`n${i}`] = kp.publicKey
+    kps.push(kp)
+  }
+
+  const nodeA = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+    firstEver: true,
+    walCheckpoint: false,
+    tickInterval: 10,
+  })
+  const nodeB = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+    firstEver: false,
+    walCheckpoint: false,
+    tickInterval: 10,
+  })
+
+  try {
+    let errA = null
+    const errAPromise = new Promise((resolve) => {
+      nodeA.once('error', (err) => { errA = err; resolve(err) })
+    })
+    nodeB.on('error', () => {})
+
+    await nodeA.open()
+    t.equal(nodeA.isOpen, true, 'first node opened cleanly')
+
+    // Opening a second MonsterNode on the same databasePath claims a fresh generation in DB1 & DB2.
+    await nodeB.open()
+    t.equal(nodeB.isOpen, true, 'second node claimed fresh generation and opened cleanly')
+
+    await errAPromise
+    t.equal(errA?.code, api.ErrorCodes.GENERATION_DIFF, 'stale first node halted with GENERATION_DIFF')
+    t.equal(nodeA.isOpen, false, 'stale first node is closed/stopped')
+    t.equal(nodeA.repairNeeded, false, 'GENERATION_DIFF does not falsely mark disk for repair')
+    t.equal(nodeB.isOpen, true, 'newer node remains healthy')
+
+    // Verify RepairDb1.pin rejects a mismatched generation with GENERATION_DIFF.
+    const db1Path = databasePaths(dbPath).db1
+    const rdb1 = new RepairDb1(db1Path)
+    let pinErr = null
+    try {
+      rdb1.pin({ attempt: Buffer.alloc(32, 1), leader: 'n0', target: 'n1', view: 0n, seq: 0n, hash: Buffer.alloc(16, 1) }, randomGeneration())
+    } catch (err) {
+      pinErr = err
+    } finally {
+      rdb1.close()
+    }
+    t.equal(pinErr?.code, api.ErrorCodes.GENERATION_DIFF, 'RepairDb1.pin rejects stale generation with GENERATION_DIFF')
+  } finally {
+    await nodeA.close().catch(() => {})
+    await nodeB.close().catch(() => {})
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  t.end()
+})
+
+test('generation fencing: DB2 generation change fences ApplyRunner with GENERATION_DIFF before commit', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-gen-db2-'))
+  const dbPath = path.join(dir, 'node.db')
+  const runner = new ApplyRunner('n0', dbPath, (db, data, view, seq) => {
+    if (seq === 0n) {
+      db.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
+      return null
+    }
+    db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run('k', data.toString())
+    return 'ok'
+  }, { walCheckpoint: false })
+
+  try {
+    const gen1 = randomGeneration()
+    runner.open(gen1)
+    const h0 = C.entryHash(0n, 0n, Buffer.alloc(16), Buffer.alloc(16), Buffer.from('seq0'))
+    await runner.execute({ entryView: 0n, seq: 0n, entryHash: h0, items: null })
+    t.equal(runner.readReceipt().seq, 0n, 'seq 0 applied under gen1')
+
+    // Simulate another process claiming gen2 in DB2.
+    const gen2 = randomGeneration()
+    const ext = new DatabaseSync(databasePaths(dbPath).db2, { readBigInts: true })
+    try {
+      ext.prepare('UPDATE monsterft_generation SET generation = ? WHERE id = 1').run(gen2)
+    } finally {
+      ext.close()
+    }
+
+    const h1 = C.entryHash(1n, 0n, h0, Buffer.alloc(16), Buffer.from('seq1'))
+    let applyErr = null
+    try {
+      await runner.execute({ entryView: 0n, seq: 1n, entryHash: h1, items: [Buffer.from('v1')] })
+    } catch (err) {
+      applyErr = err
+    }
+    t.equal(applyErr?.code, api.ErrorCodes.GENERATION_DIFF, 'ApplyRunner fenced with GENERATION_DIFF')
+
+    // Verify the rolled-back DB2 still has receipt seq 0 and no row written.
+    const check = new DatabaseSync(databasePaths(dbPath).db2, { readBigInts: true })
+    try {
+      const receiptRow = check.prepare('SELECT seq FROM monsterft_meta_apply WHERE id = 1').get()
+      const kvRow = check.prepare('SELECT COUNT(*) AS n FROM kv').get()
+      t.equal(receiptRow.seq, 0n, 'DB2 receipt stayed at seq 0 after GENERATION_DIFF rollback')
+      t.equal(kvRow.n, 0n, 'DB2 user table stayed unmodified after GENERATION_DIFF rollback')
+    } finally {
+      check.close()
+    }
+  } finally {
+    await runner.close().catch(() => {})
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
   t.end()
 })
