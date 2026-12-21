@@ -116,6 +116,36 @@ test('bft byzantine: tampered catchup_res and single-peer fake forgot are reject
     // 3. Let normal network messages deliver from remaining honest peer -> n3 catches up cleanly!
     c.stepAll(10)
     t.equal(lagging.engine.commitSeq, 5n, 'n3 rotated past bad peers and verified honest catch-up')
+    t.equal(
+      lagging.store.db.prepare('SELECT count(*) AS n FROM bft_catchup_stage').get().n,
+      0n,
+      'bft_catchup_stage cleared after promoting verified slice into bft_log',
+    )
+  } finally {
+    c.close()
+  }
+  t.end()
+})
+
+test('bft byzantine: future-view timeout spam is bounded to O(N) memory per peer', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c.start()
+    const victim = c.instances.get('n1')
+    const byzSk = c.instances.get('n3').engine.secretKey
+
+    // Byzantine n3 spams 500 valid signed timeouts for future views 10..509!
+    victim.store.inTransaction(() => {
+      victim.executor.run(c.now, () => {
+        for (let v = 10n; v < 510n; v++) {
+          const sig = C.signTimeoutVote(v, null, byzSk)
+          victim.engine.onMessage({ type: 'timeout', from: 'n3', view: v, highQc: null, highEntry: null, sig })
+        }
+      })
+    })
+    t.equal(victim.engine.view, 0n, 'single Byzantine peer cannot advance victim view')
+    t.equal(victim.engine.futureTimeouts.size, 1, 'futureTimeouts holds at most 1 entry per peer (O(N) bound)')
+    t.equal(victim.engine.futureTimeouts.get('n3').view, 509n, 'retained highest future timeout view for n3')
   } finally {
     c.close()
   }

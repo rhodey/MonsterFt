@@ -17,7 +17,30 @@ const isView = (view) => typeof view === 'bigint' && view >= 0n && view <= MAX_I
 const isSeq = (seq) => typeof seq === 'bigint' && seq >= -1n && seq <= MAX_INT
 const isNonNegSeq = (seq) => typeof seq === 'bigint' && seq >= 0n && seq <= MAX_INT
 const isHash = (buf) => buf instanceof Uint8Array && buf.length === HASH_BYTES
-const isAttempt = (attempt) => typeof attempt === 'string' && attempt.length >= 16
+const isAttempt = (attempt) => typeof attempt === 'string' && attempt.length >= 32
+
+class BoundedSet {
+  constructor(maxSize = 1_024) {
+    this._max = maxSize
+    this._set = new Set()
+  }
+  get size() { return this._set.size }
+  has(value) { return this._set.has(value) }
+  add(value) {
+    if (this._set.has(value)) {
+      this._set.delete(value)
+      this._set.add(value)
+      return this
+    }
+    if (this._set.size >= this._max) {
+      const oldest = this._set.values().next().value
+      this._set.delete(oldest)
+    }
+    this._set.add(value)
+    return this
+  }
+  clear() { this._set.clear() }
+}
 
 const asBuffer = (bytes) => {
   if (bytes === null || bytes === undefined) { return null }
@@ -60,7 +83,6 @@ const crashTolerance = (n, quorum) => n - quorum
 
 function normalizeBftOptions(opts = {}) {
   const viewTimeout = opts.viewTimeout ?? 1_500
-  const viewChangeTimeout = opts.viewChangeTimeout ?? Math.max(100, Math.floor(viewTimeout / 3))
   const appendTimeout = opts.appendTimeout ?? 3_000
   const rpcMax = opts.rpcMax ?? DEFAULT_RPL_MAX
   const rpcMaxBytes = opts.rpcMaxBytes ?? DEFAULT_RPL_MAX_BYTES
@@ -68,7 +90,18 @@ function normalizeBftOptions(opts = {}) {
   const retryMs = opts.retryMs ?? Math.max(5, Math.floor(viewTimeout * 0.1))
   const rpcTimeout = opts.rpcTimeout ?? Math.max(10, Math.floor(viewTimeout * 0.3))
 
-  const normalized = {
+  for (const [name, value] of Object.entries({
+    viewTimeout, appendTimeout, rpcMax, rpcMaxBytes,
+    heartbeatInterval, retryMs, rpcTimeout,
+  })) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Err.ErrorWithCode(`${name} is illegal`, Err.ARGUMENT_ILLEGAL)
+    }
+  }
+  // Strictly derived from viewTimeout (never a public override).
+  const viewChangeTimeout = Math.max(1, Math.floor(viewTimeout / 3))
+
+  return {
     ...opts,
     viewTimeout,
     viewChangeTimeout,
@@ -79,15 +112,6 @@ function normalizeBftOptions(opts = {}) {
     retryMs,
     rpcTimeout,
   }
-  for (const name of [
-    'viewTimeout', 'viewChangeTimeout', 'appendTimeout',
-    'rpcMax', 'rpcMaxBytes', 'heartbeatInterval', 'retryMs', 'rpcTimeout',
-  ]) {
-    if (!Number.isSafeInteger(normalized[name]) || normalized[name] < 1) {
-      throw new Err.ErrorWithCode(`${name} is illegal`, Err.ARGUMENT_ILLEGAL)
-    }
-  }
-  return normalized
 }
 
 function normalizeKeepOptions(opts = {}) {
@@ -188,6 +212,7 @@ export {
   isNonNegSeq,
   isHash,
   isAttempt,
+  BoundedSet,
   asBuffer,
   hash,
   hashParts,

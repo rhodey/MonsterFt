@@ -350,7 +350,7 @@ class MonsterEngine extends BftEngine {
     this.applyNextReady()
   }
 
-  onCaughtUp(_rows, targetQc) {
+  onCaughtUp(targetQc) {
     if (this.stopped || this.fatalError) { return }
     this._commitMeta.set(targetQc.seq, { syncQc: targetQc, disagree: [] })
     this.applyNextReady()

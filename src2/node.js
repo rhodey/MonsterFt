@@ -12,6 +12,7 @@ import { LEADER, REPLICA } from './bft.js'
 import { readDb2Range } from './dbpage.js'
 import { RepairEngine } from './repair/repair-engine.js'
 import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
+import * as utilr from './repair/utilr.js'
 import { WalCheckpointer, configureManagedWal } from './wal/checkpoint.js'
 
 const noop = () => {}
@@ -103,21 +104,14 @@ class MonsterNode extends EventEmitter {
       throw illegal('firstEver must be a boolean')
     }
     const tickInterval = opts.tickInterval ?? 10
-    const applyTimeout = opts.applyTimeout ?? null
+    const applyTimeout = opts.applyTimeout === undefined ? 2 * bftOpts.appendTimeout : opts.applyTimeout
     if (!Number.isSafeInteger(tickInterval) || tickInterval < 1) {
       throw illegal('tickInterval must be a positive safe integer')
     }
     if (applyTimeout !== null && (!Number.isSafeInteger(applyTimeout) || applyTimeout < 1)) {
       throw illegal('applyTimeout must be a positive safe integer')
     }
-    const repairPages = opts.repairPages ?? 1_024
-    const repairTimeout = opts.repairTimeout ?? 3_600_000
-    if (!Number.isSafeInteger(repairPages) || repairPages < 0) {
-      throw illegal('repairPages must be a non-negative safe integer')
-    }
-    if (!Number.isSafeInteger(repairTimeout) || repairTimeout < 1) {
-      throw illegal('repairTimeout must be a positive safe integer')
-    }
+    const { repairPages, repairTimeout } = utilr.normalizeRepairOptions(opts)
 
     this.id = id
     this.nodes = nodes
@@ -754,6 +748,7 @@ class MonsterNode extends EventEmitter {
       repairPages: this.opts.repairPages,
       repairTimeout: this.opts.repairTimeout,
       rpcTimeout: this.opts.rpcTimeout,
+      retryMs: this.opts.retryMs,
       deadline: Date.now() + this.opts.repairTimeout,
     }
   }

@@ -61,5 +61,25 @@ test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) =
   }
   t.equal(qErr?.code, api.ErrorCodes.ARGUMENT_ILLEGAL, 'unsafe quorum rejected in MonsterNode')
 
+  // v1 option parity: applyTimeout defaults to 2 * appendTimeout; repairPages=0/repairTimeout=0 disables repair;
+  // viewChangeTimeout is strictly derived (floor(viewTimeout / 3)).
+  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, '/tmp/unused', () => {}, {
+    viewTimeout: 900,
+    viewChangeTimeout: 99_999, // ignored: strictly derived
+    appendTimeout: 4_000,
+    repairPages: 0,
+    repairTimeout: 0,
+  })
+  t.equal(node.applyTimeout, 8_000, 'applyTimeout defaults to 2 * appendTimeout')
+  t.equal(node.opts.viewChangeTimeout, 300, 'viewChangeTimeout is strictly derived as floor(viewTimeout / 3)')
+  t.equal(node.opts.repairPages, 0, 'repairPages=0 with repairTimeout=0 accepted to disable repair')
+  t.equal(node.opts.repairTimeout, 0, 'repairTimeout=0 accepted when repairPages=0')
+
+  t.throws(
+    () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, '/tmp/unused', () => {}, { repairPages: 0, repairTimeout: 100 }),
+    /repairPages and repairTimeout/,
+    'mismatched repairPages=0 / repairTimeout>0 rejected',
+  )
+
   t.end()
 })

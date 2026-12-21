@@ -384,34 +384,110 @@ function sameBytes(a, b) {
   return util.asBuffer(a).equals(util.asBuffer(b))
 }
 
-// Reconstructs a fresh, zero-fragmentation DB1 from hash-chain-verified bft_log rows
-// anchored by Q-signed boundarySyncQc, and verifies installed DB2 against >= f+1
-// certified group hashes & boundary receipt.
+// Streams verified descending/ascending bft_log batches straight into a fresh DB1
+// SQLite file so target RAM stays strictly bounded at O(rpcMaxBytes).
+function openDb1LogWriter(base, options = {}) {
+  active(options)
+  const paths = databasePaths(base)
+  util.deleteSQLiteFiles(paths.db1)
+  const store = new ProtocolStore(base)
+  store.open()
+  let closed = false
+  try {
+    store.db.exec('PRAGMA synchronous = OFF')
+    const insert = store.db.prepare(
+      'INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    return {
+      writeBatch(rows) {
+        active(options)
+        if (closed) { throw new Err.ErrorWithCode('DB1 log writer is closed', Err.NODE_NOT_OPEN) }
+        store.db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const r of rows) {
+            insert.run(
+              r.seq,
+              r.entryView,
+              util.asBuffer(r.prevHash),
+              util.asBuffer(r.prevDigest),
+              util.asBuffer(r.entry),
+              util.asBuffer(r.entryHash),
+            )
+          }
+          store.db.exec('COMMIT')
+        } catch (err) {
+          try { if (store.db.isTransaction) { store.db.exec('ROLLBACK') } } catch {}
+          throw err
+        }
+      },
+      finish() {
+        active(options)
+        if (closed) { throw new Err.ErrorWithCode('DB1 log writer is closed', Err.NODE_NOT_OPEN) }
+        store.db.exec('PRAGMA synchronous = FULL')
+        closed = true
+        store.close()
+        const fd = fs.openSync(paths.db1, 'r')
+        try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+        syncDirectory(paths.db1)
+      },
+      close() {
+        if (closed) { return }
+        closed = true
+        try { if (store.db?.isTransaction) { store.db.exec('ROLLBACK') } } catch {}
+        try { store.close() } catch {}
+      },
+    }
+  } catch (err) {
+    closed = true
+    try { store.close() } catch {}
+    throw err
+  }
+}
+
+// Verifies the streamed DB1 logical hash chain on disk (O(1) RAM via sqlite iterate),
+// verifies installed DB2 against >= f+1 certified group hashes & boundary receipt,
+// and atomically writes certified monsterft_meta & safe bft_state into DB1.
 async function finalizeRepair(base, {
-  db1Rows, db2, boundary, boundarySyncQc, scrubMeta, preservedState = null,
+  db2, boundary, boundarySyncQc, scrubMeta, preservedState = null,
 }, options = {}) {
   const paths = databasePaths(base)
   active(options)
 
-  // 1. Validate hash-chained DB1 rows end at boundary (seq, hash) and verify chain integrity!
-  if (!Array.isArray(db1Rows) || db1Rows.length === 0) {
-    repairFailed('DB1 logical rows are empty')
-  }
-  const headRow = db1Rows[db1Rows.length - 1]
-  if (headRow.seq !== boundary.seq || !sameBytes(headRow.entryHash, boundary.hash)) {
-    repairFailed('DB1 logical head does not match committed boundary')
-  }
-  for (let i = db1Rows.length - 1; i >= 0; i--) {
-    const r = db1Rows[i]
-    const computed = C.entryHash(r.seq, r.entryView, r.prevHash, r.prevDigest, r.entry)
-    if (!computed.equals(util.asBuffer(r.entryHash))) {
-      repairFailed(`DB1 logical row hash mismatch at seq ${r.seq}`)
-    }
-    if (i > 0) {
-      const prev = db1Rows[i - 1]
-      if (prev.seq !== r.seq - 1n || !sameBytes(prev.entryHash, r.prevHash)) {
-        repairFailed(`DB1 logical hash chain discontinuity at seq ${r.seq}`)
+  // 1. Stream-verify the installed DB1 logical bft_log hash chain directly from disk (O(1) RAM)!
+  {
+    const db = new DatabaseSync(paths.db1, { readOnly: true, readBigInts: true })
+    try {
+      const iter = db.prepare(
+        'SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log ORDER BY seq DESC',
+      ).iterate()
+      let count = 0
+      let expSeq = boundary.seq
+      let expHash = Buffer.from(util.asBuffer(boundary.hash))
+      for (const r of iter) {
+        if (count % STEP_PAGES === 0) { active(options) }
+        if (r.seq !== expSeq) {
+          repairFailed(`DB1 logical hash chain discontinuity at seq ${r.seq} (expected ${expSeq})`)
+        }
+        const prevHash = util.asBuffer(r.prev_hash)
+        const prevDigest = util.asBuffer(r.prev_digest)
+        const entry = util.asBuffer(r.entry)
+        const storedHash = util.asBuffer(r.entry_hash)
+        const computed = C.entryHash(r.seq, r.entry_view, prevHash, prevDigest, entry)
+        if (!computed.equals(storedHash) || !computed.equals(expHash)) {
+          repairFailed(`DB1 logical row hash mismatch at seq ${r.seq}`)
+        }
+        expSeq = r.seq - 1n
+        expHash = Buffer.from(prevHash)
+        count++
       }
+      if (count === 0) {
+        repairFailed('DB1 logical log is empty')
+      }
+      if (expSeq < 0n && !expHash.equals(util.ZERO_HASH)) {
+        repairFailed('DB1 genesis prevHash mismatch')
+      }
+    } finally {
+      db.close()
     }
   }
 
@@ -451,27 +527,12 @@ async function finalizeRepair(base, {
     db2Image.close()
   }
 
-  // 3. Rebuild clean DB1 atomically from verified bft_log rows, certified meta, and safe bft_state!
+  // 3. Atomically write certified monsterft_meta & safe bft_state into the streamed DB1!
   active(options)
-  util.deleteSQLiteFiles(paths.db1)
   const store = new ProtocolStore(base)
   store.open()
   try {
     store.inTransaction(() => {
-      const insert = store.db.prepare(
-        'INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      for (const r of db1Rows) {
-        insert.run(
-          r.seq,
-          r.entryView,
-          util.asBuffer(r.prevHash),
-          util.asBuffer(r.prevDigest),
-          util.asBuffer(r.entry),
-          util.asBuffer(r.entryHash),
-        )
-      }
-
       const metaChanges = store.db.prepare(`
         UPDATE monsterft_meta SET
           applied_seq = ?,
@@ -531,7 +592,6 @@ async function finalizeRepair(base, {
     store.close()
   }
 
-  // Fsync rebuilt DB1 + parent directory before removing repair marker.
   const fd = fs.openSync(paths.db1, 'r')
   try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
   syncDirectory(paths.db1)
@@ -547,6 +607,7 @@ export {
   createRepairGroupDigest,
   repairGroupDigest,
   openRepairWriter,
+  openDb1LogWriter,
   repairMarkerPath,
   writeRepairMarker,
   readRepairMarker,

@@ -112,7 +112,16 @@ class BftLog {
           commit_view INTEGER NOT NULL,
           commit_qc BLOB
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS bft_catchup_stage (
+          seq INTEGER PRIMARY KEY,
+          entry_view INTEGER NOT NULL,
+          prev_hash BLOB NOT NULL,
+          prev_digest BLOB NOT NULL,
+          entry BLOB NOT NULL,
+          entry_hash BLOB NOT NULL
+        ) STRICT;
       `)
+      db.exec('DELETE FROM bft_catchup_stage')
       const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
       if (!existing) {
         const gen = crypto.randomBytes(16)
@@ -142,6 +151,9 @@ class BftLog {
       insert: db.prepare('INSERT OR REPLACE INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
       trimAfter: db.prepare('DELETE FROM bft_log WHERE seq > ?'),
       pruneBefore: db.prepare('DELETE FROM bft_log WHERE seq < ?'),
+      stageClear: db.prepare('DELETE FROM bft_catchup_stage'),
+      stageInsert: db.prepare('INSERT OR REPLACE INTO bft_catchup_stage (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
+      stagePromote: db.prepare('INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_catchup_stage ORDER BY seq ASC'),
       stateGet: db.prepare('SELECT * FROM bft_state WHERE id = 1'),
       statePut: db.prepare(`
         UPDATE bft_state SET
@@ -247,6 +259,36 @@ class BftLog {
       entry: Buffer.from(entryBuf),
       entryHash: computed,
     }
+  }
+
+  clearCatchupStage() {
+    this._assertOpen()
+    this._stmts.stageClear.run()
+  }
+
+  stageCatchupRows(rows) {
+    this._assertOpen()
+    for (const r of rows) {
+      const entryBuf = r.entry.length === 0 ? EMPTY_ENTRY : util.asBuffer(r.entry)
+      this._stmts.stageInsert.run(
+        r.seq,
+        r.entryView,
+        util.asBuffer(r.prevHash),
+        util.asBuffer(r.prevDigest),
+        entryBuf,
+        util.asBuffer(r.entryHash),
+      )
+    }
+  }
+
+  promoteCatchupStage(commitSeq) {
+    this._assertOpen()
+    // Atomically trim any stale uncommitted tail > commitSeq and promote all
+    // hash-chain-verified staged rows inside SQLite without loading them into JS RAM.
+    this._stmts.trimAfter.run(commitSeq)
+    this._stmts.stagePromote.run()
+    this._stmts.stageClear.run()
+    this.readHead()
   }
 
   // Atomically trims any uncommitted entries above `fromSeq - 1` and installs a

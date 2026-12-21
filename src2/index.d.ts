@@ -90,13 +90,13 @@ export interface RepairContext {
   repairPages: number
   repairTimeout: number
   rpcTimeout: number
+  retryMs: number
   deadline: number
 }
 
 export interface MonsterNodeOptions {
   quorum?: number
   viewTimeout?: number
-  viewChangeTimeout?: number
   heartbeatInterval?: number
   retryMs?: number
   rpcTimeout?: number

@@ -39,7 +39,7 @@ class RepairEngine extends MonsterEngine {
     this.donor = null // Leader repair coordination state
     this.localRepair = null // Survivor pinned snapshot & signed report state
     this.pendingPin = null // Set during onApplyControl, pinned synchronously in afterCommit()
-    this.retiredAttempts = new Set()
+    this.retiredAttempts = new util.BoundedSet(1_024)
     this.nextRepairNominee = null
     this.reportRetryTimer = null
   }

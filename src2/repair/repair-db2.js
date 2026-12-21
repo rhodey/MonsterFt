@@ -8,7 +8,7 @@ class RepairDb2 {
   constructor(db2Path) {
     this.db2Path = db2Path
     this.active = null
-    this.retired = new Set()
+    this.retired = new util.BoundedSet(1_024)
   }
 
   pin(session, expectedReceipt, repairPages) {

@@ -10,7 +10,7 @@ class RepairDb1 {
   constructor(db1Path) {
     this.db1Path = db1Path
     this.active = null
-    this.retired = new Set()
+    this.retired = new util.BoundedSet(1_024)
   }
 
   pin(session) {

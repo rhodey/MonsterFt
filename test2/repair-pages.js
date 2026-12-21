@@ -10,6 +10,7 @@ import { ProtocolStore, openApplyDatabase, writeReceipt, databasePaths } from '.
 import {
   pinRepairImage,
   openRepairWriter,
+  openDb1LogWriter,
   finalizeRepair,
 } from '../src2/repair/repair-pages.js'
 
@@ -27,7 +28,7 @@ function hasDbpage() {
 
 const DBPAGE_OK = hasDbpage()
 
-test('repair-pages: canonical DB2 group hashes normalize generation, and finalizeRepair rebuilds DB1 logically with view safety', async (t) => {
+test('repair-pages: canonical DB2 group hashes normalize generation, and streaming DB1 log writer + finalizeRepair rebuild DB1 safely', async (t) => {
   if (!DBPAGE_OK) {
     t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
     return
@@ -82,26 +83,32 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and finaliz
       ]
       const scrubMeta = { nextPage: 3, cycleEnd: 10, cmdCount: 1n, pageCount: imgA2.pageCount }
 
-      // Tampered logical DB1 row must be rejected inside finalizeRepair!
-      const badRows = [
-        db1Rows[0],
+      // Tampered logical DB1 row on disk must be rejected by finalizeRepair's streaming chain check!
+      const badWriter = openDb1LogWriter(baseTarget)
+      badWriter.writeBatch([
         { ...db1Rows[1], entry: Buffer.from('TAMPERED!') },
-      ]
+        db1Rows[0],
+      ])
+      badWriter.finish()
+
       let tamperErr = null
       try {
         await finalizeRepair(baseTarget, {
-          db1Rows: badRows,
           db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
           boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
           boundarySyncQc: sqcA,
           scrubMeta,
         })
       } catch (err) { tamperErr = err }
-      t.equal(tamperErr?.code, Err.REPAIR_FAILED, 'finalizeRepair rejects tampered logical DB1 row')
+      t.equal(tamperErr?.code, Err.REPAIR_FAILED, 'finalizeRepair rejects tampered logical DB1 row on disk')
 
-      // Valid logical DB1 rows rebuild pristine DB1 and preserve higher currentView/votedView!
+      // Stream valid descending batches via openDb1LogWriter and finalize!
+      const okWriter = openDb1LogWriter(baseTarget)
+      okWriter.writeBatch([db1Rows[1]])
+      okWriter.writeBatch([db1Rows[0]])
+      okWriter.finish()
+
       await finalizeRepair(baseTarget, {
-        db1Rows,
         db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
         boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
         boundarySyncQc: sqcA,

@@ -41,7 +41,8 @@ class BftEngine {
     this.lastTimeoutQc = null // highest TimeoutQC seen (gossiped to synchronize lagging peers)
     this.lastHighEntry = null // verified entry matching lastTimeoutQc.highQc (if uncommitted)
     this.lastSyncVote = null // { view, seq, entryHash, localDigest, sig } for idempotent retry
-    this.timeoutVotes = new Map() // view -> Map(from -> { ref, sig, highQc, highEntry })
+    this.currentViewTimeouts = new Map() // from -> { ref, sig, highQc, highEntry } for this.view (<= N entries)
+    this.futureTimeouts = new Map() // from -> { view, ref, sig, highQc, highEntry } highest future view per peer (<= N entries)
     this.timeoutRetryTimer = null
     this.viewTimer = null
     this.heartbeatTimer = null
@@ -111,8 +112,8 @@ class BftEngine {
     this.submitSyncVote(prepareQc.view, row.seq, row.entryHash, null)
   }
 
-  onCommitted(_row, _syncQc) {}
-  onCaughtUp(_rows, _targetQc) {}
+  onCommitted(_row, _syncQc, _disagree) {}
+  onCaughtUp(_targetQc) {}
   onNoQuorum(_proof) {}
   onReplicationForgotten() {}
   onLeaderChanged() {}
@@ -736,25 +737,59 @@ class BftEngine {
 
   _recordTimeoutVote(from, view, highQc, highEntry, sig) {
     if (view < this.view) { return }
-    let bucket = this.timeoutVotes.get(view)
-    if (!bucket) {
-      bucket = new Map()
-      this.timeoutVotes.set(view, bucket)
-    }
-    if (bucket.has(from)) { return }
-    bucket.set(from, { ref: C.highQcRef(highQc), sig, highQc, highEntry })
-
-    // Bracha/Jolteon amplification: once >= f+1 distinct peers timed out of `view`,
-    // immediately join the timeout so honest nodes synchronize into view+1.
     const ampThreshold = this.nodes.length - this.quorum + 1
-    if (bucket.size >= ampThreshold && this.log.state.timeoutView < view) {
-      this._triggerTimeout(view)
-      // Re-fetch bucket in case _triggerTimeout already crossed quorum!
-      if (this.view > view) { return }
+
+    if (view === this.view) {
+      if (this.currentViewTimeouts.has(from)) { return }
+      this.currentViewTimeouts.set(from, { ref: C.highQcRef(highQc), sig, highQc, highEntry })
+
+      if (this.currentViewTimeouts.size >= ampThreshold && this.log.state.timeoutView < view) {
+        this._triggerTimeout(view)
+        if (this.view > view) { return }
+      }
+      if (this.currentViewTimeouts.size < this.quorum) { return }
+      this._completeTimeoutQc(view, this.currentViewTimeouts)
+      return
     }
 
-    if (bucket.size < this.quorum) { return }
+    // Future view (> this.view): bound memory strictly to O(N) by storing at most
+    // one highest future timeout vote per peer (prevents Byzantine future-view spam!).
+    const prev = this.futureTimeouts.get(from)
+    if (prev && prev.view >= view) { return }
+    this.futureTimeouts.set(from, { view, ref: C.highQcRef(highQc), sig, highQc, highEntry })
 
+    // Check if >= f+1 distinct peers have timed out at views > this.view (Bracha amplification).
+    const futureViews = [...this.futureTimeouts.values()].map((v) => v.view)
+    if (futureViews.length >= ampThreshold) {
+      // Pick the smallest view v > this.view such that >= f+1 peers are at >= v.
+      futureViews.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      const targetView = futureViews[futureViews.length - ampThreshold]
+      if (targetView > this.view) {
+        this._jumpToTimeoutView(targetView)
+        if (this.view > targetView) { return }
+      }
+    }
+
+    // Check if we now have Q votes at this exact view (e.g. if we jumped straight into it).
+    if (this.view === view && this.currentViewTimeouts.size >= this.quorum) {
+      this._completeTimeoutQc(view, this.currentViewTimeouts)
+    }
+  }
+
+  _jumpToTimeoutView(targetView) {
+    this.currentViewTimeouts.clear()
+    for (const [id, v] of [...this.futureTimeouts.entries()]) {
+      if (v.view < targetView) {
+        this.futureTimeouts.delete(id)
+      } else if (v.view === targetView) {
+        this.futureTimeouts.delete(id)
+        this.currentViewTimeouts.set(id, { ref: v.ref, sig: v.sig, highQc: v.highQc, highEntry: v.highEntry })
+      }
+    }
+    this._triggerTimeout(targetView)
+  }
+
+  _completeTimeoutQc(view, bucket) {
     let highestQc = null
     let bestEntry = null
     const voteEntries = []
@@ -796,8 +831,14 @@ class BftEngine {
     this._cancelActiveProposal()
     this.executor.cancel(this.timeoutRetryTimer)
     this.timeoutRetryTimer = null
-    for (const v of [...this.timeoutVotes.keys()]) {
-      if (v < nextView) { this.timeoutVotes.delete(v) }
+    this.currentViewTimeouts.clear()
+    for (const [id, v] of [...this.futureTimeouts.entries()]) {
+      if (v.view < nextView) {
+        this.futureTimeouts.delete(id)
+      } else if (v.view === nextView) {
+        this.futureTimeouts.delete(id)
+        this.currentViewTimeouts.set(id, { ref: v.ref, sig: v.sig, highQc: v.highQc, highEntry: v.highEntry })
+      }
     }
 
     this.view = nextView
@@ -883,13 +924,13 @@ class BftEngine {
       peers.splice(peers.indexOf(hintPeer), 1)
       peers.unshift(hintPeer)
     }
+    this.log.clearCatchupStage()
     this.catchup = {
       targetQc,
       nextTargetQc: null,
       nextHintPeer: null,
       expectedSeq: targetQc.seq,
       expectedHash: Buffer.from(util.asBuffer(targetQc.entryHash)),
-      collected: [],
       peers,
       peerIndex: 0,
       forgotPeers: new Set(),
@@ -962,6 +1003,7 @@ class BftEngine {
       // Require >= f+1 distinct peers claiming forgot so a Byzantine peer cannot fake REPAIR_NO_REPL.
       if (cu.forgotPeers.size >= this.nodes.length - this.quorum + 1) {
         this._cancelCatchup()
+        this.log.clearCatchupStage()
         this.onReplicationForgotten()
         return
       }
@@ -1015,7 +1057,9 @@ class BftEngine {
       if (expSeq === this.commitSeq) { break }
     }
 
-    cu.collected.push(...accepted)
+    // Stream verified backward page straight into DB1's bft_catchup_stage table
+    // so catch-up RAM stays strictly bounded at O(rpcMaxBytes) regardless of gap size!
+    this.log.stageCatchupRows(accepted)
     cu.expectedSeq = expSeq
     cu.expectedHash = expHash
 
@@ -1029,20 +1073,21 @@ class BftEngine {
       const localHead = this.log.get(this.commitSeq)
       if (!localHead || !localHead.entryHash.equals(cu.expectedHash)) {
         this._cancelCatchup()
+        this.log.clearCatchupStage()
         throw new Err.ErrorWithCode('local committed head disagrees with verified SyncQC chain', Err.MONSTER_CORRUPT)
       }
     } else if (!cu.expectedHash.equals(util.ZERO_HASH)) {
       this._cancelCatchup()
+      this.log.clearCatchupStage()
       throw new Err.ErrorWithCode('genesis prevHash mismatch', Err.MONSTER_CORRUPT)
     }
 
-    const ascending = cu.collected.reverse()
     const targetQc = cu.targetQc
     const nextTargetQc = cu.nextTargetQc
     const nextHintPeer = cu.nextHintPeer
     this._cancelCatchup()
 
-    this.log.installVerifiedSlice(ascending)
+    this.log.promoteCatchupStage(this.commitSeq)
     this.commitSeq = targetQc.seq
     this.commitView = targetQc.view
     this.commitQc = targetQc
@@ -1053,7 +1098,7 @@ class BftEngine {
     })
     this._armViewTimer(this.opts.viewTimeout)
     this.host.emitEvent('commit', targetQc.seq)
-    this.onCaughtUp(ascending, targetQc)
+    this.onCaughtUp(targetQc)
     this.emitChange()
     if (!this.stopped && nextTargetQc && nextTargetQc.seq > this.commitSeq) {
       this._tryApplyCommitQc(nextTargetQc, nextHintPeer)

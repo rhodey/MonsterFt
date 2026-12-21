@@ -9,6 +9,7 @@ import {
   pinRepairImage,
   repairGroupDigest,
   openRepairWriter,
+  openDb1LogWriter,
   writeRepairMarker,
   removeRepairMarker,
   readPreservedBftState,
@@ -45,7 +46,8 @@ class RepairTarget {
     this.writers = []
     this.failure = null
     this.nextCid = randomRpcCid()
-    this.retryMs = Math.max(10, Math.min(200, Math.floor((settings.rpcTimeout ?? 500) / 3)))
+    this.retryMs = settings.retryMs ?? Math.max(10, Math.min(200, Math.floor((settings.rpcTimeout ?? 500) / 3)))
+    this.bulkTimeout = Math.max((settings.rpcTimeout ?? 500) * node.nodes.length, 10_000)
     this.timer = setTimeout(() => this.close(
       fail('online repair deadline expired', Err.REPAIR_TIMEOUT),
     ), Math.max(0, settings.deadline - Date.now()))
@@ -286,10 +288,9 @@ class RepairTarget {
     }
   }
 
-  // Pull hash-chained logical bft_log slices backwards from boundarySyncQc.entryHash directly
-  // from survivors. Every row is cryptographically verified on arrival, enabling seamless
-  // per-batch failover across donors without requiring physical DB1 SQLite page equality!
-  async fetchDb1Log(db1Donors, boundary) {
+  // Stream hash-chained logical bft_log slices backwards from boundarySyncQc.entryHash
+  // straight into the new DB1 SQLite file as each verified page arrives (O(rpcMaxBytes) RAM!).
+  async fetchAndInstallDb1Log(db1Donors, boundary, db1Writer) {
     const donors = [...db1Donors]
     for (const peer of this.node.nodes) {
       if (peer !== this.node.id && !donors.includes(peer)) { donors.push(peer) }
@@ -302,13 +303,13 @@ class RepairTarget {
 
     let expectedSeq = boundary.seq
     let expectedHash = Buffer.from(util.asBuffer(boundary.hash))
-    const collected = []
+    let writtenCount = 0
     let donorCursor = 0
     let donePeers = new Set()
 
-    while (expectedSeq >= 0n && collected.length < maxRows) {
+    while (expectedSeq >= 0n && writtenCount < maxRows) {
       this.checkActive()
-      const remaining = maxRows === Infinity ? maxEntries : Math.min(maxEntries, maxRows - collected.length)
+      const remaining = maxRows === Infinity ? maxEntries : Math.min(maxEntries, maxRows - writtenCount)
       let progressed = false
       let lastErr = null
 
@@ -323,7 +324,7 @@ class RepairTarget {
             maxEntries: remaining,
             maxBytes,
             sig,
-          })
+          }, this.bulkTimeout)
           if (!utilr.sameSession(reply.session, this.session) || !Array.isArray(reply.entries)) {
             throw fail(`donor ${donor} returned invalid DB1 log response`, Err.RPC_ILLEGAL)
           }
@@ -357,25 +358,26 @@ class RepairTarget {
             })
             expSeq = raw.seq - 1n
             expHash = prevHash
-            if (collected.length + batch.length >= maxRows || expSeq < 0n) { break }
+            if (writtenCount + batch.length >= maxRows || expSeq < 0n) { break }
           }
 
           if (batch.length > 0) {
-            collected.push(...batch)
+            db1Writer.writeBatch(batch)
+            writtenCount += batch.length
             expectedSeq = expSeq
             expectedHash = expHash
             donePeers = new Set()
-            // Rotate cursor to stripe across donors and avoid sticking to one slow peer.
             donorCursor = (donorCursor + attempt + 1) % donors.length
             progressed = true
             if (reply.done && expectedSeq >= 0n) { donePeers.add(donor) }
             break
           }
 
-          if (reply.done && collected.length > 0) {
+          if (reply.done && writtenCount > 0) {
             donePeers.add(donor)
             if (donePeers.size >= requiredDone) {
-              return collected.reverse()
+              db1Writer.finish()
+              return
             }
             continue
           }
@@ -388,20 +390,20 @@ class RepairTarget {
       }
 
       if (!progressed) {
-        if (collected.length > 0 && donePeers.size >= requiredDone) {
+        if (writtenCount > 0 && donePeers.size >= requiredDone) {
           break
         }
         throw lastErr ?? fail('all DB1 log donors failed', Err.REPAIR_FAILED)
       }
     }
 
-    if (collected.length === 0) {
+    if (writtenCount === 0) {
       throw fail('failed to fetch boundary row for DB1', Err.REPAIR_FAILED)
     }
     if (expectedSeq < 0n && !expectedHash.equals(util.ZERO_HASH)) {
       throw fail('DB1 genesis prevHash mismatch', Err.QC_INVALID)
     }
-    return collected.reverse()
+    db1Writer.finish()
   }
 
   // Direct Target -> Agreeing Donor DB2 group fetch with per-group XXH3-128 verification & failover!
@@ -419,7 +421,7 @@ class RepairTarget {
         const sig = C.signRepairReadDb2(this.session, group, this.node.secretKey)
         const reply = await this.requestOnce(donor, 'repair_read_db2', {
           session: this.session, group, sig,
-        })
+        }, this.bulkTimeout)
         if (!utilr.sameSession(reply.session, this.session) ||
             !utilr.isValidPageTupleList(reply.pages, start, count, db2.pageSize)) {
           throw fail(`donor ${donor} returned invalid DB2 group ${group} pages`, Err.RPC_ILLEGAL)
@@ -451,8 +453,10 @@ class RepairTarget {
     const paths = databasePaths(this.settings.databasePath)
     const options = { checkActive: this.checkActive }
 
-    // 1. Fetch verified logical bft_log rows directly from survivors (multi-peer failover).
-    const db1Rows = await this.fetchDb1Log(db1Donors, boundary)
+    // 1. Stream verified logical bft_log batches straight into a fresh DB1 SQLite file!
+    const db1Writer = openDb1LogWriter(this.settings.databasePath, options)
+    this.writers.push(db1Writer)
+    await this.fetchAndInstallDb1Log(db1Donors, boundary, db1Writer)
 
     // 2. Fetch differing DB2 page groups directly from agreeing donors and install!
     const fullDb2 = inventory === null ||
@@ -478,9 +482,8 @@ class RepairTarget {
     db2Writer.finish(db2.pageCount)
     this.writers.length = 0
 
-    // 3. Verify installed DB2 and rebuild clean DB1 atomically with preserved view safety!
+    // 3. Stream-verify installed DB1 & DB2 and finalize certified metadata & safe bft_state!
     await finalizeRepair(this.settings.databasePath, {
-      db1Rows,
       db2,
       boundary,
       boundarySyncQc,
