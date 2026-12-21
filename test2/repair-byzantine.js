@@ -108,7 +108,7 @@ function makeByzantineRepairCluster(n) {
   }
 }
 
-test('repair-byzantine: target rejects poisoned DB1 manifest with < f+1 sigs, and fails over past corrupted donor on DB1 & DB2 reads', async (t) => {
+test('repair-byzantine: rejects forged RepairManifestQC (< f+1 sigs) and fails over past tampered DB1 log & DB2 page donor', async (t) => {
   if (!DBPAGE_OK) {
     t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
     return
@@ -128,24 +128,22 @@ test('repair-byzantine: target rejects poisoned DB1 manifest with < f+1 sigs, an
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
-    // --- Attack 1: Byzantine leader tries to poison db1Digest in repair_status (only f=1 forged sig!) ---
+    // --- Attack 1: Byzantine leader tries to poison deduplicated RepairManifestQC (only f=1 sig!) ---
     cluster.setIntercept((from, to, msg) => {
       if (from === 'n0' && to === 'n3' && msg.type === 'repair_ack' && msg.pending === false && msg.manifestQc) {
-        const fakeDigest = util.hash(Buffer.from('POISONED-DB1'))
-        const first = msg.manifestQc.reports[0]
+        const m = msg.manifestQc
+        const poisonedHashes = Buffer.from(m.sharedHashes)
+        poisonedHashes[0] ^= 0xff
         const forgedSig = C.signRepairReport(
-          msg.session, first.receipt, first.db1Info, fakeDigest, first.db2Info, first.db2GroupHashes,
+          msg.session, m.receipt, m.scrubMeta, m.db2Info, poisonedHashes,
           cluster.keys.get('n0').secretKey,
         )
         return {
           ...msg,
           manifestQc: {
-            reports: [{
-              ...first,
-              from: 'n0',
-              db1Digest: fakeDigest,
-              sig: forgedSig,
-            }],
+            ...m,
+            sharedHashes: poisonedHashes,
+            signers: [{ from: 'n0', sig: forgedSig, diffs: [] }],
           },
         }
       }
@@ -169,32 +167,38 @@ test('repair-byzantine: target rejects poisoned DB1 manifest with < f+1 sigs, an
     } finally {
       await probeN3.close()
     }
-    t.equal(poisonErr?.code, Err.QC_INVALID, 'target rejected Byzantine poisoned RepairManifestQC with QC_INVALID!')
+    t.equal(poisonErr?.code, Err.QC_INVALID, 'target rejected Byzantine poisoned deduplicated RepairManifestQC with QC_INVALID')
 
-    // Wait for leader to clear cancelled session.
     await waitUntil(() => leader.engine.donor === null)
 
-    // --- Attack 2: Byzantine donor n0 corrupts bytes on direct repair_read_db1 AND repair_read_db2! ---
-    // Target MUST reject n0's bad bytes and seamlessly fail over to agreeing honest donors (n1 / n2)!
-    let corruptedDb1FromN0 = false
-    let corruptedDb2FromN0 = false
+    // --- Attack 2: Byzantine donor n0 tampers with BOTH repair_read_db1_log AND repair_read_db2! ---
+    let corruptedDb1Log = false
+    let corruptedDb2Pages = false
     let honestDb1Fallback = false
     let honestDb2Fallback = false
     cluster.setIntercept((from, to, msg) => {
-      if (to === 'n3' && msg.type === 'repair_ack' && Array.isArray(msg.pages)) {
-        if (from === 'n0') {
-          const poisonedPages = msg.pages.map((p, idx) => {
-            if (idx !== 0) { return p }
-            const buf = Buffer.from(p.canonical)
-            buf[buf.length - 1] ^= 0xff
-            return { ...p, canonical: buf }
-          })
-          if (!corruptedDb1FromN0) { corruptedDb1FromN0 = true }
-          else { corruptedDb2FromN0 = true }
-          return { ...msg, pages: poisonedPages }
-        } else {
-          if (!honestDb1Fallback) { honestDb1Fallback = true }
-          else { honestDb2Fallback = true }
+      if (to === 'n3' && msg.type === 'repair_ack') {
+        if (Array.isArray(msg.entries)) {
+          if (from === 'n0') {
+            corruptedDb1Log = true
+            const badEntries = msg.entries.map((r, idx) => idx === 0
+              ? { ...r, entry: Buffer.from('POISONED-LOG-ROW') }
+              : r)
+            return { ...msg, entries: badEntries }
+          }
+          honestDb1Fallback = true
+        } else if (Array.isArray(msg.pages)) {
+          if (from === 'n0') {
+            corruptedDb2Pages = true
+            const badPages = msg.pages.map((p, idx) => {
+              if (idx !== 0) { return p }
+              const buf = Buffer.from(p.canonical)
+              buf[buf.length - 1] ^= 0xff
+              return { ...p, canonical: buf }
+            })
+            return { ...msg, pages: badPages }
+          }
+          honestDb2Fallback = true
         }
       }
       return true
@@ -213,14 +217,16 @@ test('repair-byzantine: target rejects poisoned DB1 manifest with < f+1 sigs, an
       deadline: Date.now() + 10_000,
     })
 
-    t.equal(corruptedDb1FromN0, true, 'Byzantine donor n0 served poisoned pages')
-    t.equal(honestDb1Fallback, true, 'target failed over to honest agreeing donor')
-    t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'target warned QC_INVALID on Byzantine donor bytes')
+    t.equal(corruptedDb1Log, true, 'Byzantine donor n0 served tampered logical bft_log row')
+    t.equal(honestDb1Fallback, true, 'target failed over to honest donor for DB1 log')
+    t.equal(corruptedDb2Pages, true, 'Byzantine donor n0 served tampered DB2 pages')
+    t.equal(honestDb2Fallback, true, 'target failed over to honest donor for DB2 pages')
+    t.equal(warns.filter((w) => w.code === Err.QC_INVALID).length >= 2, true, 'target warned QC_INVALID on both DB1 log & DB2 page tampering')
 
     cluster.setIntercept(null)
     await targetN3.open()
     const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
-    t.deepEqual(rows, [{ k: 1, v: 'alpha' }, { k: 2, v: 'beta' }], 'repaired target recovered 100% authentic DB2 despite Byzantine donor!')
+    t.deepEqual(rows, [{ k: 1, v: 'alpha' }, { k: 2, v: 'beta' }], 'repaired target recovered 100% authentic DB1 + DB2 despite Byzantine donor')
   } finally {
     await cluster.closeAll()
   }

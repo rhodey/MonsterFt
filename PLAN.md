@@ -51,7 +51,7 @@ Raft's two defining crash-fault shortcuts — unverified `(lastTerm, lastSeq)` e
 
 ### Primitives
 - **Signatures (`libsodium` Ed25519):** **`libsodium-wrappers`** in JS (`src2/`) and **`libsodium-rs`** in Rust (`rust/`, including Ed25519 batch verification), isolated behind `src2/crypto.js`. Detached Ed25519 signatures (`crypto_sign_detached` / `crypto_sign_verify_detached`, 32-byte public key, 64-byte secret key, 64-byte signature) with identical wire formats across JS and Rust.
-- **Hashing (`XXH3-128`):** Retain native **`XXH3-128`** (`xxhash-addon` in JS, `xxhash-rust` in Rust; 16-byte digests) for `prevHash`, `prevDigest`, `entryHash`, `patchsetHash`, `outcomesHash`, `localDigest`, `db1Digest`, and `db2GroupHash`. Keeping native `XXH3-128` avoids WASM hashing overhead in JS, preserves fast 100 GiB `DB2` scrubbing/repair, keeps `bft_log` digests compact, and gives $2^{-128} \approx 2.9 \times 10^{-39}$ accidental collision probability against MonsterFt's hardware-fault / cosmic-ray (non-adversarial Byzantine) threat model (while `libsodium` Ed25519 internally applies SHA-512 over the small signed consensus preimages).
+- **Hashing (`XXH3-128`):** Retain native **`XXH3-128`** (`xxhash-addon` in JS, `xxhash-rust` in Rust; 16-byte digests) for `prevHash`, `prevDigest`, `entryHash`, `patchsetHash`, `outcomesHash`, `localDigest`, and `db2GroupHash`. Keeping native `XXH3-128` avoids WASM hashing overhead in JS, preserves fast 100 GiB `DB2` scrubbing/repair, keeps `bft_log` digests compact, and gives $2^{-128} \approx 2.9 \times 10^{-39}$ accidental collision probability against MonsterFt's hardware-fault / cosmic-ray (non-adversarial Byzantine) threat model (while `libsodium` Ed25519 internally applies SHA-512 over the small signed consensus preimages).
 - **Domain Separation:** Every signed payload is prefixed with a fixed null-terminated domain tag (`monsterft:bft:v1:<tag>\0`) over deterministic canonical MessagePack bytes so a signature from one RPC/phase can never replay as another.
 
 ### Quorum Certificates (`QC`)
@@ -118,7 +118,7 @@ sequenceDiagram
 ### Key Layer 1 Operational Invariants
 - **Sticky leader & offline nodes during rotation:** Leadership is sticky during normal operation (`leader(view)` remains leader until it crashes or stalls). During a view change, deterministic round-robin (`leader(view) = nodes[view % N]`) avoids split votes completely: if `leader(view)` is offline, live replicas time out of `view`, form `TimeoutQC(view)`, and step to `view + 1` until landing on the first online leader (bounded at most `f` skipped offline views; an optional shorter `viewChangeTimeout`, e.g. `500 ms` once in `view_change` state, makes skipping offline nodes fast).
 - **Genesis `seq === 0n` & post-view-change no-op:** On cold boot (`view = 0`), `leader(0)` immediately proposes an empty genesis entry at `seq === 0n`; once `PrepareQC(0, 0n)` forms, every replica invokes `apply(db, null, 0n, 0n, 0)` so the application creates its deterministic SQLite tables before completing `SyncQC(0n)`. After any subsequent `NewView`, if `highQC` has an uncommitted locked `CMD`, the new leader re-proposes and finishes it first; otherwise it proposes a lightweight empty no-op so `commitView === view` advances immediately and `awaitLeader(true)` preserves v0.9 semantics.
-- **Zero per-row `SyncQC`s in `bft_log` (why backward catch-up wins):** Across view changes, two honest replicas can legally commit the same `seq` with different valid `Q`-signer subsets in `SyncQC`. Keeping `bft_log` completely free of `SyncQC` blobs — storing only the single latest `locked_qc` and `commit_qc` in the normalized singleton `bft_state` row (`~500 B` total) — guarantees **100% bit-for-bit identical canonical `bft_log` pages across all honest donors** during `DB1` repair, avoids `~188 MiB` of QC bloat, and eliminates all `rpcMax`/byte-threshold heuristics.
+- **Zero per-row `SyncQC`s in `bft_log` (why backward catch-up wins):** Across view changes, two honest replicas can legally commit the same `seq` with different valid `Q`-signer subsets in `SyncQC`. Keeping `bft_log` completely free of `SyncQC` blobs — storing only the single latest `locked_qc` and `commit_qc` in the singleton `bft_state` row (`~500 B` total) — keeps logical `bft_log` rows 100% identical across honest nodes, avoids `~188 MiB` of QC bloat, eliminates all `rpcMax`/byte-threshold heuristics, and powers both normal catch-up and logical `DB1` repair reconstruction directly from `commitQc.entryHash`.
 
 ### Layer 2 RPCs — Execution Agreement & Client Forwarding (`MonsterEngine`)
 
@@ -218,7 +218,7 @@ src2/
   bft.js                # Layer 1: BftEngine (log replication, locking, view change, catch-up)
   monster.js            # Layer 2: MonsterEngine extends BftEngine (CMD/Apply/SyncQC, retention, drain, forward)
   apply.js              # Internal DB2 runner (SQLite transactions, Session patchsets, scrub range + shrink_memory)
-  dbpage.js             # Canonical sqlite_dbpage normalization for DB1 (bft_state/gen) & DB2 (freelist/header)
+  dbpage.js             # Canonical sqlite_dbpage normalization for DB2 (generation/freelist/header) & scrubbing
   node.js               # Public MonsterNode wrapper (tick clock, message ingress, RepairEngine + Apply + RepairTarget)
   supervisor.js         # Single-process restart & auto-repair supervisor
   wal/
@@ -229,11 +229,11 @@ src2/
     tcp.js              # tcpServer / tcpClient (reused)
     tcpcluster.js       # TcpCluster (reused)
   repair/
-    repair-engine.js    # Layer 3: RepairEngine extends MonsterEngine
-    repair-db1.js       # Pinned read-only DB1 snapshot reader
-    repair-db2.js       # Pinned read-only DB2 snapshot & group-inventory reader
-    repair-pages.js     # RepairImage, RepairWriter, repair marker, finalizeRepair (with Linux fadvise parity in Rust)
-    repair-target.js    # Offline target admission, RepairManifestQC verification, DB1+DB2 page install
+    repair-engine.js    # Layer 3: RepairEngine extends MonsterEngine (deduplicated RepairManifestQC)
+    repair-db1.js       # Pinned read-only logical DB1 bft_log snapshot reader
+    repair-db2.js       # Pinned read-only physical DB2 snapshot & group-inventory reader
+    repair-pages.js     # RepairImage, RepairWriter, repair marker, logical DB1 rebuild + DB2 finalizeRepair
+    repair-target.js    # Offline target admission, RepairManifestQC verification, logical DB1 + DB2 install
     utilr.js            # Repair & scrub option validation / schemas
 
 test2/
@@ -256,41 +256,41 @@ test2/
 
 ## 7. Repair Protocol & Repair RPC Types (Layer 3)
 
-Building directly on Layers 1 and 2, online repair removes v0.9's last single-leader trust boundary (**single-leader `DB1` donation**) and makes both `DB1` and `DB2` manifests cryptographically verifiable by the offline target:
+Building directly on Layers 1 and 2, online repair removes v0.9's last single-leader trust boundary (**single-leader `DB1` donation**) while handling the crucial structural difference between `DB1` and `DB2`:
+- **`DB2` IS physically identical across honest survivors** (executes strictly sequential committed `Apply` transactions after `PrepareQC` locks them permanently, never writes aborted proposals, and pauses at `RepairBegin` before pinning) → repaired via **`>= f + 1`-certified physical page-group diffs** (`repair_read_db2`).
+- **`DB1` is NOT guaranteed physically identical across honest survivors** (aborted view-change proposals can leave different SQLite freelist/overflow page layouts, and catch-up/`prune()` batching can produce different B-tree splits across valid peers), **but its logical `bft_log` rows are already a self-verifying `XXH3-128` hash chain anchored by `Q`-signed `boundarySyncQc`** → repaired via **logical hash-chained `bft_log` reconstruction** (`repair_read_db1_log`) into a clean, unfragmented `DB1` file!
 
 ### How Quorum-Verified Repair Works Under BFT
 1. **Committed Boundary (`RepairBegin` via `PrepareQC` → `SyncQC`):**
-   - The offline target discovers the current `view` leader and sends `repair_request`.
-   - The leader holds catch-up/replication to the target, drains any in-flight `CMD`, and commits an internal `Entry::RepairBegin { session, repairPages }` through the normal 2-round `PrepareQC` → `SyncQC` path.
-   - Every online survivor pins read-only snapshots of its `DB1` and `DB2` at `boundary = (seq, entryHash, syncQc, receipt)`.
-2. **Signed `RepairReport` & `RepairManifestQC` (`>= f + 1` Threshold):**
-   - Each online survivor computes:
-     - Canonical `DB1` format + `db1Digest` (normalizing the node-local `bft_state` row so all honest survivors at `boundary.seq` produce the **identical** `db1Digest`!).
-     - Canonical `DB2` format + `db2GroupHashes` (`1,024`-page groups).
-   - Each survivor signs **`RepairReport { session, boundaryReceipt, db1Info, db1Digest, db2Info, db2GroupHashes, sig }`** with its Ed25519 key and sends it to the leader.
+   - The offline target discovers the current `view` leader via `repair_discover` (preferring cryptographically verified QCs) and sends signed `repair_request`.
+   - The leader drains any in-flight `CMD` and commits an internal `Entry::RepairBegin { session, repairPages }` through the normal 2-round `PrepareQC` → `SyncQC` path.
+   - Right after committing `RepairBegin` at `boundary = (seq, hash, syncQc, receipt, scrubMeta)` (while `applyBlocked()` prevents `DB2` from executing `boundary.seq + 1`), every online survivor synchronously pins read-only snapshots of its `DB1` (logical `bft_log` reader; live `DB1` retention `prune()` continues unobstructed) and `DB2` (physical `sqlite_dbpage` reader), then unblocks normal writes immediately.
+2. **Signed `RepairReport` & Deduplicated `RepairManifestQC` (`>= f + 1` Threshold):**
+   - Each online survivor computes canonical `DB2` format + `db2GroupHashes` (`1,024`-page groups) on its pinned `DB2` snapshot and signs **`RepairReport { session, receipt, scrubMeta, db2Info, db2GroupHashes, sig }`** with its Ed25519 key (zero `db1Digest` / zero `db1GroupHashes`).
    - **Why `>= f + 1` (`N - Q + 1`) agreeing signatures suffices and is always reachable:**
      - When 1 target is repairing and up to `f - 1` other hosts are offline, at least `Q = 2f + 1` survivors remain online, of which at most `f` can be Byzantine — leaving **`>= f + 1` honest survivors**.
      - Conversely, $\le f$ Byzantine hosts can **never** produce `f + 1` agreeing signatures.
-     - Therefore, any `db1Digest` and any per-group `db2GroupHash[g]` backed by **`>= f + 1` valid distinct signed `RepairReport`s** is **100% authentic**!
-   - Any survivor whose `db1Digest` or `db2GroupHashes` disagrees with the `>= f + 1` consensus is chained next via `donor.nominee` (preserving v0.9's per-group repair voting).
+     - Therefore, any `(receipt, scrubMeta, db2Info)` and per-group `db2GroupHash[g]` backed by **`>= f + 1` valid distinct signed `RepairReport`s** is **100% authentic**.
+   - **Deduplicated `RepairManifestQC` wire encoding:** Instead of repeating `db2GroupHashes` `R` times inside `repair_status`, the leader sends **one** `sharedHashes` buffer plus a compact `signers: Array<{ from, sig, diffs }>` list (where `diffs` is empty `[]` for agreeing signers and holds sparse `[groupIdx, hash16]` patches only for a signer that disagreed on specific groups). `RepairTarget` reconstructs each signer's exact preimage locally and verifies all `>= f + 1` Ed25519 signatures.
+   - **Single-RPC `64 MiB` (`FT_MAX_FRAME_BYTES`) size ceiling:** With `16 B` (`XXH3-128`) per group and default `repairPages = 1,024` (`4 MiB / group` at `4 KiB` SQLite pages, i.e. `400 KiB` per `100 GiB` `DB2`), deduplicating `RepairManifestQC` keeps `repair_status` at **`~402 KiB` for `100 GiB` `DB2`** even on `N = 10` (vs `1.6–3.6 MiB` naive) and raises the 1-RPC `DB2` ceiling to **`~16.0 TiB`** (matching SQLite's own `4 KiB`-page database ceiling) independent of `N`. Logical `DB1` reconstruction uses **0 bytes** of this hash budget and has no 1-RPC size limit.
+   - Any survivor whose signed `DB2` report disagrees with the `>= f + 1` consensus is chained next via `donor.nominee`.
 3. **Target Self-Verification & Direct Donor Fetching (`RepairTarget`):**
-   - `repair_status` delivers the **`RepairManifestQC`** (the `>= f + 1` signed `RepairReport`s + the boundary `SyncQC`).
-   - `RepairTarget` **independently verifies all `>= f + 1` Ed25519 signatures and `boundary.syncQc`** before writing a single page!
-   - **Direct Target → Agreeing Donor fetching:** Because `RepairTarget` already knows the verified list of agreeing donors for `DB1` and every `DB2` group from `RepairManifestQC`, it fetches `DB1` pages (`repair_read_db1`) and differing `DB2` groups (`repair_read_db2`) **directly from agreeing donors** (never relaying 100 GiB bulk traffic through the active leader!).
-     - *Authorization:* Every survivor already pinned its snapshots at the committed `RepairBegin(session)` boundary; donors verify the target's Ed25519 signature on `repair_read_db1`/`repair_read_db2` against `session.target` and `localRepair.session`.
-     - *Benefits:* Keeps 100 GiB repair I/O completely off the live leader's NIC/CPU, removes `repair_fetch_db1`/`repair_fetch_db2` relay RPCs and leader relay state, prevents a slow/Byzantine leader from stalling page transfers, lets the target verify each received group's `XXH3-128` hash immediately and fail over to the next agreeing donor on mismatch/stall, and enables striping 4 MiB groups across multiple donors concurrently.
-   - `RepairTarget` verifies every installed `DB1` and `DB2` digest locally in `finalizeRepair`, initializes `bft_state` safely at `boundary` (`current_view = max(preservedView, boundary.view)`, `locked_qc = boundary.syncQc`, `commit_seq = boundary.seq`), removes the `.repair` marker, notifies the leader (`repair_installed`), and rejoins normally.
+   - `repair_status` delivers `boundary`, `boundarySyncQc`, and the deduplicated `manifestQc`.
+   - `RepairTarget` **independently verifies `boundarySyncQc` (`Q` sigs) and `manifestQc` (`>= f + 1` sigs on every `DB2` group)** before writing a single byte!
+   - **Logical `DB1` reconstruction (`repair_read_db1_log`, multi-peer):** Target pulls `bft_log` rows backwards from `boundary.seq` directly from survivors (verifying every row's `XXH3-128` hash chain backwards from `boundarySyncQc.entryHash` on arrival, rotating across peers on any stall or tampering, and requiring `>= f + 1` peers to confirm early `done: true` before stopping above `seq = 0`).
+   - **Direct Target → Agreeing Donor `DB2` fetching (`repair_read_db2`, multi-peer):** Target computes its local `DB2` inventory (if readable), diffs against `sharedHashes`, and fetches **only differing groups** directly from agreeing donors in `groupDonors[g]` (striping across donors, verifying `XXH3-128` immediately, and failing over on mismatch/stall).
+   - `finalizeRepair` validates the full logical `DB1` chain, claims a fresh `monsterft_generation` and verifies every `DB2` group hash + boundary receipt on disk, atomically builds a fresh `DB1` with verified `bft_log`, certified `monsterft_meta`, and safe `bft_state` (`current_view = max(preservedView, boundarySyncQc.view)`, preserved `(voted_view, voted_seq, voted_hash, timeout_view)`, `commit_qc = boundarySyncQc`), removes the `.repair` marker, notifies the leader (`repair_installed`), and rejoins normally.
 
 ### Repair RPC Types
 
 | RPC `type` | Direction | Key Fields | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`repair_discover`** | Target → Peers | `cid` | Queries peers for their current `(view, leader)` + signed `TimeoutQC`/`Heartbeat` hint so the target locates the real leader without trusting a single Byzantine peer. |
-| **`repair_request`** | Target → Leader | `cid`, `view`, `attempt`, `repairPages`, `sig` | Requests admission into a repair session. |
-| **`repair_report`** | Survivor → Leader | `session`, `receipt`, `db1Info`, `db1Digest`, `db2Info`, `db2GroupHashes`, `sig` | Signed survivor inventory for **both** `DB1` and `DB2` at the committed `RepairBegin` boundary. |
-| **`repair_status`** | Target ↔ Leader | `cid`, `view`, `attempt` → `pending \| { session, boundary, boundarySyncQc, manifestQc, db1, db2 }` | Polls readiness; once `>= f + 1` signed reports agree on `db1Digest` and every `db2` group, returns the self-verifying `manifestQc`. |
-| **`repair_read_db1`** | Target → Agreeing Donor | `cid`, `session`, `start`, `count`, `sig` | Direct donor transfer of canonical `DB1` pages (donor verifies `sig` from `session.target`; target fails over across agreeing donors and verifies full `db1Digest`). |
-| **`repair_read_db2`** | Target → Agreeing Donor | `cid`, `session`, `group`, `sig` | Direct donor transfer of canonical `DB2` pages for one differing group (target verifies `db2GroupHashes[group]` immediately and fails over to another agreeing donor on bad bytes/stall; supports parallel striping across donors). |
+| **`repair_discover`** | Target → Peers | `cid` | Queries peers for their current `(view, leader)` + signed `commitQc`/`timeoutQc` hint so the target locates the real leader without trusting a single Byzantine peer. |
+| **`repair_request`** | Target → Leader | `cid`, `view`, `attempt`, `repairPages`, `sig` | Signed admission request into a repair session. |
+| **`repair_report`** | Survivor → Leader | `cid`, `session`, `report: { from, receipt, scrubMeta, db2Info, db2GroupHashes, sig }` | Signed survivor `DB2` inventory + boundary metadata at the committed `RepairBegin` boundary. |
+| **`repair_status`** | Target ↔ Leader | `cid`, `view`, `attempt` → `pending \| { session, boundary, boundarySyncQc, manifestQc }` | Polls readiness; once `>= f + 1` signed reports agree, returns `boundarySyncQc` and deduplicated `manifestQc` (`sharedHashes` + compact `signers`). |
+| **`repair_read_db1_log`** | Target → Survivor | `cid`, `session`, `toSeq`, `maxEntries`, `maxBytes`, `sig` | Direct transfer of logical hash-chained `bft_log` rows backwards from `boundary.seq` (verified row-by-row against `boundarySyncQc.entryHash`; immune to physical `DB1` page drift; multi-peer failover). |
+| **`repair_read_db2`** | Target → Agreeing Donor | `cid`, `session`, `group`, `sig` | Direct donor transfer of canonical `DB2` pages for one differing group (target verifies `sharedHashes[group]` immediately and fails over to another agreeing donor on bad bytes/stall; stripes across donors). |
 | **`repair_installed`** | Target → Leader | `cid`, `session`, `sig` | Notifies the leader that `finalizeRepair` succeeded and the target is rejoining; leader broadcasts `repair_release` to release survivor snapshots. |
 | **`repair_release` / `repair_cancel`** | Leader ↔ Survivors / Target | `cid`, `session`, `sig` | Releases pinned `DB1`/`DB2` WAL snapshots cleanly on completion, timeout, cancellation, or view change. |
 

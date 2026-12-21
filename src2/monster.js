@@ -240,10 +240,11 @@ class MonsterEngine extends BftEngine {
   }
 
   // --- Retention & Drain ---
+  // Retention never pauses for active repair sessions (operators size keepTarget
+  // to cover repair + post-repair catch-up so stalled repairs never grow DB1 unboundedly).
   prune() {
     if (this.keep === null || this.log.begin < 0n ||
-        this.pendingCommand !== null || this.pendingApply !== null ||
-        this.isRepairSessionActive()) {
+        this.pendingCommand !== null || this.pendingApply !== null) {
       return
     }
     if (this.appliedSeq - this.log.begin + 1n < this.keep.trigger) { return }
@@ -300,7 +301,9 @@ class MonsterEngine extends BftEngine {
   }
 
   onPrepared(row, prepareQc) {
-    if (this.stopped || this.fatalError || this.repairState !== Err.REPAIR_NONE) { return }
+    if (this.stopped || this.fatalError || this.repairState !== Err.REPAIR_NONE || this.applyBlocked()) {
+      return
+    }
     // Wait for committed backlog to replay first; applyNextReady() will re-invoke onPrepared.
     if (row.seq !== this.appliedSeq + 1n) { return }
 

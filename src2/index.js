@@ -12,6 +12,7 @@ export {
   verifyPrepareQc,
   verifyTimeoutQc,
   verifyNoQuorumProof,
+  buildRepairManifestQc,
   verifyRepairManifestQc,
 } from './crypto.js'
 export { defaultQuorum, validateQuorum, byzantineTolerance, crashTolerance, leaderOf } from './util.js'

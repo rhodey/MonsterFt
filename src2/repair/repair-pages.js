@@ -6,23 +6,21 @@ import xxhash from 'xxhash-addon'
 import * as Err from '../error.js'
 import * as util from '../util.js'
 import * as wire from '../wire.js'
-import { databasePaths, readMeta, readApply } from '../storage.js'
+import * as C from '../crypto.js'
+import { ProtocolStore, databasePaths, readApply } from '../storage.js'
 import {
   ORDINARY,
   HEADER,
-  NORMALIZED,
+  GENERATION,
   FREE_LEAF,
   MAGIC,
   readGeneration,
   canonicalGenerationPage,
-  readBftStateRoot,
-  canonicalBftStatePage,
 } from '../dbpage.js'
 
 const { XXHash128 } = xxhash
 const MAX_PAGE = 0xfffffffe
 const STEP_PAGES = 256
-const DB1_DOMAIN = Buffer.from('monsterft:bft:db1:canonical:v1\0')
 const GROUP_DOMAIN = Buffer.from('monsterft:bft:db2:repair:v1\0')
 
 const quoted = (schema) => `"${schema.replaceAll('"', '""')}"`
@@ -62,7 +60,7 @@ function repairPageFormat(header) {
   return { pageSize, autoVacuum }
 }
 
-function readRepairImage(db, kind = 'db2', schema = 'main') {
+function readRepairImage(db, schema = 'main') {
   if (!db.isTransaction) {
     throw new Err.ErrorWithCode('repair image requires a transaction', Err.MONSTER_ILLEGAL)
   }
@@ -88,14 +86,13 @@ function readRepairImage(db, kind = 'db2', schema = 'main') {
 
   const leaves = new Uint8Array(Math.ceil(pageCount / 8))
   const zero = Buffer.alloc(pageSize)
-  let normalizedRoot = null
-  let normalizedTemplate = null
+  let generationRoot = null
+  let generationTemplate = null
   let prepared = false
   let preparation = null
 
   const image = {
     db,
-    kind,
     pageSize,
     pageCount,
     autoVacuum: format.autoVacuum,
@@ -132,22 +129,13 @@ function readRepairImage(db, kind = 'db2', schema = 'main') {
         if (total !== expected) { corrupt('freelist count does not match its graph') }
         active(options)
 
-        if (kind === 'db2') {
-          const generation = readGeneration(db, schema)
-          normalizedRoot = generation.root
-          if (!Number.isInteger(normalizedRoot) || normalizedRoot <= 1 || normalizedRoot > pageCount ||
-              (seen[(normalizedRoot - 1) >>> 3] & (1 << ((normalizedRoot - 1) & 7)))) {
-            corrupt('generation root is outside the allocated image')
-          }
-          normalizedTemplate = canonicalGenerationPage(read(normalizedRoot), generation.generation)
-        } else if (kind === 'db1') {
-          normalizedRoot = readBftStateRoot(db, schema)
-          if (!Number.isInteger(normalizedRoot) || normalizedRoot <= 1 || normalizedRoot > pageCount ||
-              (seen[(normalizedRoot - 1) >>> 3] & (1 << ((normalizedRoot - 1) & 7)))) {
-            corrupt('bft_state root is outside the allocated image')
-          }
-          normalizedTemplate = canonicalBftStatePage(read(normalizedRoot))
+        const generation = readGeneration(db, schema)
+        generationRoot = generation.root
+        if (!Number.isInteger(generationRoot) || generationRoot <= 1 || generationRoot > pageCount ||
+            (seen[(generationRoot - 1) >>> 3] & (1 << ((generationRoot - 1) & 7)))) {
+          corrupt('generation root is outside the allocated image')
         }
+        generationTemplate = canonicalGenerationPage(read(generationRoot), generation.generation)
         prepared = true
         return image
       })()
@@ -165,9 +153,9 @@ function readRepairImage(db, kind = 'db2', schema = 'main') {
         canonical = Buffer.from(raw)
         canonical.fill(0, 24, 28)
         canonical.fill(0, 92, 96)
-      } else if (pgno === normalizedRoot) {
-        type = NORMALIZED
-        canonical = normalizedTemplate
+      } else if (pgno === generationRoot) {
+        type = GENERATION
+        canonical = generationTemplate
       } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
         type = FREE_LEAF
         canonical = zero
@@ -180,16 +168,6 @@ function readRepairImage(db, kind = 'db2', schema = 'main') {
         throw new Err.ErrorWithCode('repair range is outside the image', Err.MONSTER_ILLEGAL)
       }
       return Array.from({ length: count }, (_, offset) => image.page(start + offset))
-    },
-    async digest(options = {}) {
-      await image.prepare(options)
-      const hasher = createDb1Digest(pageSize, pageCount)
-      for (let pgno = 1; pgno <= pageCount; pgno++) {
-        active(options)
-        hasher.update(image.page(pgno))
-        if (pgno % STEP_PAGES === 0) { await yieldWork(options) }
-      }
-      return hasher.digest()
     },
     async inventory(groupPages, options = {}) {
       if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
@@ -217,11 +195,11 @@ function readRepairImage(db, kind = 'db2', schema = 'main') {
   return image
 }
 
-function pinRepairImage(filename, kind = 'db2') {
+function pinRepairImage(filename) {
   const db = new DatabaseSync(filename, { readOnly: true, readBigInts: true })
   try {
     db.exec('BEGIN')
-    const image = readRepairImage(db, kind)
+    const image = readRepairImage(db)
     const close = image.close
     image.close = () => { close(); if (db.isOpen) { db.close() } }
     return image
@@ -268,13 +246,6 @@ function repairGroupDigest(start, pages) {
   const hasher = createRepairGroupDigest(start, pages.length)
   for (const page of pages) { hasher.update(page) }
   return hasher.digest()
-}
-
-function createDb1Digest(pageSize, pageCount) {
-  const dimensions = Buffer.alloc(8)
-  dimensions.writeUInt32BE(pageSize, 0)
-  dimensions.writeUInt32BE(pageCount, 4)
-  return pageDigest(DB1_DOMAIN, dimensions, 1, pageCount)
 }
 
 function syncDirectory(filename) {
@@ -413,29 +384,35 @@ function sameBytes(a, b) {
   return util.asBuffer(a).equals(util.asBuffer(b))
 }
 
+// Reconstructs a fresh, zero-fragmentation DB1 from hash-chain-verified bft_log rows
+// anchored by Q-signed boundarySyncQc, and verifies installed DB2 against >= f+1
+// certified group hashes & boundary receipt.
 async function finalizeRepair(base, {
-  db1, db2, boundary, boundarySyncQc, preservedState = null,
+  db1Rows, db2, boundary, boundarySyncQc, scrubMeta, preservedState = null,
 }, options = {}) {
   const paths = databasePaths(base)
   active(options)
 
-  // 1. Verify installed DB1 matches the >= f+1 certified db1Digest and boundary row!
-  const db1Image = pinRepairImage(paths.db1, 'db1')
-  try {
-    if (db1Image.pageCount !== db1.pageCount || db1Image.pageSize !== db1.pageSize ||
-        !sameBytes(await db1Image.digest(options), db1.digest)) {
-      repairFailed('installed DB1 canonical digest differs from certified manifest')
+  // 1. Validate hash-chained DB1 rows end at boundary (seq, hash) and verify chain integrity!
+  if (!Array.isArray(db1Rows) || db1Rows.length === 0) {
+    repairFailed('DB1 logical rows are empty')
+  }
+  const headRow = db1Rows[db1Rows.length - 1]
+  if (headRow.seq !== boundary.seq || !sameBytes(headRow.entryHash, boundary.hash)) {
+    repairFailed('DB1 logical head does not match committed boundary')
+  }
+  for (let i = db1Rows.length - 1; i >= 0; i--) {
+    const r = db1Rows[i]
+    const computed = C.entryHash(r.seq, r.entryView, r.prevHash, r.prevDigest, r.entry)
+    if (!computed.equals(util.asBuffer(r.entryHash))) {
+      repairFailed(`DB1 logical row hash mismatch at seq ${r.seq}`)
     }
-    const meta = readMeta(db1Image.db)
-    const head = db1Image.db.prepare('SELECT seq, entry_hash FROM bft_log WHERE seq = ?').get(boundary.seq)
-    if (meta.pending_cmd_seq !== null || meta.repair_state !== 0 ||
-        meta.applied_seq !== boundary.seq || !head ||
-        !sameBytes(meta.applied_entry_hash, boundary.hash) ||
-        !sameBytes(head.entry_hash, boundary.hash)) {
-      repairFailed('installed DB1 does not match committed repair boundary')
+    if (i > 0) {
+      const prev = db1Rows[i - 1]
+      if (prev.seq !== r.seq - 1n || !sameBytes(prev.entryHash, r.prevHash)) {
+        repairFailed(`DB1 logical hash chain discontinuity at seq ${r.seq}`)
+      }
     }
-  } finally {
-    db1Image.close()
   }
 
   // 2. Claim a fresh nonzero generation on DB2 and verify full DB2 group hashes + receipt!
@@ -454,7 +431,7 @@ async function finalizeRepair(base, {
 
   active(options)
   let receipt
-  const db2Image = pinRepairImage(paths.db2, 'db2')
+  const db2Image = pinRepairImage(paths.db2)
   try {
     if (db2Image.pageCount !== db2.pageCount || db2Image.pageSize !== db2.pageSize) {
       repairFailed('installed DB2 dimensions differ from certified manifest')
@@ -474,12 +451,54 @@ async function finalizeRepair(base, {
     db2Image.close()
   }
 
-  // 3. Initialize DB1 bft_state safely at boundary while preserving non-equivocation state!
+  // 3. Rebuild clean DB1 atomically from verified bft_log rows, certified meta, and safe bft_state!
   active(options)
-  {
-    const db = new DatabaseSync(paths.db1, { readBigInts: true })
-    try {
-      db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
+  util.deleteSQLiteFiles(paths.db1)
+  const store = new ProtocolStore(base)
+  store.open()
+  try {
+    store.inTransaction(() => {
+      const insert = store.db.prepare(
+        'INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      for (const r of db1Rows) {
+        insert.run(
+          r.seq,
+          r.entryView,
+          util.asBuffer(r.prevHash),
+          util.asBuffer(r.prevDigest),
+          util.asBuffer(r.entry),
+          util.asBuffer(r.entryHash),
+        )
+      }
+
+      const metaChanges = store.db.prepare(`
+        UPDATE monsterft_meta SET
+          applied_seq = ?,
+          applied_entry_hash = ?,
+          receipt_seq = ?,
+          receipt_entry_hash = ?,
+          repair_state = 0,
+          pending_cmd_seq = NULL,
+          applied_local_digest = ?,
+          scrub_next_page = ?,
+          scrub_cycle_end = ?,
+          scrub_cmd_count = ?,
+          scrub_page_count = ?
+        WHERE id = 1
+      `).run(
+        boundary.seq,
+        util.asBuffer(boundary.hash),
+        receipt.seq,
+        util.asBuffer(receipt.entryHash),
+        util.asBuffer(receipt.localDigest),
+        scrubMeta.nextPage,
+        scrubMeta.cycleEnd,
+        scrubMeta.cmdCount,
+        scrubMeta.pageCount,
+      ).changes
+      if (metaChanges !== 1n) { repairFailed('DB1 monsterft_meta row is missing') }
+
       const view = preservedState && preservedState.currentView > boundarySyncQc.view
         ? preservedState.currentView
         : boundarySyncQc.view
@@ -489,7 +508,7 @@ async function finalizeRepair(base, {
       const timeoutView = preservedState ? preservedState.timeoutView : -1n
       const commitQcBytes = wire.encodePayload(boundarySyncQc)
 
-      const changes = db.prepare(`
+      const stateChanges = store.db.prepare(`
         UPDATE bft_state SET
           generation = ?,
           current_view = ?,
@@ -506,10 +525,16 @@ async function finalizeRepair(base, {
         newGeneration, view, votedView, votedSeq, votedHash, timeoutView,
         boundary.seq, boundarySyncQc.view, commitQcBytes,
       ).changes
-      if (changes !== 1n) { repairFailed('DB1 bft_state row is missing') }
-      db.exec('COMMIT')
-    } finally { db.close() }
+      if (stateChanges !== 1n) { repairFailed('DB1 bft_state row is missing') }
+    })
+  } finally {
+    store.close()
   }
+
+  // Fsync rebuilt DB1 + parent directory before removing repair marker.
+  const fd = fs.openSync(paths.db1, 'r')
+  try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  syncDirectory(paths.db1)
 
   active(options)
   return { generation: newGeneration, receipt }
@@ -521,7 +546,6 @@ export {
   repairPageFormat,
   createRepairGroupDigest,
   repairGroupDigest,
-  createDb1Digest,
   openRepairWriter,
   repairMarkerPath,
   writeRepairMarker,

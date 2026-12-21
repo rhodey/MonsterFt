@@ -7,7 +7,6 @@ import * as utilr from './utilr.js'
 import { databasePaths } from '../storage.js'
 import {
   pinRepairImage,
-  createDb1Digest,
   repairGroupDigest,
   openRepairWriter,
   writeRepairMarker,
@@ -25,9 +24,12 @@ const randomRpcCid = () => {
 
 // Offline BFT RepairTarget:
 // 1. Discovers view leader using verified QCs (never trusts a single Byzantine peer).
-// 2. Receives RepairManifestQC from leader and independently verifies >= f+1 signed
-//    RepairReports + Q-signed boundarySyncQc before touching disk.
-// 3. Fetches DB1 and differing DB2 groups DIRECTLY from agreeing donors (with per-group
+// 2. Receives deduplicated RepairManifestQC from leader and independently verifies
+//    >= f+1 signed RepairReports + Q-signed boundarySyncQc before touching disk.
+// 3. Reconstructs DB1 logically by fetching hash-chained bft_log slices backwards
+//    from boundarySyncQc.entryHash directly from survivors (immune to physical DB1
+//    freelist/B-tree differences across honest peers, with per-batch donor failover!).
+// 4. Fetches differing DB2 page groups directly from agreeing donors (with per-group
 //    XXH3-128 verification & automatic failover if any Byzantine donor serves bad bytes!).
 class RepairTarget {
   constructor(node, settings) {
@@ -97,7 +99,6 @@ class RepairTarget {
     if (!msg || typeof msg.from !== 'string' || !this.node.pubKeys.has(msg.from) || msg.from === this.node.id) {
       return
     }
-    // Track verified higher views from ambient cluster QCs so we abort stale sessions quickly.
     if (msg.type === 'commit' && C.verifySyncQc(msg.syncQc, this.node.pubKeys, this.node.quorum)) {
       if (msg.syncQc.view > this.observedView) { this.observedView = msg.syncQc.view }
     } else if (msg.type === 'new_view' && C.verifyTimeoutQc(msg.timeoutQc, this.node.pubKeys, this.node.quorum)) {
@@ -160,7 +161,7 @@ class RepairTarget {
   async localInventory() {
     let image = null
     try {
-      image = pinRepairImage(databasePaths(this.settings.databasePath).db2, 'db2')
+      image = pinRepairImage(databasePaths(this.settings.databasePath).db2)
       const result = await image.inventory(this.settings.repairPages, { checkActive: this.checkActive })
       return { ...result, pageSize: image.pageSize, autoVacuum: image.autoVacuum }
     } catch {
@@ -178,7 +179,7 @@ class RepairTarget {
       const responses = await Promise.allSettled(
         peers.map((id) => this.requestOnce(id, 'repair_discover', {})),
       )
-      const candidates = new Map() // viewStr -> { view, leader, verifiedWeight }
+      const candidates = new Map()
       for (const res of responses) {
         if (res.status !== 'fulfilled') { continue }
         const r = res.value
@@ -259,7 +260,7 @@ class RepairTarget {
         throw fail('repair_status session or boundary is illegal', Err.RPC_ILLEGAL)
       }
 
-      // Independently verify >= f+1 signed RepairReports + Q-signed boundarySyncQc!
+      // Independently verify deduplicated RepairManifestQC (>= f+1 sigs) + Q-signed boundarySyncQc!
       const verified = C.verifyRepairManifestQc(
         manifestQc,
         session,
@@ -278,52 +279,129 @@ class RepairTarget {
         session,
         boundary: { ...boundary, receipt: verified.receipt },
         boundarySyncQc,
-        db1: verified.db1,
+        scrubMeta: verified.scrubMeta,
+        db1Donors: verified.db1Donors,
         db2: verified.db2,
       }
     }
   }
 
-  // Direct Target -> Agreeing Donor DB1 fetch with full db1Digest verification & donor failover!
-  async fetchAndInstallDb1(db1, writer) {
-    const donors = [...db1.donors]
-    let lastErr = null
-    for (const donor of donors) {
+  // Pull hash-chained logical bft_log slices backwards from boundarySyncQc.entryHash directly
+  // from survivors. Every row is cryptographically verified on arrival, enabling seamless
+  // per-batch failover across donors without requiring physical DB1 SQLite page equality!
+  async fetchDb1Log(db1Donors, boundary) {
+    const donors = [...db1Donors]
+    for (const peer of this.node.nodes) {
+      if (peer !== this.node.id && !donors.includes(peer)) { donors.push(peer) }
+    }
+    const keepTarget = this.node.opts.keepTarget ?? 400_000
+    const maxRows = keepTarget === 0 ? Infinity : keepTarget
+    const maxEntries = this.node.opts.rpcMax ?? util.DEFAULT_RPL_MAX
+    const maxBytes = this.node.opts.rpcMaxBytes ?? util.DEFAULT_RPL_MAX_BYTES
+    const requiredDone = this.node.nodes.length - this.node.quorum + 1 // f + 1 honest confirmation
+
+    let expectedSeq = boundary.seq
+    let expectedHash = Buffer.from(util.asBuffer(boundary.hash))
+    const collected = []
+    let donorCursor = 0
+    let donePeers = new Set()
+
+    while (expectedSeq >= 0n && collected.length < maxRows) {
       this.checkActive()
-      const hasher = createDb1Digest(db1.pageSize, db1.pageCount)
-      const allPages = []
-      let ok = true
-      try {
-        for (let start = 1; start <= db1.pageCount; start += this.settings.repairPages) {
-          this.checkActive()
-          const count = Math.min(this.settings.repairPages, db1.pageCount - start + 1)
-          const sig = C.signRepairReadDb1(this.session, start, count, this.node.secretKey)
-          const reply = await this.requestOnce(donor, 'repair_read_db1', {
-            session: this.session, start, count, sig,
-          })
-          if (!utilr.sameSession(reply.session, this.session) ||
-              !utilr.isValidPageTupleList(reply.pages, start, count, db1.pageSize)) {
-            throw fail(`donor ${donor} returned invalid DB1 pages`, Err.RPC_ILLEGAL)
-          }
-          for (const page of reply.pages) { hasher.update(page) }
-          allPages.push(reply.pages)
-        }
-        if (!hasher.digest().equals(db1.digest)) {
-          throw fail(`donor ${donor} served DB1 image failing certified db1Digest`, Err.QC_INVALID)
-        }
-      } catch (err) {
+      const remaining = maxRows === Infinity ? maxEntries : Math.min(maxEntries, maxRows - collected.length)
+      let progressed = false
+      let lastErr = null
+
+      for (let attempt = 0; attempt < donors.length; attempt++) {
         this.checkActive()
-        ok = false
-        lastErr = Err.wrapError(err)
-        this.node._emitSafe('warn', lastErr)
+        const donor = donors[(donorCursor + attempt) % donors.length]
+        try {
+          const sig = C.signRepairReadDb1Log(this.session, expectedSeq, remaining, maxBytes, this.node.secretKey)
+          const reply = await this.requestOnce(donor, 'repair_read_db1_log', {
+            session: this.session,
+            toSeq: expectedSeq,
+            maxEntries: remaining,
+            maxBytes,
+            sig,
+          })
+          if (!utilr.sameSession(reply.session, this.session) || !Array.isArray(reply.entries)) {
+            throw fail(`donor ${donor} returned invalid DB1 log response`, Err.RPC_ILLEGAL)
+          }
+
+          let expSeq = expectedSeq
+          let expHash = expectedHash
+          const batch = []
+          for (const raw of reply.entries) {
+            if (!raw || !util.isNonNegSeq(raw.seq) || !util.isView(raw.entryView) ||
+                !util.isHash(raw.prevHash) || !util.isHash(raw.prevDigest) ||
+                !(raw.entry instanceof Uint8Array) || !util.isHash(raw.entryHash)) {
+              throw fail(`donor ${donor} returned malformed bft_log row`, Err.RPC_ILLEGAL)
+            }
+            if (raw.seq !== expSeq) {
+              throw fail(`donor ${donor} returned out-of-order bft_log seq ${raw.seq}`, Err.QC_INVALID)
+            }
+            const entry = Buffer.from(util.asBuffer(raw.entry))
+            const prevHash = Buffer.from(util.asBuffer(raw.prevHash))
+            const prevDigest = Buffer.from(util.asBuffer(raw.prevDigest))
+            const computed = C.entryHash(raw.seq, raw.entryView, prevHash, prevDigest, entry)
+            if (!computed.equals(expHash)) {
+              throw fail(`donor ${donor} served tampered bft_log row at seq ${raw.seq}`, Err.QC_INVALID)
+            }
+            batch.push({
+              seq: raw.seq,
+              entryView: raw.entryView,
+              prevHash,
+              prevDigest,
+              entry,
+              entryHash: computed,
+            })
+            expSeq = raw.seq - 1n
+            expHash = prevHash
+            if (collected.length + batch.length >= maxRows || expSeq < 0n) { break }
+          }
+
+          if (batch.length > 0) {
+            collected.push(...batch)
+            expectedSeq = expSeq
+            expectedHash = expHash
+            donePeers = new Set()
+            // Rotate cursor to stripe across donors and avoid sticking to one slow peer.
+            donorCursor = (donorCursor + attempt + 1) % donors.length
+            progressed = true
+            if (reply.done && expectedSeq >= 0n) { donePeers.add(donor) }
+            break
+          }
+
+          if (reply.done && collected.length > 0) {
+            donePeers.add(donor)
+            if (donePeers.size >= requiredDone) {
+              return collected.reverse()
+            }
+            continue
+          }
+          throw fail(`donor ${donor} returned empty bft_log slice at seq ${expectedSeq}`, Err.RPC_ILLEGAL)
+        } catch (err) {
+          this.checkActive()
+          lastErr = Err.wrapError(err)
+          this.node._emitSafe('warn', lastErr)
+        }
       }
-      if (ok) {
-        for (const batch of allPages) { writer.write(batch) }
-        writer.finish(db1.pageCount)
-        return
+
+      if (!progressed) {
+        if (collected.length > 0 && donePeers.size >= requiredDone) {
+          break
+        }
+        throw lastErr ?? fail('all DB1 log donors failed', Err.REPAIR_FAILED)
       }
     }
-    throw lastErr ?? fail('all agreeing DB1 donors failed', Err.REPAIR_FAILED)
+
+    if (collected.length === 0) {
+      throw fail('failed to fetch boundary row for DB1', Err.REPAIR_FAILED)
+    }
+    if (expectedSeq < 0n && !expectedHash.equals(util.ZERO_HASH)) {
+      throw fail('DB1 genesis prevHash mismatch', Err.QC_INVALID)
+    }
+    return collected.reverse()
   }
 
   // Direct Target -> Agreeing Donor DB2 group fetch with per-group XXH3-128 verification & failover!
@@ -361,7 +439,7 @@ class RepairTarget {
   }
 
   async install(inventory, manifest) {
-    const { db1, db2, boundary, boundarySyncQc } = manifest
+    const { db1Donors, db2, boundary, boundarySyncQc, scrubMeta } = manifest
     this.checkActive()
     const preservedState = readPreservedBftState(this.settings.databasePath)
     writeRepairMarker(this.settings.databasePath, {
@@ -372,16 +450,16 @@ class RepairTarget {
 
     const paths = databasePaths(this.settings.databasePath)
     const options = { checkActive: this.checkActive }
-    const db1Writer = openRepairWriter(paths.db1, db1, { full: true, ...options })
-    this.writers.push(db1Writer)
 
+    // 1. Fetch verified logical bft_log rows directly from survivors (multi-peer failover).
+    const db1Rows = await this.fetchDb1Log(db1Donors, boundary)
+
+    // 2. Fetch differing DB2 page groups directly from agreeing donors and install!
     const fullDb2 = inventory === null ||
       inventory.pageSize !== db2.pageSize ||
       inventory.autoVacuum !== db2.autoVacuum
     const db2Writer = openRepairWriter(paths.db2, db2, { full: fullDb2, ...options })
     this.writers.push(db2Writer)
-
-    await this.fetchAndInstallDb1(db1, db1Writer)
 
     const groupCount = utilr.hashCount(db2.hashes)
     const oldCount = fullDb2 ? 0 : utilr.hashCount(inventory.hashes)
@@ -392,7 +470,6 @@ class RepairTarget {
       }
     }
 
-    // Stripe differing DB2 groups across agreeing donors!
     for (let i = 0; i < neededGroups.length; i++) {
       const group = neededGroups[i]
       const pages = await this.fetchDb2Group(db2, group, i)
@@ -401,11 +478,13 @@ class RepairTarget {
     db2Writer.finish(db2.pageCount)
     this.writers.length = 0
 
+    // 3. Verify installed DB2 and rebuild clean DB1 atomically with preserved view safety!
     await finalizeRepair(this.settings.databasePath, {
-      db1,
+      db1Rows,
       db2,
       boundary,
       boundarySyncQc,
+      scrubMeta,
       preservedState,
     }, options)
     this.checkActive()

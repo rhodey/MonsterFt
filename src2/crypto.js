@@ -464,34 +464,42 @@ function verifyRepairRequest(view, attempt, repairPages, sig, publicKey) {
   return verifyPayload('repair_request', [view, attempt, repairPages], sig, publicKey)
 }
 
-function repairReportFields(session, receipt, db1Info, db1Digest, db2Info, db2GroupHashes) {
+function repairReportFields(session, receipt, scrubMeta, db2Info, db2GroupHashes) {
   return [
     sessionFields(session),
     [receipt.seq, asBuffer(receipt.entryHash), asBuffer(receipt.localDigest)],
-    [db1Info.pageSize, db1Info.pageCount, db1Info.autoVacuum],
-    asBuffer(db1Digest),
+    [scrubMeta.nextPage, scrubMeta.cycleEnd, scrubMeta.cmdCount, scrubMeta.pageCount],
     [db2Info.pageSize, db2Info.pageCount, db2Info.autoVacuum, db2Info.repairPages],
     asBuffer(db2GroupHashes),
   ]
 }
 
-function signRepairReport(session, receipt, db1Info, db1Digest, db2Info, db2GroupHashes, secretKey) {
+function isValidScrubMeta(m) {
+  return Boolean(
+    m && typeof m === 'object' &&
+    Number.isSafeInteger(m.nextPage) && m.nextPage >= 1 &&
+    Number.isSafeInteger(m.cycleEnd) && m.cycleEnd >= 0 &&
+    typeof m.cmdCount === 'bigint' && m.cmdCount >= 0n &&
+    Number.isSafeInteger(m.pageCount) && m.pageCount >= 1,
+  )
+}
+
+function signRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes, secretKey) {
   return signPayload(
     'repair_report',
-    repairReportFields(session, receipt, db1Info, db1Digest, db2Info, db2GroupHashes),
+    repairReportFields(session, receipt, scrubMeta, db2Info, db2GroupHashes),
     secretKey,
   )
 }
 
-function verifyRepairReport(session, receipt, db1Info, db1Digest, db2Info, db2GroupHashes, sig, publicKey) {
+function verifyRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes, sig, publicKey) {
   if (!session || typeof session.target !== 'string' || typeof session.attempt !== 'string' ||
       typeof session.leader !== 'string' || !isView(session.view) ||
       !isNonNegSeq(session.seq) || !isHash(session.hash)) { return false }
   if (!receipt || !isNonNegSeq(receipt.seq) || !isHash(receipt.entryHash) || !isHash(receipt.localDigest)) {
     return false
   }
-  if (!db1Info || !Number.isSafeInteger(db1Info.pageSize) || !Number.isSafeInteger(db1Info.pageCount) ||
-      !Number.isSafeInteger(db1Info.autoVacuum) || !isHash(db1Digest)) { return false }
+  if (!isValidScrubMeta(scrubMeta)) { return false }
   if (!db2Info || !Number.isSafeInteger(db2Info.pageSize) || !Number.isSafeInteger(db2Info.pageCount) ||
       !Number.isSafeInteger(db2Info.autoVacuum) || !Number.isSafeInteger(db2Info.repairPages) ||
       db2Info.repairPages < 1) { return false }
@@ -500,19 +508,20 @@ function verifyRepairReport(session, receipt, db1Info, db1Digest, db2Info, db2Gr
   if (!hashes || hashes.length !== expectedGroups * HASH_BYTES) { return false }
   return verifyPayload(
     'repair_report',
-    repairReportFields(session, receipt, db1Info, db1Digest, db2Info, hashes),
+    repairReportFields(session, receipt, scrubMeta, db2Info, hashes),
     sig,
     publicKey,
   )
 }
 
-function signRepairReadDb1(session, start, count, secretKey) {
-  return signPayload('repair_read_db1', [sessionFields(session), start, count], secretKey)
+function signRepairReadDb1Log(session, toSeq, maxEntries, maxBytes, secretKey) {
+  return signPayload('repair_read_db1_log', [sessionFields(session), toSeq, maxEntries, maxBytes], secretKey)
 }
 
-function verifyRepairReadDb1(session, start, count, sig, publicKey) {
-  if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1) { return false }
-  return verifyPayload('repair_read_db1', [sessionFields(session), start, count], sig, publicKey)
+function verifyRepairReadDb1Log(session, toSeq, maxEntries, maxBytes, sig, publicKey) {
+  if (!isNonNegSeq(toSeq) || !Number.isSafeInteger(maxEntries) || maxEntries < 1 ||
+      !Number.isSafeInteger(maxBytes) || maxBytes < 1) { return false }
+  return verifyPayload('repair_read_db1_log', [sessionFields(session), toSeq, maxEntries, maxBytes], sig, publicKey)
 }
 
 function signRepairReadDb2(session, group, secretKey) {
@@ -534,22 +543,17 @@ function verifyRepairControl(tag, session, sig, publicKey) {
   return verifyPayload(tag, sessionFields(session), sig, publicKey)
 }
 
-function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, quorum) {
-  if (!manifestQc || !Array.isArray(manifestQc.reports)) { return null }
-  if (!verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
-  if (boundarySyncQc.seq !== session.seq || !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
-    return null
-  }
-  const required = pubKeys.size - quorum + 1 // f + 1 honest threshold
-  if (manifestQc.reports.length < required) { return null }
-
-  const seen = new Set()
+// Build a deduplicated RepairManifestQC (ONE shared db2GroupHashes buffer + per-signer
+// compact { from, sig, diffs } tuples) once >= f+1 signed reports agree on context and every group.
+function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
+  const required = pubKeys.size - quorum + 1
   const valid = []
-  for (const r of manifestQc.reports) {
+  const seen = new Set()
+  for (const r of signedReports) {
     if (!r || typeof r.from !== 'string' || r.from === session.target || seen.has(r.from)) { continue }
     const pk = pubKeys.get(r.from)
     if (!pk) { continue }
-    if (!verifyRepairReport(session, r.receipt, r.db1Info, r.db1Digest, r.db2Info, r.db2GroupHashes, r.sig, pk)) {
+    if (!verifyRepairReport(session, r.receipt, r.scrubMeta, r.db2Info, r.db2GroupHashes, r.sig, pk)) {
       continue
     }
     seen.add(r.from)
@@ -560,18 +564,17 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
         entryHash: Buffer.from(asBuffer(r.receipt.entryHash)),
         localDigest: Buffer.from(asBuffer(r.receipt.localDigest)),
       },
-      db1Info: { ...r.db1Info },
-      db1Digest: Buffer.from(asBuffer(r.db1Digest)),
+      scrubMeta: { ...r.scrubMeta },
       db2Info: { ...r.db2Info },
       db2GroupHashes: Buffer.from(asBuffer(r.db2GroupHashes)),
+      sig: Buffer.from(asBuffer(r.sig)),
     })
   }
   if (valid.length < required) { return null }
 
-  // Group by (receipt, db1Info, db1Digest, db2Info) to find >= f+1 agreeing survivors!
   const ctxKey = (r) => wire.encodePayload([
     r.receipt.seq, r.receipt.entryHash, r.receipt.localDigest,
-    r.db1Info.pageSize, r.db1Info.pageCount, r.db1Info.autoVacuum, r.db1Digest,
+    r.scrubMeta.nextPage, r.scrubMeta.cycleEnd, r.scrubMeta.cmdCount, r.scrubMeta.pageCount,
     r.db2Info.pageSize, r.db2Info.pageCount, r.db2Info.autoVacuum, r.db2Info.repairPages,
   ]).toString('hex')
 
@@ -582,53 +585,134 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
     if (!list) { list = []; byCtx.set(k, list) }
     list.push(r)
   }
-  let agreedCtx = null
+  let matching = null
   for (const list of byCtx.values()) {
-    if (list.length >= required) { agreedCtx = list; break }
+    if (list.length >= required) { matching = list; break }
   }
-  if (!agreedCtx) { return null }
+  if (!matching) { return null }
 
-  const ref = agreedCtx[0]
+  const ref = matching[0]
   const groupCount = Math.ceil(ref.db2Info.pageCount / ref.db2Info.repairPages)
-  const agreedHashes = Buffer.allocUnsafe(groupCount * HASH_BYTES)
-  const groupDonors = []
-
-  // For each DB2 group, find >= f+1 agreeing signed reports (among valid reports with same DB2 context).
-  const db2CtxKey = (r) => wire.encodePayload([
-    r.receipt.seq, r.receipt.entryHash, r.receipt.localDigest,
-    r.db2Info.pageSize, r.db2Info.pageCount, r.db2Info.autoVacuum, r.db2Info.repairPages,
-  ]).toString('hex')
-  const refDb2Key = db2CtxKey(ref)
-  const db2Matching = valid.filter((r) => db2CtxKey(r) === refDb2Key)
+  const sharedHashes = Buffer.allocUnsafe(groupCount * HASH_BYTES)
 
   for (let g = 0; g < groupCount; g++) {
     const counts = new Map()
-    for (const r of db2Matching) {
+    for (const r of matching) {
       const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
       const hex = h.toString('hex')
       let entry = counts.get(hex)
-      if (!entry) { entry = { hash: h, donors: [] }; counts.set(hex, entry) }
-      entry.donors.push(r.from)
+      if (!entry) { entry = { hash: h, count: 0 }; counts.set(hex, entry) }
+      entry.count++
     }
     let winner = null
     for (const entry of counts.values()) {
-      if (entry.donors.length >= required) { winner = entry; break }
+      if (entry.count >= required) { winner = entry; break }
     }
     if (!winner) { return null }
-    winner.hash.copy(agreedHashes, g * HASH_BYTES)
-    groupDonors.push(winner.donors.sort())
+    winner.hash.copy(sharedHashes, g * HASH_BYTES)
   }
+
+  const signers = [...matching]
+    .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))
+    .map((r) => {
+      const diffs = []
+      for (let g = 0; g < groupCount; g++) {
+        const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
+        const shared = sharedHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
+        if (!h.equals(shared)) {
+          diffs.push([g, Buffer.from(h)])
+        }
+      }
+      return { from: r.from, sig: r.sig, diffs }
+    })
 
   return {
     receipt: ref.receipt,
-    db1: {
-      ...ref.db1Info,
-      digest: ref.db1Digest,
-      donors: agreedCtx.map((r) => r.from).sort(),
+    scrubMeta: ref.scrubMeta,
+    db2Info: ref.db2Info,
+    sharedHashes,
+    signers,
+  }
+}
+
+function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, quorum) {
+  if (!manifestQc || typeof manifestQc !== 'object') { return null }
+  if (!verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
+  if (boundarySyncQc.seq !== session.seq || !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
+    return null
+  }
+  const { receipt, scrubMeta, db2Info, sharedHashes, signers } = manifestQc
+  if (!receipt || !isNonNegSeq(receipt.seq) || !isHash(receipt.entryHash) || !isHash(receipt.localDigest)) {
+    return null
+  }
+  if (!isValidScrubMeta(scrubMeta)) { return null }
+  if (!db2Info || !Number.isSafeInteger(db2Info.pageSize) || !Number.isSafeInteger(db2Info.pageCount) ||
+      !Number.isSafeInteger(db2Info.autoVacuum) || !Number.isSafeInteger(db2Info.repairPages) ||
+      db2Info.repairPages < 1) { return null }
+  const sharedBuf = asBuffer(sharedHashes)
+  const groupCount = Math.ceil(db2Info.pageCount / db2Info.repairPages)
+  if (!sharedBuf || sharedBuf.length !== groupCount * HASH_BYTES) { return null }
+  if (!Array.isArray(signers)) { return null }
+
+  const required = pubKeys.size - quorum + 1
+  if (signers.length < required) { return null }
+
+  const seen = new Set()
+  const groupDonors = Array.from({ length: groupCount }, () => [])
+  const validDonors = []
+
+  for (const s of signers) {
+    if (!s || typeof s.from !== 'string' || s.from === session.target || seen.has(s.from)) { continue }
+    const pk = pubKeys.get(s.from)
+    if (!pk || !Array.isArray(s.diffs)) { continue }
+
+    let reconstructed = sharedBuf
+    const diffGroups = new Set()
+    if (s.diffs.length > 0) {
+      reconstructed = Buffer.from(sharedBuf)
+      let badDiff = false
+      for (const item of s.diffs) {
+        if (!Array.isArray(item) || item.length !== 2) { badDiff = true; break }
+        const [g, h] = item
+        if (!Number.isSafeInteger(g) || g < 0 || g >= groupCount || diffGroups.has(g) || !isHash(h)) {
+          badDiff = true
+          break
+        }
+        diffGroups.add(g)
+        asBuffer(h).copy(reconstructed, g * HASH_BYTES)
+      }
+      if (badDiff) { continue }
+    }
+
+    if (!verifyRepairReport(session, receipt, scrubMeta, db2Info, reconstructed, s.sig, pk)) {
+      continue
+    }
+    seen.add(s.from)
+    validDonors.push(s.from)
+    for (let g = 0; g < groupCount; g++) {
+      if (!diffGroups.has(g)) {
+        groupDonors[g].push(s.from)
+      }
+    }
+  }
+
+  if (validDonors.length < required) { return null }
+  for (let g = 0; g < groupCount; g++) {
+    if (groupDonors[g].length < required) { return null }
+    groupDonors[g].sort()
+  }
+
+  return {
+    receipt: {
+      seq: receipt.seq,
+      entryHash: Buffer.from(asBuffer(receipt.entryHash)),
+      localDigest: Buffer.from(asBuffer(receipt.localDigest)),
     },
+    scrubMeta: { ...scrubMeta },
+    db1Donors: validDonors.sort(),
     db2: {
-      ...ref.db2Info,
-      hashes: agreedHashes,
+      ...db2Info,
+      hashes: Buffer.from(sharedBuf),
       groupDonors,
     },
   }
@@ -677,11 +761,12 @@ export {
   verifyRepairRequest,
   signRepairReport,
   verifyRepairReport,
-  signRepairReadDb1,
-  verifyRepairReadDb1,
+  signRepairReadDb1Log,
+  verifyRepairReadDb1Log,
   signRepairReadDb2,
   verifyRepairReadDb2,
   signRepairControl,
   verifyRepairControl,
+  buildRepairManifestQc,
   verifyRepairManifestQc,
 }

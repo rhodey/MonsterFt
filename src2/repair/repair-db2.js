@@ -15,7 +15,7 @@ class RepairDb2 {
     const key = utilr.attemptKey(session)
     if (this.retired.has(key)) { return null }
     this.close()
-    const image = pinRepairImage(this.db2Path, 'db2')
+    const image = pinRepairImage(this.db2Path)
     try {
       const receipt = readApply(image.db)
       if (receipt.seq !== expectedReceipt.seq ||

@@ -5,12 +5,11 @@ import * as Err from './error.js'
 const { XXHash128 } = xxhash
 const ORDINARY = 0
 const HEADER = 1
-const NORMALIZED = 2 // DB2 monsterft_generation OR DB1 bft_state root page
+const GENERATION = 2
 const FREE_LEAF = 3
 const MISSING = 4
 
 const DOMAINS = {
-  db1: Buffer.from('monsterft:bft:db1:canonical:v1\0'),
   db2: Buffer.from('monsterft:bft:db2:canonical:v1\0'),
   scrub: Buffer.from('monsterft:bft:db2:scrub:v1\0'),
 }
@@ -21,22 +20,7 @@ const GENERATION_SQL = `CREATE TABLE monsterft_generation (
       generation BLOB NOT NULL CHECK (length(generation) = 16)
     ) STRICT`
 
-const BFT_STATE_CANONICAL_SQL = `CREATE TABLE bft_state (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      generation BLOB NOT NULL,
-      current_view INTEGER NOT NULL,
-      voted_view INTEGER NOT NULL,
-      voted_seq INTEGER NOT NULL,
-      voted_hash BLOB,
-      timeout_view INTEGER NOT NULL,
-      locked_qc BLOB,
-      commit_seq INTEGER NOT NULL,
-      commit_view INTEGER NOT NULL,
-      commit_qc BLOB
-    ) STRICT`
-
 const genTemplates = new Map()
-const bftStateTemplates = new Map()
 
 const quoted = (schema) => `"${schema.replaceAll('"', '""')}"`
 const scalar = (db, statement) => Object.values(db.prepare(statement).get())[0]
@@ -106,57 +90,6 @@ function canonicalGenerationPage(raw, generation) {
   return template
 }
 
-function readBftStateRoot(db, schema = 'main') {
-  const name = quoted(schema)
-  const entries = db.prepare(`
-    SELECT type, rootpage FROM ${name}.sqlite_schema
-    WHERE tbl_name = 'bft_state'
-  `).all()
-  if (entries.length !== 1 || entries[0].type !== 'table') {
-    corrupt('bft_state table schema changed or has indexes/triggers')
-  }
-  const rows = db.prepare(`SELECT id FROM ${name}.bft_state`).all()
-  if (rows.length !== 1 || (rows[0].id !== 1n && rows[0].id !== 1)) {
-    corrupt('bft_state row is missing or not singleton')
-  }
-  return Number(entries[0].rootpage)
-}
-
-function bftStateTemplate(pageSize) {
-  if (!bftStateTemplates.has(pageSize)) {
-    const db = new DatabaseSync(':memory:')
-    try {
-      db.exec(`PRAGMA page_size = ${pageSize}`)
-      db.exec(BFT_STATE_CANONICAL_SQL)
-      db.prepare(`
-        INSERT INTO bft_state (
-          id, generation, current_view, voted_view, voted_seq, voted_hash,
-          timeout_view, locked_qc, commit_seq, commit_view, commit_qc
-        ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL)
-      `).run(Buffer.alloc(16))
-      const { rootpage } = db.prepare(
-        "SELECT rootpage FROM sqlite_schema WHERE name = 'bft_state'",
-      ).get()
-      const { data } = db.prepare('SELECT data FROM sqlite_dbpage WHERE pgno = ?').get(rootpage)
-      bftStateTemplates.set(pageSize, Buffer.from(data))
-    } finally {
-      db.close()
-    }
-  }
-  return Buffer.from(bftStateTemplates.get(pageSize))
-}
-
-function canonicalBftStatePage(raw) {
-  // Verify raw page is a valid single-row SQLite table leaf B-tree page (type 0x0d, 1 cell).
-  if (raw.length < 512 || raw.length > 65536 || (raw.length & (raw.length - 1)) !== 0) {
-    corrupt('bft_state root page size is invalid')
-  }
-  if (raw[0] !== 0x0d || raw.readUInt16BE(3) !== 1) {
-    corrupt('bft_state root is not a single-row leaf page')
-  }
-  return bftStateTemplate(raw.length)
-}
-
 function freeLeaves(header, pageCount, readPage) {
   const expected = header.readUInt32BE(36)
   if (expected >= pageCount) { corrupt('freelist count exceeds the image') }
@@ -188,7 +121,7 @@ function freeLeaves(header, pageCount, readPage) {
   return { seen, leaves }
 }
 
-// Scrubs read only their selected pages plus schema, generation and freelist metadata.
+// Scrubs read only their selected DB2 pages plus schema, generation and freelist metadata.
 function readDb2Range(db, { start, count, cycleEnd }, schema = 'main') {
   requireTransaction(db)
   if (!Number.isInteger(start) || !Number.isInteger(count) || !Number.isInteger(cycleEnd) ||
@@ -244,7 +177,7 @@ function readDb2Range(db, { start, count, cycleEnd }, schema = 'main') {
       canonical.fill(0, 24, 28)
       canonical.fill(0, 92, 96)
     } else if (pgno === generationPage.root) {
-      type = NORMALIZED
+      type = GENERATION
       canonical = template
     } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
       readPage(pgno)
@@ -264,15 +197,13 @@ function readDb2Range(db, { start, count, cycleEnd }, schema = 'main') {
 export {
   ORDINARY,
   HEADER,
-  NORMALIZED,
+  GENERATION,
   FREE_LEAF,
   MISSING,
   DOMAINS,
   MAGIC,
   readGeneration,
   canonicalGenerationPage,
-  readBftStateRoot,
-  canonicalBftStatePage,
   freeLeaves,
   readDb2Range,
 }

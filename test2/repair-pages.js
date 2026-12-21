@@ -5,6 +5,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
+import * as Err from '../src2/error.js'
 import { ProtocolStore, openApplyDatabase, writeReceipt, databasePaths } from '../src2/storage.js'
 import {
   pinRepairImage,
@@ -26,7 +27,7 @@ function hasDbpage() {
 
 const DBPAGE_OK = hasDbpage()
 
-test('repair-pages: canonical DB1/DB2 digests normalize node-local bft_state & generation and finalizeRepair preserves view safety', async (t) => {
+test('repair-pages: canonical DB2 group hashes normalize generation, and finalizeRepair rebuilds DB1 logically with view safety', async (t) => {
   if (!DBPAGE_OK) {
     t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
     return
@@ -40,38 +41,19 @@ test('repair-pages: canonical DB1/DB2 digests normalize node-local bft_state & g
     const kp0 = C.generateKeyPair(Buffer.alloc(32, 1))
     const kp1 = C.generateKeyPair(Buffer.alloc(32, 2))
     const kp2 = C.generateKeyPair(Buffer.alloc(32, 3))
-    const kp3 = C.generateKeyPair(Buffer.alloc(32, 4))
 
     const h0 = C.entryHash(0n, 0n, util.ZERO_HASH, util.ZERO_HASH, Buffer.alloc(0))
     const h1 = C.entryHash(1n, 0n, h0, util.ZERO_HASH, Buffer.from('payload-1'))
     const d1 = util.hash(Buffer.from('local-digest-1'))
 
-    // Two different valid Q=3 SyncQCs for the SAME committed seq=1 (different signer subsets)!
     const sqcA = C.buildSyncQc(0n, 1n, h1, d1, new Map([
       ['n0', C.signSyncVote(0n, 1n, h1, d1, kp0.secretKey)],
       ['n1', C.signSyncVote(0n, 1n, h1, d1, kp1.secretKey)],
       ['n2', C.signSyncVote(0n, 1n, h1, d1, kp2.secretKey)],
     ]))
-    const sqcB = C.buildSyncQc(2n, 1n, h1, d1, new Map([
-      ['n1', C.signSyncVote(2n, 1n, h1, d1, kp1.secretKey)],
-      ['n2', C.signSyncVote(2n, 1n, h1, d1, kp2.secretKey)],
-      ['n3', C.signSyncVote(2n, 1n, h1, d1, kp3.secretKey)],
-    ]))
 
-    // Populate nodeA and nodeB with identical bft_log + meta, but DIFFERENT bft_state & DB2 generations!
-    for (const [base, view, sqc] of [[baseA, 0n, sqcA], [baseB, 2n, sqcB]]) {
-      const store = new ProtocolStore(base)
-      store.open()
-      store.inTransaction(() => {
-        store.log.putEntry({ seq: 0n, entryView: 0n, prevHash: util.ZERO_HASH, prevDigest: util.ZERO_HASH, entry: Buffer.alloc(0), entryHash: h0 })
-        store.log.putEntry({ seq: 1n, entryView: 0n, prevHash: h0, prevDigest: util.ZERO_HASH, entry: Buffer.from('payload-1'), entryHash: h1 })
-        store.log.saveState({ currentView: view, votedView: view, votedSeq: 1n, votedHash: h1, commitSeq: 1n, commitView: view, commitQc: sqc })
-        store.db.prepare(`
-          UPDATE monsterft_meta SET applied_seq = 1, applied_entry_hash = ?, receipt_seq = 1, receipt_entry_hash = ?, applied_local_digest = ? WHERE id = 1
-        `).run(h1, h1, d1)
-      })
-      store.close()
-
+    // Two independent DB2 files with different random monsterft_generation blobs.
+    for (const base of [baseA, baseB]) {
       const db2 = openApplyDatabase(databasePaths(base).db2)
       db2.exec('BEGIN IMMEDIATE')
       db2.exec('CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT NOT NULL) STRICT')
@@ -81,34 +63,49 @@ test('repair-pages: canonical DB1/DB2 digests normalize node-local bft_state & g
       db2.close()
     }
 
-    const imgA1 = pinRepairImage(databasePaths(baseA).db1, 'db1')
-    const imgB1 = pinRepairImage(databasePaths(baseB).db1, 'db1')
-    const imgA2 = pinRepairImage(databasePaths(baseA).db2, 'db2')
-    const imgB2 = pinRepairImage(databasePaths(baseB).db2, 'db2')
+    const imgA2 = pinRepairImage(databasePaths(baseA).db2)
+    const imgB2 = pinRepairImage(databasePaths(baseB).db2)
     try {
-      const dA1 = await imgA1.digest()
-      const dB1 = await imgB1.digest()
-      t.equal(dA1.equals(dB1), true, 'canonical DB1 digests match bit-for-bit despite different views & QCs in bft_state!')
-
       const invA2 = await imgA2.inventory(4)
       const invB2 = await imgB2.inventory(4)
-      t.equal(invA2.hashes.equals(invB2.hashes), true, 'canonical DB2 group hashes match despite different random generations!')
+      t.equal(invA2.hashes.equals(invB2.hashes), true, 'canonical DB2 group hashes match despite different random generations')
 
-      // Install onto target and run finalizeRepair with a higher preserved view (view 5)!
+      // Install DB2 onto target.
       const tPaths = databasePaths(baseTarget)
-      const w1 = openRepairWriter(tPaths.db1, { pageSize: imgA1.pageSize, autoVacuum: imgA1.autoVacuum }, { full: true })
-      w1.write(imgA1.pages(1, imgA1.pageCount))
-      w1.finish(imgA1.pageCount)
-
       const w2 = openRepairWriter(tPaths.db2, { pageSize: imgA2.pageSize, autoVacuum: imgA2.autoVacuum }, { full: true })
       w2.write(imgA2.pages(1, imgA2.pageCount))
       w2.finish(imgA2.pageCount)
 
+      const db1Rows = [
+        { seq: 0n, entryView: 0n, prevHash: util.ZERO_HASH, prevDigest: util.ZERO_HASH, entry: Buffer.alloc(0), entryHash: h0 },
+        { seq: 1n, entryView: 0n, prevHash: h0, prevDigest: util.ZERO_HASH, entry: Buffer.from('payload-1'), entryHash: h1 },
+      ]
+      const scrubMeta = { nextPage: 3, cycleEnd: 10, cmdCount: 1n, pageCount: imgA2.pageCount }
+
+      // Tampered logical DB1 row must be rejected inside finalizeRepair!
+      const badRows = [
+        db1Rows[0],
+        { ...db1Rows[1], entry: Buffer.from('TAMPERED!') },
+      ]
+      let tamperErr = null
+      try {
+        await finalizeRepair(baseTarget, {
+          db1Rows: badRows,
+          db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+          boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+          boundarySyncQc: sqcA,
+          scrubMeta,
+        })
+      } catch (err) { tamperErr = err }
+      t.equal(tamperErr?.code, Err.REPAIR_FAILED, 'finalizeRepair rejects tampered logical DB1 row')
+
+      // Valid logical DB1 rows rebuild pristine DB1 and preserve higher currentView/votedView!
       await finalizeRepair(baseTarget, {
-        db1: { pageSize: imgA1.pageSize, pageCount: imgA1.pageCount, autoVacuum: imgA1.autoVacuum, digest: dA1 },
+        db1Rows,
         db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
         boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
         boundarySyncQc: sqcA,
+        scrubMeta,
         preservedState: { currentView: 5n, votedView: 5n, votedSeq: 2n, votedHash: h1, timeoutView: 4n },
       })
 
@@ -118,10 +115,13 @@ test('repair-pages: canonical DB1/DB2 digests normalize node-local bft_state & g
       t.equal(restored.log.state.votedView, 5n, 'finalizeRepair preserved votedView')
       t.equal(restored.log.state.commitSeq, 1n, 'finalizeRepair initialized commitSeq at boundary')
       t.equal(restored.log.state.commitQc.seq, 1n, 'finalizeRepair installed boundarySyncQc')
+      t.equal(restored.log.get(0n).entryHash.equals(h0), true, 'rebuilt DB1 contains verified seq 0')
+      t.equal(restored.log.get(1n).entryHash.equals(h1), true, 'rebuilt DB1 contains verified seq 1')
+      const meta = restored.loadMeta()
+      t.equal(meta.scrub_next_page, 3, 'rebuilt DB1 preserved certified scrubMeta.nextPage')
+      t.equal(meta.scrub_cycle_end, 10, 'rebuilt DB1 preserved certified scrubMeta.cycleEnd')
       restored.close()
     } finally {
-      imgA1.close()
-      imgB1.close()
       imgA2.close()
       imgB2.close()
     }

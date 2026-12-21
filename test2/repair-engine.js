@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
+import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
 import { databasePaths } from '../src2/storage.js'
 
@@ -44,11 +45,14 @@ function makeRepairCluster(n, opts = {}) {
   }
   const nodes = new Map()
   const dropped = new Set()
+  let onMessage = null
 
   const send = (from) => (to, frame) => {
     if (dropped.has(from) || dropped.has(to)) { return }
     const target = nodes.get(to)
-    if (target) { setImmediate(() => target.onReceive(frame)) }
+    if (!target) { return }
+    if (onMessage) { onMessage(from, to, wire.decodeFrame(frame)) }
+    setImmediate(() => target.onReceive(frame))
   }
 
   const apply = (db, data, _view, seq) => {
@@ -92,6 +96,7 @@ function makeRepairCluster(n, opts = {}) {
     keys,
     nodes,
     dropped,
+    setOnMessage(fn) { onMessage = fn },
     createNode,
     async openAll() { await Promise.all([...nodes.values()].map((n) => n.open())) },
     async closeAll() {
@@ -101,7 +106,7 @@ function makeRepairCluster(n, opts = {}) {
   }
 }
 
-test('repair-engine: blank-disk recovery via quorum-verified RepairManifestQC + direct donor fetching', async (t) => {
+test('repair-engine: blank-disk recovery succeeds via logical DB1 reconstruction even when ALL survivors have different physical DB1 page layouts', async (t) => {
   if (!DBPAGE_OK) {
     t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
     return
@@ -117,7 +122,31 @@ test('repair-engine: blank-disk recovery via quorum-verified RepairManifestQC + 
     }
     t.equal(await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine.appliedSeq === 5n)), true, 'all 4 synced to seq 5')
 
-    // Stop n3 and completely wipe its DB1 & DB2 files (simulating blank NVMe swap)!
+    // Simulate physical DB1 divergence across ALL 3 survivors (as happens after aborted
+    // view-change proposals leaving different freelist / overflow page layouts)!
+    // Every survivor keeps identical logical rows 0..5, but distinct DB1 page_count & freelist_count!
+    const divergePhysicalDb1 = (node, extraBlobBytes) => {
+      const db = node.store.db
+      const big = Buffer.alloc(extraBlobBytes, 0xaa)
+      const fakeHash = C.entryHash(999n, 0n, util.ZERO_HASH, util.ZERO_HASH, big)
+      db.exec('BEGIN IMMEDIATE')
+      db.prepare('INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(999n, 0n, util.ZERO_HASH, util.ZERO_HASH, big, fakeHash)
+      db.exec('COMMIT')
+      db.exec('BEGIN IMMEDIATE')
+      db.prepare('DELETE FROM bft_log WHERE seq = 999').run()
+      db.exec('COMMIT')
+      node.store.log.readHead()
+    }
+    divergePhysicalDb1(cluster.nodes.get('n1'), 16_384)
+    divergePhysicalDb1(cluster.nodes.get('n2'), 49_152)
+
+    const pc0 = Number(cluster.nodes.get('n0').store.db.prepare('PRAGMA page_count').get().page_count)
+    const pc1 = Number(cluster.nodes.get('n1').store.db.prepare('PRAGMA page_count').get().page_count)
+    const pc2 = Number(cluster.nodes.get('n2').store.db.prepare('PRAGMA page_count').get().page_count)
+    t.ok(pc0 < pc1 && pc1 < pc2, `survivors have 3 completely distinct physical DB1 pageCounts (${pc0}, ${pc1}, ${pc2})`)
+
+    // Stop n3 and completely wipe its DB1 & DB2 files (blank NVMe swap)!
     const oldN3 = cluster.nodes.get('n3')
     const n3Base = oldN3.databasePath
     await oldN3.close()
@@ -135,24 +164,39 @@ test('repair-engine: blank-disk recovery via quorum-verified RepairManifestQC + 
     t.ok(repairCtx !== null, 'prepareAutoRepair returned context')
     await failedN3.close()
 
-    // Fresh MonsterNode runs online repair directly against agreeing donors!
+    // Capture the deduplicated RepairManifestQC from repair_status to verify compact wire format!
+    let seenManifest = null
+    cluster.setOnMessage((_from, to, msg) => {
+      if (to === 'n3' && msg.type === 'repair_ack' && msg.pending === false && msg.manifestQc) {
+        seenManifest = msg.manifestQc
+      }
+    })
+
     const repairedN3 = cluster.createNode('n3', { firstEver: false })
     await repairedN3.repair(repairCtx)
-    t.pass('quorum-verified online repair succeeded on blank disk')
+    t.pass('logical DB1 + physical DB2 online repair succeeded despite zero physical DB1 agreement!')
 
-    // Commit another write while n3 is opening to verify seamless catch-up + rejoin!
+    // Verify deduplicated RepairManifestQC format: single sharedHashes buffer + compact empty-diff signers!
+    t.ok(seenManifest !== null, 'captured deduplicated RepairManifestQC')
+    t.ok(seenManifest.sharedHashes instanceof Uint8Array, 'manifestQc carries ONE sharedHashes buffer')
+    t.ok(seenManifest.signers.length >= 2, 'manifestQc carries >= f+1 compact signers')
+    t.equal(seenManifest.signers.every((s) => Array.isArray(s.diffs) && s.diffs.length === 0), true, 'agreeing signers carry empty diffs[]')
+
+    // Reopen repaired n3 and commit another write to verify seamless catch-up + rejoin!
     await repairedN3.open()
     await leader.append(Buffer.from(JSON.stringify({ k: 6, v: 'post-repair' })))
 
     const synced = await waitUntil(() => repairedN3.engine.appliedSeq === leader.engine.appliedSeq)
     t.equal(synced, true, 'repaired n3 rejoined and caught up to post-repair writes')
 
-    // Verify all 6 rows match on repaired n3!
     const rowsN0 = leader.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     const rowsN3 = repairedN3.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rowsN3, rowsN0, 'repaired n3 DB2 matches leader bit-for-bit across all 6 rows')
 
-    // Verify leader released repair session cleanly after repair_installed!
+    // Verify repaired n3's rebuilt DB1 is pristine (not bloated like n2)!
+    const pc3 = Number(repairedN3.store.db.prepare('PRAGMA page_count').get().page_count)
+    t.ok(pc3 <= pc0 + 2, `rebuilt DB1 is compact/unfragmented (${pc3} pages vs bloated n2=${pc2})`)
+
     const released = await waitUntil(() => leader.engine.donor === null && leader.engine.localRepair === null)
     t.equal(released, true, 'leader released donor session & snapshots after repair_installed')
   } finally {

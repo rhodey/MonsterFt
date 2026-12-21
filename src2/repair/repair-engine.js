@@ -17,7 +17,8 @@ const PHASE_READY = 'ready'
 const failed = (message, code = Err.REPAIR_FAILED) => new Err.ErrorWithCode(message, code)
 
 // Layer 3: Background DB2 scrubbing + BFT quorum-verified (>= f+1) online repair
-// coordinator and direct survivor donor serving.
+// coordinator (deduplicated RepairManifestQC) and direct survivor donor serving
+// (logical hash-chained DB1 log + physical DB2 page groups).
 class RepairEngine extends MonsterEngine {
   constructor(host, opts = {}) {
     super(host, opts)
@@ -118,7 +119,6 @@ class RepairEngine extends MonsterEngine {
   }
 
   nextControlEntryToPropose() {
-    // 1. If admitting a repair session and drained, propose RepairBegin!
     if (this.donor?.phase === PHASE_DRAINING) {
       this.donor.phase = PHASE_COMMITTING
       return wire.encodePayload({
@@ -127,17 +127,14 @@ class RepairEngine extends MonsterEngine {
         repairPages: this.donor.pages,
       })
     }
-    // Hold new commands only while RepairBegin is in flight (milliseconds).
     if (this.donor?.phase === PHASE_COMMITTING) { return null }
 
-    // 2. Nominee chaining: trigger repairComplete CMD for a disagreeing survivor once previous repair finishes.
     if (this.nextRepairNominee !== null && !this.draining) {
       const nominee = this.nextRepairNominee
       this.nextRepairNominee = null
       return encodeCmdEntry([], { repairComplete: nominee })
     }
 
-    // 3. Background DB2 scrubbing cadence.
     if (!this.draining && this.scrub && (this.scrubDue ||
         (this.scrub.intervalCmd !== null && this.scrubCmdCount >= this.scrub.intervalCmd))) {
       const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
@@ -190,7 +187,6 @@ class RepairEngine extends MonsterEngine {
       this.fatal(failed('repair_begin entry is corrupt', Err.MONSTER_CORRUPT))
       return
     }
-    // Control entry touches no DB2 rows; vote SyncVote with ZERO_HASH immediately.
     this.submitSyncVote(prepareQc.view, row.seq, row.entryHash, util.ZERO_HASH)
   }
 
@@ -209,11 +205,9 @@ class RepairEngine extends MonsterEngine {
       return true
     }
 
-    // Advance appliedSeq inside this DB1 transaction before pinning snapshots.
     this._advanceApplied(row.seq, row.entryHash)
     const session = { ...entry.session, seq: row.seq, hash: Buffer.from(row.entryHash) }
 
-    // Skip pinning if we are the target, view already moved on, or session already retired.
     if (session.target === this.id || session.view !== this.view ||
         session.leader !== this.leader || this.retiredAttempts.has(utilr.attemptKey(session))) {
       this.executor.enqueue(() => this.applyNextReady())
@@ -230,10 +224,17 @@ class RepairEngine extends MonsterEngine {
       entryHash: Buffer.from(this.receiptEntryHash),
       localDigest: meta.applied_local_digest ? Buffer.from(meta.applied_local_digest) : util.ZERO_HASH,
     }
+    const scrubMeta = {
+      nextPage: this.scrubNextPage,
+      cycleEnd: this.scrubCycleEnd,
+      cmdCount: this.scrubCmdCount,
+      pageCount: this.scrubPageCount,
+    }
     const local = {
       session,
       pages: entry.repairPages,
       receipt,
+      scrubMeta,
       boundarySyncQc: syncQc,
       blocked: true,
       report: null,
@@ -272,32 +273,29 @@ class RepairEngine extends MonsterEngine {
       this.repairDb1.close()
       this.repairDb2.close()
       local.blocked = false
-      if (Err.isCorruptionError(wrapped)) {
-        this.host.enqueueInternal({ type: 'repair_pin_failed', session: local.session, error: wrapped, corrupt: true })
-      } else {
-        this.host.enqueueInternal({ type: 'repair_pin_failed', session: local.session, error: wrapped, corrupt: false })
-      }
+      this.host.enqueueInternal({
+        type: 'repair_pin_failed',
+        session: local.session,
+        error: wrapped,
+        corrupt: Err.isCorruptionError(wrapped),
+      })
       return
     }
 
-    // Snapshots are pinned cleanly at exact boundary! Unblock normal cluster operation immediately
-    // and compute canonical db1Digest + db2 group inventory asynchronously in background.
+    // Both snapshots are pinned cleanly at exact boundary! Unblock Apply immediately
+    // and compute canonical DB2 group inventory asynchronously in background.
     local.blocked = false
     this.host.enqueueInternal({ type: 'repair_pinned_local', session: local.session })
 
     const session = local.session
     this.host.runAsync(async () => {
       try {
-        const [db1Res, db2Res] = await Promise.all([
-          this.repairDb1.prepareDigest(session),
-          this.repairDb2.prepareInventory(session),
-        ])
+        const db2Res = await this.repairDb2.prepareInventory(session)
         this.host.enqueueInternal({
           type: 'repair_inventory_ready',
           session,
-          db1Info: db1Res.info,
-          db1Digest: db1Res.digest,
           receipt: db2Res.receipt,
+          scrubMeta: local.scrubMeta,
           db2Info: db2Res.info,
           db2GroupHashes: db2Res.hashes,
         })
@@ -340,8 +338,7 @@ class RepairEngine extends MonsterEngine {
       const sig = C.signRepairReport(
         local.session,
         input.receipt,
-        input.db1Info,
-        input.db1Digest,
+        input.scrubMeta,
         input.db2Info,
         input.db2GroupHashes,
         this.secretKey,
@@ -349,8 +346,7 @@ class RepairEngine extends MonsterEngine {
       const signedReport = {
         from: this.id,
         receipt: input.receipt,
-        db1Info: input.db1Info,
-        db1Digest: input.db1Digest,
+        scrubMeta: input.scrubMeta,
         db2Info: input.db2Info,
         db2GroupHashes: input.db2GroupHashes,
         sig,
@@ -399,8 +395,7 @@ class RepairEngine extends MonsterEngine {
     if (!C.verifyRepairReport(
       donor.session,
       signedReport.receipt,
-      signedReport.db1Info,
-      signedReport.db1Digest,
+      signedReport.scrubMeta,
       signedReport.db2Info,
       signedReport.db2GroupHashes,
       signedReport.sig,
@@ -416,7 +411,13 @@ class RepairEngine extends MonsterEngine {
   _evaluateManifest() {
     const donor = this.donor
     if (!donor || !donor.boundarySyncQc) { return }
-    const manifestQc = { reports: [...donor.reports.values()] }
+    const manifestQc = C.buildRepairManifestQc(
+      [...donor.reports.values()],
+      donor.session,
+      this.pubKeys,
+      this.quorum,
+    )
+    if (!manifestQc) { return }
     const verified = C.verifyRepairManifestQc(
       manifestQc,
       donor.session,
@@ -429,13 +430,14 @@ class RepairEngine extends MonsterEngine {
     donor.verified = verified
     donor.phase = PHASE_READY
 
-    // Identify any survivor whose signed report disagrees with >= f+1 consensus (nominee chaining).
+    // Identify any survivor whose signed report disagreed with >= f+1 DB2 consensus (nominee chaining).
     donor.nominee = null
     for (const [id, r] of donor.reports) {
-      const db1Match = util.asBuffer(r.db1Digest).equals(verified.db1.digest)
       const db2Match = r.db2Info.pageCount === verified.db2.pageCount &&
+        r.db2Info.pageSize === verified.db2.pageSize &&
+        r.db2Info.autoVacuum === verified.db2.autoVacuum &&
         util.asBuffer(r.db2GroupHashes).equals(verified.db2.hashes)
-      if (!db1Match || !db2Match) {
+      if (!db2Match) {
         donor.nominee = id
         break
       }
@@ -482,7 +484,7 @@ class RepairEngine extends MonsterEngine {
       case 'repair_report': return this._onRepairReport(msg)
       case 'repair_report_ack': return this._onRepairReportAck(msg)
       case 'repair_status': return this._onRepairStatus(msg)
-      case 'repair_read_db1': return this._onRepairReadDb1(msg)
+      case 'repair_read_db1_log': return this._onRepairReadDb1Log(msg)
       case 'repair_read_db2': return this._onRepairReadDb2(msg)
       case 'repair_installed': return this._onRepairInstalled(msg)
       case 'repair_cancel': return this._onRepairCancel(msg)
@@ -625,8 +627,8 @@ class RepairEngine extends MonsterEngine {
     })
   }
 
-  // Direct Target -> Agreeing Donor DB1 page read (signed by Target!)
-  _onRepairReadDb1(msg) {
+  // Direct Target -> Survivor logical bft_log read (signed by Target, hash-chain verified by Target!)
+  _onRepairReadDb1Log(msg) {
     if (!util.isCid(msg.cid) || !msg.session) { return }
     const local = this.localRepair
     if (!local || !utilr.sameSession(local.session, msg.session)) {
@@ -634,17 +636,19 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (msg.from !== local.session.target) {
-      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db1 caller', Err.SIG_INVALID))
+      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db1_log caller', Err.SIG_INVALID))
       return
     }
     const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyRepairReadDb1(msg.session, msg.start, msg.count, msg.sig, pk)) {
-      this._repairErr(msg.from, msg.cid, failed('invalid repair_read_db1 signature', Err.SIG_INVALID))
+    if (!C.verifyRepairReadDb1Log(msg.session, msg.toSeq, msg.maxEntries, msg.maxBytes, msg.sig, pk)) {
+      this._repairErr(msg.from, msg.cid, failed('invalid repair_read_db1_log signature', Err.SIG_INVALID))
       return
     }
     try {
-      const { pages } = this.repairDb1.read(msg.session, msg.start, msg.count)
-      this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, pages })
+      const maxEntries = Math.min(msg.maxEntries, this.opts.rpcMax)
+      const maxBytes = Math.min(msg.maxBytes, this.opts.rpcMaxBytes)
+      const { entries, done } = this.repairDb1.readLog(msg.session, msg.toSeq, maxEntries, maxBytes)
+      this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, entries, done })
     } catch (err) {
       this._repairErr(msg.from, msg.cid, Err.wrapError(err))
     }
