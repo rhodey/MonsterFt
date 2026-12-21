@@ -691,6 +691,23 @@ pub fn read_preserved_election(base: impl AsRef<Path>) -> Option<Election> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn evict_cache(filename: &Path) {
+    use std::os::fd::AsRawFd;
+    for path in [filename.to_path_buf(), suffixed(filename, "-wal")] {
+        if let Ok(file) = fs::File::open(&path) {
+            let _ = file.sync_all();
+            // SAFETY: `file` is an open descriptor to a closed SQLite database or WAL; DONTNEED drops clean cache pages.
+            unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn evict_cache(_filename: &Path) {}
+
 fn claim(
     filename: &Path,
     table: &str,
@@ -751,6 +768,7 @@ pub async fn finalize_repair_with_election(
     let mut donated_election = None;
     for role in ProcRole::ALL {
         check()?;
+        evict_cache(paths.proc(role));
         let image = RepairImage::pin(paths.proc(role), false)?;
         if image.info().page_count != db1.page_count
             || image.info().page_size != db1.page_size
@@ -806,6 +824,7 @@ pub async fn finalize_repair_with_election(
     check()?;
     claim(&paths.apply, "monsterft_generation", &generation, None)?;
     yield_work(check).await?;
+    evict_cache(&paths.apply);
     let image = RepairImage::pin(&paths.apply, true)?;
     if image.info().page_count != db2.page_count {
         return Err(repair_failed("DB2 donation page count differs"));
@@ -824,6 +843,7 @@ pub async fn finalize_repair_with_election(
     let mut agreed = None;
     for role in ProcRole::ALL {
         check()?;
+        evict_cache(paths.proc(role));
         let image = RepairImage::pin(paths.proc(role), false)?;
         let digest = db1_digest(&image, check).await?;
         if agreed.is_some_and(|prior| prior != digest) {
