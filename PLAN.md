@@ -1,0 +1,306 @@
+# MonsterFt v2 (BFT) Architecture & Implementation Plan
+
+> **Goal:** Evolve MonsterFt so it survives **single-host common-mode hardware faults** — cosmic rays and silent hardware defects hitting a server's CPU uncore, shared L3 cache, memory controller, PCIe/storage controller, or zero-bug Linux kernel RAM — at **`1 in 100 Billion` (`1e-11`) per cluster-year** (minimum `1 in 1 Billion` on smaller tiers), using **pure software on commodity single-NVMe servers with no RAID-1, no 3-Proc local TMR, and no 4-core CPU pinning**.
+>
+> **Implementation Workflow:** Prototype and iterate on the JavaScript reference implementation first under `src2/` and `test2/` (leaving existing `src/` and `test/` untouched), review and refine the JS protocol and APIs, and only then port to Rust.
+
+---
+
+## 1. Prior Works & Protocol Lineage
+
+The new BFT MonsterFt replaces Raft's crash-fault-only "strong leader" with a **2-round, Ed25519 Quorum-Certificate (QC) BFT consensus engine** layered beneath MonsterFt's existing deterministic SQLite execution, `SYNC` verification, scrubbing, and online page repair.
+
+It draws specifically from four lineages (and deliberately avoids naive "BFT-Raft" designs like Tangaroa, whose unverified log-length elections have published safety and liveness flaws):
+
+| Prior Work | What MonsterFt v2 Adopts | What MonsterFt v2 Omits / Changes |
+| :--- | :--- | :--- |
+| **Jolteon / 2-Chain HotStuff** *(Yin et al., PODC 2019; Gelashvili et al., FC 2022)* | Linear $O(N)$ leader-collected **Quorum Certificates (`PrepareQC`, `SyncQC`, `TimeoutQC`)**, 2-RTT steady-state commit latency, `highQC` locking rule, and clean `Timeout` → `NewView` leader rotation. | MonsterFt keeps **1 unresolved `CMD` at a time** (no speculative multi-block pipelining needed) and fuses Round 2's generic `CommitQC` with SQLite execution agreement (`SyncQC`). |
+| **Viewstamped Replication (VSR)** *(Oki & Liskov 1988; Liskov & Cowling 2012)* & **PBFT** *(Castro & Liskov, OSDI 1999)* | Explicit **`view`** epochs, deterministic round-robin leader schedule (`leader(view) = nodes[view % N]`), quorum-proved **`ViewChange` / `NewView`** recovery (replacing Raft's unverified log-length `RequestVote`), and client-verifiable quorum receipts. | Starts with **Ed25519 everywhere** (via `libsodium`) for simplicity and universal `QC` transferability, rather than PBFT's $O(N^2)$ pairwise MAC-vector hot path (kept as a documented optional optimization if single-item Same-AZ latency ever warrants it). |
+| **UpRight** *(Clement et al., SOSP 2009)* | Clear separation of crash tolerance $c = N - Q$ (Durability/Liveness) and Byzantine safety tolerance $b = 2Q - N - 1$ (Integrity), enforcing $2Q - N \ge 2$ on every valid cluster config. | Defaults to symmetric $3f + 1$ tiers (`4 / 7 / 10`) where $c = b = f$, while still allowing higher-safety quorums (e.g., `N = 5, Q = 4`). |
+| **MonsterFt v0.9.x** *(existing codebase)* | Deterministic SQLite `Apply` with Session Extension `patchsetHash` + `outcomes` agreement (`SYNC`), cache-bypassing background `DB2` scrubbing (`PRAGMA shrink_memory` + Linux `POSIX_FADV_DONTNEED`), and per-group (`1,024`-page) quorum-voted `DB2` online repair + `finalizeRepair`. | Eliminates local 3-Proc TMR (`Gate` + `procA`/`procB`/`procC` + local IPC + 4-core pinning) and upgrades `DB1` repair from single-leader trust to `>= f + 1` signed quorum verification. |
+
+**Why it is closer to VSR / PBFT / 2-Chain HotStuff than Raft on the consensus layer:**  
+Raft's two defining crash-fault shortcuts — unverified `(lastTerm, lastSeq)` election comparisons and 1-phase `AppendEntries` — both break when a single server can behave Byzantine. Replacing them with signed `PrepareQC` locking and `TimeoutQC` / `NewView` makes Layer 1 structurally **2-chain VSR/HotStuff**, while keeping MonsterFt's sequential SQLite `DB1` log, `CMD` / `SYNC` execution model, scrubbing, and page-level repair on top.
+
+---
+
+## 2. Recommended Cluster Tiers & Modeled Reliability
+
+### Scope & Assumptions
+- **In scope:** Independent hardware faults across servers **including complete single-host common-mode hardware faults** (cosmic rays and silent defects hitting CPU cores, CPU uncore, shared L3 cache, memory controller, PCIe/NVMe controller, DRAM, NVMe media bit-rot, and zero-bug Linux kernel RAM on any server).
+- **No 3-Proc local TMR & no RAID-1 required:** Every server runs a **single MonsterFt node** (`1` `DB1` + `1` `DB2` on a single unmirrored NVMe drive, zero 4-physical-core pinning, zero 3-inode binary tricks).
+- **Out of scope:** Hypothetical software bugs in MonsterFt, Linux, or SQLite; multi-node correlated failures (same-batch NVMe firmware cliffs, simultaneous multi-AZ outages, operator mistakes).
+- **Workload & scrub defaults:** 100 GiB `DB2`, `scrubPages = 4_096` / `scrubIntervalCmd = 0` / `scrubIntervalMs = 4_000` (`4.0 MiB/s`, $T_{\text{scrub}} = 7.14\text{ hr}$), `90%` partial (`5 min`) / `10%` full (`20 min`) online repairs, exponential serial hardware replacement (`MTTR_HW` = `6 / 12 / 24 hr`).
+- **Consensus-plane Byzantine rate (`λ_active`):** Cold `DB2` disk bit-rot (`1.85%/yr`) cannot forge consensus votes (divergent `DB2` hashes fail closed into Durability, not SDC). Active CPU + uncore + L3 + MC + active RAM faults (`λ_active = 2e-3 / srv-yr`) are exposed on heartbeats, commands, and lightweight `DB1` QC-chain checks (`T_det ~ 10 s – 60 s`; worst-case `3.57 hr` also shown).
+
+### Recommended 3-Tier Cluster Ladder (`3f + 1`, No Local TMR, No RAID)
+
+| Tier | Config `(N, Q)` | Tolerates (`f` arbitrary or dead hosts) | **Integrity (SDC / cluster-yr)** *(`λ_active = 2e-3/yr`: `10s` / `60s` / `3.57h`)* | **Durability — Transient** *(100 GiB, silent → 100% UECC)* | **Durability — Whole-Server `2%–3%` AFR** *(single NVMe, `6h` / `12h` / `24h` serial)* |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| **Minimal (Entry BFT)** | **`N = 4, Q = 3`** | `f = 1` | `1 in 65.7B` / `1 in 11.0B` / `1 in 51M` | `1 in 522K` | `6h`: `1 in 112K–70.9K` · `12h`: `1 in 67.1K–39.9K` · `24h`: `1 in 37.2K–21.3K` |
+| **High-Assurance** | **`N = 7, Q = 5`** | `f = 2` | **`1 in 11.8Q`** / **`329Q`** / **`7.2T`** | **`1 in 116B`** – `7.7B` *(>`100B` at `16 MiB/s`)* | `6h`: `1 in 466M–197M` · `12h`: `1 in 140M–55.4M` · `24h`: `1 in 38.8M–14.8M` |
+| **Primary (Flagship)** | **`N = 10, Q = 7`** | `f = 3` | **`1 in 2.3B Q`** / **`10.8M Q`** / **`1,099Q`** *(still **`1 in 110T`** even at extreme `2e-2/yr`)* | **`1 in 12.6Q`** – **`123T`** | `6h`: **`1 in 1.4T–399B`** · `12h`: **`1 in 213B`** (`2%`) – `56.2B` (`3%`) · `24h`: `1 in 29.5B–7.5B`\* |
+
+*\*Under bounded/deterministic swap durations rather than memoryless exponential swaps, `N = 10` tightens `6×` (`~1 in 177B` at `2%` AFR `24h`, `~1 in 337B` at `3%` AFR `12h`).*
+
+**Hardware efficiency note:** Moving from v0.9's 7-node local-TMR cluster (`7 × 4 = 28` pinned physical cores, `21` `DB1` files) to v2's flagship **`N = 10, Q = 7`** cluster (`10 × 2 = 20` ordinary vCPUs/cores, `10` `DB1` files) uses **fewer total CPU cores**, requires **no core pinning and no RAID-1**, and closes single-host kernel/uncore/L3/MC common-mode faults to `< 1e-14` Integrity and `> 1 in 100B` Durability.
+
+---
+
+## 3. Cryptography & Quorum Certificates (`libsodium`)
+
+### Primitives
+- **Library:** `libsodium` — `libsodium-wrappers` (or `sodium-native`, isolated behind `src2/crypto.js` so swapping bindings is a 1-file change) in JS; `libsodium-sys-stable` (or wire-identical `dryoc`) in Rust.
+- **Signatures:** Ed25519 detached signatures (`crypto_sign_detached` / `crypto_sign_verify_detached`, 32-byte public key, 64-byte secret key, 64-byte signature).
+- **Cryptographic Hash:** `libsodium` BLAKE2b-256 (`crypto_generichash`, 32-byte digest) for all consensus hashes (`prevHash`, `entryHash`, `patchsetHash`, `outcomesHash`, `localDigest`, `db1Digest`, `db2GroupHash`) — replacing `xxhash-addon` on all protocol paths.
+- **Domain Separation:** Every signed payload is prefixed with a fixed null-terminated domain tag (`monsterft:bft:v1:<tag>\0`) over deterministic canonical MessagePack bytes so a signature from one RPC/phase can never replay as another.
+
+### Quorum Certificates (`QC`)
+A `QC` bundles a certified statement with **$Q$ distinct valid Ed25519 signatures** (`Array<[nodeId, sig64]>` sorted by `nodeId`). Validation rejects duplicate signers, unknown `nodeId`s, `< Q` entries, or any invalid signature.
+
+1. **`PrepareQC`** *(Round 1 — Order & Lock Proof):*
+   - Signed statement: `("prepare", view, seq, prevHash, entryHash)`
+   - Proves $Q$ servers verified the proposal, checked non-equivocation for `(view, seq)`, persisted the entry in `DB1`, and locked `(view, seq, entryHash)`. Unlocks safe `Apply` execution on `DB2`.
+2. **`SyncQC`** *(Round 2 — Commit + Execution-Agreement Proof, MonsterFt's upgrade over generic `CommitQC`):*
+   - Signed statement: `("sync", view, seq, entryHash, localDigest)` where `localDigest = BLAKE2b_256("cmd", entryView, seq, entryHash, patchsetHash, outcomesHash)`.
+   - Proves $Q$ servers locked and committed `(view, seq, entryHash)` **and** independently executed `Apply` on SQLite `DB2` producing the exact same `patchsetHash` and `outcomes`.
+   - *(Note: Standalone Layer 1 `BftEngine` tests without `Apply` use `localDigest = null`, functioning identically to a pure `CommitQC`.)*
+3. **`NoQuorumProof`** *(Fail-Closed Divergence Proof):*
+   - Bundles valid signed `SyncVote`s for `(view, seq, entryHash)` such that **for every distinct `localDigest` $d$, at least $N - Q + 1 = f + 1$ valid signed votes carry a digest $\neq d$**.
+   - Because $\le f$ Byzantine hosts can never forge $f + 1$ conflicting votes, a Byzantine leader cannot falsely halt healthy replicas with `REPAIR_NO_QUORUM`.
+4. **`TimeoutQC`** *(View-Change Proof):*
+   - Signed statement: `("timeout", view, highQcRef)` where `highQcRef = (highQc.view, highQc.seq, highQc.entryHash) | null` (each voter attaches its actual `highQc` object in the `TimeoutVote` message, and `TimeoutQC` preserves the single highest `highQc` plus the $Q$ signed `(view, highQcRef)` tuples).
+   - Proves $Q$ servers exited `view` and authorizes `leader(view + 1)` to start `view + 1` extending the highest `PrepareQC` seen across the quorum.
+
+---
+
+## 4. Consensus & Execution RPC Types (Layers 1 & 2)
+
+Every wire message is framed as `{ to, from, type, ... }` (canonical MessagePack, bounded depth & size). All consensus messages are individually signed by `from` (or authenticated by an embedded `QC`). *Repair RPC types are deferred to Section 7.*
+
+### Hot-Path Sequence (2 Network RTTs)
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant L as Leader (view v)
+    participant R as Replicas (Q-1 peers)
+
+    C->>L: Forward / local append(items)
+    L->>R: Propose(v, seq, entry, parentQc, [newView])
+    R->>R: Verify lock & non-equivocation, write DB1
+    R->>L: PrepareVote(v, seq, entryHash, sig)
+    L->>L: Assemble PrepareQC (Q sigs), lock DB1
+    L->>R: Prepare(PrepareQC)
+    par All Q+ nodes
+        L->>L: Lock DB1, run Apply(DB2), compute localDigest
+        R->>R: Verify PrepareQC, lock DB1, run Apply(DB2)
+    end
+    R->>L: SyncVote(v, seq, entryHash, localDigest, sig)
+    L->>L: Assemble SyncQC (Q matching sigs)
+    L-->>C: ClientReply(cmdSeq, outcomes, SyncQC)
+    L->>R: Commit(SyncQC)  %% piggybacked on next Propose or Heartbeat
+```
+
+### Layer 1 RPCs — Log Replication & View Consensus (`BftEngine`)
+
+| RPC `type` | Direction | Key Fields | Purpose & Verification Rule |
+| :--- | :--- | :--- | :--- |
+| **`propose`** | Leader → Replicas | `view`, `seq`, `entryView`, `prevHash`, `entry`, `entryHash`, `parentQc`, `newView?`, `sig` | Proposes an entry at `seq`. Replicas verify `from === leader(view)`, `timeoutView < view`, non-equivocation at `(view, seq)`, hash-chain `prevHash`, and the locking rule (`entryHash === lockedQc.entryHash` or `justifyQc.view >= lockedQc.view`). `entryView` is immutable across view-change re-proposals so `Apply` always receives the same `view` parameter! |
+| **`prepare_vote`** | Replica → Leader | `view`, `seq`, `entryHash`, `sig` | Round 1 signed vote. Persisted to `DB1` (`bft_state.voted_*`) before sending so a crash-restart can never double-sign a conflicting proposal in `(view, seq)`. |
+| **`prepare`** | Leader → Replicas | `prepareQc` | Delivers the assembled `PrepareQC` ($Q$ `prepare_vote` sigs). Replicas verify `prepareQc`, atomically persist `locked_qc = prepareQc` in `DB1`, and trigger the `onPrepared()` hook. |
+| **`commit`** | Leader → Replicas | `syncQc` *(or `commitQc`)* | Delivers the finalized Round 2 `SyncQC` (also piggybacked as `parentQc` on the next `propose` or on `heartbeat` to save messages). Replicas verify $Q$ signatures and advance `commitSeq`. |
+| **`timeout`** | Replica → All / Next Leader | `view`, `highQc`, `sig` | Sent when `viewTimeout` expires without leader progress (or when a replica observes a valid `timeout` from $f + 1$ peers — Bracha/Jolteon amplification!). Sets `timeoutView = max(timeoutView, view)` in `DB1` so this replica stops signing `prepare_vote` in `view`. |
+| **`new_view`** | Next Leader → Replicas | `view`, `timeoutQc`, `highQc` | Starts `view` (`leader(view)`) carrying `TimeoutQC(view - 1)` and the highest `PrepareQC` (`highQc`) among its $Q$ signers. May be embedded directly in the first `propose` of `view`. |
+| **`heartbeat`** | Leader → Replicas | `view`, `commitSeq`, `commitQc`, `sig` | Maintains liveness during idle periods, propagates the latest `SyncQC`, and lets replicas verify leader liveness without triggering spurious view changes. |
+| **`catchup_req`** | Lagging Replica → Peer | `cid`, `fromSeq`, `maxEntries`, `maxBytes` | Requests missing committed log entries (`seq`, `entryView`, `prevHash`, `entry`, `syncQc`) from any peer when behind `commitSeq`. |
+| **`catchup_res`** | Peer → Lagging Replica | `cid`, `entries`, `forgot?` | Returns hash-chained entries backed by their `SyncQC`s (self-verifying — even a Byzantine peer cannot forge catch-up entries!). If pruned past `log.begin`, returns `forgot: true` (`REPAIR_NO_REPL`). |
+
+### Layer 2 RPCs — Execution Agreement & Client Forwarding (`MonsterEngine`)
+
+| RPC `type` | Direction | Key Fields | Purpose & Verification Rule |
+| :--- | :--- | :--- | :--- |
+| **`sync_vote`** | Replica → Leader | `view`, `seq`, `entryHash`, `localDigest`, `sig` | Round 2 signed vote emitted by `MonsterEngine` after `Apply` finishes and commits its `DB2` receipt. `localDigest` hashes `(entryView, seq, entryHash, patchsetHash, outcomesHash)` — independent of current `view` so a view change mid-`CMD` lets already-executed replicas re-sign `sync_vote` in `view + 1` **without re-running `apply()`**. |
+| **`no_quorum`** | Leader → Replicas | `view`, `seq`, `entryHash`, `noQuorumProof` | Delivers a cryptographically verifiable `NoQuorumProof` ($f + 1$ valid conflicting `sync_vote`s against every candidate digest). Replicas verify signatures before durably writing `REPAIR_NO_QUORUM` and halting. |
+| **`forward`** | Replica → Leader | `cid`, `items` | Forwards an `append` / `appendBatch` submitted to a non-leader replica to `leader(view)`. *(For end-to-end ingress integrity against a Byzantine leader, callers continue to include an app input CRC / client signature verified inside `apply()`.)* |
+| **`forward_ack` / `forward_err`** | Leader → Replica | `cid`, `view`, `cmdSeq`, `results`, `syncQc` *(or `error`)* | Returns the command outcome **together with `syncQc`**. The receiving replica **verifies `syncQc` locally** before resolving the caller's `append()` promise — so a Byzantine leader cannot return a forged `forward_ack` to a follower! |
+
+---
+
+## 5. Public API: What Stays, What Changes, What Goes Away
+
+### A. What Stays (Core MonsterFt Ergonomics)
+- **Transport-agnostic networking:** `send(to, frame)` (ordered, lossy allowed, `Buffer` frames), `node.onReceive(frame)`, and existing TCP helpers (`TcpCluster`, `tcpServer`, `tcpClient`).
+- **Command methods & semantics:**
+  - `await node.append(buffer)` → `[cmdSeq, value]` (throws application error on item rejection).
+  - `await node.appendBatch(buffers)` → `[cmdSeq, outcomes]` (`Promise.allSettled`-style outcomes, per-item savepoint rollback).
+  - `await node.open()`, `await node.close()`, `node.stop()`, `await node.drainCmd()`, `await node.awaitLeader(commit?)`, `await node.awaitEvent(type, matches?)`.
+  - `await node.prepareAutoRepair()`, `await node.repair(context)`.
+- **Public events:** `change`, `commit`, `cmd`, `sync`, `warn`, `error`, `close`.
+- **`apply()` callback contract:** Sync or async SQLite transaction callback, `seq === 0n` schema setup convention, SQLite Session Extension patchset rules (declared non-NULL `PRIMARY KEY`, `main` DB, deterministic SQL).
+- **Retention, scrubbing, and repair options & defaults:** `keepTarget` (`400_000`), `keepTrigger` (`410_000`), `scrubPages` (`4_096`), `scrubIntervalCmd` (`0`), `scrubIntervalMs` (`4_000`), `repairPages` (`1_024`), `repairTimeout` (`3_600_000`), `beforeRepair`, `firstEver` / `FT_FIRST_EVER`.
+- **`ErrorWithCode` & `ErrorCodes`:** Structured error codes preserved (with `TERM_DIFF` → `VIEW_DIFF`, `RAFT_ILLEGAL` → `BFT_ILLEGAL`).
+
+### B. What Changes
+- **Single public node class (`MonsterNode`):** Replaces wiring 5 separate objects (`Gate` + 3 `MonsterProc` + `MonsterApply`) with one entry point:
+  ```js
+  const node = new MonsterNode(id, peers, secretKey, send, databasePath, apply, opts)
+  ```
+  - `peers`: `Record<string, Uint8Array>` (or `Map<string, Buffer>`) mapping each cluster node ID (`N >= 4`) to its 32-byte Ed25519 public key.
+  - `secretKey`: this node's 64-byte `libsodium` Ed25519 secret key (plus exported `generateKeyPair()` helper).
+  - `quorum` option defaults to `N - Math.floor((N - 1) / 3)` (`3` for `N=4`, `5` for `N=7`, `7` for `N=10`) and rejects any value where `2 * quorum - N < 2` (`b < 1`).
+- **Consensus vocabulary on public state, events, and options:**
+  - `node.term` / `node.commitTerm` → **`node.view` / `node.commitView`**
+  - `node.state`: `'replica' | 'view_change' | 'leader'` (replacing `'follower' | 'candidate' | 'leader'`)
+  - `node.followers` → **`node.replicas`** (active peers with recent signed heartbeats/votes)
+  - `ChangeEvent`: `{ state, leader, view, seq, commitSeq, commitView, replicas }`
+  - `SyncEvent`: adds **`syncQc`** (`{ view, seq, entryHash, localDigest, signatures }`)
+  - `opts.electionTimeout` → **`opts.viewTimeout`** (default `1_500` ms)
+  - `apply(db, data, view, seq, index)`: receives immutable `entryView` (not `term`), and drops the Raft-specific `matchIndex` parameter.
+- **Client cryptographic proof APIs (new):**
+  - `await node.appendWithProof(buffer)` / `await node.appendBatchWithProof(buffers)` → `[cmdSeq, valueOrOutcomes, syncQc]`, plus standalone **`verifySyncQc(peers, quorum, cmdSeq, outcomes, syncQc)`** so remote clients can cryptographically verify replies off-host using only the cluster's $N$ public keys.
+- **Database file layout:**
+  - Single **`<base>1`** (`DB1`) + single **`<base>2`** (`DB2`) + `<base>.repair` marker (replacing `1a` / `1b` / `1c` / `2`).
+- **`Supervisor`:** Simplified to supervise a single node process (handling crash restarts and `prepareAutoRepair()` → `repair()`), rather than 4 child processes (`procA/B/C` + `apply`).
+
+### C. What Goes Away
+- `Gate`, `MonsterProc`, `MonsterApply` (as separate public multi-process actors), `ProcRole`, `LocalComponent`, and `localSend`.
+- `UdxRouter`, `udxServer`, `udxClient` (and in the future Rust port: `shmem-ipc` / `iceoryx2` local IPC).
+- Local 3-Proc split-checksum verification, local 2-of-3 `DB1` reconciliation, `LOCAL_DISAGREE`, `LOCAL_TIMEOUT`, and 3-Proc `Hello`/`Open`/`Ready` startup handshakes.
+- 4-physical-core CPU pinning and 3-distinct-binary-inode deployment requirements.
+
+---
+
+## 6. JS Implementation Organization (`src2/` and `test2/`)
+
+The JavaScript implementation lives cleanly alongside v0.9 in `src2/` and `test2/` (with npm scripts `test2` and `test2nix` using `./nix/run.sh`) so we can iterate and review it thoroughly before touching `rust/`.
+
+### Layered Protocol Engine Hierarchy
+
+Just like `src/` (`RaftEngine` → `MonsterEngine` → `RepairEngine`), the protocol engine is strictly synchronous inside a single-threaded deterministic `Executor` + `DB1` SQLite transaction, built in **three clean inheritance/composition layers**:
+
+```
+Layer 1 (Base):      BftEngine      (src2/bft.js)
+                       • Views, deterministic leader(view), Propose, PrepareVote/PrepareQC
+                       • CommitVote/CommitQC, Timeout/TimeoutQC/NewView, Heartbeat, Catchup
+                       • Hash-chained DB1 log + persistent bft_state safety invariants
+                       • Hook: onPrepared(seq, entryView, entryHash, entry, prepareQc)
+                           ▲
+Layer 2 (Execution): MonsterEngine  (src2/monster.js)
+                       • Single-in-flight CMD lifecycle (CMD → Apply → SyncVote → SyncQC)
+                       • Overrides onPrepared() to dispatch Apply and bind localDigest into SyncQC
+                       • Unforgeable NoQuorumProof, client forwarding + SyncQC verification
+                       • Log retention (keepTarget / keepTrigger) & drainCmd()
+                           ▲
+Layer 3 (Repair):    RepairEngine   (src2/repair/repair-engine.js)
+                       • Background DB2 scrub scheduling (scrubPages / scrubIntervalMs / scrubIntervalCmd)
+                       • RepairBegin committed through BftEngine/MonsterEngine
+                       • >= f+1 signed RepairReport voting for BOTH DB1 and DB2 (RepairManifestQC)
+                       • Donor snapshot pinning, page serving, nominee chaining
+```
+
+### Directory & File Layout
+
+```text
+src2/
+  index.js              # Public exports (MonsterNode, TcpCluster, Supervisor, crypto helpers, ErrorCodes)
+  index.d.ts            # Public TypeScript definitions
+  crypto.js             # libsodium Ed25519 sign/verify, BLAKE2b-256 hash, canonical preimages, QC verification
+  error.js              # ErrorCodes, ErrorWithCode, corruption classifiers
+  wire.js               # Canonical MessagePack encode/decode, bounded depth & frame size
+  executor.js           # Deterministic timer & task queue (enables deterministic simulation testing)
+  log.js                # Hash-chained SQLite bft_log (seq, entry_view, prev_hash, entry, entry_hash, prepare_qc, sync_qc)
+  storage.js            # Single DB1 (bft_log, bft_state, monsterft_meta) + DB2 (monsterft_meta_apply) lifecycle
+  bft.js                # Layer 1: BftEngine (log replication, locking, view change, catch-up)
+  monster.js            # Layer 2: MonsterEngine extends BftEngine (CMD/Apply/SyncQC, retention, drain, forward)
+  apply.js              # Internal DB2 runner (SQLite transactions, Session patchsets, scrub range + shrink_memory)
+  dbpage.js             # Canonical sqlite_dbpage normalization for DB1 (bft_state/gen) & DB2 (freelist/header)
+  node.js               # Public MonsterNode wrapper (tick clock, message ingress, RepairEngine + Apply + RepairTarget)
+  supervisor.js         # Single-process restart & auto-repair supervisor
+  wal/
+    checkpoint.js       # Background PASSIVE WAL checkpointer
+  net/
+    stream.js           # Framed TCP stream (reused)
+    transport.js        # Base transport (reused)
+    tcp.js              # tcpServer / tcpClient (reused)
+    tcpcluster.js       # TcpCluster (reused)
+  repair/
+    repair-engine.js    # Layer 3: RepairEngine extends MonsterEngine
+    repair-db1.js       # Pinned read-only DB1 snapshot reader
+    repair-db2.js       # Pinned read-only DB2 snapshot & group-inventory reader
+    repair-pages.js     # RepairImage, RepairWriter, repair marker, finalizeRepair (with Linux fadvise parity in Rust)
+    repair-target.js    # Offline target admission, RepairManifestQC verification, DB1+DB2 page install
+    utilr.js            # Repair & scrub option validation / schemas
+
+test2/
+  crypto.js             # libsodium Ed25519, domain separation, QC forgery & duplicate-signer rejection
+  bft.js                # Layer 1 standalone: Propose/PrepareQC/CommitQC, hash chain, catch-up
+  bft-viewchange.js     # Layer 1: TimeoutQC, NewView, lock/unlock liveness, leader rotation
+  bft-byzantine.js      # Layer 1: Byzantine leader equivocation, double-vote, fake QC, N=4/7/10 matrix
+  monster.js            # Layer 2: CMD -> Apply -> SyncQC, NoQuorumProof, view change mid-CMD (once-only apply!)
+  client-proof.js       # Layer 2: forward_ack SyncQC verification, verifySyncQc, appendBatch savepoints
+  retention.js          # Layer 2: DB1 pruning, drainCmd
+  scrub.js              # Layer 3: DB2 scrub cadence, corruption detection -> REPAIR_OUTSIDE
+  repair-pages.js       # Layer 3: canonical DB1/DB2 digests, partial/full install, finalizeRepair
+  repair-engine.js      # Layer 3: online repair lifecycle, blank-disk recovery, nominee chaining
+  repair-byzantine.js   # Layer 3: Byzantine leader attempting poisoned DB1 or DB2 donation (rejected by >= f+1 QC)
+  sim.js                # Deterministic simulation: partitions, drops, crashes, Byzantine host fault injection
+  cluster.js            # End-to-end TCP cluster (N=4, N=7) + Supervisor restart/repair tests
+```
+
+---
+
+## 7. Repair Protocol & Repair RPC Types (Layer 3)
+
+Building directly on Layers 1 and 2, online repair removes v0.9's last single-leader trust boundary (**single-leader `DB1` donation**) and makes both `DB1` and `DB2` manifests cryptographically verifiable by the offline target:
+
+### How Quorum-Verified Repair Works Under BFT
+1. **Committed Boundary (`RepairBegin` via `PrepareQC` → `SyncQC`):**
+   - The offline target discovers the current `view` leader and sends `repair_request`.
+   - The leader holds catch-up/replication to the target, drains any in-flight `CMD`, and commits an internal `Entry::RepairBegin { session, repairPages }` through the normal 2-round `PrepareQC` → `SyncQC` path.
+   - Every online survivor pins read-only snapshots of its `DB1` and `DB2` at `boundary = (seq, entryHash, syncQc, receipt)`.
+2. **Signed `RepairReport` & `RepairManifestQC` (`>= f + 1` Threshold):**
+   - Each online survivor computes:
+     - Canonical `DB1` format + `db1Digest` (normalizing the node-local `bft_state` row so all honest survivors at `boundary.seq` produce the **identical** `db1Digest`!).
+     - Canonical `DB2` format + `db2GroupHashes` (`1,024`-page groups).
+   - Each survivor signs **`RepairReport { session, boundaryReceipt, db1Info, db1Digest, db2Info, db2GroupHashes, sig }`** with its Ed25519 key and sends it to the leader.
+   - **Why `>= f + 1` (`N - Q + 1`) agreeing signatures suffices and is always reachable:**
+     - When 1 target is repairing and up to `f - 1` other hosts are offline, at least `Q = 2f + 1` survivors remain online, of which at most `f` can be Byzantine — leaving **`>= f + 1` honest survivors**.
+     - Conversely, $\le f$ Byzantine hosts can **never** produce `f + 1` agreeing signatures.
+     - Therefore, any `db1Digest` and any per-group `db2GroupHash[g]` backed by **`>= f + 1` valid distinct signed `RepairReport`s** is **100% authentic**!
+   - Any survivor whose `db1Digest` or `db2GroupHashes` disagrees with the `>= f + 1` consensus is chained next via `donor.nominee` (preserving v0.9's per-group repair voting).
+3. **Target Self-Verification (`RepairTarget`):**
+   - `repair_status` delivers the **`RepairManifestQC`** (the `>= f + 1` signed `RepairReport`s + the boundary `SyncQC`).
+   - `RepairTarget` **independently verifies all `>= f + 1` Ed25519 signatures and `boundary.syncQc`** before writing a single page!
+   - `RepairTarget` fetches `DB1` pages and only the differing `DB2` groups (from agreeing donors, relayed by leader or fetched directly with multi-donor fallback), verifies every installed `DB1` and `DB2` digest locally in `finalizeRepair`, initializes `bft_state` safely at `boundary` (`current_view = max(preservedView, boundary.view)`, `locked_qc = boundary.syncQc`, `commit_seq = boundary.seq`), removes the `.repair` marker, and rejoins normally.
+
+### Repair RPC Types
+
+| RPC `type` | Direction | Key Fields | Purpose |
+| :--- | :--- | :--- | :--- |
+| **`repair_discover`** | Target → Peers | `cid` | Queries peers for their current `(view, leader)` + signed `TimeoutQC`/`Heartbeat` hint so the target locates the real leader without trusting a single Byzantine peer. |
+| **`repair_request`** | Target → Leader | `cid`, `view`, `attempt`, `repairPages`, `sig` | Requests admission into a repair session. |
+| **`repair_report`** | Survivor → Leader | `session`, `receipt`, `db1Info`, `db1Digest`, `db2Info`, `db2GroupHashes`, `sig` | Signed survivor inventory for **both** `DB1` and `DB2` at the committed `RepairBegin` boundary. |
+| **`repair_status`** | Target ↔ Leader | `cid`, `view`, `attempt` → `pending \| { session, boundary, boundarySyncQc, manifestQc, db1, db2 }` | Polls readiness; once `>= f + 1` signed reports agree on `db1Digest` and every `db2` group, returns the self-verifying `manifestQc`. |
+| **`repair_read_db1`** | Target → Leader / Donor | `cid`, `session`, `start`, `count` | Transfers canonical `DB1` pages (multi-donor fallback if a donor fails or sends bad bytes; verified against signed `db1Digest`). |
+| **`repair_read_db2`** | Target → Leader / Donor | `cid`, `session`, `group` | Transfers canonical `DB2` pages for one differing group (multi-donor fallback; verified against signed `db2GroupHashes[group]`). |
+| **`repair_fetch_db1` / `repair_fetch_db2`** | Leader → Survivor | `cid`, `session`, `start/count` or `group` | Leader-to-donor page fetch when relaying on behalf of the target. |
+| **`repair_installed`** | Target → Leader | `cid`, `session`, `sig` | Notifies the leader that `finalizeRepair` succeeded and the target is rejoining; releases survivor snapshots. |
+| **`repair_release` / `repair_cancel`** | Leader ↔ Survivors / Target | `cid`, `session`, `sig` | Releases pinned `DB1`/`DB2` WAL snapshots cleanly on completion, timeout, cancellation, or view change. |
+
+---
+
+## 8. Phased Implementation Plan (`src2/` First, Rust Second)
+
+1. **Phase 1 — Foundations & Crypto (`src2/crypto.js`, `wire.js`, `error.js`, `executor.js`, `log.js`, `storage.js`):**
+   - Integrate `libsodium` Ed25519 + BLAKE2b-256, canonical domain-separated signing, `QC` validation, hash-chained `bft_log`, and single-owner `DB1`/`DB2` schemas + `test2/crypto.js`.
+2. **Phase 2 — Layer 1 `BftEngine` (`src2/bft.js` + `test2/bft*.js`):**
+   - Implement 2-round `Propose` / `PrepareVote` / `PrepareQC` / `CommitVote` / `CommitQC`, `Timeout` / `TimeoutQC` / `NewView`, `Heartbeat`, and `Catchup`.
+   - Verify with unit tests + Byzantine fault-injection tests (equivocation, double-vote, stale locks, forged QCs) across `N = 4, 7, 10`.
+3. **Phase 3 — Layer 2 `MonsterEngine` & `Apply` (`src2/monster.js`, `apply.js`, `node.js` + `test2/monster.js`, `client-proof.js`, `retention.js`):**
+   - Hook `onPrepared()` → `Apply` → `SyncVote` → `SyncQC`, `NoQuorumProof`, view-change mid-`CMD` once-only execution, `append`/`appendBatch`/`appendWithProof`/`verifySyncQc`, forwarding, retention, and `drainCmd()`.
+4. **Phase 4 — Layer 3 `RepairEngine` & Scrubbing (`src2/dbpage.js`, `src2/repair/*`, `src2/supervisor.js` + `test2/scrub.js`, `repair-*.js`):**
+   - Port `DB2` scrubbing and canonical page readers (`DB1` + `DB2`), implement `>= f + 1` signed `RepairReport` / `RepairManifestQC` voting, and test Byzantine leader attempts to poison `DB1` or `DB2` donation.
+5. **Phase 5 — Deterministic Simulation, TCP Cluster & Review (`test2/sim.js`, `test2/cluster.js`):**
+   - Run deterministic simulation testing (partitions, drops, crashes, Byzantine host flips) and end-to-end TCP + `Supervisor` tests (`N = 4` and `N = 7`).
+   - **Review checkpoint:** Gather feedback on `src2/` protocol, ergonomics, and tests before beginning the 1-to-1 Rust port (`rust/` with `libsodium` + Linux `POSIX_FADV_DONTNEED` on scrub & `finalize_repair`) and updating `MODEL.md`.
