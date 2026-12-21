@@ -512,11 +512,7 @@ class MonsterNode extends EventEmitter {
       this.engine.afterCommit?.()
     } catch (err) {
       this._activeTurn = null
-      const wrapped = Err.wrapError(err)
-      const finalErr = Err.isCorruptionError(wrapped)
-        ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
-        : wrapped
-      this._fatal(finalErr)
+      this._fatal(err)
       return
     }
     this._activeTurn = null
@@ -808,7 +804,10 @@ class MonsterNode extends EventEmitter {
   }
 
   _fatal(error) {
-    const err = Err.wrapError(error)
+    const wrapped = Err.wrapError(error)
+    const err = Err.isCorruptionError(wrapped)
+      ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
+      : wrapped
     if (REPAIR_CODES.has(err.code) && this._repairReason === null) {
       this._repairReason = err
     }

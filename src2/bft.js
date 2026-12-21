@@ -1105,7 +1105,7 @@ class BftEngine {
         return
       }
       if (raw.seq !== expSeq) {
-        this._warnRpc(`catchup_res from ${msg.from} returned out-of-order seq ${raw.seq}`, Err.QC_INVALID)
+        this._warnRpc(`catchup_res from ${msg.from} returned out-of-order seq ${raw.seq}`, Err.RPC_ILLEGAL)
         cu.peerIndex++
         this._requestNextCatchupPage()
         return
@@ -1150,12 +1150,12 @@ class BftEngine {
       if (!localHead || !localHead.entryHash.equals(cu.expectedHash)) {
         this._cancelCatchup()
         this.log.clearCatchupStage()
-        throw new Err.ErrorWithCode('local committed head disagrees with verified SyncQC chain', Err.MONSTER_CORRUPT)
+        throw new Err.ErrorWithCode('local committed head disagrees with verified SyncQC chain', Err.LOG_CORRUPT)
       }
     } else if (!cu.expectedHash.equals(util.ZERO_HASH)) {
       this._cancelCatchup()
       this.log.clearCatchupStage()
-      throw new Err.ErrorWithCode('genesis prevHash mismatch', Err.MONSTER_CORRUPT)
+      throw new Err.ErrorWithCode('genesis prevHash mismatch', Err.LOG_CORRUPT)
     }
 
     const targetQc = cu.targetQc

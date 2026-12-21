@@ -122,7 +122,7 @@ class MonsterEngine extends BftEngine {
 
   repairError(state = this.repairState) {
     if (state !== Err.REPAIR_NO_QUORUM && state !== Err.REPAIR_OUTSIDE &&
-        state !== Err.REPAIR_NO_REPL && state !== Err.REPAIR_CORRUPT) {
+        state !== Err.REPAIR_NO_REPL) {
       throw failure('repair state is illegal', Err.MONSTER_ILLEGAL)
     }
     return failure('repair required', state)
@@ -529,13 +529,13 @@ class MonsterEngine extends BftEngine {
       const seq = this.appliedSeq + 1n
       const row = this.log.get(seq)
       if (!row) {
-        this.fatal(failure(`committed entry ${seq} missing from bft_log`, Err.MONSTER_CORRUPT))
+        this.fatal(failure(`committed entry ${seq} missing from bft_log`, Err.LOG_CORRUPT))
         return
       }
 
       const nextRow = seq < this.commitSeq ? this.log.get(seq + 1n) : null
       if (seq < this.commitSeq && !nextRow) {
-        this.fatal(failure(`committed successor ${seq + 1n} missing from bft_log`, Err.MONSTER_CORRUPT))
+        this.fatal(failure(`committed successor ${seq + 1n} missing from bft_log`, Err.LOG_CORRUPT))
         return
       }
       const expectedDigest = nextRow
@@ -694,7 +694,7 @@ class MonsterEngine extends BftEngine {
     try {
       this.available()
       if (!Array.isArray(items) || items.length === 0 || commandBytes(items) > wire.maxFrameBytes()) {
-        throw failure('command items are illegal', Err.RPC_ILLEGAL)
+        throw failure('command items are illegal', Err.MONSTER_ILLEGAL)
       }
       if (this.state !== LEADER && this.leader === null) {
         throw failure('no leader available to forward command', Err.NO_LEADER)

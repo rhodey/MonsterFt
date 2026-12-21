@@ -340,7 +340,7 @@ class RepairTarget {
               throw fail(`donor ${donor} returned malformed bft_log row`, Err.RPC_ILLEGAL)
             }
             if (raw.seq !== expSeq) {
-              throw fail(`donor ${donor} returned out-of-order bft_log seq ${raw.seq}`, Err.QC_INVALID)
+              throw fail(`donor ${donor} returned out-of-order bft_log seq ${raw.seq}`, Err.RPC_ILLEGAL)
             }
             const entry = Buffer.from(util.asBuffer(raw.entry))
             const prevHash = Buffer.from(util.asBuffer(raw.prevHash))

@@ -26,7 +26,7 @@ class RepairDb1 {
       }
       const head = db.prepare('SELECT seq, entry_hash FROM bft_log WHERE seq = ?').get(session.seq)
       if (!head || !util.asBuffer(head.entry_hash).equals(util.asBuffer(session.hash))) {
-        throw new Err.ErrorWithCode('DB1 snapshot missing repair boundary row', Err.MONSTER_CORRUPT)
+        throw new Err.ErrorWithCode('DB1 snapshot missing repair boundary row', Err.LOG_CORRUPT)
       }
       const beginRow = db.prepare('SELECT seq FROM bft_log ORDER BY seq ASC LIMIT 1').get()
       const begin = beginRow ? beginRow.seq : -1n

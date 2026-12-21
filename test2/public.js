@@ -21,6 +21,8 @@ test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) =
   t.equal(typeof api.publicKeyFromSecret, 'function', 'publicKeyFromSecret exported')
   t.equal(typeof api.verifySyncQc, 'function', 'verifySyncQc exported')
   t.equal(typeof api.ErrorWithCode, 'function', 'ErrorWithCode exported')
+  t.equal('HEARTBEAT_TIMEOUT' in api.ErrorCodes, false, 'HEARTBEAT_TIMEOUT dropped from v2 ErrorCodes')
+  t.equal('REPL_FORGOT' in api.ErrorCodes, false, 'REPL_FORGOT dropped from v2 ErrorCodes')
   t.equal(api.LEADER, 'leader', 'LEADER constant')
   t.equal(api.REPLICA, 'replica', 'REPLICA constant')
   t.equal(api.VIEW_CHANGE, 'view_change', 'VIEW_CHANGE constant')
@@ -284,6 +286,44 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
     t.equal(openErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'corrupt bft_state QC BLOB classifies as startup REPAIR_CORRUPT')
     t.equal(reopened.repairNeeded, true, 'node marks repairNeeded for auto-repair on corrupt bft_state QC BLOB')
     await reopened.close().catch(() => {})
+
+    // 5. Runtime engine.fatal(MONSTER_CORRUPT) maps through _fatal() -> REPAIR_CORRUPT (repairNeeded = true).
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-fatal-'))
+    const dbPath2 = path.join(dir2, 'node.db')
+    const node2 = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
+      firstEver: true,
+      walCheckpoint: false,
+    })
+    try {
+      let fatalErr = null
+      node2.on('error', (err) => { fatalErr = err })
+      await node2.open()
+      node2.engine.fatal(new api.ErrorWithCode('simulated metadata corruption', api.ErrorCodes.MONSTER_CORRUPT))
+      t.equal(fatalErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'runtime engine.fatal(MONSTER_CORRUPT) maps to REPAIR_CORRUPT')
+      t.equal(node2.repairNeeded, true, 'runtime engine.fatal(MONSTER_CORRUPT) sets repairNeeded = true')
+      await node2.close()
+
+      // 6. Corrupt stored repair_state (999 or REPAIR_CORRUPT) throws MONSTER_CORRUPT -> startup REPAIR_CORRUPT.
+      const ext2 = new DatabaseSync(databasePaths(dbPath2).db1, { readBigInts: true })
+      try {
+        ext2.prepare('UPDATE monsterft_meta SET repair_state = ? WHERE id = 1').run(api.ErrorCodes.REPAIR_CORRUPT)
+      } finally {
+        ext2.close()
+      }
+      const reopened2 = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
+        firstEver: false,
+        walCheckpoint: false,
+      })
+      reopened2.on('error', () => {})
+      let metaErr = null
+      try { await reopened2.open() } catch (err) { metaErr = err }
+      t.equal(metaErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'invalid stored repair_state classifies as startup REPAIR_CORRUPT')
+      t.equal(reopened2.repairNeeded, true, 'invalid stored repair_state sets repairNeeded = true')
+      await reopened2.close().catch(() => {})
+    } finally {
+      await node2.close().catch(() => {})
+      fs.rmSync(dir2, { recursive: true, force: true })
+    }
   } finally {
     await node.close().catch(() => {})
     fs.rmSync(dir, { recursive: true, force: true })

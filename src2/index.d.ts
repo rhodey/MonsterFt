@@ -135,14 +135,12 @@ export declare const ErrorCodes: Readonly<{
   NOT_LEADER: number
   VIEW_DIFF: number
   NOT_COMMIT: number
-  HEARTBEAT_TIMEOUT: number
   APPEND_TIMEOUT: number
   RPC_ILLEGAL: number
   RPC_TIMEOUT: number
   BFT_ILLEGAL: number
   SEND_ERROR: number
   APPLY_ERROR: number
-  REPL_FORGOT: number
   REPAIR_OUTSIDE: number
   REPAIR_NO_QUORUM: number
   REPAIR_NO_REPL: number

@@ -53,17 +53,28 @@ function createMetaTable(db) {
   }
 }
 
+const VALID_STORED_REPAIR_STATES = new Set([
+  Err.REPAIR_NONE,
+  Err.REPAIR_OUTSIDE,
+  Err.REPAIR_NO_QUORUM,
+  Err.REPAIR_NO_REPL,
+])
+
 function readMeta(db) {
   const row = db.prepare('SELECT * FROM monsterft_meta WHERE id = 1').get()
   if (!row) {
     throw new Err.ErrorWithCode('monsterft_meta row is missing', Err.MONSTER_CORRUPT)
+  }
+  const repairState = Number(row.repair_state)
+  if (!Number.isSafeInteger(repairState) || !VALID_STORED_REPAIR_STATES.has(repairState)) {
+    throw new Err.ErrorWithCode(`monsterft_meta repair_state is corrupt (${row.repair_state})`, Err.MONSTER_CORRUPT)
   }
   return {
     applied_seq: row.applied_seq,
     applied_entry_hash: util.asBuffer(row.applied_entry_hash),
     receipt_seq: row.receipt_seq,
     receipt_entry_hash: util.asBuffer(row.receipt_entry_hash),
-    repair_state: Number(row.repair_state),
+    repair_state: repairState,
     pending_cmd_seq: row.pending_cmd_seq,
     applied_local_digest: util.asBuffer(row.applied_local_digest),
     scrub_next_page: Number(row.scrub_next_page),
