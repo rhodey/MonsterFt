@@ -200,30 +200,38 @@ class BftLog {
       throw Err.wrapError(err, null, '(bft_log open) ')
     }
 
-    this.db = db
-    this._stmts = {
-      head: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log ORDER BY seq DESC LIMIT 1'),
-      begin: db.prepare('SELECT seq FROM bft_log ORDER BY seq ASC LIMIT 1'),
-      get: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq = ?'),
-      rangeAsc: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?'),
-      rangeDesc: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq <= ? ORDER BY seq DESC LIMIT ?'),
-      insert: db.prepare('INSERT OR REPLACE INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
-      trimAfter: db.prepare('DELETE FROM bft_log WHERE seq > ?'),
-      pruneBefore: db.prepare('DELETE FROM bft_log WHERE seq < ?'),
-      stageClear: db.prepare('DELETE FROM bft_catchup_stage'),
-      stageInsert: db.prepare('INSERT OR REPLACE INTO bft_catchup_stage (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
-      stagePromote: db.prepare('INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_catchup_stage ORDER BY seq ASC'),
-      stateGet: db.prepare('SELECT * FROM bft_state WHERE id = 1'),
-      statePut: db.prepare(`
-        UPDATE bft_state SET
-          current_view = ?, voted_view = ?, voted_seq = ?, voted_hash = ?,
-          timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?,
-          last_timeout_qc = ?, last_high_entry = ?
-        WHERE id = 1
-      `),
+    try {
+      this.db = db
+      this._stmts = {
+        head: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log ORDER BY seq DESC LIMIT 1'),
+        begin: db.prepare('SELECT seq FROM bft_log ORDER BY seq ASC LIMIT 1'),
+        get: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq = ?'),
+        rangeAsc: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?'),
+        rangeDesc: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq <= ? ORDER BY seq DESC LIMIT ?'),
+        insert: db.prepare('INSERT OR REPLACE INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
+        trimAfter: db.prepare('DELETE FROM bft_log WHERE seq > ?'),
+        pruneBefore: db.prepare('DELETE FROM bft_log WHERE seq < ?'),
+        stageClear: db.prepare('DELETE FROM bft_catchup_stage'),
+        stageInsert: db.prepare('INSERT OR REPLACE INTO bft_catchup_stage (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) VALUES (?, ?, ?, ?, ?, ?)'),
+        stagePromote: db.prepare('INSERT INTO bft_log (seq, entry_view, prev_hash, prev_digest, entry, entry_hash) SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_catchup_stage ORDER BY seq ASC'),
+        stateGet: db.prepare('SELECT * FROM bft_state WHERE id = 1'),
+        statePut: db.prepare(`
+          UPDATE bft_state SET
+            current_view = ?, voted_view = ?, voted_seq = ?, voted_hash = ?,
+            timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?,
+            last_timeout_qc = ?, last_high_entry = ?
+          WHERE id = 1
+        `),
+      }
+      this._open = true
+      this.readHead()
+    } catch (err) {
+      this._open = false
+      this._stmts = null
+      this.db = null
+      try { db.close() } catch {}
+      throw err
     }
-    this._open = true
-    this.readHead()
   }
 
   readHead() {

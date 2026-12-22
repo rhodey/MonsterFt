@@ -315,6 +315,34 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       t.equal(util.asBuffer(readInst?.hash)?.equals(h1), true, 'M-4: readInstalledMarker restored session.hash')
       removeInstalledMarker(baseBlank)
       t.equal(readInstalledMarker(baseBlank), null, 'M-4: removeInstalledMarker removed marker cleanly')
+
+      // 9) S-11: finalizeRepair drops unverified/corrupt justifyTimeoutQc even when currentView is justified by justifyCommitQc!
+      const presLogS11 = openDb1LogWriter(baseBlank)
+      presLogS11.writeBatch([db1Rows[1], db1Rows[0]])
+      presLogS11.finish()
+      const badTqc = { kind: 'timeout', view: 4n, highQc: null, votes: [['n0', null, Buffer.alloc(64, 0xaa)]] }
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: {
+          currentView: 10n,
+          votedView: -1n,
+          votedSeq: -1n,
+          votedHash: null,
+          timeoutView: 9n,
+          justifyTimeoutQc: badTqc,
+          justifyCommitQc: sqcV10,
+        },
+        pubKeys,
+        quorum: 3,
+      })
+      const s11Store = new ProtocolStore(baseBlank)
+      s11Store.open()
+      t.equal(s11Store.log.state.currentView, 10n, 'S-11: kept currentView=10 justified by valid justifyCommitQc')
+      t.equal(s11Store.log.state.lastTimeoutQc, null, 'S-11: discarded corrupt justifyTimeoutQc instead of persisting into last_timeout_qc!')
+      s11Store.close()
     } finally {
       imgA2.close()
       imgB2.close()

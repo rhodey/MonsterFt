@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'tape'
 import * as api from '../src2/index.js'
 import * as C from '../src2/crypto.js'
+import * as util from '../src2/util.js'
 import * as wire from '../src2/wire.js'
 import { ApplyRunner } from '../src2/apply.js'
 import { decodeEntry } from '../src2/monster.js'
@@ -421,6 +422,87 @@ test('C-2 & M-1: malformed-type RPC fuzzing across all handlers never crashes no
     t.equal(node.isOpen, true, 'C-2: node stayed completely healthy and open after malformed-type fuzzing')
   } finally {
     await node.close().catch(() => {})
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  t.end()
+})
+
+test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on staged tx, and validation/TcpCluster bounds', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-s1214-'))
+  try {
+    // 1. S-12: BftLog.open() closes DB handle and leaves _open=false when prepare() fails on corrupt DB1!
+    const s12Base = path.join(dir, 's12')
+    const store1 = new ProtocolStore(s12Base)
+    store1.open()
+    store1.close()
+    const raw = new DatabaseSync(databasePaths(s12Base).db1)
+    raw.exec('DROP TABLE bft_log')
+    raw.close()
+    const store2 = new ProtocolStore(s12Base)
+    let openErr = null
+    try { store2.open(null, { requireExisting: true }) } catch (err) { openErr = err }
+    t.ok(openErr !== null, 'S-12: open(requireExisting) throws on missing bft_log table')
+    t.equal(store2.log.isOpen, false, 'S-12: failed BftLog.open() leaves isOpen === false')
+    t.equal(store2.log.db, null, 'S-12: failed BftLog.open() closed and cleared SQLite connection (zero FD leak)')
+    store2.close()
+
+    // 2. S-13: ApplyRunner.execute({ deferCommit: false }) commits matching _staged tx!
+    const arPath = path.join(dir, 's13.db')
+    const ar = new ApplyRunner('s13', arPath, (db, data, _v, seq) => {
+      if (seq === 0n) { db.exec('CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT) STRICT'); return null }
+      const op = JSON.parse(data.toString('utf8'))
+      db.prepare('INSERT INTO t (k, v) VALUES (?, ?)').run(op.k, op.v)
+      return op.v
+    })
+    ar.open(randomGeneration(), { firstEver: true })
+    try {
+      const h0 = C.entryHash(0n, 0n, util.ZERO_HASH, util.ZERO_HASH, Buffer.alloc(0))
+      const r0 = await ar.execute({ entryView: 0n, seq: 0n, entryHash: h0, items: [], deferCommit: false })
+      t.equal(r0.staged, false, 'S-13: seq 0 committed')
+      const item1 = Buffer.from(JSON.stringify({ k: 1, v: 'hi' }))
+      const h1 = C.entryHash(1n, 0n, h0, util.ZERO_HASH, item1)
+      const r1Staged = await ar.execute({ entryView: 0n, seq: 1n, entryHash: h1, items: [item1], deferCommit: true })
+      t.equal(r1Staged.staged, true, 'S-13: seq 1 staged uncommitted')
+      t.equal(ar.db.isTransaction, true, 'S-13: DB2 transaction open while staged')
+      const r1Committed = await ar.execute({ entryView: 0n, seq: 1n, entryHash: h1, items: [item1], deferCommit: false })
+      t.equal(r1Committed.staged, false, 'S-13: matching _staged committed when deferCommit: false requested!')
+      t.equal(ar.db.isTransaction, false, 'S-13: DB2 transaction committed cleanly')
+    } finally {
+      await ar.close()
+    }
+
+    // 3. S-14: validateQuorum(n < 4), wire.maxFrameBytes(<= 64), MonsterNode scrub validation, and TcpCluster options!
+    t.throws(() => util.validateQuorum(3, 3), (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL, 'S-14: validateQuorum rejects N < 4')
+    const prevMax = process.env.FT_MAX_FRAME_BYTES
+    process.env.FT_MAX_FRAME_BYTES = '32'
+    try {
+      t.throws(() => wire.maxFrameBytes(), (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL, 'S-14: maxFrameBytes rejects <= 64 B')
+    } finally {
+      if (prevMax === undefined) { delete process.env.FT_MAX_FRAME_BYTES }
+      else { process.env.FT_MAX_FRAME_BYTES = prevMax }
+    }
+    const peers = {}
+    const kps = []
+    for (let i = 0; i < 4; i++) {
+      const kp = api.generateKeyPair(Buffer.alloc(32, i + 91))
+      peers[`n${i}`] = kp.publicKey
+      kps.push(kp)
+    }
+    t.throws(
+      () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'badscrub'), () => {}, { scrubPages: -1 }),
+      (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL,
+      'S-14: MonsterNode constructor validates scrub options immediately',
+    )
+    const tcpPeers = Object.fromEntries(['n0', 'n1', 'n2', 'n3'].map((id, i) => [id, { host: '127.0.0.1', port: 41000 + i }]))
+    const tcp = new api.TcpCluster('n0', tcpPeers, { bodyTimeout: 2_500, maxConnections: 12 })
+    t.equal(tcp.bodyTimeout, 2_500, 'S-14: TcpCluster respects bodyTimeout option')
+    t.equal(tcp.maxConnections, 12, 'S-14: TcpCluster respects maxConnections option')
+    t.throws(
+      () => new api.TcpCluster('n0', tcpPeers, { bodyTimeout: 0 }),
+      (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL,
+      'S-14: TcpCluster rejects invalid bodyTimeout',
+    )
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
   t.end()

@@ -664,8 +664,11 @@ async function finalizeRepair(base, {
       // cannot sign PrepareVote(v) after having broadcast Timeout(v) prior to disk death!
       const timeoutView = safePreserved ? safePreserved.timeoutView : boundarySyncQc.view
       const commitQcBytes = wire.encodePayload(boundarySyncQc)
-      // M-4: Preserve justifying last_timeout_qc when keeping currentView > boundarySyncQc.view.
-      const lastTimeoutQcBytes = (safePreserved && view > boundarySyncQc.view && safePreserved.justifyTimeoutQc)
+      // M-4 + S-11: Preserve justifying last_timeout_qc ONLY when it passes verification!
+      const validLastTimeoutQc = safePreserved && view > boundarySyncQc.view &&
+        safePreserved.justifyTimeoutQc &&
+        (!pubKeys || !quorum || C.verifyTimeoutQc(safePreserved.justifyTimeoutQc, pubKeys, quorum))
+      const lastTimeoutQcBytes = validLastTimeoutQc
         ? wire.encodePayload(safePreserved.justifyTimeoutQc)
         : null
 

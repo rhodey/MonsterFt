@@ -59,6 +59,7 @@ const VALID_STORED_REPAIR_STATES = new Set([
   Err.REPAIR_OUTSIDE,
   Err.REPAIR_NO_QUORUM,
   Err.REPAIR_NO_REPL,
+  Err.REPAIR_CORRUPT,
 ])
 
 function readMeta(db) {

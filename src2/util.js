@@ -66,6 +66,9 @@ function defaultQuorum(n) {
 }
 
 function validateQuorum(n, quorum) {
+  if (!Number.isSafeInteger(n) || n < 4) {
+    throw new Err.ErrorWithCode('cluster must contain at least 4 nodes', Err.ARGUMENT_ILLEGAL)
+  }
   const minSafe = Math.floor(n / 2) + 1
   if (!Number.isSafeInteger(quorum) || quorum < minSafe || quorum > n || 2 * quorum - n < 2) {
     throw new Err.ErrorWithCode(

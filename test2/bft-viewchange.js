@@ -538,3 +538,171 @@ test('bft view-change: H-4 lagging node carries justifying commitQc in gossiped 
   }
   t.end()
 })
+
+test('bft view-change: S-2 restarted leader with same-view lockedQc rotates cleanly, P-2 un-exiles single replica, S-4 slow catchup & S-10 forgotPeers reset', (t) => {
+  // --- 1. S-2: Fast-restarted leader with lockedQc.view === this.view rotates cleanly with ZERO QC_INVALID warnings! ---
+  const c1 = createBftCluster(4, { viewTimeout: 300, retryMs: 30 })
+  try {
+    c1.start()
+    const n0 = c1.instances.get('n0')
+    // Intercept sync_vote so PrepareQC(0, 1) forms & persists on n0, then crash-restart n0 BEFORE SyncQC commits!
+    const origOuts = new Map()
+    for (const [id, inst] of c1.instances) {
+      const orig = inst.host.output
+      origOuts.set(id, orig)
+      inst.host.output = (to, msg) => {
+        if (msg.type === 'sync_vote' && msg.view === 0n && msg.seq === 1n) { return }
+        orig(to, msg)
+      }
+    }
+    const payload = Buffer.from('s2-locked-in-view-0')
+    n0.store.inTransaction(() => n0.executor.run(c1.now, () => n0.engine.proposeEntry(payload)))
+    c1.stepAll(10)
+    t.equal(n0.engine.lockedQc?.view, 0n, 'S-2: n0 persisted lockedQc in view 0')
+    t.equal(n0.engine.lockedQc?.seq, 1n, 'S-2: n0 lockedQc is at seq 1')
+    t.equal(n0.engine.commitSeq, 0n, 'S-2: seq 1 not yet committed')
+
+    // Restore sync_vote delivery on peers and simulate fast crash-restart of n0 in view 0!
+    for (const [id, inst] of c1.instances) {
+      inst.host.output = origOuts.get(id)
+    }
+    n0.engine.stop()
+    n0.store.close()
+    n0.store.open()
+    n0.engine = new n0.engine.constructor(n0.host, { viewTimeout: 300, retryMs: 30 })
+    n0.store.inTransaction(() => n0.executor.run(c1.now, () => n0.engine.start()))
+    c1.stepAll(40)
+
+    const qcInvalidWarns = [...c1.instances.values()].flatMap((i) =>
+      i.events.filter((e) => e.type === 'warn' && e.payload?.code === 10037 /* QC_INVALID */),
+    )
+    t.equal(qcInvalidWarns.length, 0, 'S-2: ZERO QC_INVALID warnings across all replicas after same-view lockedQc leader restart')
+    t.equal(c1.instances.get('n1').engine.commitView, 1n, 'S-2: cluster rotated cleanly to view 1 leader n1')
+    t.equal(c1.instances.get('n1').engine.commitSeq >= 1n, true, 'S-2: locked seq 1 committed cleanly in view 1')
+    t.equal(c1.instances.get('n1').engine.log.get(1n).entry.equals(payload), true, 'S-2: locked payload preserved intact')
+  } finally {
+    c1.close()
+  }
+
+  // --- 2. P-2 Option A: Sticky leader voluntarily un-exiles a single honest replica stuck at timeout_view === 0 ---
+  const c2 = createBftCluster(4, { viewTimeout: 300, retryMs: 30 })
+  try {
+    c2.start()
+    const n3 = c2.instances.get('n3')
+    // Exile ONLY n3 in view 0 (simulating a brief partition that persisted timeout_view = 0n).
+    n3.store.inTransaction(() => n3.executor.run(c2.now, () => n3.engine._triggerTimeout(0n)))
+    t.equal(n3.engine.state, 'view_change', 'P-2: n3 is exiled in VIEW_CHANGE at view 0')
+    t.equal(c2.instances.get('n0').engine.state, 'leader', 'P-2: n0 remains sticky leader at view 0')
+
+    // Advance clock past grace = 2 * viewTimeout (600 ms) so sticky leader n0 triggers voluntary view_advance(0)!
+    c2.stepAll(750)
+    t.equal(c2.instances.get('n1').engine.view >= 1n, true, 'P-2: sticky leader cleanly rotated cluster to view >= 1')
+    t.equal(n3.engine.view >= 1n, true, 'P-2: exiled n3 joined view >= 1')
+    t.notEqual(n3.engine.state, 'view_change', 'P-2: n3 is no longer exiled in VIEW_CHANGE!')
+    t.equal(n3.engine.log.state.timeoutView < n3.engine.view, true, 'P-2: n3 can vote again in new view')
+  } finally {
+    c2.close()
+  }
+
+  // --- 3. S-4: Multi-page backward catch-up exceeding viewChangeTimeout does NOT wedge replica in VIEW_CHANGE ---
+  const c3 = createBftCluster(4, { viewTimeout: 300, retryMs: 30, rpcMax: 1 })
+  try {
+    c3.start()
+    c3.isolated.add('n3')
+    const n0 = c3.instances.get('n0')
+    for (let i = 1; i <= 5; i++) {
+      n0.store.inTransaction(() => n0.executor.run(c3.now, () => n0.engine.proposeEntry(Buffer.from(`s4-${i}`))))
+      c3.stepAll(10)
+    }
+    t.equal(n0.engine.commitSeq, 5n, 'S-4: leader committed 5 entries while n3 was isolated')
+    // Rotate {n0, n1, n2} = Q=3 cleanly to view 1 (leader n1) so n3 enters view 1 via heartbeat (viewChangeTimeout = 100 ms!).
+    n0.store.inTransaction(() => n0.executor.run(c3.now, () => n0.engine._executeExileAdvance()))
+    c3.stepAll(30)
+    const n1 = c3.instances.get('n1')
+    t.equal(n1.engine.view, 1n, 'S-4: cluster rotated to view 1')
+    t.equal(n1.engine.commitView, 1n, 'S-4: view 1 committed')
+    c3.isolated.delete('n3')
+
+    // Intercept catchup_res to n3 and delay delivery by 50 ms per page (5 pages = 250 ms > viewChangeTimeout 100 ms!).
+    const delayed = []
+    for (const [id, inst] of c3.instances) {
+      if (id === 'n3') { continue }
+      const orig = inst.host.output
+      inst.host.output = (to, msg) => {
+        if (to === 'n3' && msg.type === 'catchup_res') {
+          delayed.push({ at: c3.now + 50, deliver: () => orig(to, msg) })
+          return
+        }
+        orig(to, msg)
+      }
+    }
+    const n3 = c3.instances.get('n3')
+    for (let step = 0; step < 50; step++) {
+      c3.stepAll(10)
+      for (let i = delayed.length - 1; i >= 0; i--) {
+        if (delayed[i].at <= c3.now) {
+          const item = delayed.splice(i, 1)[0]
+          item.deliver()
+        }
+      }
+      c3.stepAll(0)
+      if (n3.engine.commitSeq >= n1.engine.commitSeq) { break }
+    }
+    t.equal(n3.engine.commitSeq, n1.engine.commitSeq, 'S-4: n3 completed slow multi-page catch-up')
+    t.equal(n3.engine.state, 'replica', 'S-4: n3 stayed REPLICA (NOT wedged in VIEW_CHANGE!)')
+    t.equal(n3.engine.log.state.timeoutView < n3.engine.view, true, 'S-4: n3 did NOT persist timeout_view = 1')
+  } finally {
+    c3.close()
+  }
+
+  // --- 4. S-10: BftEngine._onCatchupRes clears forgotPeers on verified progress (no false REPAIR_NO_REPL) ---
+  const c4 = createBftCluster(4, { viewTimeout: 1_000, rpcMax: 1 })
+  try {
+    c4.start()
+    c4.isolated.add('n3')
+    const n0 = c4.instances.get('n0')
+    for (let i = 1; i <= 3; i++) {
+      n0.store.inTransaction(() => n0.executor.run(c4.now, () => n0.engine.proposeEntry(Buffer.from(`s10-${i}`))))
+      c4.stepAll(10)
+    }
+    const sqc3 = n0.engine.commitQc
+    const n3 = c4.instances.get('n3')
+    let forgotTriggered = false
+    n3.engine.onReplicationForgotten = () => { forgotTriggered = true }
+
+    // Start catchup on n3 manually; peers order is ['n0', 'n1', 'n2'].
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => n3.engine._tryApplyCommitQc(sqc3, 'n0')))
+    // 1) n0 lies with forgot: true at seq 3 -> forgotPeers = {n0} (size 1 < b+1=2), rotates to n1!
+    const cid1 = n3.engine.catchup.cid
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => {
+      n3.engine.onMessage({ type: 'catchup_res', from: 'n0', cid: cid1, entries: [], forgot: true })
+    }))
+    t.equal(n3.engine.catchup.forgotPeers.size, 1, 'S-10: recorded n0 forgot claim at seq 3')
+    // 2) n1 serves valid seq 3 -> MUST clear forgotPeers on progress!
+    const row3 = n0.engine.log.get(3n)
+    const cid2 = n3.engine.catchup.cid
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => {
+      n3.engine.onMessage({ type: 'catchup_res', from: 'n1', cid: cid2, entries: [row3], forgot: false })
+    }))
+    t.equal(n3.engine.catchup.forgotPeers.size, 0, 'S-10: verified progress at seq 3 cleared stale forgotPeers!')
+    // 3) Now n1 legitimately pruned seq 2 and returns forgot: true at seq 2 -> size is 1 (not 2!), NO false halt!
+    const cid3 = n3.engine.catchup.cid
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => {
+      n3.engine.onMessage({ type: 'catchup_res', from: 'n1', cid: cid3, entries: [], forgot: true })
+    }))
+    t.equal(forgotTriggered, false, 'S-10: 1 stale Byzantine forgot + 1 later honest forgot did NOT falsely trigger REPAIR_NO_REPL!')
+    // 4) n2 finishes seq 2 and seq 1 cleanly!
+    const cid4 = n3.engine.catchup.cid
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => {
+      n3.engine.onMessage({ type: 'catchup_res', from: 'n2', cid: cid4, entries: [n0.engine.log.get(2n)], forgot: false })
+    }))
+    const cid5 = n3.engine.catchup.cid
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => {
+      n3.engine.onMessage({ type: 'catchup_res', from: 'n2', cid: cid5, entries: [n0.engine.log.get(1n)], forgot: false })
+    }))
+    t.equal(n3.engine.commitSeq, 3n, 'S-10: n3 finished catch-up cleanly to seq 3')
+  } finally {
+    c4.close()
+  }
+  t.end()
+})

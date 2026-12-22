@@ -30,13 +30,15 @@ superseded by another startup claiming a fresh generation in `DB1` and `DB2`
 without marking disk state as corrupted.
 
 Stored repair states are `REPAIR_NONE` (0), `REPAIR_OUTSIDE` (10019),
-`REPAIR_NO_QUORUM` (10020), and `REPAIR_NO_REPL` (10021). Repair errors use the
-same codes as their states. `REPAIR_CORRUPT` (10022) identifies startup or
-runtime storage corruption (`LOG_CORRUPT`, `MONSTER_CORRUPT`, `FS_ERROR`, and
-corruption-class `SQLITE_ERROR` such as `IOERR`/`CORRUPT`/`NOTADB`, plus
-non-busy/locked startup `SQLITE_ERROR`) that requires online repair without a
-stored fence. `REPAIR_BUSY`, `REPAIR_TIMEOUT`, and `REPAIR_FAILED` describe
-repair-attempt failures.
+`REPAIR_NO_QUORUM` (10020), `REPAIR_NO_REPL` (10021), and `REPAIR_CORRUPT`
+(10022). Repair errors use the same codes as their states. `REPAIR_CORRUPT`
+identifies startup or runtime storage corruption (`LOG_CORRUPT`,
+`MONSTER_CORRUPT`, `FS_ERROR`, and corruption-class `SQLITE_ERROR` such as
+`IOERR`/`CORRUPT`/`NOTADB`, plus non-busy/locked startup `SQLITE_ERROR`), and
+is persisted best-effort when `DB1` remains writable (e.g. cold `bft_log` or
+`DB2` donor corruption) so repair is still forced across restarts.
+`REPAIR_BUSY`, `REPAIR_TIMEOUT`, and `REPAIR_FAILED` describe repair-attempt
+failures.
 
 ## `ErrorWithCode.constructor`
 

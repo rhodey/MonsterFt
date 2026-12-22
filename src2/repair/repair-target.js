@@ -262,8 +262,8 @@ class RepairTarget {
   async admit() {
     const peers = this.node.nodes.filter((id) => id !== this.node.id)
     const escalateDelay = Math.max(this.rpcTimeout * 2, this.node.opts.viewTimeout ?? 1_500)
-    let stalledView = null
-    let stalledSince = 0
+    // S-6: Track stall onset per candidate view so a second candidate view cannot reset the timer.
+    const stalledSinceByView = new Map()
     while (true) {
       this.checkActive()
       const responses = await this._discoverPeers(peers)
@@ -305,9 +305,8 @@ class RepairTarget {
 
       for (const { view, leader } of sorted) {
         if (view < this.observedView) { continue }
-        if (stalledView !== view) {
-          stalledView = view
-          stalledSince = Date.now()
+        if (!stalledSinceByView.has(view)) {
+          stalledSinceByView.set(view, Date.now())
         }
         try {
           const sig = C.signRepairRequest(view, this.attempt, this.settings.repairPages, this.node.secretKey, this.node.clusterId)
@@ -327,8 +326,9 @@ class RepairTarget {
           if (![Err.NOT_LEADER, Err.VIEW_DIFF, Err.NOT_COMMIT, Err.REPAIR_BUSY, Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code)) {
             throw err
           }
-          // P-3 Option A: If sticky leader drops repair_request past grace, escalate signed request to all peers.
-          if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code) && Date.now() - stalledSince >= escalateDelay) {
+          // P-3 Option A + S-6: If sticky leader drops repair_request past grace, escalate signed request to all peers.
+          if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code) &&
+              Date.now() - stalledSinceByView.get(view) >= escalateDelay) {
             this._escalateRepairRequest(view, leader, false)
           }
         }
@@ -345,74 +345,128 @@ class RepairTarget {
     const startedAt = Date.now()
     let lastRediscover = startedAt
     let lastEscalate = 0
-    while (true) {
-      if (this.observedView > admission.view) {
-        throw fail('repair view changed', Err.VIEW_DIFF)
-      }
-      const reply = await this.request(admission.leader, 'repair_status', {
-        attempt: this.attempt,
-        view: admission.view,
-      })
-      if (reply.pending === true) {
-        const now = Date.now()
-        // P-3 Option A: If leader keeps returning pending: true, escalate signed repair_request to all replicas!
-        if (peers.length > 0 && now - startedAt >= escalateDelay && now - lastEscalate >= rediscoverInterval) {
-          lastEscalate = now
-          this._escalateRepairRequest(admission.view, admission.leader, true)
-        }
-        // C-6: Periodically probe peers while pending so a stale ex-leader cannot trap us until repairTimeout!
-        if (peers.length > 0 && now - lastRediscover >= rediscoverInterval) {
-          lastRediscover = now
-          const responses = await this._discoverPeers(peers)
-          this.checkActive()
-          for (const r of responses) {
-            if (r.commitQc && C.verifySyncQc(r.commitQc, this.node.pubKeys, this.node.quorum) &&
-                r.commitQc.view > this.observedView) {
-              this.observedView = r.commitQc.view
-            }
-            if (r.timeoutQc && C.verifyTimeoutQc(r.timeoutQc, this.node.pubKeys, this.node.quorum) &&
-                r.timeoutQc.view + 1n > this.observedView) {
-              this.observedView = r.timeoutQc.view + 1n
-            }
-          }
-          if (this.observedView > admission.view) {
-            throw fail('repair view changed', Err.VIEW_DIFF)
-          }
-        }
-        await this.wait()
-        continue
-      }
-      const { session, boundary, boundarySyncQc, manifestQc } = reply
-      if (!session || !utilr.sameAttempt(session, admission) ||
-          !util.isNonNegSeq(session.seq) || !util.isHash(session.hash) ||
-          !boundary || boundary.seq !== session.seq ||
-          !util.asBuffer(boundary.hash).equals(util.asBuffer(session.hash))) {
-        throw fail('repair_status session or boundary is illegal', Err.RPC_ILLEGAL)
-      }
+    let forceEscalate = false
+    let probing = false
 
-      // Independently verify deduplicated RepairManifestQC (>= f+1 sigs) + Q-signed boundarySyncQc!
-      const verified = C.verifyRepairManifestQc(
-        manifestQc,
-        session,
-        boundarySyncQc,
-        this.node.pubKeys,
-        this.node.quorum,
-      )
-      if (!verified) {
-        throw fail('RepairManifestQC failed cryptographic >= f+1 verification', Err.QC_INVALID)
+    const probeAndEscalate = async (immediate = false) => {
+      if (!this.active || peers.length === 0 || probing) { return }
+      const now = Date.now()
+      const shouldEscalate = (immediate || forceEscalate || now - startedAt >= escalateDelay) &&
+        (immediate || now - lastEscalate >= rediscoverInterval)
+      if (shouldEscalate) {
+        lastEscalate = now
+        this._escalateRepairRequest(admission.view, admission.leader, true)
       }
-      if (verified.db2.repairPages !== this.settings.repairPages) {
-        throw fail('RepairManifestQC repairPages mismatch', Err.RPC_ILLEGAL)
+      if (!immediate && now - lastRediscover < rediscoverInterval) { return }
+      lastRediscover = now
+      probing = true
+      try {
+        const responses = await this._discoverPeers(peers)
+        if (!this.active) { return }
+        for (const r of responses) {
+          if (r.commitQc && C.verifySyncQc(r.commitQc, this.node.pubKeys, this.node.quorum) &&
+              r.commitQc.view > this.observedView) {
+            this.observedView = r.commitQc.view
+          }
+          if (r.timeoutQc && C.verifyTimeoutQc(r.timeoutQc, this.node.pubKeys, this.node.quorum) &&
+              r.timeoutQc.view + 1n > this.observedView) {
+            this.observedView = r.timeoutQc.view + 1n
+          }
+        }
+        if (this.observedView > admission.view && !this.installing) {
+          const viewErr = fail('repair view changed', Err.VIEW_DIFF)
+          for (const req of [...this.requests.values()]) { req.finish(viewErr) }
+          for (const finish of [...this.waiters]) { finish(viewErr) }
+        }
+      } catch {
+        // Ignore probe failures while active loop handles lifecycle errors.
+      } finally {
+        probing = false
       }
-      this.session = session
-      return {
-        session,
-        boundary: { ...boundary, receipt: verified.receipt },
-        boundarySyncQc,
-        scrubMeta: verified.scrubMeta,
-        db1Donors: verified.db1Donors,
-        db2: verified.db2,
+    }
+
+    // S-6 + P-6: Run background escalation/rediscovery while requestOnce uses bulkTimeout for large manifests,
+    // so dropped repair_status frames never hang until repairTimeout and multi-MiB manifests never spuriously timeout!
+    const watchdog = setInterval(() => { void probeAndEscalate(false) }, Math.max(50, Math.min(rediscoverInterval, 250)))
+    try {
+      while (true) {
+        this.checkActive()
+        if (this.observedView > admission.view) {
+          throw fail('repair view changed', Err.VIEW_DIFF)
+        }
+        let reply
+        try {
+          reply = await this.requestOnce(admission.leader, 'repair_status', {
+            attempt: this.attempt,
+            view: admission.view,
+          }, this.bulkTimeout)
+        } catch (err) {
+          this.checkActive()
+          if ([Err.VIEW_DIFF, Err.NOT_LEADER].includes(err?.code)) { throw err }
+          if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err?.code)) {
+            this.node._emitSafe('warn', Err.wrapError(err))
+            await probeAndEscalate(false)
+            await this.wait()
+            continue
+          }
+          if ([Err.REPAIR_FAILED, Err.QC_INVALID, Err.RPC_ILLEGAL].includes(err?.code)) {
+            this.node._emitSafe('warn', Err.wrapError(err))
+            forceEscalate = true
+            await probeAndEscalate(true)
+            await this.wait()
+            continue
+          }
+          throw err
+        }
+        if (reply.pending === true) {
+          await probeAndEscalate(false)
+          await this.wait()
+          continue
+        }
+        const { session, boundary, boundarySyncQc, manifestQc } = reply
+        let badErr = null
+        let verified = null
+        if (!session || !utilr.sameAttempt(session, admission) ||
+            !util.isNonNegSeq(session.seq) || !util.isHash(session.hash) ||
+            !boundary || boundary.seq !== session.seq ||
+            !util.asBuffer(boundary.hash)?.equals(util.asBuffer(session.hash))) {
+          badErr = fail('repair_status session or boundary is illegal', Err.RPC_ILLEGAL)
+        } else {
+          // Independently verify deduplicated RepairManifestQC (>= b+1 sigs) + Q-signed boundarySyncQc!
+          verified = C.verifyRepairManifestQc(
+            manifestQc,
+            session,
+            boundarySyncQc,
+            this.node.pubKeys,
+            this.node.quorum,
+          )
+          if (!verified) {
+            badErr = fail('RepairManifestQC failed cryptographic >= b+1 verification', Err.QC_INVALID)
+          } else if (verified.db2.repairPages !== this.settings.repairPages) {
+            badErr = fail('RepairManifestQC repairPages mismatch', Err.RPC_ILLEGAL)
+          }
+        }
+        if (badErr !== null) {
+          // P-5 / S-6: Faulty sticky leader returned an illegal or forged manifest — warn and escalate
+          // to replicas so the cluster rotates cleanly off this leader instead of aborting in a loop!
+          this.node._emitSafe('warn', badErr)
+          forceEscalate = true
+          await probeAndEscalate(true)
+          await this.wait()
+          continue
+        }
+        this.session = session
+        return {
+          session,
+          boundary: { ...boundary, receipt: verified.receipt },
+          boundarySyncQc,
+          scrubMeta: verified.scrubMeta,
+          db1Donors: verified.db1Donors,
+          db2: verified.db2,
+        }
       }
+    } finally {
+      clearInterval(watchdog)
     }
   }
 
@@ -578,7 +632,9 @@ class RepairTarget {
         quorum: this.node.quorum,
         boundaryView: boundarySyncQc.view,
       })
-    this.blankDisk = preservedState === null
+    // S-7: Advance view whenever no prior state was preserved OR preserved timeout_view >= boundary view
+    // so the repaired node rejoins view + 1 as a full voter instead of wedging in VIEW_CHANGE!
+    this.blankDisk = preservedState === null || preservedState.timeoutView >= boundarySyncQc.view
     writeRepairMarker(this.settings.databasePath, {
       session: this.session,
       boundary,

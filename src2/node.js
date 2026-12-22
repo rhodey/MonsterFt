@@ -113,6 +113,7 @@ class MonsterNode extends EventEmitter {
       throw illegal('applyTimeout must be a positive safe integer')
     }
     const { repairPages, repairTimeout } = utilr.normalizeRepairOptions(opts)
+    utilr.normalizeScrubOptions(opts)
 
     this.id = id
     this.nodes = nodes
@@ -438,7 +439,7 @@ class MonsterNode extends EventEmitter {
       this.store.inTransaction(() => {
         this.store.db.prepare(`
           UPDATE monsterft_meta SET receipt_seq = ?, receipt_entry_hash = ?,
-          pending_cmd_seq = ?, applied_local_digest = ? WHERE id = 1
+          pending_cmd_seq = ?, applied_local_digest = ?, applied_patchset_hash = NULL WHERE id = 1
         `).run(db2Receipt.seq, db2Receipt.entryHash, db2Receipt.seq, db2Receipt.localDigest)
       })
       return

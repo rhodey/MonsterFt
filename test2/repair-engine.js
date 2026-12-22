@@ -580,3 +580,143 @@ test('repair-engine: M-4 REPAIR_CORRUPT forces blank-disk safety AND .installed 
     await c.closeAll()
   }
 })
+
+test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 distinct-group dissenters; S-7 non-blank repair with timeoutView >= view advances view', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+
+  // --- 1. P-1/S-1: Two survivors (n0 leader + n1 replica) have cold bit-flips in DISTINCT DB2 groups on N=4 Q=3! ---
+  const c1 = makeRepairCluster(4, { repairPages: 1, viewTimeout: 350 })
+  try {
+    await c1.openAll()
+    await c1.nodes.get('n0').awaitLeader(true)
+    // Write enough rows to span multiple 4 KiB DB2 pages with distinct searchable string payloads!
+    for (let k = 1; k <= 25; k++) {
+      const tag = k === 1 ? 'COLD-ALPHA-' : (k === 25 ? 'COLD-OMEGA-' : 'FILLER-')
+      await c1.nodes.get('n0').append(Buffer.from(JSON.stringify({ k, v: `${tag}${k}-${'x'.repeat(260)}` })))
+    }
+    t.equal(await waitUntil(() => [...c1.nodes.values()].every((n) => n.engine.appliedSeq === 25n)), true, 'P-1/S-1: all 4 synced seq 25')
+
+    // Checkpoint n0 and n1 so pages are flushed into main DB2, then flip a safe string payload byte on
+    // TWO DISTINCT DB2 pages (COLD-ALPHA on n0, COLD-OMEGA on n1) without corrupting SQLite B-tree headers!
+    const n0 = c1.nodes.get('n0')
+    const n1 = c1.nodes.get('n1')
+    const n0Errs = []
+    const n1Errs = []
+    n0.on('error', (e) => n0Errs.push(e))
+    n1.on('error', (e) => n1Errs.push(e))
+
+    const flipDb2Marker = (node, marker) => {
+      node.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      const db2Path = databasePaths(node.databasePath).db2
+      const bytes = fs.readFileSync(db2Path)
+      const off = bytes.indexOf(Buffer.from(marker, 'utf8'))
+      if (off < 0) { throw new Error(`marker ${marker} not found in DB2`) }
+      const pgno = Math.floor(off / 4096) + 1
+      const fd = fs.openSync(db2Path, 'r+')
+      try {
+        const buf = Buffer.from([bytes[off] ^ 0x01])
+        fs.writeSync(fd, buf, 0, 1, off)
+        fs.fsyncSync(fd)
+      } finally {
+        fs.closeSync(fd)
+      }
+      node.applyRunner.db.exec('PRAGMA shrink_memory')
+      return pgno
+    }
+    const pgN0 = flipDb2Marker(n0, 'COLD-ALPHA-')
+    const pgN1 = flipDb2Marker(n1, 'COLD-OMEGA-')
+    t.notEqual(pgN0, pgN1, 'P-1/S-1: flipped bytes reside on two distinct DB2 pages/groups')
+
+    // Wipe n3 and repair it — per-group voting succeeds because 2/3 survivors agree on every group!
+    const oldN3 = c1.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    const repairedN3 = c1.createNode('n3', { firstEver: false })
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 1,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    await repairedN3.open()
+
+    // Single-nominee chaining: ONLY non-leader n1 should fence with REPAIR_OUTSIDE; n0 MUST stay open so quorum {n0, n2, n3} survives!
+    t.equal(await waitUntil(() => n1Errs.some((e) => e.code === Err.REPAIR_OUTSIDE)), true, 'P-1/S-1: non-leader dissenter n1 fenced first with REPAIR_OUTSIDE')
+    await sleep(150)
+    t.equal(n0.isOpen, true, 'P-1/S-1: leader n0 stayed OPEN (did NOT simultaneously fence both dissenters!)')
+    t.equal(n0Errs.length, 0, 'P-1/S-1: leader n0 had zero errors while n1 repaired')
+
+    // Cluster {n0, n2, n3} STILL HAS QUORUM and serves writes!
+    await repairedN3.awaitLeader(true)
+    const [, v26] = await repairedN3.append(Buffer.from(JSON.stringify({ k: 26, v: 'quorum-survived' })))
+    t.equal(v26, '26:quorum-survived', 'P-1/S-1: cluster kept quorum {n0, n2, n3} and committed writes after single-nominee fencing!')
+
+    // Now chain: await n1's close, then repair n1 -> once n1 installs, n0 is now the SOLE dissenter and self-fences safely while {n1, n2, n3} stay online!
+    await n1.close()
+    const n1Base = n1.databasePath
+    const repairedN1 = c1.createNode('n1', { firstEver: false })
+    await repairedN1.repair({
+      id: 'n1',
+      reason: new Err.ErrorWithCode('nominee', Err.REPAIR_OUTSIDE),
+      databasePath: n1Base,
+      repairPages: 1,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    await repairedN1.open()
+    t.equal(await waitUntil(() => n0Errs.some((e) => e.code === Err.REPAIR_OUTSIDE)), true, 'P-1/S-1: after n1 healed, sole remaining dissenter n0 chained and fenced safely!')
+    await repairedN1.awaitLeader(true)
+    const [, v27] = await repairedN1.append(Buffer.from(JSON.stringify({ k: 27, v: 'chained-ok' })))
+    t.equal(v27, '27:chained-ok', 'P-1/S-1: cluster {n1, n2, n3} remained healthy throughout entire 2-step serial single-nominee chain!')
+  } finally {
+    await c1.closeAll()
+  }
+
+  // --- 2. S-7: Non-blank repair preserving timeout_view === boundaryView sets blankDisk=true so node rejoins view + 1! ---
+  const c2 = makeRepairCluster(4, { repairPages: 4, viewTimeout: 300 })
+  try {
+    await c2.openAll()
+    await c2.nodes.get('n0').awaitLeader(true)
+    await c2.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 's7' })))
+    t.equal(await waitUntil(() => [...c2.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'S-7: all 4 synced seq 1')
+
+    // Isolate n3 briefly so n3 persists timeout_view = 0n in DB1 while {n0, n1, n2} stay sticky at view 0!
+    c2.dropped.add('n3')
+    t.equal(await waitUntil(() => c2.nodes.get('n3').state === 'view_change' && c2.nodes.get('n3').store.log.state.timeoutView === 0n), true, 'S-7: n3 persisted timeout_view=0n')
+    const oldN3 = c2.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    c2.dropped.delete('n3')
+
+    // Perform NON-BLANK repair (DB1 intact, reason=REPAIR_OUTSIDE) while cluster is still in view 0!
+    const repairedN3 = c2.createNode('n3', { firstEver: false })
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('outside', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    await repairedN3.open()
+
+    // S-7: Because preservedState.timeoutView (0) >= boundaryView (0), target requested view advance 0 -> 1
+    // and rejoined view 1 as a full voting REPLICA (NOT wedged in VIEW_CHANGE)!
+    t.equal(await waitUntil(() => repairedN3.view >= 1n && repairedN3.state !== 'view_change'), true, 'S-7: non-blank repaired n3 advanced to view >= 1 and exited VIEW_CHANGE!')
+    const [, v2] = await repairedN3.append(Buffer.from(JSON.stringify({ k: 2, v: 's7-post' })))
+    t.equal(v2, '2:s7-post', 'S-7: repaired n3 serves appends cleanly!')
+  } finally {
+    await c2.closeAll()
+  }
+})

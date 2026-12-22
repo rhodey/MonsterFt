@@ -33,8 +33,14 @@ class TcpCluster extends Transport {
         !Number.isSafeInteger(this.connectTimeout) || this.connectTimeout < 1) {
       throw illegal('TCP transport options are illegal')
     }
-    this.maxConnections = envPositiveInt('FT_NET_MAX_CONNECTIONS', MAX_CONNECTIONS)
-    this.bodyTimeout = envPositiveInt('FT_NET_BODY_TIMEOUT_MS', BODY_TIMEOUT_MS)
+    const maxConnections = opts.maxConnections ?? envPositiveInt('FT_NET_MAX_CONNECTIONS', MAX_CONNECTIONS)
+    const bodyTimeout = opts.bodyTimeout ?? envPositiveInt('FT_NET_BODY_TIMEOUT_MS', BODY_TIMEOUT_MS)
+    if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 ||
+        !Number.isSafeInteger(bodyTimeout) || bodyTimeout < 1) {
+      throw illegal('TCP transport options are illegal')
+    }
+    this.maxConnections = maxConnections
+    this.bodyTimeout = bodyTimeout
     this._inboundCount = 0
     this._outgoing = new Map()
     this._attempts = new Map()

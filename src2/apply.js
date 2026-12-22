@@ -201,10 +201,21 @@ class ApplyRunner {
 
     if (this._staged !== null) {
       if (this._staged.seq === seq && this._staged.entryHash.equals(entryHashBuf)) {
+        const matched = this._staged
+        if (!deferCommit) {
+          this.commitStaged(seq, entryHashBuf)
+          return {
+            receipt: matched.receipt,
+            outcomes: matched.outcomes,
+            patchsetHash: matched.patchsetHash,
+            alreadyApplied: false,
+            staged: false,
+          }
+        }
         return {
-          receipt: this._staged.receipt,
-          outcomes: this._staged.outcomes,
-          patchsetHash: this._staged.patchsetHash,
+          receipt: matched.receipt,
+          outcomes: matched.outcomes,
+          patchsetHash: matched.patchsetHash,
           alreadyApplied: false,
           staged: true,
         }

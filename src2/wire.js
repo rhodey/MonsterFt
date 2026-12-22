@@ -4,13 +4,14 @@ import * as Err from './error.js'
 import { HASH_BYTES, hash as checksum, envPositiveInt } from './util.js'
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024
+const MIN_FRAME_BYTES = 64 // Ed25519 signature header size
 const MAX_DEPTH = 128
 const MAX_SLAB_BYTES = 64 * 1024
 const RESET_SLAB = Buffer.allocUnsafeSlow(8 * 1024)
 
 function maxFrameBytes() {
   const limit = envPositiveInt('FT_MAX_FRAME_BYTES', MAX_FRAME_BYTES)
-  if (limit <= HASH_BYTES || limit > 0xffff_ffff) {
+  if (limit <= MIN_FRAME_BYTES || limit > 0xffff_ffff) {
     throw new Err.ErrorWithCode('FT_MAX_FRAME_BYTES is illegal', Err.ARGUMENT_ILLEGAL)
   }
   return limit

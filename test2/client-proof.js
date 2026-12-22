@@ -47,7 +47,7 @@ function makeCluster(n, applyFn, opts = {}) {
     const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), path.join(dir, id), applyFn, {
       firstEver: true,
       walCheckpoint: false,
-      viewTimeout: 400,
+      viewTimeout: opts.viewTimeout ?? 400,
       heartbeatInterval: 80,
       retryMs: 30,
       rpcTimeout: 100,
@@ -185,7 +185,7 @@ test('client-proof: replica rejects Byzantine leader tampered forward_ack SyncQC
 })
 
 test('client-proof: rejects stale SyncQC replay (C10), spoofed/non-leader forward_err (C-4/P-4), and duplicate cmdSeq settlement (C-5)', async (t) => {
-  const cluster = makeCluster(4, batchApply, { appendTimeout: 400 })
+  const cluster = makeCluster(4, batchApply, { viewTimeout: 1_500, appendTimeout: 400 })
   try {
     await cluster.openAll()
     await cluster.nodes.get('n0').awaitLeader(true)
@@ -274,7 +274,7 @@ test('client-proof: rejects stale SyncQC replay (C10), spoofed/non-leader forwar
 })
 
 test('client-proof: C-5 concurrent identical forwarded appends cannot reuse the same cmdSeq SyncQC', async (t) => {
-  const cluster = makeCluster(4, batchApply, { appendTimeout: 400 })
+  const cluster = makeCluster(4, batchApply, { viewTimeout: 1_500, appendTimeout: 400 })
   try {
     await cluster.openAll()
     await cluster.nodes.get('n0').awaitLeader(true)
@@ -285,11 +285,13 @@ test('client-proof: C-5 concurrent identical forwarded appends cannot reuse the 
 
     const dupItem = Buffer.from(JSON.stringify({ id: 60, name: 'dup' }))
     const fwdCids = []
+    let blockedCid = null
     let firstAck = null
     cluster.setIntercept((from, to, msg) => {
       if (from === 'n1' && to === 'n0' && msg.type === 'forward') {
-        fwdCids.push(msg.cid)
-        if (fwdCids.length === 2) { return false } // drop 2nd forward so leader only runs 1st!
+        if (!fwdCids.includes(msg.cid)) { fwdCids.push(msg.cid) }
+        if (fwdCids.length >= 2 && blockedCid === null) { blockedCid = fwdCids[1] }
+        if (msg.cid === blockedCid) { return false } // drop 2nd forward (and all retries) so leader only runs 1st!
       }
       if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !firstAck) {
         firstAck = msg
@@ -316,7 +318,7 @@ test('client-proof: C-5 concurrent identical forwarded appends cannot reuse the 
 })
 
 test('client-proof: H-2 consumed forward cmdSeq is retained across appliedSeq advance while older forward is still pending', async (t) => {
-  const cluster = makeCluster(4, batchApply, { appendTimeout: 600 })
+  const cluster = makeCluster(4, batchApply, { viewTimeout: 1_500, appendTimeout: 500 })
   try {
     await cluster.openAll()
     await cluster.nodes.get('n0').awaitLeader(true)
@@ -328,11 +330,13 @@ test('client-proof: H-2 consumed forward cmdSeq is retained across appliedSeq ad
 
     const dupItem = Buffer.from(JSON.stringify({ id: 70, name: 'h2-dup' }))
     const fwdCids = []
+    let blockedCid = null
     let firstAck = null
     cluster.setIntercept((from, to, msg) => {
       if (from === 'n1' && to === 'n0' && msg.type === 'forward') {
-        fwdCids.push(msg.cid)
-        if (fwdCids.length === 2) { return false } // drop 2nd forward so pB remains pending at submittedCommitSeq=0
+        if (!fwdCids.includes(msg.cid)) { fwdCids.push(msg.cid) }
+        if (fwdCids.length >= 2 && blockedCid === null) { blockedCid = fwdCids[1] }
+        if (msg.cid === blockedCid) { return false } // drop 2nd forward (and retries) so pB remains pending at submittedCommitSeq=0
       }
       if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !firstAck) {
         firstAck = msg
@@ -368,5 +372,95 @@ test('client-proof: H-2 consumed forward cmdSeq is retained across appliedSeq ad
     t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'H-2: replayed cmdSeq emitted QC_INVALID')
   } finally {
     await cluster.closeAll()
+  }
+})
+
+test('client-proof: S-3 dropped forward & forward_ack recover via retry + leader dedup without exile; S-5 sequential replay blocked while lagging', async (t) => {
+  // --- 1. S-3: Dropped forward + dropped forward_ack recover cleanly with ZERO duplicate execution & ZERO exile! ---
+  const c1 = makeCluster(4, batchApply, { viewTimeout: 300, retryMs: 30, appendTimeout: 2_000 })
+  try {
+    await c1.openAll()
+    await c1.nodes.get('n0').awaitLeader(true)
+    const n1 = c1.nodes.get('n1')
+    await n1.awaitLeader(true)
+
+    let droppedFwd = false
+    let droppedAck = false
+    c1.setIntercept((from, to, msg) => {
+      if (from === 'n1' && to === 'n0' && msg.type === 'forward' && !droppedFwd) {
+        droppedFwd = true
+        return false
+      }
+      if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !droppedAck) {
+        droppedAck = true
+        return false
+      }
+      return true
+    })
+
+    const [seq, val] = await n1.append(Buffer.from(JSON.stringify({ id: 80, name: 'retry-once' })))
+    t.equal(droppedFwd, true, 'S-3: dropped initial forward frame')
+    t.equal(droppedAck, true, 'S-3: dropped initial forward_ack frame')
+    t.equal(seq, 1n, 'S-3: retried forward committed exactly once at seq 1')
+    t.deepEqual(val, { inserted: 80 }, 'S-3: leader dedup re-sent cached forward_ack without double-executing!')
+    t.equal(n1.state, 'replica', 'S-3: replica n1 stayed REPLICA (NOT exiled into VIEW_CHANGE!)')
+    t.equal(n1.view, 0n, 'S-3: view stayed cleanly at 0')
+  } finally {
+    await c1.closeAll()
+  }
+
+  // --- 2. S-5: Sequential identical forward_ack replay blocked while replica still lags at commitSeq = 0 ---
+  const c2 = makeCluster(4, batchApply, { viewTimeout: 2_000, appendTimeout: 450 })
+  try {
+    await c2.openAll()
+    await c2.nodes.get('n0').awaitLeader(true)
+    const n1 = c2.nodes.get('n1')
+    await n1.awaitLeader(true)
+    const warns = []
+    n1.on('warn', (err) => warns.push(err))
+
+    const dupItem = Buffer.from(JSON.stringify({ id: 90, name: 's5-once' }))
+    let firstAck = null
+    let secondCid = null
+    let firstCid = null
+    // Keep n1 lagging at commitSeq = 0 by dropping commit / heartbeat / catchup_res / propose(seq>=1) to n1!
+    c2.setIntercept((from, to, msg) => {
+      if (to === 'n1' && (msg.type === 'commit' || msg.type === 'heartbeat' || msg.type === 'catchup_res' ||
+          (msg.type === 'propose' && msg.seq >= 1n))) {
+        return false
+      }
+      if (from === 'n1' && to === 'n0' && msg.type === 'forward') {
+        if (firstCid === null) {
+          firstCid = msg.cid
+        } else if (msg.cid !== firstCid) {
+          secondCid = msg.cid
+          return false // drop 2nd sequential forward so leader never executes it!
+        }
+      }
+      if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !firstAck) {
+        firstAck = msg
+      }
+      return true
+    })
+
+    // 1st sequential append succeeds via forward_ack(seq=1), dropping forwarded.size back to 0 while n1.commitSeq === 0n!
+    const [seq1] = await n1.append(dupItem)
+    t.equal(seq1, 1n, 'S-5: first sequential append committed at seq 1')
+    t.equal(n1.commitSeq, 0n, 'S-5: n1 still lags at commitSeq = 0')
+    t.equal(n1.engine.forwarded.size, 0, 'S-5: forwarded map returned to size 0')
+
+    // 2nd sequential append: replay firstAck (cmdSeq = 1) onto its cid -> MUST reject with QC_INVALID!
+    const p2 = n1.append(dupItem)
+    setTimeout(() => {
+      if (secondCid !== null && firstAck !== null) {
+        n1.onReceive(C.encodeSignedFrame({ ...firstAck, cid: secondCid }, c2.keys.get('n0').secretKey, c2.cid))
+      }
+    }, 30)
+    let err2 = null
+    try { await p2 } catch (err) { err2 = err }
+    t.equal(err2?.code, Err.APPEND_TIMEOUT, 'S-5: sequential second append rejected replayed seq 1 SyncQC even after forwarded.size dropped to 0!')
+    t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'S-5: sequential replay emitted QC_INVALID')
+  } finally {
+    await c2.closeAll()
   }
 })

@@ -160,25 +160,25 @@ test('repair-byzantine: rejects forged RepairManifestQC (< f+1 sigs) and fails o
     })
 
     const probeN3 = cluster.createNode('n3', false)
-    let poisonErr = null
-    try {
-      await probeN3.repair({
-        id: 'n3',
-        reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
-        databasePath: n3Base,
-        repairPages: 4,
-        repairTimeout: 10_000,
-        rpcTimeout: 250,
-        deadline: Date.now() + 10_000,
-      })
-    } catch (err) {
-      poisonErr = err
-    } finally {
-      await probeN3.close()
-    }
-    t.equal(poisonErr?.code, Err.QC_INVALID, 'target rejected Byzantine poisoned deduplicated RepairManifestQC with QC_INVALID')
-
-    await waitUntil(() => leader.engine.donor === null)
+    const probeWarns = []
+    probeN3.on('warn', (err) => probeWarns.push(err))
+    await probeN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    cluster.setIntercept(null)
+    t.equal(probeWarns.some((w) => w.code === Err.QC_INVALID), true, 'target rejected Byzantine poisoned deduplicated RepairManifestQC with QC_INVALID')
+    t.equal(cluster.nodes.get('n1').commitView >= 1n, true, 'P-5/S-6: target escalated forged manifestQc and rotated Byzantine n0 out to view >= 1!')
+    await probeN3.open()
+    await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine?.donor === null))
+    await probeN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
     // --- Attack 2: Byzantine donor n0 tampers with BOTH repair_read_db1_log AND repair_read_db2! ---
     let corruptedDb1Log = false
@@ -318,37 +318,47 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
       return true
     })
     const probeN4 = cluster.createNode('n4', false)
-    let p2Err = null
-    try {
-      await probeN4.repair({
-        id: 'n4',
-        reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
-        databasePath: n4Base,
-        repairPages: 4,
-        repairTimeout: 10_000,
-        rpcTimeout: 250,
-        deadline: Date.now() + 10_000,
-      })
-    } catch (err) { p2Err = err } finally { await probeN4.close() }
-    t.equal(p2Err?.code, Err.QC_INVALID, 'P2/C4: N=5 Q=4 target rejected 2-signer (b=2) poisoned RepairManifestQC with QC_INVALID')
-    await waitUntil(() => leader.engine.donor === null)
+    const p2Warns = []
+    probeN4.on('warn', (err) => p2Warns.push(err))
+    await probeN4.repair({
+      id: 'n4',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n4Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    cluster.setIntercept(null)
+    t.equal(p2Warns.some((w) => w.code === Err.QC_INVALID), true, 'P2/C4: N=5 Q=4 target rejected 2-signer (b=2) poisoned RepairManifestQC with QC_INVALID')
+    t.equal(cluster.nodes.get('n1').commitView >= 1n, true, 'P-5/S-6: N=5 Q=4 target rotated Byzantine n0 out and recovered on view >= 1')
+    await probeN4.open()
+    await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine?.donor === null))
+    await probeN4.close()
+    util.deleteSQLiteFiles(databasePaths(n4Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n4Base).db2)
 
     // --- C8 & P2/C4 Attack 2: Spoofed unsigned repair_report_ack(stale: true) rejected, AND 2 Byzantine peers sending
     //     early done:true on repair_read_db1_log cannot truncate DB1 (requires b+1=3)! ---
+    const survId = ['n0', 'n1', 'n2', 'n3'].find((id) => cluster.nodes.get(id).state === 'replica')
+    const survNode = cluster.nodes.get(survId)
+    const survWarns = []
+    survNode.on('warn', (err) => survWarns.push(err))
+    const wrongSigner = ['n0', 'n1', 'n2', 'n3'].find((id) => id !== survId && cluster.nodes.get(id).state === 'replica')
     let injectedSpoofAck = false
     let earlyDoneCount = 0
     cluster.setIntercept((from, to, msg) => {
-      // P-4: Once n1 sends a real repair_report, spoof a forged-signature repair_report_ack(stale: true) to n1!
-      if (!injectedSpoofAck && from === 'n1' && msg.type === 'repair_report') {
+      // P-4: Once survId sends a real repair_report, spoof a forged-signature repair_report_ack(stale: true) to survId!
+      if (!injectedSpoofAck && from === survId && msg.type === 'repair_report') {
         injectedSpoofAck = true
         setImmediate(() => {
-          n1.onReceive(C.encodeSignedFrame({
+          survNode.onReceive(C.encodeSignedFrame({
             type: 'repair_report_ack',
-            from: 'n0',
+            from: to,
             cid: msg.cid,
             session: msg.session,
             stale: true,
-          }, cluster.keys.get('n2').secretKey, cluster.cid))
+          }, cluster.keys.get(wrongSigner).secretKey, cluster.cid))
         })
       }
       // P2/C4: Both Byzantine n0 and n1 lie with early done:true (returning only the head row) on repair_read_db1_log!
@@ -376,7 +386,7 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
     cluster.setIntercept(null)
 
     t.equal(injectedSpoofAck, true, 'C8: injected spoofed unsigned repair_report_ack(stale: true)')
-    t.equal(n1Warns.some((w) => w.code === Err.SIG_INVALID), true, 'C8: survivor n1 rejected unsigned repair_report_ack with SIG_INVALID')
+    t.equal(survWarns.some((w) => w.code === Err.SIG_INVALID), true, 'C8: survivor rejected unsigned repair_report_ack with SIG_INVALID')
     t.ok(earlyDoneCount >= 1, 'P2/C4: Byzantine peers attempted early done:true DB1 truncation')
 
     await targetN4.open()
@@ -531,10 +541,95 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.equal(n1Fatal?.code, Err.REPAIR_CORRUPT, 'M-6: corrupted donor n1 fenced itself with REPAIR_CORRUPT')
     t.equal(n1.repairNeeded, true, 'M-6: corrupted donor n1 marked repairNeeded')
     t.equal(n1.isOpen, false, 'M-6: corrupted donor n1 closed cleanly')
+    // S-9 Option A: Persisted REPAIR_CORRUPT (10022) is a valid stored repair state across readMeta(), repairError(), and restart!
+    t.equal(n1.engine.repairError().code, Err.REPAIR_CORRUPT, 'S-9: n1.engine.repairError() returns REPAIR_CORRUPT (not MONSTER_ILLEGAL)')
+    const reopenedBadN1 = cm6.createNode('n1', false)
+    let reopenErr = null
+    try { await reopenedBadN1.open() } catch (err) { reopenErr = err } finally { await reopenedBadN1.close().catch(() => {}) }
+    t.equal(reopenErr?.code, Err.REPAIR_CORRUPT, 'S-9: restarting fenced donor cleanly reports stored REPAIR_CORRUPT fence!')
     await targetN3.open()
     const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'm6-one' }, { k: 2, v: 'm6-two' }], 'M-6: target n3 failed over to honest donors and repaired cleanly')
   } finally {
     await cm6.closeAll()
+  }
+
+  // --- 4. S-6: (a) 2nd candidate view in admit() cannot reset stall timer; (b) dropped repair_status escalates & rotates! ---
+  const cs6 = makeByzantineRepairCluster(4, { viewTimeout: 300, rpcTimeout: 200 })
+  try {
+    await cs6.openAll()
+    await cs6.nodes.get('n0').awaitLeader(true)
+    await cs6.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 's6-ok' })))
+    t.equal(await waitUntil(() => [...cs6.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'S-6: all 4 synced seq 1')
+
+    const oldN3 = cs6.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    // S-6a: Leader n0 drops repair_request/repair_forward while n2 advertises bogus unverified view 98n!
+    let escalatedA = false
+    cs6.setIntercept((from, to, msg) => {
+      if (from === 'n2' && to === 'n3' && msg.type === 'repair_ack' && msg.view !== undefined && msg.accepted === undefined) {
+        return { type: 'repair_ack', from: 'n2', cid: msg.cid, view: 98n, commitQc: null, timeoutQc: null }
+      }
+      if (to === 'n0' && (msg.type === 'repair_request' || msg.type === 'repair_forward')) {
+        return false
+      }
+      if (from === 'n3' && msg.type === 'repair_request' && msg.escalate === true && to !== 'n0') {
+        escalatedA = true
+      }
+      return true
+    })
+    const n3a = cs6.createNode('n3', false)
+    await n3a.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 200,
+      deadline: Date.now() + 10_000,
+    })
+    cs6.setIntercept(null)
+    t.equal(escalatedA, true, 'S-6a: RepairTarget escalated despite 2nd unverified candidate view 98n!')
+    t.ok(cs6.nodes.get('n1').commitView >= 1n, 'S-6a: rotated sticky n0 out to view >= 1')
+    await n3a.open()
+    await waitUntil(() => [...cs6.nodes.values()].every((n) => n.engine?.donor === null))
+
+    // S-6b: Now current leader (n1 or n2) accepts repair_request and commits RepairBegin, then DROPS every repair_status!
+    const badLeaderId = cs6.nodes.get('n3').leader
+    const badLeaderView = cs6.nodes.get('n3').view
+    await n3a.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    let droppedStatus = 0
+    cs6.setIntercept((from, to, msg) => {
+      if (from === 'n3' && to === badLeaderId && msg.type === 'repair_status') {
+        droppedStatus++
+        return false
+      }
+      return true
+    })
+    const n3b = cs6.createNode('n3', false)
+    await n3b.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 200,
+      deadline: Date.now() + 10_000,
+    })
+    cs6.setIntercept(null)
+    t.ok(droppedStatus >= 1, 'S-6b: faulty leader dropped repair_status')
+    await n3b.open()
+    t.ok(n3b.view > badLeaderView, 'S-6b: awaitManifest watchdog escalated & rotated past leader dropping repair_status!')
+    const rows = n3b.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 's6-ok' }], 'S-6b: repaired cleanly after rotating off dropped-repair_status leader')
+  } finally {
+    await cs6.closeAll()
   }
 })

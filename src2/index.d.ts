@@ -259,7 +259,6 @@ export declare class TcpCluster extends EventEmitter {
       maxQueuedMessages?: number
       bodyTimeout?: number
       maxConnections?: number
-      onDrop?: (to: string, frame: Buffer) => void
     },
   )
   open(): Promise<void>

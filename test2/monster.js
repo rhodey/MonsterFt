@@ -568,9 +568,15 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
       retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
     })
     reopenedN2.on('error', () => {})
+    const crashBSyncs = []
+    reopenedN2.on('sync', (ev) => crashBSyncs.push(ev))
     cAsync.nodes.set('n2', reopenedN2)
     await reopenedN2.open()
     t.equal(await waitUntil(() => reopenedN2.engine.appliedSeq === 2n), true, 'Crash B: reopened n2 reconciled DB2 ahead of DB1 cleanly to seq 2')
+    const sync2 = crashBSyncs.find((ev) => ev.cmdSeq === 2n)
+    t.ok(sync2, 'S-8: Crash B emitted sync event for seq 2')
+    t.equal(sync2?.syncQc?.patchsetHash ?? null, null, 'S-8: Crash B cleared stale seq-1 applied_patchset_hash instead of attaching wrong patchsetHash to seq-2 syncQc!')
+    t.equal(reopenedN2.store.loadMeta().applied_patchset_hash, null, 'S-8: monsterft_meta.applied_patchset_hash cleared to NULL on Crash B reconciliation')
 
     const [s3] = await cAsync.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'async3', v: 'post-crash-b' })))
     t.equal(s3, 3n, 'cluster committed seq 3 after Crash B recovery')

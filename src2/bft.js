@@ -86,6 +86,10 @@ class BftEngine {
     this.timeoutRetryTimer = null
     this.viewTimer = null
     this.heartbeatTimer = null
+    this._exileAdvanceTimer = null
+    this._exiledPeers = new Map() // peerId -> { firstSeenMs, lastSeenMs, count }
+    this._pendingExileAdvance = false
+    this._lastExileAdvanceMs = -Infinity
     this.heartbeatAcks = new Set() // peers that signed heartbeat_ack in current idle heartbeat window
     this.peerSeen = new Map() // peerId -> timems of last valid signed message
     this.catchup = null // backward hash-chain catch-up state
@@ -167,6 +171,7 @@ class BftEngine {
   onProposeRejected() {}
   isValidProposedEntry(_msg, _entryBuf, _isLockedReproposal) { return true }
   hasStalledClientWork() { return false }
+  canVoluntaryViewAdvance() { return true }
 
   // --- Lifecycle ---
   start() {
@@ -193,9 +198,13 @@ class BftEngine {
     this.executor.cancel(this.viewTimer)
     this.executor.cancel(this.heartbeatTimer)
     this.executor.cancel(this.timeoutRetryTimer)
+    this.executor.cancel(this._exileAdvanceTimer)
     this.viewTimer = null
     this.heartbeatTimer = null
     this.timeoutRetryTimer = null
+    this._exileAdvanceTimer = null
+    this._exiledPeers.clear()
+    this._pendingExileAdvance = false
   }
 
   _armViewTimer(delay) {
@@ -252,6 +261,14 @@ class BftEngine {
         // Leader itself is behind the locked slot; wait for catchup/timeout.
         return
       }
+      // S-2: If leader restarted quickly in the same view after persisting lockedQc = PrepareQC(v, s),
+      // never send an illegal lockQc with view === this.view; cleanly step down to view + 1 in 1 RTT
+      // so the next leader finishes the locked entry via TimeoutQC(v).highQc with zero QC_INVALID warnings.
+      if (highestQc.view >= this.view) {
+        this.broadcast({ type: 'view_advance', view: this.view })
+        this._triggerTimeout(this.view)
+        return
+      }
       const localRow = this.log.get(highestQc.seq)
       const hqcHash = util.asBuffer(highestQc.entryHash)
       let src = (localRow && localRow.entryHash.equals(hqcHash)) ? localRow : null
@@ -283,10 +300,18 @@ class BftEngine {
 
     // H-1: If leader crashed and restarted quickly after persisting voted_* in this view
     // before PrepareQC formed (for a non-noop command/scrub/repair_begin lost in RAM),
-    // rotate cleanly to view + 1 instead of stalling writes forever.
+    // cleanly step down to view + 1 in 1 RTT instead of stalling writes forever.
     const st = this.log.state
     if (st.votedView === this.view && st.votedSeq > this.commitSeq) {
+      this.broadcast({ type: 'view_advance', view: this.view })
       this._triggerTimeout(this.view)
+      return
+    }
+
+    // P-2 Option A: If an exiled peer persisted timeout_view === this.view past grace,
+    // step down cleanly between slots so it rejoins view + 1 as a full voter.
+    if (this._pendingExileAdvance && this.canVoluntaryViewAdvance()) {
+      this._executeExileAdvance()
       return
     }
 
@@ -359,7 +384,7 @@ class BftEngine {
       entryHash: hashOfEntry,
       parentQc,
       newView: newViewQc ?? null,
-      lockQc: lockQc ?? null,
+      lockQc: (lockQc && lockQc.view < this.view) ? lockQc : null,
       prepareSigs: new Map([[this.id, myPrepSig]]),
       prepareQc: null,
       syncVotes: new Map(), // id -> { digestKey, localDigest, sig }
@@ -427,6 +452,7 @@ class BftEngine {
       case 'no_quorum': return this._onNoQuorum(msg)
       case 'timeout': return this._onTimeout(msg)
       case 'new_view': return this._onNewView(msg)
+      case 'view_advance': return this._onViewAdvance(msg)
       case 'heartbeat': return this._onHeartbeat(msg)
       case 'heartbeat_ack': return this._onHeartbeatAck(msg)
       case 'catchup_req': return this._onCatchupReq(msg)
@@ -920,6 +946,10 @@ class BftEngine {
     this.leader = null
     this.executor.cancel(this.heartbeatTimer)
     this.heartbeatTimer = null
+    this.executor.cancel(this._exileAdvanceTimer)
+    this._exileAdvanceTimer = null
+    this._exiledPeers.clear()
+    this._pendingExileAdvance = false
 
     if (this.log.state.timeoutView < view) {
       this.log.saveState({ timeoutView: view })
@@ -943,6 +973,7 @@ class BftEngine {
         this.broadcast(msg)
       }, this.opts.retryMs)
       this._armViewTimer(this.opts.viewChangeTimeout)
+      this.onLeaderChanged()
       this.emitChange()
     }
   }
@@ -967,8 +998,11 @@ class BftEngine {
           highEntry: gossipEntry,
           commitQc: this._bestCommitQc(),
         })
-      } else if (this.commitQc && this.commitQc.view >= this.view) {
-        this.send(msg.from, { type: 'commit', syncQc: this.commitQc })
+      } else {
+        const bestQc = this._bestCommitQc()
+        if (bestQc && bestQc.view >= this.view) {
+          this.send(msg.from, { type: 'commit', syncQc: bestQc })
+        }
       }
       return
     }
@@ -998,6 +1032,114 @@ class BftEngine {
       return
     }
     this._recordTimeoutVote(msg.from, msg.view, highQc, highEntry, Buffer.from(util.asBuffer(msg.sig)))
+    // P-2 Option A: If an honest peer is exiled at timeout_view === this.view while this leader is sticky,
+    // help it catch up and schedule a rate-limited voluntary view advance so it rejoins view + 1 cleanly.
+    if (!this.stopped && this.state === LEADER && msg.view === this.view &&
+        msg.from !== this.id && this.commitView >= this.view) {
+      this._noteExiledPeer(msg.from, msg.commitQc ?? null)
+    }
+  }
+
+  _noteExiledPeer(from, peerCommitQc) {
+    if (!peerCommitQc || peerCommitQc.seq < this.commitSeq) {
+      this.send(from, {
+        type: 'heartbeat',
+        view: this.view,
+        commitSeq: this.commitSeq,
+        commitQc: this.commitQc,
+      })
+    }
+    const now = this.now
+    const existing = this._exiledPeers.get(from)
+    if (existing) {
+      existing.lastSeenMs = now
+      existing.count++
+    } else {
+      this._exiledPeers.set(from, { firstSeenMs: now, lastSeenMs: now, count: 1 })
+    }
+    this._scheduleExileCheck()
+  }
+
+  _scheduleExileCheck() {
+    if (this.stopped || this.state !== LEADER || this._exileAdvanceTimer !== null ||
+        this.log.state.timeoutView >= this.view) {
+      return
+    }
+    const grace = this.opts.viewTimeout * 2
+    const cooldown = this.opts.viewTimeout * 4
+    const now = this.now
+    let readyAt = Infinity
+    for (const [peer, info] of [...this._exiledPeers.entries()]) {
+      if (now - info.lastSeenMs >= grace) {
+        this._exiledPeers.delete(peer)
+        continue
+      }
+      const peerReadyAt = Math.max(info.firstSeenMs + grace, this._lastExileAdvanceMs + cooldown)
+      if (peerReadyAt < readyAt) { readyAt = peerReadyAt }
+    }
+    if (!Number.isFinite(readyAt)) { return }
+    const delay = Math.max(1, readyAt - now)
+    this._exileAdvanceTimer = this.executor.after(delay, () => {
+      this._exileAdvanceTimer = null
+      this._checkExileAdvance()
+    })
+  }
+
+  _checkExileAdvance() {
+    if (this.stopped || this.state !== LEADER || this.log.state.timeoutView >= this.view) { return }
+    const grace = this.opts.viewTimeout * 2
+    const cooldown = this.opts.viewTimeout * 4
+    const now = this.now
+    let hasPersistent = false
+    for (const [peer, info] of [...this._exiledPeers.entries()]) {
+      if (now - info.lastSeenMs >= grace) {
+        this._exiledPeers.delete(peer)
+        continue
+      }
+      if (info.count >= 2 && now - info.firstSeenMs >= grace) {
+        hasPersistent = true
+      }
+    }
+    if (!hasPersistent) {
+      this._scheduleExileCheck()
+      return
+    }
+    if (now - this._lastExileAdvanceMs < cooldown) {
+      this._scheduleExileCheck()
+      return
+    }
+    if (this.commitView < this.view || this.activeProposal !== null || !this.canVoluntaryViewAdvance()) {
+      this._pendingExileAdvance = true
+      this._exileAdvanceTimer = this.executor.after(this.opts.retryMs, () => {
+        this._exileAdvanceTimer = null
+        this._checkExileAdvance()
+      })
+      return
+    }
+    this._executeExileAdvance()
+  }
+
+  _executeExileAdvance() {
+    this._pendingExileAdvance = false
+    this._lastExileAdvanceMs = this.now
+    this._exiledPeers.clear()
+    const view = this.view
+    this.broadcast({ type: 'view_advance', view })
+    this.triggerVoluntaryViewAdvance(view)
+  }
+
+  _onViewAdvance(msg) {
+    if (!util.isView(msg.view) || msg.view >= util.MAX_INT) {
+      this._warnRpc(`view_advance from ${msg.from} has illegal view`)
+      return
+    }
+    if (msg.from !== util.leaderOf(this.nodes, msg.view)) {
+      this._warnRpc(`view_advance from non-leader ${msg.from} for view ${msg.view}`)
+      return
+    }
+    if (msg.view === this.view && this.log.state.timeoutView < this.view) {
+      this.triggerVoluntaryViewAdvance(msg.view)
+    }
   }
 
   _recordTimeoutVote(from, view, highQc, highEntry, sig) {
@@ -1128,6 +1270,10 @@ class BftEngine {
     this._cancelActiveProposal()
     this.executor.cancel(this.timeoutRetryTimer)
     this.timeoutRetryTimer = null
+    this.executor.cancel(this._exileAdvanceTimer)
+    this._exileAdvanceTimer = null
+    this._exiledPeers.clear()
+    this._pendingExileAdvance = false
     this.heartbeatAcks.clear()
     this.currentViewTimeouts.clear()
     for (const [id, v] of [...this.futureTimeouts.entries()]) {
@@ -1291,6 +1437,10 @@ class BftEngine {
       cid: null,
       timer: null,
     }
+    // S-4: Give multi-page backward catch-up a full viewTimeout window before timing out view.
+    if (targetQc.view >= this.view && this.log.state.timeoutView < this.view) {
+      this._armViewTimer(this.opts.viewTimeout)
+    }
     this._requestNextCatchupPage()
   }
 
@@ -1421,6 +1571,12 @@ class BftEngine {
     // Stream verified backward page straight into DB1's bft_catchup_stage table
     // so catch-up RAM stays strictly bounded at O(rpcMaxBytes) regardless of gap size!
     this.log.stageCatchupRows(accepted)
+    // S-10: Progress disproves prior forgot claims for earlier seq positions.
+    cu.forgotPeers.clear()
+    // S-4: Keep viewTimer alive while verified backward catch-up pages continue arriving.
+    if (this.log.state.timeoutView < this.view) {
+      this._armViewTimer(this.opts.viewTimeout)
+    }
     cu.expectedSeq = expSeq
     cu.expectedHash = expHash
 

@@ -85,6 +85,10 @@ class RepairEngine extends MonsterEngine {
     return this.donor !== null || this.localRepair !== null
   }
 
+  canVoluntaryViewAdvance() {
+    return !this.isRepairSessionActive()
+  }
+
   _cacheScrubPageCount(pageCount) {
     if (!Number.isInteger(pageCount) || pageCount < 1) { return }
     this.writeMetaOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1', [pageCount], 'cache scrub page count')
@@ -187,6 +191,7 @@ class RepairEngine extends MonsterEngine {
 
   nextControlEntryToPropose() {
     if (this.donor?.phase === PHASE_DRAINING) {
+      this._lastControlWasScrub = false
       this.donor.phase = PHASE_COMMITTING
       return wire.encodePayload({
         type: 'repair_begin',
@@ -205,6 +210,7 @@ class RepairEngine extends MonsterEngine {
         this.fatal(failed('scrub progress is corrupt', Err.MONSTER_CORRUPT))
         return null
       }
+      this._lastControlWasScrub = true
       this.scrubDue = false
       return encodeCmdEntry([], {
         scrub: { start, count: Math.min(this.scrub.pages, cycleEnd - start + 1), cycleEnd },
@@ -216,6 +222,11 @@ class RepairEngine extends MonsterEngine {
   onControlProposeRejected() {
     if (this.donor?.phase === PHASE_COMMITTING) {
       this.donor.phase = PHASE_DRAINING
+      return
+    }
+    if (this._lastControlWasScrub) {
+      this._lastControlWasScrub = false
+      this.scrubDue = true
     }
   }
 
@@ -463,13 +474,20 @@ class RepairEngine extends MonsterEngine {
     }
     transmit()
     this.executor.cancel(this.reportRetryTimer)
-    this.reportRetryTimer = this.executor.after(this.opts.retryMs * 4, () => {
-      if (this.localRepair === local && !local.reportAcked) { transmit() }
-      else {
-        this.executor.cancel(this.reportRetryTimer)
+    // P-6: Exponential backoff starting at retryMs*4 capped at bulkTimeout so multi-MiB
+    // repair_report frames do not flood outbound TCP queues.
+    let delay = this.opts.retryMs * 4
+    const maxDelay = Math.max(delay, Math.min(this.opts.rpcTimeout * 20, this.repair.repairTimeout))
+    const schedule = () => {
+      this.reportRetryTimer = this.executor.after(delay, () => {
         this.reportRetryTimer = null
-      }
-    }, this.opts.retryMs * 4)
+        if (this.stopped || this.localRepair !== local || local.reportAcked) { return }
+        transmit()
+        delay = Math.min(delay * 2, maxDelay)
+        schedule()
+      })
+    }
+    schedule()
   }
 
   _recordSignedReport(signedReport) {
@@ -586,19 +604,30 @@ class RepairEngine extends MonsterEngine {
       ...(advanceView !== null ? { advanceView } : {}),
     })
     this._releaseLocal(donor.session)
+    // P-1 / S-1: Single-nominee chaining — nominate at most ONE dissenting survivor per completed
+    // repair (preferring a non-leader dissenter first), and ONLY when >= quorum online survivors
+    // exist so fencing that nominee preserves cluster quorum (target + remaining survivors >= Q).
+    let nominee = null
     if (installed && donor.manifestQc && donor.dissenters.size > 0) {
-      // Notify remote dissenters before self-fencing so repair_release & peer nominees always flush first.
-      let selfDissented = false
-      for (const peerId of donor.dissenters) {
-        if (peerId === this.id) { selfDissented = true; continue }
-        this._notifyDissenter(donor, peerId)
+      const aliveSurvivors = new Set(donor.reports.keys())
+      for (const peer of this.replicas) {
+        if (peer !== donor.session.target) { aliveSurvivors.add(peer) }
       }
-      if (selfDissented) {
-        this._notifyDissenter(donor, this.id)
+      if (aliveSurvivors.size >= this.quorum) {
+        const remoteDissenters = [...donor.dissenters].filter((id) => id !== this.id).sort()
+        nominee = remoteDissenters.length > 0
+          ? remoteDissenters[0]
+          : (donor.dissenters.has(this.id) ? this.id : null)
       }
+    }
+    if (nominee !== null && nominee !== this.id) {
+      this._notifyDissenter(donor, nominee)
     }
     if (advanceView !== null && !this.stopped && !this.fatalError) {
       this.triggerVoluntaryViewAdvance(advanceView)
+    }
+    if (nominee === this.id && !this.stopped && !this.fatalError) {
+      this._notifyDissenter(donor, this.id)
     }
   }
 
@@ -869,9 +898,9 @@ class RepairEngine extends MonsterEngine {
     } catch (err) {
       const wrapped = Err.wrapError(err)
       this._repairErr(msg.from, msg.cid, wrapped)
-      // M-6: Fence corrupted donor immediately when its own DB1 bft_log fails verification!
+      // M-6 + S-9: Fence corrupted donor immediately when its own DB1 bft_log fails verification!
       if (Err.isCorruptionError(wrapped)) {
-        this._persistRepairState(Err.REPAIR_CORRUPT)
+        try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
         this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
       }
     }
@@ -898,9 +927,9 @@ class RepairEngine extends MonsterEngine {
     } catch (err) {
       const wrapped = Err.wrapError(err)
       this._repairErr(msg.from, msg.cid, wrapped)
-      // M-6: Fence corrupted donor immediately when its own DB2 page read hits corruption!
+      // M-6 + S-9: Fence corrupted donor immediately when its own DB2 page read hits corruption!
       if (Err.isCorruptionError(wrapped)) {
-        this._persistRepairState(Err.REPAIR_CORRUPT)
+        try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
         this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
       }
     }
