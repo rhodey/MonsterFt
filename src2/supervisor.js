@@ -102,6 +102,7 @@ class Supervisor extends EventEmitter {
       this._run = run
 
       const onError = (err) => {
+        if (run.stopWork !== null) { return }
         if (run.error === null) {
           run.error = Err.wrapError(err)
           node.stop()
@@ -197,9 +198,12 @@ class Supervisor extends EventEmitter {
     this._stopped = true
     this._wake?.()
     this._drainWork = Promise.resolve().then(async () => {
-      if (node && node.isOpen) { await node.drainCmd() }
-      if (run) { await this._stopRun(run) }
-      await this._loopWork
+      try {
+        if (node && node.isOpen) { await node.drainCmd() }
+      } finally {
+        if (run) { await this._stopRun(run) }
+        await this._loopWork
+      }
     })
     return this._drainWork
   }

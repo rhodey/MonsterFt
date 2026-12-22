@@ -216,8 +216,23 @@ class MonsterEngine extends BftEngine {
     }
     this.appliedSeq = seq
     this.appliedEntryHash = Buffer.from(entryHash)
+    this._pruneConsumedForwardSeqs()
+  }
+
+  _pruneConsumedForwardSeqs() {
+    if (this._consumedForwardSeqs.size === 0) { return }
+    if (this.forwarded.size === 0) {
+      this._consumedForwardSeqs.clear()
+      return
+    }
+    let minBase = null
+    for (const fwd of this.forwarded.values()) {
+      if (minBase === null || fwd.submittedCommitSeq < minBase) {
+        minBase = fwd.submittedCommitSeq
+      }
+    }
     for (const consumed of this._consumedForwardSeqs) {
-      if (consumed <= seq) { this._consumedForwardSeqs.delete(consumed) }
+      if (consumed <= minBase) { this._consumedForwardSeqs.delete(consumed) }
     }
   }
 
@@ -304,9 +319,19 @@ class MonsterEngine extends BftEngine {
     })
   }
 
+  onProposeRejected() {
+    if (this.leaderRequest && this.leaderRequest.view === this.view &&
+        this.leaderRequest.seq === this.commitSeq + 1n) {
+      this.commands.unshift(this.leaderRequest.request)
+      this.leaderRequest = null
+      return
+    }
+    this.onControlProposeRejected?.()
+  }
+
   // --- Retention & Drain ---
   // Retention never pauses for active repair sessions (operators size keepTarget
-  // to cover repair + post-repair catch-up so stalled repairs never grow DB1 unboundedly).
+  // to cover repair + post-repair catch-up).
   prune() {
     if (this.keep === null || this.log.begin < 0n ||
         this.pendingCommand !== null || this.pendingApply !== null) {
@@ -965,6 +990,7 @@ class MonsterEngine extends BftEngine {
 
     this.forwarded.delete(msg.cid)
     this._consumedForwardSeqs.add(msg.cmdSeq)
+    this._pruneConsumedForwardSeqs()
     this.executor.cancel(pending.timer)
     const clientSyncQc = {
       ...msg.syncQc,

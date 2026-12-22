@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'tape'
 import * as api from '../src2/index.js'
 import * as C from '../src2/crypto.js'
+import * as wire from '../src2/wire.js'
 import { ApplyRunner } from '../src2/apply.js'
 import { decodeEntry } from '../src2/monster.js'
 import { ProtocolStore, randomGeneration, databasePaths } from '../src2/storage.js'
@@ -345,6 +346,79 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
       await node2.close().catch(() => {})
       fs.rmSync(dir2, { recursive: true, force: true })
     }
+  } finally {
+    await node.close().catch(() => {})
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+  t.end()
+})
+
+test('C-2 & M-1: malformed-type RPC fuzzing across all handlers never crashes node; assertDepth guards nested Map/Set', async (t) => {
+  // M-1: wire.encodePayload enforces MAX_DEPTH on nested Maps and Sets!
+  let deepMap = new Map()
+  let cur = deepMap
+  for (let i = 0; i < 140; i++) {
+    const next = new Map()
+    cur.set('k', next)
+    cur = next
+  }
+  t.throws(() => wire.encodePayload(deepMap), (err) => err.code === api.ErrorCodes.FRAME_CORRUPT, 'M-1: deeply nested Map throws FRAME_CORRUPT')
+
+  let deepSet = new Set()
+  let curSet = deepSet
+  for (let i = 0; i < 140; i++) {
+    const next = new Set()
+    curSet.add(next)
+    curSet = next
+  }
+  t.throws(() => wire.encodePayload(deepSet), (err) => err.code === api.ErrorCodes.FRAME_CORRUPT, 'M-1: deeply nested Set throws FRAME_CORRUPT')
+
+  // C-2: Fuzz every RPC handler on a live MonsterNode with wrong-type fields (numbers/strings/nulls/objects) -> ZERO fatal errors!
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-fuzz-'))
+  const peers = {}
+  const kps = []
+  for (let i = 0; i < 4; i++) {
+    const kp = api.generateKeyPair(Buffer.alloc(32, i + 71))
+    peers[`n${i}`] = kp.publicKey
+    kps.push(kp)
+  }
+  const { pubKeys } = C.normalizePeers(peers)
+  const cid = C.clusterId(pubKeys)
+  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'n0'), () => {}, {
+    firstEver: true, walCheckpoint: false, tickInterval: 10,
+  })
+  const errors = []
+  node.on('error', (err) => errors.push(err))
+  node.on('warn', () => {})
+  try {
+    await node.open()
+    const fuzzMsgs = [
+      { from: 'n1', type: 'propose', view: 0n, seq: 1n, entryView: 0n, prevHash: 123, prevDigest: 'x', entryHash: [], entry: 456, lockQc: 99 },
+      { from: 'n1', type: 'prepare_vote', view: 0n, seq: 1n, entryHash: 123, sig: 456 },
+      { from: 'n1', type: 'prepare', prepareQc: { kind: 'prepare', view: 0n, seq: 1n, prevHash: 1, prevDigest: 2, entryHash: 3, signatures: [['n0', 123], ['n1', 456], ['n2', 789]] } },
+      { from: 'n1', type: 'sync_vote', view: 0n, seq: 1n, entryHash: Buffer.alloc(16), localDigest: Buffer.alloc(16), sig: 123 },
+      { from: 'n1', type: 'commit', syncQc: { kind: 'sync', view: 0n, seq: 1n, entryHash: Buffer.alloc(16), localDigest: Buffer.alloc(16), signatures: [['n0', 123], ['n1', 'x'], ['n2', {}]] } },
+      { from: 'n1', type: 'timeout', view: 0n, highQc: null, highEntry: 123, sig: 123 },
+      { from: 'n1', type: 'new_view', view: 1n, timeoutQc: { kind: 'timeout', view: 0n, highQc: null, votes: [['n0', null, 123], ['n1', null, 456], ['n2', null, 789]] } },
+      { from: 'n1', type: 'heartbeat', view: 0n, commitSeq: 0n, commitQc: 123 },
+      { from: 'n1', type: 'no_quorum', proof: { kind: 'no_quorum', view: 0n, seq: 1n, entryHash: Buffer.alloc(16), prepareQc: 123, votes: [['n0', Buffer.alloc(16), 999]] } },
+      { from: 'n1', type: 'forward', cid: 1n, view: 0n, items: [123] },
+      { from: 'n1', type: 'forward_ack', cid: 1n, view: 0n, cmdSeq: 1n, syncQc: 123 },
+      { from: 'n1', type: 'repair_request', cid: 1n, view: 0n, attempt: 'a'.repeat(32), repairPages: 4, sig: 123 },
+      { from: 'n1', type: 'repair_forward', target: 'n3', view: 0n, attempt: 'a'.repeat(32), repairPages: 4, sig: 123 },
+      { from: 'n1', type: 'repair_report', cid: 1n, session: { seq: 1n, hash: null }, report: { from: 'n1', sig: 123 } },
+      { from: 'n1', type: 'repair_nominee', session: { seq: 1n, hash: null }, boundarySyncQc: 123, manifestQc: {} },
+      { from: 'n1', type: 'repair_installed', cid: 1n, session: 123, blankDisk: true },
+      { from: 'n1', type: 'repair_release', cid: 1n, session: 123, advanceView: 'bad' },
+      { from: 'n1', type: 'repair_read_db1_log', cid: 1n, session: 123, toSeq: 1n, maxEntries: 10, maxBytes: 1000 },
+      { from: 'n1', type: 'repair_read_db2', cid: 1n, session: 123, group: 0 },
+    ]
+    for (const msg of fuzzMsgs) {
+      node.onReceive(C.encodeSignedFrame(msg, kps[1].secretKey, cid))
+    }
+    await new Promise((r) => setTimeout(r, 50))
+    t.equal(errors.length, 0, 'C-2: ZERO fatal crashes across all 19 malformed-type RPC fuzz packets')
+    t.equal(node.isOpen, true, 'C-2: node stayed completely healthy and open after malformed-type fuzzing')
   } finally {
     await node.close().catch(() => {})
     fs.rmSync(dir, { recursive: true, force: true })

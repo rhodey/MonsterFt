@@ -32,7 +32,10 @@ try {
             Atomics.store(state, 1, 0)
             break
           }
-          if (next.log <= prevLog) { break }
+          if (next.log <= prevLog) {
+            converged = true
+            break
+          }
           const delta = next.log - prevLog
           prevLog = next.log
           if (delta <= CONVERGE_DELTA_FRAMES) {

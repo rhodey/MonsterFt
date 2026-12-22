@@ -39,11 +39,17 @@ function normalizeRepairOptions(opts = {}) {
   return { repairPages, repairTimeout }
 }
 
+const isAttemptSession = (s) => Boolean(
+  s && typeof s === 'object' &&
+  typeof s.target === 'string' && typeof s.leader === 'string' &&
+  util.isAttempt(s.attempt) && util.isView(s.view),
+)
+
 const attemptKey = (session) => JSON.stringify([
   session.target, session.attempt, session.leader, String(session.view),
 ])
 
-const sameAttempt = (a, b) => Boolean(a && b && attemptKey(a) === attemptKey(b))
+const sameAttempt = (a, b) => Boolean(isAttemptSession(a) && isAttemptSession(b) && attemptKey(a) === attemptKey(b))
 
 const sameSession = (a, b) => Boolean(
   sameAttempt(a, b) &&

@@ -15,6 +15,9 @@ import {
   openDb1LogWriter,
   writeRepairMarker,
   removeRepairMarker,
+  writeInstalledMarker,
+  readInstalledMarker,
+  removeInstalledMarker,
   readPreservedBftState,
   finalizeRepair,
 } from '../src2/repair/repair-pages.js'
@@ -191,7 +194,7 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       corruptLogDb.close()
       const rdb1Bad = new RepairDb1(blankPaths.db1)
       let logCorruptErr = null
-      const badSession = { attempt: Buffer.alloc(32, 3), leader: 'n0', target: 'n3', view: 4n, seq: 1n, hash: h1 }
+      const badSession = { attempt: '3'.repeat(32), leader: 'n0', target: 'n3', view: 4n, seq: 1n, hash: h1 }
       try {
         rdb1Bad.pin(badSession, genBlank)
         rdb1Bad.readLog(badSession, 1n, 10, 1024 * 1024)
@@ -283,6 +286,35 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       t.equal(checkedStore.log.state.currentView, 4n, 'C-12 #3: finalizeRepair discarded unjustified preservedState(999999) and fell back to boundaryView=4')
       t.equal(checkedStore.log.state.timeoutView, 4n, 'C-12 #3: finalizeRepair safely set timeoutView=4 after discarding invalid preservedState')
       checkedStore.close()
+
+      // 7) M-4: finalizeRepair preserves justifyTimeoutQc into last_timeout_qc when keeping currentView > boundaryView!
+      const presLogM4 = openDb1LogWriter(baseBlank)
+      presLogM4.writeBatch([db1Rows[1], db1Rows[0]])
+      presLogM4.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: preserved,
+        pubKeys,
+        quorum: 3,
+      })
+      const m4Store = new ProtocolStore(baseBlank)
+      m4Store.open()
+      t.equal(m4Store.log.state.currentView, 5n, 'M-4: finalizeRepair preserved currentView=5 > boundaryView=4')
+      t.equal(m4Store.log.state.lastTimeoutQc?.view, 4n, 'M-4: finalizeRepair persisted justifyTimeoutQc(4) into last_timeout_qc')
+      m4Store.close()
+
+      // 8) M-4: Installed marker write/read/remove round-trip!
+      const instSession = { attempt: 'b'.repeat(32), leader: 'n0', target: 'n3', view: 4n, seq: 1n, hash: h1, blankDisk: true }
+      writeInstalledMarker(baseBlank, instSession)
+      const readInst = readInstalledMarker(baseBlank)
+      t.equal(readInst?.blankDisk, true, 'M-4: readInstalledMarker restored blankDisk=true')
+      t.equal(readInst?.attempt, instSession.attempt, 'M-4: readInstalledMarker restored session.attempt')
+      t.equal(util.asBuffer(readInst?.hash)?.equals(h1), true, 'M-4: readInstalledMarker restored session.hash')
+      removeInstalledMarker(baseBlank)
+      t.equal(readInstalledMarker(baseBlank), null, 'M-4: removeInstalledMarker removed marker cleanly')
     } finally {
       imgA2.close()
       imgB2.close()

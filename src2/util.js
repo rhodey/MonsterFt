@@ -44,9 +44,9 @@ class BoundedSet {
 
 const asBuffer = (bytes) => {
   if (bytes === null || bytes === undefined) { return null }
-  return Buffer.isBuffer(bytes)
-    ? bytes
-    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (Buffer.isBuffer(bytes)) { return bytes }
+  if (!(bytes instanceof Uint8Array)) { return null }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
 // XXH3-128, seed zero, canonical big-endian 16-byte Buffer output.

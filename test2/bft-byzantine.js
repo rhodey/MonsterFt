@@ -334,3 +334,50 @@ test('bft byzantine: P-1 rejects withheld highEntry in Timeout/NewView; C-7 reje
   }
   t.end()
 })
+
+test('bft byzantine: C-1 _onHeartbeat rejects commitSeq=-1 with forged 0-sig commitQc (no MAX_INT brick, no 0-sig split-brain)', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c.start()
+    const n0 = c.instances.get('n0')
+    const n1 = c.instances.get('n1')
+    const prevHash = n0.engine.log.get(0n).entryHash
+
+    // Exploit 1: 1-packet MAX_INT permanent brick via heartbeat(view=MAX_INT, commitSeq=-1n, forged commitQc)!
+    const maxLdr = util.leaderOf(c.nodes, util.MAX_INT)
+    const beforeWarns = n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({
+        type: 'heartbeat',
+        from: maxLdr,
+        view: util.MAX_INT,
+        commitSeq: -1n,
+        commitQc: { kind: 'sync', view: util.MAX_INT, seq: -1n, entryHash: prevHash, localDigest: null, signatures: [] },
+      })
+    }))
+    t.equal(n1.engine.view, 0n, 'C-1: heartbeat(MAX_INT, commitSeq=-1) did NOT brick node at view=MAX_INT')
+    t.ok(
+      n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length > beforeWarns,
+      'C-1: heartbeat(MAX_INT) emitted RPC_ILLEGAL warning',
+    )
+
+    // Exploit 2: 0-signature split-brain commit via propose("EVIL") + heartbeat(view=0, commitSeq=-1n, commitQc={seq:1, signatures:[]})!
+    const evilEntry = Buffer.from('EVIL-FORK')
+    const evilHash = C.entryHash(1n, 0n, prevHash, ZERO_HASH, evilEntry)
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({
+        type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+        prevHash, prevDigest: ZERO_HASH, entry: evilEntry, entryHash: evilHash,
+        parentQc: n0.engine.commitQc, newView: null,
+      })
+      n1.engine.onMessage({
+        type: 'heartbeat', from: 'n0', view: 0n, commitSeq: -1n,
+        commitQc: { kind: 'sync', view: 0n, seq: 1n, entryHash: evilHash, localDigest: null, signatures: [] },
+      })
+    }))
+    t.equal(n1.engine.commitSeq, 0n, 'C-1: 0-signature commitQc with commitSeq=-1 did NOT commit EVIL entry!')
+  } finally {
+    c.close()
+  }
+  t.end()
+})

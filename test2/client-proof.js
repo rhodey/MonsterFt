@@ -314,3 +314,59 @@ test('client-proof: C-5 concurrent identical forwarded appends cannot reuse the 
     await cluster.closeAll()
   }
 })
+
+test('client-proof: H-2 consumed forward cmdSeq is retained across appliedSeq advance while older forward is still pending', async (t) => {
+  const cluster = makeCluster(4, batchApply, { appendTimeout: 600 })
+  try {
+    await cluster.openAll()
+    await cluster.nodes.get('n0').awaitLeader(true)
+    const n0 = cluster.nodes.get('n0')
+    const n1 = cluster.nodes.get('n1')
+    await n1.awaitLeader(true)
+    const warns = []
+    n1.on('warn', (err) => warns.push(err))
+
+    const dupItem = Buffer.from(JSON.stringify({ id: 70, name: 'h2-dup' }))
+    const fwdCids = []
+    let firstAck = null
+    cluster.setIntercept((from, to, msg) => {
+      if (from === 'n1' && to === 'n0' && msg.type === 'forward') {
+        fwdCids.push(msg.cid)
+        if (fwdCids.length === 2) { return false } // drop 2nd forward so pB remains pending at submittedCommitSeq=0
+      }
+      if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !firstAck) {
+        firstAck = msg
+      }
+      return true
+    })
+
+    const pA = n1.append(dupItem)
+    const pB = n1.append(dupItem)
+    const [seqA] = await pA
+    t.equal(seqA, 1n, 'H-2: first concurrent forward committed at seq 1')
+
+    // Commit an independent command directly on leader n0 at seq 2 and wait for n1.appliedSeq >= 2n!
+    // Previously _pruneConsumedForwardSeqs pruned <= appliedSeq (wiping seq 1!), enabling replay onto pB.
+    const [seq2] = await n0.append(Buffer.from(JSON.stringify({ id: 71, name: 'advance-applied' })))
+    t.equal(seq2, 2n, 'H-2: independent write committed at seq 2')
+    const deadline = Date.now() + 3_000
+    while (n1.engine.appliedSeq < 2n && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    t.ok(n1.engine.appliedSeq >= 2n, 'H-2: n1 advanced appliedSeq >= 2 while pB is still pending')
+
+    // Now replay firstAck (cmdSeq = 1) onto pB's cid — MUST still be rejected with QC_INVALID!
+    n1.onReceive(C.encodeSignedFrame({ ...firstAck, cid: fwdCids[1] }, cluster.keys.get('n0').secretKey, cluster.cid))
+
+    let errB = null
+    try {
+      await pB
+    } catch (err) {
+      errB = err
+    }
+    t.equal(errB?.code, Err.APPEND_TIMEOUT, 'H-2: pB rejected replayed seq 1 SyncQC even after appliedSeq advanced to 2')
+    t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'H-2: replayed cmdSeq emitted QC_INVALID')
+  } finally {
+    await cluster.closeAll()
+  }
+})

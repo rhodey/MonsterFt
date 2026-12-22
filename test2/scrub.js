@@ -164,6 +164,26 @@ test('scrub: command cadence runs DB2 scrubs and detects silent cold-page bit-fl
     await sleep(50)
     t.equal(n1Warns.some((w) => w.code === Err.RPC_ILLEGAL), true, 'C-8: rejected scrub with unbounded cycleEnd=0xfffffffe on cycle start')
     t.equal(n1.isOpen, true, 'C-8: honest replica stayed open after rejecting illegal scrub cycleEnd')
+
+    // H-3: Byzantine leader trying to suppress cold DB2 scrubbing with cycleEnd=1 or count=1 MUST be rejected with RPC_ILLEGAL!
+    const warnsBeforeH3 = n1Warns.filter((w) => w.code === Err.RPC_ILLEGAL).length
+    const sendScrub = (scrubObj) => {
+      const rawScrub = wire.encodePayload({ type: 'cmd', items: [], scrub: scrubObj })
+      const h = C.entryHash(nextSeq, leader.view, prevHash, prevDigest, rawScrub)
+      n1.onReceive(C.encodeSignedFrame({
+        type: 'propose', from: leader.id, view: leader.view, seq: nextSeq, entryView: leader.view,
+        prevHash, prevDigest, entry: rawScrub, entryHash: h,
+        parentQc: leader.engine.commitQc, newView: null,
+      }, cluster.keys.get(leader.id).secretKey, cid))
+    }
+    sendScrub({ start: 1, count: 1, cycleEnd: 1 }) // cycleEnd suppression
+    sendScrub({ start: 1, count: 1, cycleEnd: n1.applyRunner.pageCount() }) // count=1 crawl when scrubPages=2
+    await sleep(50)
+    t.ok(
+      n1Warns.filter((w) => w.code === Err.RPC_ILLEGAL).length >= warnsBeforeH3 + 2,
+      'H-3: rejected both cycleEnd=1 scrub suppression AND undersized count=1 crawl with RPC_ILLEGAL',
+    )
+    t.equal(n1.isOpen, true, 'H-3: honest replica stayed healthy')
   } finally {
     await cluster.closeAll()
   }

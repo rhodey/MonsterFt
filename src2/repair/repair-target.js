@@ -12,6 +12,8 @@ import {
   openDb1LogWriter,
   writeRepairMarker,
   removeRepairMarker,
+  writeInstalledMarker,
+  removeInstalledMarker,
   readPreservedBftState,
   finalizeRepair,
 } from './repair-pages.js'
@@ -39,6 +41,7 @@ class RepairTarget {
     this.attempt = crypto.randomUUID()
     this.session = null
     this.admission = null
+    this.installing = false
     this.blankDisk = false
     this.observedView = -1n
     this.active = true
@@ -121,7 +124,14 @@ class RepairTarget {
     }
     const session = this.session ?? this.admission
     if (session && this.observedView > session.view) {
-      this.close(fail('repair view changed', Err.VIEW_DIFF))
+      if (this.installing) {
+        this.close(fail('repair view changed', Err.VIEW_DIFF))
+      } else {
+        // Pre-install view change: cancel in-flight requests with VIEW_DIFF so run() can re-admit seamlessly!
+        const viewErr = fail('repair view changed', Err.VIEW_DIFF)
+        for (const req of [...this.requests.values()]) { req.finish(viewErr) }
+        for (const finish of [...this.waiters]) { finish(viewErr) }
+      }
       return
     }
     if (!util.isCid(msg.cid)) { return }
@@ -228,8 +238,32 @@ class RepairTarget {
     })
   }
 
+  _escalateRepairRequest(view, leader, pendingStatus = false) {
+    const sig = C.signRepairRequest(view, this.attempt, this.settings.repairPages, this.node.secretKey, this.node.clusterId)
+    for (const peer of this.node.nodes) {
+      if (peer === this.node.id || peer === leader) { continue }
+      try {
+        const frame = C.encodeSignedFrame({
+          from: this.node.id,
+          type: 'repair_request',
+          cid: this.nextRpcCid(),
+          view,
+          attempt: this.attempt,
+          repairPages: this.settings.repairPages,
+          sig,
+          escalate: true,
+          pendingStatus,
+        }, this.node.secretKey, this.node.clusterId)
+        Promise.resolve(this.node._send(peer, frame)).catch(noop)
+      } catch {}
+    }
+  }
+
   async admit() {
     const peers = this.node.nodes.filter((id) => id !== this.node.id)
+    const escalateDelay = Math.max(this.rpcTimeout * 2, this.node.opts.viewTimeout ?? 1_500)
+    let stalledView = null
+    let stalledSince = 0
     while (true) {
       this.checkActive()
       const responses = await this._discoverPeers(peers)
@@ -271,6 +305,10 @@ class RepairTarget {
 
       for (const { view, leader } of sorted) {
         if (view < this.observedView) { continue }
+        if (stalledView !== view) {
+          stalledView = view
+          stalledSince = Date.now()
+        }
         try {
           const sig = C.signRepairRequest(view, this.attempt, this.settings.repairPages, this.node.secretKey, this.node.clusterId)
           const reply = await this.requestOnce(leader, 'repair_request', {
@@ -289,6 +327,10 @@ class RepairTarget {
           if (![Err.NOT_LEADER, Err.VIEW_DIFF, Err.NOT_COMMIT, Err.REPAIR_BUSY, Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code)) {
             throw err
           }
+          // P-3 Option A: If sticky leader drops repair_request past grace, escalate signed request to all peers.
+          if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err.code) && Date.now() - stalledSince >= escalateDelay) {
+            this._escalateRepairRequest(view, leader, false)
+          }
         }
       }
       await this.wait()
@@ -297,17 +339,30 @@ class RepairTarget {
 
   async awaitManifest(admission) {
     const peers = this.node.nodes.filter((id) => id !== this.node.id && id !== admission.leader)
-    const rediscoverInterval = Math.max(this.rpcTimeout * 4, 2_000)
-    let lastRediscover = Date.now()
+    const viewTimeout = this.node.opts.viewTimeout ?? 1_500
+    const rediscoverInterval = Math.max(this.rpcTimeout * 2, Math.min(viewTimeout, 2_000))
+    const escalateDelay = Math.max(this.rpcTimeout * 2, viewTimeout)
+    const startedAt = Date.now()
+    let lastRediscover = startedAt
+    let lastEscalate = 0
     while (true) {
+      if (this.observedView > admission.view) {
+        throw fail('repair view changed', Err.VIEW_DIFF)
+      }
       const reply = await this.request(admission.leader, 'repair_status', {
         attempt: this.attempt,
         view: admission.view,
       })
       if (reply.pending === true) {
+        const now = Date.now()
+        // P-3 Option A: If leader keeps returning pending: true, escalate signed repair_request to all replicas!
+        if (peers.length > 0 && now - startedAt >= escalateDelay && now - lastEscalate >= rediscoverInterval) {
+          lastEscalate = now
+          this._escalateRepairRequest(admission.view, admission.leader, true)
+        }
         // C-6: Periodically probe peers while pending so a stale ex-leader cannot trap us until repairTimeout!
-        if (peers.length > 0 && Date.now() - lastRediscover >= rediscoverInterval) {
-          lastRediscover = Date.now()
+        if (peers.length > 0 && now - lastRediscover >= rediscoverInterval) {
+          lastRediscover = now
           const responses = await this._discoverPeers(peers)
           this.checkActive()
           for (const r of responses) {
@@ -513,11 +568,16 @@ class RepairTarget {
   async install(inventory, manifest) {
     const { db1Donors, db2, boundary, boundarySyncQc, scrubMeta } = manifest
     this.checkActive()
-    const preservedState = readPreservedBftState(this.settings.databasePath, {
-      pubKeys: this.node.pubKeys,
-      quorum: this.node.quorum,
-      boundaryView: boundarySyncQc.view,
-    })
+    this.installing = true
+    // M-4 Option A: Never trust bft_state from a disk that failed with REPAIR_CORRUPT (PRAGMA quick_check
+    // does not checksum row contents); force blank-disk safe timeout_view = boundarySyncQc.view + view bump!
+    const preservedState = this.settings.reason?.code === Err.REPAIR_CORRUPT
+      ? null
+      : readPreservedBftState(this.settings.databasePath, {
+        pubKeys: this.node.pubKeys,
+        quorum: this.node.quorum,
+        boundaryView: boundarySyncQc.view,
+      })
     this.blankDisk = preservedState === null
     writeRepairMarker(this.settings.databasePath, {
       session: this.session,
@@ -568,6 +628,9 @@ class RepairTarget {
       quorum: this.node.quorum,
     }, options)
     this.checkActive()
+    const installedSession = { ...this.session, blankDisk: this.blankDisk }
+    // M-4: Persist .installed marker BEFORE removing .repair so a crash before open() still notifies leader!
+    writeInstalledMarker(this.settings.databasePath, installedSession)
     this.close()
     removeRepairMarker(this.settings.databasePath)
   }
@@ -575,9 +638,24 @@ class RepairTarget {
   async run() {
     let invPromise = null
     try {
-      const admission = await this.admit()
-      invPromise = this.localInventory()
-      const [inventory, manifest] = await Promise.all([invPromise, this.awaitManifest(admission)])
+      let inventory = null
+      let manifest = null
+      while (true) {
+        const admission = await this.admit()
+        if (invPromise === null) { invPromise = this.localInventory() }
+        try {
+          [inventory, manifest] = await Promise.all([invPromise, this.awaitManifest(admission)])
+          break
+        } catch (err) {
+          if (this.active && [Err.VIEW_DIFF, Err.NOT_LEADER].includes(err?.code)) {
+            this.admission = null
+            this.session = null
+            await this.wait()
+            continue
+          }
+          throw err
+        }
+      }
       await this.install(inventory, manifest)
       return { ...this.session, blankDisk: this.blankDisk }
     } catch (err) {
@@ -611,7 +689,7 @@ class RepairInstalled {
     this.active = true
     this._onChange = (st) => {
       if (st.view > session.view || (st.view === session.view && st.leader !== null && st.leader !== session.leader)) {
-        this.close()
+        this.close(true)
       }
     }
   }
@@ -653,24 +731,27 @@ class RepairInstalled {
     try { msg = C.decodeSignedFrame(frame, this.node.pubKeys) } catch { return false }
     if (msg.cid !== this.cid || msg.from !== this.session.leader) { return false }
     if (msg.type === 'repair_ack') {
-      this.close()
+      this.close(true)
       return true
     }
     if (msg.type === 'repair_err') {
       const code = (msg.error ?? msg).code
-      if ([Err.NOT_LEADER, Err.VIEW_DIFF, Err.REPAIR_FAILED].includes(code)) { this.close() }
+      if ([Err.NOT_LEADER, Err.VIEW_DIFF, Err.REPAIR_FAILED].includes(code)) { this.close(true) }
       else { this.retry() }
       return true
     }
     return false
   }
 
-  close() {
+  close(completed = false) {
     if (!this.active) { return }
     this.active = false
     this.cid = null
     clearTimeout(this.timer)
     this.node.removeListener('change', this._onChange)
+    if (completed) {
+      try { removeInstalledMarker(this.node.databasePath) } catch {}
+    }
   }
 }
 

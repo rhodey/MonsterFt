@@ -458,3 +458,83 @@ test('bft view-change: P-3 timed-out replica ignores Prepare(v) & never signs Sy
   }
   t.end()
 })
+
+test('bft view-change: H-4 lagging node carries justifying commitQc in gossiped new_view; M-5 _onPropose passes matchedEntry & catchup clears stale pendingNewView', (t) => {
+  // 1. H-4: N=7, Q=5. n0..n4 commit seq 1 (highQc = PrepareQC(0,1), commitQc = SyncQC(0,1)) while n5 & n6 lag at commitSeq=0.
+  //    n0..n4 time out of view 0 with highEntry=null + commitQc=SyncQC(0,1); n5 forms TimeoutQC(0) and gossips new_view to n6!
+  const c = createBftCluster(7, { viewTimeout: 1_000 })
+  try {
+    c.start()
+    c.isolated.add('n5')
+    c.isolated.add('n6')
+    const ldr = c.leader()
+    ldr.store.inTransaction(() => ldr.executor.run(c.now, () => ldr.engine.proposeEntry(Buffer.from('committed-seq-1'))))
+    c.stepAll(10)
+    t.equal(ldr.engine.commitSeq, 1n, 'H-4: n0..n4 committed seq 1')
+    const sqc1 = ldr.engine.commitQc
+    const pqc1 = ldr.engine.lockedQc
+    const n5 = c.instances.get('n5')
+    const n6 = c.instances.get('n6')
+    t.equal(n5.engine.commitSeq, 0n, 'H-4: n5 lags at seq 0')
+    t.equal(n6.engine.commitSeq, 0n, 'H-4: n6 lags at seq 0')
+
+    // Deliver Q=5 valid Timeout(0) votes from n0..n4 (carrying highQc=pqc1, highEntry=null, commitQc=sqc1) directly to n5!
+    c.isolated.delete('n5')
+    c.isolated.delete('n6')
+    c.queue.length = 0
+    const n6WarnsBefore = n6.events.filter((e) => e.type === 'warn' && e.payload?.code === 10013 /* RPC_ILLEGAL */).length
+    for (const id of ['n0', 'n1', 'n2', 'n3', 'n4']) {
+      const sig = C.signTimeoutVote(0n, pqc1, c.secrets.get(id), c.cid)
+      n5.store.inTransaction(() => n5.executor.run(c.now, () => {
+        n5.engine.onMessage({ type: 'timeout', from: id, view: 0n, highQc: pqc1, highEntry: null, commitQc: sqc1, sig })
+      }))
+    }
+    t.equal(n5.engine.view, 1n, 'H-4: lagging n5 completed TimeoutQC(0) and entered view 1')
+    t.equal(n5.engine._bestCommitQc()?.seq, 1n, 'H-4: n5 retained highestSeenCommitQc(1) for gossip')
+
+    // Step queued messages (including n5's gossiped new_view to n6!)
+    c.stepAll(10)
+    t.equal(n6.engine.view, 1n, 'H-4: lagging n6 accepted n5 gossiped new_view cleanly!')
+    t.equal(
+      n6.events.filter((e) => e.type === 'warn' && e.payload?.code === 10013 /* RPC_ILLEGAL */).length,
+      n6WarnsBefore,
+      'H-4: zero RPC_ILLEGAL warnings on lagging n6 when receiving gossiped new_view',
+    )
+  } finally {
+    c.close()
+  }
+
+  // 2. M-5: _onPropose receiving msg matching validNewView.highQc preserves matchedEntry in _enterView!
+  const c2 = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c2.start()
+    const n0 = c2.instances.get('n0')
+    const n3 = c2.instances.get('n3')
+    const prevHash = n0.engine.log.get(0n).entryHash
+    const prevDigest = Buffer.alloc(16)
+    const payload = Buffer.from('matched-entry-m5')
+    const h1 = C.entryHash(1n, 0n, prevHash, prevDigest, payload)
+    const pqc1 = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h1, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c2.secrets.get('n0'), c2.cid)],
+      ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c2.secrets.get('n1'), c2.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c2.secrets.get('n2'), c2.cid)],
+    ]))
+    const tqc0 = C.buildTimeoutQc(0n, [
+      ['n0', C.highQcRef(pqc1), C.signTimeoutVote(0n, pqc1, c2.secrets.get('n0'), c2.cid)],
+      ['n1', null, C.signTimeoutVote(0n, null, c2.secrets.get('n1'), c2.cid)],
+      ['n2', null, C.signTimeoutVote(0n, null, c2.secrets.get('n2'), c2.cid)],
+    ], pqc1)
+    n3.store.inTransaction(() => n3.executor.run(c2.now, () => {
+      n3.engine.onMessage({
+        type: 'propose', from: 'n1', view: 1n, seq: 1n, entryView: 0n,
+        prevHash, prevDigest, entry: payload, entryHash: h1,
+        parentQc: n0.engine.commitQc, newView: tqc0,
+      })
+    }))
+    t.equal(n3.engine.view, 1n, 'M-5: n3 entered view 1 via propose')
+    t.ok(n3.engine.lastHighEntry?.entry.equals(payload), 'M-5: _onPropose passed matchedEntry into _enterView instead of null')
+  } finally {
+    c2.close()
+  }
+  t.end()
+})

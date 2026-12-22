@@ -12,6 +12,7 @@ import { LEADER, REPLICA } from './bft.js'
 import { readDb2Range } from './dbpage.js'
 import { RepairEngine } from './repair/repair-engine.js'
 import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
+import { readInstalledMarker } from './repair/repair-pages.js'
 import * as utilr from './repair/utilr.js'
 import { WalCheckpointer, configureManagedWal } from './wal/checkpoint.js'
 
@@ -251,7 +252,7 @@ class MonsterNode extends EventEmitter {
     if (this._openWork !== null) { return this._openWork }
     this._opening = true
 
-    this._openWork = Promise.resolve().then(() => {
+    this._openWork = Promise.resolve().then(async () => {
       try {
         this._openSync()
       } catch (err) {
@@ -260,21 +261,25 @@ class MonsterNode extends EventEmitter {
           ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
           : wrapped
         this._fatal(finalErr)
-        // C-12: Release any partially opened SQLite handles on startup failure.
+        // M-3: Await async resource cleanup on startup failure so an immediate repair() never races WAL workers.
+        const closes = []
         if (this._db1Checkpointer) {
           const cp = this._db1Checkpointer
           this._db1Checkpointer = null
-          cp.close().catch(noop)
+          closes.push(cp.close().catch(noop))
         }
         if (this.applyRunner) {
           const ar = this.applyRunner
           this.applyRunner = null
-          ar.close().catch(noop)
+          closes.push(ar.close().catch(noop))
         }
         if (this.store) {
           const st = this.store
           this.store = null
           try { st.close() } catch {}
+        }
+        if (closes.length > 0) {
+          await Promise.allSettled(closes)
         }
         throw finalErr
       }
@@ -393,6 +398,13 @@ class MonsterNode extends EventEmitter {
     this._runTurn({ type: 'start' })
     if (this._stopped) {
       throw this._shutdownError ?? nodeClosed()
+    }
+    // M-4: Recover pending repair_installed notification across crash between removeRepairMarker and open().
+    if (this._repairSession === null) {
+      const persisted = readInstalledMarker(this.databasePath)
+      if (persisted && persisted.target === this.id) {
+        this._repairSession = persisted
+      }
     }
     if (this._repairSession !== null) {
       this._repairInstalled = new RepairInstalled(this, this._repairSession, this.opts)
@@ -553,21 +565,27 @@ class MonsterNode extends EventEmitter {
       if (this._stopped) { break }
       this._sendFrame(to, msg, frameCache)
     }
-    for (const warnErr of turn.warns) {
-      this._emitSafe('warn', warnErr)
-    }
-    for (const [clientId, err, payload] of turn.clientReplies) {
-      this._settleClient(clientId, err, payload)
-    }
     if (turn.fatalError) {
-      // C-11: Transition stopped/repairNeeded state BEFORE dispatching final sync events
-      // so listeners never observe stale isOpen=true / repairNeeded=false on a fatal node.
+      // C-11 + M-3: Transition stopped/repairNeeded state BEFORE dispatching warns, clientReplies,
+      // and final sync events so listeners never observe stale isOpen=true / repairNeeded=false.
       const fatalErr = this._stopFatal(turn.fatalError)
+      for (const warnErr of turn.warns) {
+        this._emitSafe('warn', warnErr)
+      }
+      for (const [clientId, err, payload] of turn.clientReplies) {
+        this._settleClient(clientId, err, payload)
+      }
       for (const [type, payload] of turn.events) {
         this._dispatchEvent(type, payload)
       }
       if (fatalErr) { this._emitSafe('error', fatalErr) }
       return
+    }
+    for (const warnErr of turn.warns) {
+      this._emitSafe('warn', warnErr)
+    }
+    for (const [clientId, err, payload] of turn.clientReplies) {
+      this._settleClient(clientId, err, payload)
     }
     for (const [type, payload] of turn.events) {
       this._dispatchEvent(type, payload)

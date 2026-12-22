@@ -29,6 +29,17 @@ function assertDepth(value, depth = 0, code = Err.FRAME_CORRUPT) {
     for (let i = 0; i < value.length; i++) { assertDepth(value[i], depth + 1, code) }
     return
   }
+  if (value instanceof Map) {
+    for (const [k, v] of value.entries()) {
+      assertDepth(k, depth + 1, code)
+      assertDepth(v, depth + 1, code)
+    }
+    return
+  }
+  if (value instanceof Set) {
+    for (const item of value.values()) { assertDepth(item, depth + 1, code) }
+    return
+  }
   for (const key of Object.keys(value)) { assertDepth(value[key], depth + 1, code) }
 }
 

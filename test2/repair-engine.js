@@ -8,6 +8,7 @@ import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
 import { MonsterNode } from '../src2/node.js'
 import { databasePaths } from '../src2/storage.js'
+import { installedMarkerPath } from '../src2/repair/repair-pages.js'
 
 function hasDbpage() {
   const db = new DatabaseSync(':memory:')
@@ -516,5 +517,66 @@ test('repair-engine: C-1 dissenting leader finishes target repair before self-fe
     t.deepEqual(rows, [{ k: 1, v: 'v0' }, { k: 2, v: 'v1' }], 'C-6: RepairTarget bypassed instant stale ex-leader n0 and repaired cleanly from view 1 leader n1!')
   } finally {
     await c6.closeAll()
+  }
+})
+
+test('repair-engine: M-4 REPAIR_CORRUPT forces blank-disk safety AND .installed marker survives crash between repair() and open()', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+  const c = makeRepairCluster(4, { repairPages: 4, viewTimeout: 300 })
+  try {
+    await c.openAll()
+    await c.nodes.get('n0').awaitLeader(true)
+    await c.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'm4-a' })))
+    await c.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 2, v: 'm4-b' })))
+    t.equal(await waitUntil(() => [...c.nodes.values()].every((n) => n.engine.appliedSeq === 2n)), true, 'M-4: all 4 synced seq 2')
+    t.equal(c.nodes.get('n0').commitView, 0n, 'M-4: cluster starts in view 0')
+
+    // Close n3 leaving intact DB1 on disk (non-blank disk), then repair with reason=REPAIR_CORRUPT!
+    const oldN3 = c.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+
+    const repairingN3 = c.createNode('n3', { firstEver: false })
+    await repairingN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('db1 bitflip', Err.REPAIR_CORRUPT),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+
+    // M-4 Option A: REPAIR_CORRUPT discarded preserved DB1 state -> set timeout_view = boundaryView (0n)
+    // and persisted <base>.installed marker on disk!
+    t.equal(fs.existsSync(installedMarkerPath(n3Base)), true, 'M-4: <base>.installed marker persisted right after repair()')
+    const rawDb1 = new DatabaseSync(databasePaths(n3Base).db1, { readBigInts: true })
+    try {
+      const row = rawDb1.prepare('SELECT current_view, timeout_view FROM bft_state WHERE id = 1').get()
+      t.equal(row.current_view, 0n, 'M-4: DB1 finalized at boundary view 0')
+      t.equal(row.timeout_view, 0n, 'M-4: REPAIR_CORRUPT discarded preserved state and set timeout_view = 0n (blank-disk rule)')
+    } finally {
+      rawDb1.close()
+    }
+
+    // Simulate process crash right between repair() and open(): discard repairingN3 WITHOUT calling open()
+    // and open a BRAND-NEW MonsterNode instance that has no in-memory _repairSession!
+    await repairingN3.close()
+    const freshN3 = c.createNode('n3', { firstEver: false })
+    await freshN3.open()
+
+    // freshN3 loaded <base>.installed from disk -> sent repair_installed(blankDisk: true) ->
+    // leader n0 released donor snapshots, bumped cluster view 0 -> 1, and freshN3 deleted <base>.installed!
+    t.equal(await waitUntil(() => c.nodes.get('n1').state === 'leader' && c.nodes.get('n1').commitView >= 1n), true, 'M-4: freshN3 reloaded .installed marker, sent repair_installed(blankDisk: true), and cluster bumped to view 1!')
+    t.equal(await waitUntil(() => !fs.existsSync(installedMarkerPath(n3Base))), true, 'M-4: <base>.installed marker deleted after repair_installed completed')
+    t.equal(await waitUntil(() => c.nodes.get('n0').engine.donor === null), true, 'M-4: old leader n0 released repair session cleanly')
+
+    const [, v3] = await freshN3.append(Buffer.from(JSON.stringify({ k: 3, v: 'm4-post' })))
+    t.equal(v3, '3:m4-post', 'M-4: cluster continues serving writes cleanly after crash-recovered repair install')
+  } finally {
+    await c.closeAll()
   }
 })

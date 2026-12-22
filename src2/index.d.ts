@@ -176,6 +176,7 @@ export declare class MonsterNode extends EventEmitter {
   readonly id: string
   readonly nodes: string[]
   readonly pubKeys: Map<string, Buffer>
+  readonly clusterId: Buffer
   readonly quorum: number
   readonly f: number
   readonly b: number
@@ -249,7 +250,17 @@ export declare class TcpCluster extends EventEmitter {
   constructor(
     id: string,
     peers: Record<string, { host: string; port: number }>,
-    opts?: { bindHost?: string; reconnectDelay?: number; connectTimeout?: number; maxFrameBytes?: number },
+    opts?: {
+      bindHost?: string
+      reconnectDelay?: number
+      connectTimeout?: number
+      maxFrameBytes?: number
+      maxQueuedBytes?: number
+      maxQueuedMessages?: number
+      bodyTimeout?: number
+      maxConnections?: number
+      onDrop?: (to: string, frame: Buffer) => void
+    },
   )
   open(): Promise<void>
   close(): Promise<void>
@@ -261,7 +272,7 @@ export declare function generateKeyPair(seed?: Uint8Array | null): KeyPair
 export declare function publicKeyFromSecret(secretKey: Uint8Array): Buffer
 export declare function verifySyncQc(
   peers: PeersMap,
-  quorum: number | null,
+  quorum: number | null | undefined,
   cmdSeq: bigint,
   outcomes: Array<PromiseSettledResult<unknown>>,
   syncQc: SyncQC,
@@ -325,6 +336,7 @@ export interface FrameConnectOptions extends FrameOptions {
 
 export interface FrameListenOptions extends FrameOptions {
   signal?: AbortSignal
+  maxConnections?: number
 }
 
 export interface TcpServerOptions extends FrameListenOptions {

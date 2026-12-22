@@ -387,3 +387,154 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
     await cluster.closeAll()
   }
 })
+
+test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-3 sticky leader rotated out, M-6 corrupt donor fences itself', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+
+  // --- 1. C-3: Forged repair_installed(blankDisk: true) from any peer MUST NOT trigger view rotation! ---
+  const c3 = makeByzantineRepairCluster(4, { viewTimeout: 500 })
+  try {
+    await c3.openAll()
+    const leader = c3.nodes.get('n0')
+    await leader.awaitLeader(true)
+    await leader.append(Buffer.from(JSON.stringify({ k: 1, v: 'c3' })))
+    t.equal(await waitUntil(() => [...c3.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'C-3: all 4 synced seq 1')
+
+    // Inject forged repair_installed(blankDisk: true) with an unknown session directly to leader n0!
+    leader.onReceive(C.encodeSignedFrame({
+      type: 'repair_installed',
+      from: 'n3',
+      cid: 99n,
+      blankDisk: true,
+      session: {
+        attempt: 'f'.repeat(32),
+        leader: 'n0',
+        target: 'n3',
+        view: 0n,
+        seq: 1n,
+        hash: Buffer.alloc(16, 0x22),
+      },
+    }, c3.keys.get('n3').secretKey, c3.cid))
+
+    await sleep(200)
+    t.equal(leader.state, 'leader', 'C-3: leader n0 ignored forged repair_installed(blankDisk: true) and stayed leader')
+    t.equal(leader.commitView, 0n, 'C-3: forged repair_installed(blankDisk: true) did NOT rotate cluster out of view 0!')
+  } finally {
+    await c3.closeAll()
+  }
+
+  // --- 2. P-3 Option A: Sticky Byzantine leader dropping repair_request gets rotated out by escalated replicas! ---
+  const cp3 = makeByzantineRepairCluster(4, { viewTimeout: 350, rpcTimeout: 200 })
+  try {
+    await cp3.openAll()
+    await cp3.nodes.get('n0').awaitLeader(true)
+    await cp3.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'p3-one' })))
+    await cp3.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 2, v: 'p3-two' })))
+    t.equal(await waitUntil(() => [...cp3.nodes.values()].every((n) => n.engine.appliedSeq === 2n)), true, 'P-3: all 4 synced seq 2')
+
+    const oldN3 = cp3.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    // Faulty leader n0 silently drops all repair_request & repair_forward while still heartbeating normally!
+    let droppedForN0 = 0
+    let escalationsSeen = 0
+    cp3.setIntercept((from, to, msg) => {
+      if (to === 'n0' && (msg.type === 'repair_request' || msg.type === 'repair_forward')) {
+        droppedForN0++
+        return false
+      }
+      if (from === 'n3' && msg.type === 'repair_request' && msg.escalate === true && to !== 'n0') {
+        escalationsSeen++
+      }
+      return true
+    })
+
+    const targetN3 = cp3.createNode('n3', false)
+    await targetN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 200,
+      deadline: Date.now() + 10_000,
+    })
+    cp3.setIntercept(null)
+
+    t.ok(droppedForN0 >= 1, 'P-3: faulty leader n0 dropped repair_request / repair_forward')
+    t.ok(escalationsSeen >= 1, 'P-3: RepairTarget escalated signed repair_request(escalate: true) to replicas')
+    t.ok(cp3.nodes.get('n1').commitView >= 1n, 'P-3: honest replicas rotated sticky leader n0 out to view >= 1!')
+    await targetN3.open()
+    const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 'p3-one' }, { k: 2, v: 'p3-two' }], 'P-3: n3 completed online repair cleanly on rotated view!')
+  } finally {
+    await cp3.closeAll()
+  }
+
+  // --- 3. M-6: Donor hitting LOG_CORRUPT during repair_read_db1_log self-fences with REPAIR_CORRUPT ---
+  const cm6 = makeByzantineRepairCluster(4, { viewTimeout: 500, rpcTimeout: 250 })
+  try {
+    await cm6.openAll()
+    await cm6.nodes.get('n0').awaitLeader(true)
+    await cm6.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'm6-one' })))
+    await cm6.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 2, v: 'm6-two' })))
+    t.equal(await waitUntil(() => [...cm6.nodes.values()].every((n) => n.engine.appliedSeq === 2n)), true, 'M-6: all 4 synced seq 2')
+
+    const n1 = cm6.nodes.get('n1')
+    let n1Fatal = null
+    n1.on('error', (err) => { if (!n1Fatal) { n1Fatal = err } })
+
+    // Corrupt n1's DB1 bft_log entry at seq 1 on disk BEFORE n3 triggers RepairBegin!
+    const rawN1Db1 = new DatabaseSync(databasePaths(n1.databasePath).db1, { readBigInts: true })
+    try {
+      rawN1Db1.prepare('UPDATE bft_log SET entry = ? WHERE seq = 1').run(Buffer.from('corrupt-m6-bytes'))
+    } finally {
+      rawN1Db1.close()
+    }
+
+    const oldN3 = cm6.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    // Ensure n3 queries n1 first for repair_read_db1_log by dropping n0's first read until n1 has been hit.
+    let n1ReadHit = false
+    cm6.setIntercept((from, to, msg) => {
+      if (from === 'n3' && msg.type === 'repair_read_db1_log') {
+        if (to === 'n1') { n1ReadHit = true }
+        else if (!n1ReadHit && to === 'n0') { return false }
+      }
+      return true
+    })
+
+    const targetN3 = cm6.createNode('n3', false)
+    await targetN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    cm6.setIntercept(null)
+
+    t.equal(n1ReadHit, true, 'M-6: n3 sent repair_read_db1_log to corrupted donor n1')
+    t.equal(await waitUntil(() => n1Fatal !== null), true, 'M-6: corrupted donor n1 emitted fatal error')
+    t.equal(n1Fatal?.code, Err.REPAIR_CORRUPT, 'M-6: corrupted donor n1 fenced itself with REPAIR_CORRUPT')
+    t.equal(n1.repairNeeded, true, 'M-6: corrupted donor n1 marked repairNeeded')
+    t.equal(n1.isOpen, false, 'M-6: corrupted donor n1 closed cleanly')
+    await targetN3.open()
+    const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 'm6-one' }, { k: 2, v: 'm6-two' }], 'M-6: target n3 failed over to honest donors and repaired cleanly')
+  } finally {
+    await cm6.closeAll()
+  }
+})

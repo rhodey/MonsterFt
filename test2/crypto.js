@@ -287,5 +287,33 @@ test('crypto: UpRight b+1 RepairManifestQC, signed raw frames (P-4), clusterId (
   const c4Other = makeCluster(4, 20)
   t.throws(() => C.decodeSignedFrame(signedFrame, c4Other.pubKeys), (err) => err.code === Err.SIG_INVALID, 'P-9: signed frame rejected across different clusterId')
 
+  // 5. C-2, M-2, L-1: normalizePeers forbids '\0'; verifyRepairManifestQc rejects bad session & view mismatch;
+  //    buildRepairManifestQc excludes unnecessary full-diff dissenters!
+  t.throws(
+    () => C.normalizePeers({ ...c4.peers, 'bad\0id': c4.keys.get('n0').publicKey }),
+    /null bytes/,
+    'L-1: normalizePeers rejects peer id containing null byte',
+  )
+  t.equal(
+    C.verifyRepairManifestQc(built, { ...session, hash: null }, boundarySyncQc, c5.pubKeys, q5),
+    null,
+    'C-2: verifyRepairManifestQc returns null safely when session.hash is null',
+  )
+  t.equal(
+    C.verifyRepairManifestQc(built, { ...session, view: 9n }, boundarySyncQc, c5.pubKeys, q5),
+    null,
+    'M-2: verifyRepairManifestQc rejects boundarySyncQc.view !== session.view',
+  )
+  // Full-diff dissenter n0 in same context bucket MUST be omitted when n1, n2, n3 (3 = b+1) already agree with 0 diffs!
+  const withFullDiffDissenter = [
+    makeRep('n0', evilHashes, scrubMeta),
+    makeRep('n1', goodHashes, scrubMeta),
+    makeRep('n2', goodHashes, scrubMeta),
+    makeRep('n3', goodHashes, scrubMeta),
+  ]
+  const compactManifest = C.buildRepairManifestQc(withFullDiffDissenter, session, c5.pubKeys, q5)
+  t.equal(compactManifest?.signers.length, 3, 'M-2: buildRepairManifestQc excluded unnecessary full-diff dissenter n0')
+  t.equal(compactManifest?.signers.every((s) => s.diffs.length === 0), true, 'M-2: selected signers have zero diffs')
+
   t.end()
 })

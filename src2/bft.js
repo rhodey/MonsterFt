@@ -51,6 +51,7 @@ class BftEngine {
     this.commitSeq = st.commitSeq
     this.commitView = st.commitView
     this.commitQc = st.commitQc
+    this.highestSeenCommitQc = st.commitQc
     this.lockedQc = st.lockedQc
     this.allowNullDigest = true
 
@@ -163,6 +164,7 @@ class BftEngine {
   onReplicationForgotten() {}
   onLeaderChanged() {}
   nextEntryToPropose() { return null }
+  onProposeRejected() {}
   isValidProposedEntry(_msg, _entryBuf, _isLockedReproposal) { return true }
   hasStalledClientWork() { return false }
 
@@ -263,19 +265,38 @@ class BftEngine {
     }
 
     // 2. Genesis (seq === 0n) or post-view-change no-op so commitView === view.
+    //    These payloads are deterministic (empty Buffer), so a fast-restarted leader that
+    //    persisted voted_* for this exact no-op can safely re-propose it; only rotate if
+    //    voted_* recorded a different (unrecoverable) hash for that slot.
     if (this.commitSeq < 0n) {
-      this._proposeSlot(0n, this.view, Buffer.alloc(0), nv?.timeoutQc ?? null)
+      if (this._proposeSlot(0n, this.view, Buffer.alloc(0), nv?.timeoutQc ?? null) === null) {
+        this._triggerTimeout(this.view)
+      }
       return
     }
     if (this.commitView < this.view) {
-      this._proposeSlot(this.commitSeq + 1n, this.view, Buffer.alloc(0), nv?.timeoutQc ?? null)
+      if (this._proposeSlot(this.commitSeq + 1n, this.view, Buffer.alloc(0), nv?.timeoutQc ?? null) === null) {
+        this._triggerTimeout(this.view)
+      }
+      return
+    }
+
+    // H-1: If leader crashed and restarted quickly after persisting voted_* in this view
+    // before PrepareQC formed (for a non-noop command/scrub/repair_begin lost in RAM),
+    // rotate cleanly to view + 1 instead of stalling writes forever.
+    const st = this.log.state
+    if (st.votedView === this.view && st.votedSeq > this.commitSeq) {
+      this._triggerTimeout(this.view)
       return
     }
 
     // 3. Upper-layer queued entry (CMD, scrub, repair_begin).
     const next = this.nextEntryToPropose()
     if (next !== null) {
-      this._proposeSlot(this.commitSeq + 1n, this.view, next, nv?.timeoutQc ?? null)
+      const proposed = this._proposeSlot(this.commitSeq + 1n, this.view, next, nv?.timeoutQc ?? null)
+      if (proposed === null) {
+        this.onProposeRejected()
+      }
     }
   }
 
@@ -511,7 +532,14 @@ class BftEngine {
     if (msg.view > this.view) {
       const justified = validNewView !== null || (msg.parentQc && msg.parentQc.view >= msg.view)
       if (!justified) { return }
-      this._enterView(msg.view, validNewView, null)
+      // M-5: If msg itself carries the matching entry for validNewView.highQc, pass it to _enterView
+      // so the gossiped new_view includes highEntry instead of null.
+      const matchedEntry = (validNewView?.highQc &&
+        validNewView.highQc.seq === msg.seq &&
+        util.asBuffer(validNewView.highQc.entryHash).equals(computed))
+        ? { entryView: msg.entryView, entry: Buffer.from(entryBuf) }
+        : null
+      this._enterView(msg.view, validNewView, matchedEntry)
     } else if (msg.view < this.view) {
       return
     } else if (this.state === VIEW_CHANGE) {
@@ -547,8 +575,12 @@ class BftEngine {
     const st = this.log.state
     if (st.timeoutView >= msg.view) { return }
 
-    // Reject proposals below validNewView.highQc.seq (that QC proves this slot is already superseded/committed).
-    if (validNewView?.highQc && msg.seq < validNewView.highQc.seq) { return }
+    // M-5: Also consult persisted lastTimeoutQc.highQc for this view when a leader omits msg.newView.
+    const knownNewView = validNewView ??
+      (this.lastTimeoutQc && this.lastTimeoutQc.view + 1n === msg.view ? this.lastTimeoutQc : null)
+
+    // Reject proposals below knownNewView.highQc.seq (that QC proves this slot is already superseded/committed).
+    if (knownNewView?.highQc && msg.seq < knownNewView.highQc.seq) { return }
 
     // Verify hash-chain continuity with committed predecessor.
     let expectedPrevHash = util.ZERO_HASH
@@ -566,10 +598,10 @@ class BftEngine {
       return
     }
 
-    // Effective highest justified PrepareQC for this slot: prefer validLockQc when it outranks newView.highQc (C-3).
-    const bestQc = (validLockQc && (!validNewView?.highQc || C.qcRankCompare(validLockQc, validNewView.highQc) > 0))
+    // Effective highest justified PrepareQC for this slot: prefer validLockQc when it outranks knownNewView.highQc (C-3, M-5).
+    const bestQc = (validLockQc && (!knownNewView?.highQc || C.qcRankCompare(validLockQc, knownNewView.highQc) > 0))
       ? validLockQc
-      : (validNewView?.highQc ?? null)
+      : (knownNewView?.highQc ?? null)
     if (bestQc && bestQc.seq === msg.seq) {
       if (!util.asBuffer(msg.entryHash).equals(util.asBuffer(bestQc.entryHash))) {
         return
@@ -788,7 +820,25 @@ class BftEngine {
     this.onNoQuorum(proof)
   }
 
+  _noteVerifiedCommitQc(qc) {
+    if (!qc) { return }
+    const cur = this.highestSeenCommitQc
+    if (!cur || qc.seq > cur.seq || (qc.seq === cur.seq && qc.view > cur.view)) {
+      this.highestSeenCommitQc = qc
+    }
+  }
+
+  _bestCommitQc() {
+    if (this.highestSeenCommitQc &&
+        (!this.commitQc || this.highestSeenCommitQc.seq > this.commitQc.seq ||
+          (this.highestSeenCommitQc.seq === this.commitQc.seq && this.highestSeenCommitQc.view > this.commitQc.view))) {
+      return this.highestSeenCommitQc
+    }
+    return this.commitQc
+  }
+
   _tryApplyCommitQc(syncQc, hintPeer, disagree = []) {
+    this._noteVerifiedCommitQc(syncQc)
     if (syncQc.view > this.view) {
       this._enterView(syncQc.view, null, null)
     }
@@ -915,7 +965,7 @@ class BftEngine {
           view: this.view,
           timeoutQc: this.lastTimeoutQc,
           highEntry: gossipEntry,
-          commitQc: this.commitQc,
+          commitQc: this._bestCommitQc(),
         })
       } else if (this.commitQc && this.commitQc.view >= this.view) {
         this.send(msg.from, { type: 'commit', syncQc: this.commitQc })
@@ -932,9 +982,10 @@ class BftEngine {
       }
       highQc = msg.highQc
       highEntry = this._resolveVerifiedEntry(highQc, msg.highEntry)
-      // P-1: Never accept an uncommitted highQc whose payload is withheld (prevents cluster deadlock!).
+      // P-1 + H-4: Never accept an uncommitted highQc whose payload is withheld; enforce non-null digest on commitQc.
       const coveredByCommit = Boolean(
         msg.commitQc && msg.commitQc.seq >= highQc.seq &&
+        (this.allowNullDigest || msg.commitQc.localDigest !== null) &&
         C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum),
       )
       if (highQc.seq > this.commitSeq && !highEntry && !coveredByCommit) {
@@ -1059,9 +1110,10 @@ class BftEngine {
     }
     const hqc = msg.timeoutQc.highQc
     const highEntry = hqc ? this._resolveVerifiedEntry(hqc, msg.highEntry) : null
-    // P-1: Never enter a new view on an uncommitted highQc whose payload was withheld!
+    // P-1 + H-4: Never enter a new view on an uncommitted highQc whose payload was withheld!
     const coveredByCommit = Boolean(
       hqc && msg.commitQc && msg.commitQc.seq >= hqc.seq &&
+      (this.allowNullDigest || msg.commitQc.localDigest !== null) &&
       C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum),
     )
     if (hqc && hqc.seq > this.commitSeq && !highEntry && !coveredByCommit) {
@@ -1101,13 +1153,13 @@ class BftEngine {
     }
     this.log.saveState(statePatch)
     if (timeoutQc) {
-      // Gossip TimeoutQC + resolved highEntry + commitQc to all peers for view sync and leader catch-up.
+      // Gossip TimeoutQC + resolved highEntry + highest verified commitQc (H-4) to all peers.
       this.broadcast({
         type: 'new_view',
         view: nextView,
         timeoutQc,
         highEntry: this.lastHighEntry,
-        commitQc: this.commitQc,
+        commitQc: this._bestCommitQc(),
       })
     }
 
@@ -1143,7 +1195,7 @@ class BftEngine {
 
   // --- Heartbeat & HeartbeatAck ---
   _onHeartbeat(msg) {
-    if (!util.isView(msg.view) || !util.isSeq(msg.commitSeq)) {
+    if (!util.isView(msg.view) || msg.view >= util.MAX_INT || !util.isSeq(msg.commitSeq)) {
       this._warnRpc(`heartbeat from ${msg.from} has illegal fields`)
       return
     }
@@ -1151,7 +1203,13 @@ class BftEngine {
       this._warnRpc(`heartbeat from non-leader ${msg.from} for view ${msg.view}`)
       return
     }
-    if (msg.commitSeq >= 0n) {
+    // C-1: Never allow an unverified commitQc to slip past commitSeq === -1n!
+    if (msg.commitSeq < 0n) {
+      if (msg.commitQc !== null && msg.commitQc !== undefined) {
+        this._warnRpc(`heartbeat from ${msg.from} supplied commitQc with negative commitSeq`)
+        return
+      }
+    } else {
       if (!msg.commitQc || msg.commitQc.seq !== msg.commitSeq ||
           msg.commitQc.view > msg.view ||
           (!this.allowNullDigest && msg.commitQc.localDigest === null) ||
@@ -1159,11 +1217,12 @@ class BftEngine {
         this._warnRpc(`invalid commitQc in heartbeat from ${msg.from}`, Err.QC_INVALID)
         return
       }
+      this._noteVerifiedCommitQc(msg.commitQc)
     }
 
     if (msg.view > this.view) {
-      // Only jump ahead on heartbeat if it carries a valid commitQc proving this exact higher view (C-7).
-      if (msg.commitQc && msg.commitQc.view === msg.view) {
+      // Only jump ahead on heartbeat if it carries a verified commitQc proving this exact higher view (C-1, C-7).
+      if (msg.commitSeq >= 0n && msg.commitQc.view === msg.view) {
         this._enterView(msg.view, null, null)
       } else {
         return
@@ -1173,7 +1232,7 @@ class BftEngine {
     }
 
     this._markSeen(msg.from)
-    if (msg.commitQc && msg.commitQc.seq > this.commitSeq) {
+    if (msg.commitSeq >= 0n && msg.commitQc.seq > this.commitSeq) {
       this._tryApplyCommitQc(msg.commitQc, msg.from)
     }
     // Reply with heartbeat_ack so an idle honest leader stays sticky and tracks live replicas.
@@ -1396,11 +1455,24 @@ class BftEngine {
     this.commitSeq = targetQc.seq
     this.commitView = targetQc.view
     this.commitQc = targetQc
-    this.log.saveState({
+    this._noteVerifiedCommitQc(targetQc)
+    // M-5: Clear stale pendingNewView and any superseded lockedQc after catch-up completes.
+    if (this.pendingNewView && this.commitView >= this.pendingNewView.view) {
+      this.pendingNewView = null
+    }
+    const statePatch = {
       commitSeq: this.commitSeq,
       commitView: this.commitView,
       commitQc: targetQc,
-    })
+    }
+    if (this.lockedQc && this.lockedQc.seq <= this.commitSeq) {
+      const committedRow = this.log.get(this.lockedQc.seq)
+      if (!committedRow || !committedRow.entryHash.equals(util.asBuffer(this.lockedQc.entryHash))) {
+        this.lockedQc = null
+        statePatch.lockedQc = null
+      }
+    }
+    this.log.saveState(statePatch)
     this._armViewTimer(this.opts.viewTimeout)
     this.host.emitEvent('commit', targetQc.seq)
     this.onCaughtUp(targetQc)

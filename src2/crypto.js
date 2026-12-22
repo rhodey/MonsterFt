@@ -7,6 +7,7 @@ import {
   defaultQuorum,
   hash,
   hashParts,
+  isAttempt,
   isHash,
   isNonNegSeq,
   isView,
@@ -120,8 +121,8 @@ function normalizePeers(peers) {
   }
   const pubKeys = new Map()
   for (const [id, key] of entries) {
-    if (typeof id !== 'string' || id.length === 0) {
-      throw new Err.ErrorWithCode('peer id must be a non-empty string', Err.ARGUMENT_ILLEGAL)
+    if (typeof id !== 'string' || id.length === 0 || id.includes('\0')) {
+      throw new Err.ErrorWithCode('peer id must be a non-empty string without null bytes', Err.ARGUMENT_ILLEGAL)
     }
     const buf = asBuffer(key)
     if (!buf || buf.length !== PUBLIC_KEY_BYTES) {
@@ -501,6 +502,9 @@ function outcomesToCanonicalWire(outcomes) {
 }
 
 function verifyClientSyncQc(peers, quorum, cmdSeq, entryView, entryHashBuf, patchsetHash, outcomesWire, syncQc) {
+  if (!isNonNegSeq(cmdSeq) || !isView(entryView) || !isHash(entryHashBuf) || !isHash(patchsetHash)) {
+    return false
+  }
   const { nodes, pubKeys } = normalizePeers(peers)
   const q = quorum ?? defaultQuorum(nodes.length)
   if (!isSafeQuorum(pubKeys, q)) { return false }
@@ -709,19 +713,45 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
     }
     if (!ok) { continue }
 
-    const signers = [...matching]
-      .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))
-      .map((r) => {
-        const diffs = []
-        for (let g = 0; g < groupCount; g++) {
-          const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
-          const shared = sharedHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
-          if (!h.equals(shared)) {
-            diffs.push([g, Buffer.from(h)])
-          }
+    const candidates = matching.map((r) => {
+      const diffs = []
+      const diffSet = new Set()
+      for (let g = 0; g < groupCount; g++) {
+        const h = r.db2GroupHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
+        const shared = sharedHashes.subarray(g * HASH_BYTES, (g + 1) * HASH_BYTES)
+        if (!h.equals(shared)) {
+          diffs.push([g, Buffer.from(h)])
+          diffSet.add(g)
         }
-        return { from: r.from, sig: r.sig, diffs }
-      })
+      }
+      return { from: r.from, sig: r.sig, diffs, diffSet }
+    }).sort((a, b) => (a.diffs.length - b.diffs.length) || (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))
+
+    // M-2: Include all zero-diff signers first; only add dissenting signers with diffs when needed
+    // to bring under-covered groups up to >= b + 1 (prevents full-diff dissenter frame bloat).
+    const covered = new Uint32Array(groupCount)
+    let uncovered = groupCount
+    const selected = []
+    for (const cand of candidates) {
+      const isZeroDiff = cand.diffs.length === 0
+      if (!isZeroDiff && uncovered === 0) { break }
+      let helps = isZeroDiff
+      if (!isZeroDiff) {
+        for (let g = 0; g < groupCount; g++) {
+          if (covered[g] < required && !cand.diffSet.has(g)) { helps = true; break }
+        }
+      }
+      if (!helps) { continue }
+      selected.push({ from: cand.from, sig: cand.sig, diffs: cand.diffs })
+      for (let g = 0; g < groupCount; g++) {
+        if (!cand.diffSet.has(g)) {
+          covered[g]++
+          if (covered[g] === required) { uncovered-- }
+        }
+      }
+    }
+    if (uncovered > 0) { continue }
+    const signers = selected.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0))
 
     return {
       receipt: ref.receipt,
@@ -737,9 +767,16 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
 function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, quorum) {
   if (!isSafeQuorum(pubKeys, quorum)) { return null }
   if (!manifestQc || typeof manifestQc !== 'object') { return null }
+  if (!session || typeof session !== 'object' ||
+      typeof session.target !== 'string' || typeof session.leader !== 'string' ||
+      !isAttempt(session.attempt) || !isView(session.view) ||
+      !isNonNegSeq(session.seq) || !isHash(session.hash)) {
+    return null
+  }
   if (!boundarySyncQc || boundarySyncQc.localDigest === null ||
       !verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
-  if (boundarySyncQc.seq !== session.seq || !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
+  if (boundarySyncQc.view !== session.view || boundarySyncQc.seq !== session.seq ||
+      !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
     return null
   }
   const { receipt, scrubMeta, db2Info, sharedHashes, signers } = manifestQc

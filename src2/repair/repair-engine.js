@@ -2,7 +2,7 @@ import * as Err from '../error.js'
 import * as util from '../util.js'
 import * as wire from '../wire.js'
 import * as C from '../crypto.js'
-import { LEADER } from '../bft.js'
+import { LEADER, REPLICA } from '../bft.js'
 import { MonsterEngine, encodeCmdEntry } from '../monster.js'
 import { databasePaths } from '../storage.js'
 import * as utilr from './utilr.js'
@@ -41,6 +41,8 @@ class RepairEngine extends MonsterEngine {
     this.lastLocalReport = null // Cached last completed RepairReport for repair_nominee verification
     this.pendingPin = null // Set during onApplyControl, pinned synchronously in afterCommit()
     this.retiredAttempts = new util.BoundedSet(1_024)
+    this.completedBlankRepairs = new Set() // C-3: Verified blank-disk repairs completed in current view
+    this.pendingRepairStalls = new Map() // P-3: target -> { attempt, view, since } escalated repair requests
     this.reportRetryTimer = null
   }
 
@@ -63,6 +65,8 @@ class RepairEngine extends MonsterEngine {
     this.donor = null
     this.localRepair = null
     this.pendingPin = null
+    this.completedBlankRepairs.clear()
+    this.pendingRepairStalls.clear()
     super.stop()
   }
 
@@ -100,6 +104,30 @@ class RepairEngine extends MonsterEngine {
     }
   }
 
+  hasStalledClientWork() {
+    if (super.hasStalledClientWork()) { return true }
+    if (this.state !== REPLICA) { return false }
+    // P-3 Option A: Suppress heartbeat resets if leader stalls an escalated repair_request,
+    // ignores a survivor's RepairReport, or stalls repair_status past viewTimeout.
+    const timeout = this.opts.viewTimeout
+    if (this.localRepair === null) {
+      for (const req of this.pendingRepairStalls.values()) {
+        if (req.view === this.view && this.now - req.since >= timeout) {
+          return true
+        }
+      }
+    } else if (this.localRepair.session.view === this.view) {
+      if (this.localRepair.report !== null && !this.localRepair.reportAcked &&
+          this.localRepair.reportReadyAt !== null && this.now - this.localRepair.reportReadyAt >= timeout) {
+        return true
+      }
+      if (this.localRepair.statusStalled) {
+        return true
+      }
+    }
+    return false
+  }
+
   onLeaderChanged() {
     if (this.donor && (this.state !== LEADER || this.donor.session.view !== this.view)) {
       this._endDonorSession(false)
@@ -108,32 +136,39 @@ class RepairEngine extends MonsterEngine {
         this.leader !== this.localRepair.session.leader)) {
       this._releaseLocal(this.localRepair.session)
     }
-    this.executor.cancel(this.scrubTimer)
-    this.scrubTimer = null
-    this.scrubDue = this.state === LEADER && !this.draining &&
-      this.scrub !== null && this.scrub.intervalMs !== null
+    this.completedBlankRepairs.clear()
+    this.pendingRepairStalls.clear()
+    // H-3: Arm scrub timer cleanly instead of forcing immediate scrub on every boot/view change.
+    this._restartScrubTimer()
     super.onLeaderChanged()
   }
 
-  isValidScrubProposal(msg, scrub, _isLockedReproposal) {
+  isValidScrubProposal(msg, scrub, isLockedReproposal) {
     if (this.scrub === null) {
       this.warn(failed(`propose from ${msg.from} contains scrub CMD while scrubbing is disabled`, Err.RPC_ILLEGAL))
       return false
     }
-    if (scrub.count > this.scrub.pages || scrub.start !== this.scrubNextPage ||
-        (this.scrubCycleEnd > 0 && scrub.cycleEnd !== this.scrubCycleEnd)) {
+    if (scrub.count < 1 || scrub.count > this.scrub.pages || scrub.start < 1 ||
+        scrub.cycleEnd < scrub.start || scrub.cycleEnd > 0xfffffffe ||
+        scrub.start + scrub.count - 1 > scrub.cycleEnd) {
       this.warn(failed(`propose from ${msg.from} contains out-of-bounds scrub range`, Err.RPC_ILLEGAL))
       return false
     }
-    // C-8: Bound scrub.cycleEnd on cycle start against local DB2 pageCount so a faulty leader
-    // cannot set cycleEnd = 0xfffffffe and suppress cold scrubbing for ~48 days.
-    if (this.scrubCycleEnd === 0) {
-      const livePages = this.host.applyPageCount?.() ?? 0
-      const maxPages = Math.max(livePages, this.scrubPageCount)
-      if (maxPages > 0 && scrub.cycleEnd > maxPages) {
-        this.warn(failed(`propose from ${msg.from} scrub cycleEnd ${scrub.cycleEnd} exceeds DB2 pageCount ${maxPages}`, Err.RPC_ILLEGAL))
-        return false
-      }
+    if (isLockedReproposal) { return true }
+    // H-3: Avoid false RPC_ILLEGAL warning when async Apply(commitSeq) hasn't finished yet;
+    // leader retries on retryMs once appliedSeq === commitSeq.
+    if (this.appliedSeq < this.commitSeq) { return false }
+    const expectedCycleEnd = this.scrubCycleEnd || (this.host.applyPageCount?.() || this.scrubPageCount)
+    if (expectedCycleEnd < this.scrubNextPage) { return false }
+    const expectedCount = Math.min(this.scrub.pages, expectedCycleEnd - this.scrubNextPage + 1)
+    if (scrub.start !== this.scrubNextPage ||
+        scrub.cycleEnd !== expectedCycleEnd ||
+        scrub.count !== expectedCount) {
+      this.warn(failed(
+        `propose from ${msg.from} scrub range (${scrub.start}, ${scrub.count}, ${scrub.cycleEnd}) does not match expected (${this.scrubNextPage}, ${expectedCount}, ${expectedCycleEnd})`,
+        Err.RPC_ILLEGAL,
+      ))
+      return false
     }
     return true
   }
@@ -176,6 +211,12 @@ class RepairEngine extends MonsterEngine {
       })
     }
     return null
+  }
+
+  onControlProposeRejected() {
+    if (this.donor?.phase === PHASE_COMMITTING) {
+      this.donor.phase = PHASE_DRAINING
+    }
   }
 
   onCommandSynced(_row, cmd, _syncQc) {
@@ -234,6 +275,7 @@ class RepairEngine extends MonsterEngine {
 
     this._advanceApplied(row.seq, row.entryHash)
     const session = { ...entry.session, seq: row.seq, hash: Buffer.from(row.entryHash) }
+    this.pendingRepairStalls.delete(session.target)
 
     if (session.target === this.id || session.view !== this.view ||
         session.leader !== this.leader || this.retiredAttempts.has(utilr.attemptKey(session))) {
@@ -265,8 +307,11 @@ class RepairEngine extends MonsterEngine {
       boundarySyncQc: syncQc,
       blocked: true,
       report: null,
+      reportReadyAt: null,
       reportCids: new Set(),
       reportAcked: false,
+      reportAckedAt: null,
+      statusStalled: false,
       timer: null,
     }
     this.localRepair = local
@@ -387,6 +432,7 @@ class RepairEngine extends MonsterEngine {
         sig,
       }
       local.report = signedReport
+      local.reportReadyAt = this.now
 
       if (local.session.leader === this.id) {
         this._recordSignedReport(signedReport)
@@ -530,6 +576,9 @@ class RepairEngine extends MonsterEngine {
     if (!donor) { return }
     this.donor = null
     this.executor.cancel(donor.timer)
+    if (installed && advanceView !== null && this.state === LEADER && donor.session.view === this.view) {
+      this.completedBlankRepairs.add(utilr.attemptKey(donor.session))
+    }
     this.broadcast({
       type: 'repair_release',
       cid: this.nextRpcCid(),
@@ -558,6 +607,7 @@ class RepairEngine extends MonsterEngine {
     switch (msg.type) {
       case 'repair_discover': return this._onRepairDiscover(msg)
       case 'repair_request': return this._onRepairRequest(msg)
+      case 'repair_forward': return this._onRepairForward(msg)
       case 'repair_report': return this._onRepairReport(msg)
       case 'repair_report_ack': return this._onRepairReportAck(msg)
       case 'repair_status': return this._onRepairStatus(msg)
@@ -615,6 +665,36 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (this.state !== LEADER) {
+      // P-3 Option A: If target escalates a verified repair_request to replicas, forward it to leader(view)
+      // and track stall progress so a faulty sticky leader cannot stall online repair indefinitely.
+      if (msg.escalate === true && this.state === REPLICA && msg.view === this.view &&
+          this.leader !== null && msg.from !== this.leader) {
+        const candidate = { target: msg.from, attempt: msg.attempt, leader: this.leader, view: this.view }
+        const key = utilr.attemptKey(candidate)
+        if (!this.retiredAttempts.has(key)) {
+          if (this.localRepair && utilr.sameAttempt(this.localRepair.session, candidate)) {
+            if (msg.pendingStatus === true && this.localRepair.reportAcked &&
+                this.localRepair.reportAckedAt !== null &&
+                this.now - this.localRepair.reportAckedAt >= this.opts.viewTimeout * 2) {
+              this.localRepair.statusStalled = true
+            }
+          } else {
+            const existing = this.pendingRepairStalls.get(msg.from)
+            if (!existing || existing.view !== this.view || existing.attempt !== msg.attempt) {
+              this.pendingRepairStalls.set(msg.from, { attempt: msg.attempt, view: this.view, since: this.now })
+            }
+            this.send(this.leader, {
+              type: 'repair_forward',
+              target: msg.from,
+              view: msg.view,
+              attempt: msg.attempt,
+              repairPages: msg.repairPages,
+              sig: Buffer.from(util.asBuffer(msg.sig)),
+            })
+          }
+        }
+        return
+      }
       this._repairErr(msg.from, msg.cid, failed('node not leader', Err.NOT_LEADER))
       return
     }
@@ -626,16 +706,44 @@ class RepairEngine extends MonsterEngine {
       this._repairErr(msg.from, msg.cid, failed('leader not committed in view', Err.NOT_COMMIT))
       return
     }
-    const candidate = { target: msg.from, attempt: msg.attempt, leader: this.id, view: this.view }
+    this._admitDonor(msg.from, msg.cid, msg.attempt, msg.repairPages, msg.sig)
+  }
+
+  _onRepairForward(msg) {
+    if (typeof msg.target !== 'string' || !this.pubKeys.has(msg.target)) {
+      this.warn(failed(`repair_forward from ${msg.from} has illegal target`, Err.RPC_ILLEGAL))
+      return
+    }
+    const pk = this.pubKeys.get(msg.target)
+    if (!C.verifyRepairRequest(msg.view, msg.attempt, msg.repairPages, msg.sig, pk, this.clusterId)) {
+      this.warn(failed(`invalid target signature in repair_forward from ${msg.from}`, Err.SIG_INVALID))
+      return
+    }
+    if (this.state !== LEADER || msg.view !== this.view ||
+        this.repair.repairPages === 0 || msg.repairPages !== this.repair.repairPages ||
+        this.commitView !== this.view || this.commitSeq < 0n || this.receiptSeq < 0n) {
+      return
+    }
+    const candidate = { target: msg.target, attempt: msg.attempt, leader: this.id, view: this.view }
+    if (this.retiredAttempts.has(utilr.attemptKey(candidate)) || this.donor !== null) { return }
+    this._admitDonor(msg.target, null, msg.attempt, msg.repairPages, msg.sig)
+  }
+
+  _admitDonor(target, cid, attempt, repairPages, sig) {
+    const candidate = { target, attempt, leader: this.id, view: this.view }
     if (this.donor !== null) {
-      if (utilr.sameAttempt(this.donor.session, candidate) && this.donor.pages === msg.repairPages) {
-        this.send(msg.from, {
-          type: 'repair_ack', cid: msg.cid, accepted: true,
-          attempt: msg.attempt, leader: this.id, view: this.view,
-        })
+      if (utilr.sameAttempt(this.donor.session, candidate) && this.donor.pages === repairPages) {
+        if (cid !== null) {
+          this.send(target, {
+            type: 'repair_ack', cid, accepted: true,
+            attempt, leader: this.id, view: this.view,
+          })
+        }
         return
       }
-      this._repairErr(msg.from, msg.cid, failed('another repair session is active', Err.REPAIR_BUSY))
+      if (cid !== null) {
+        this._repairErr(target, cid, failed('another repair session is active', Err.REPAIR_BUSY))
+      }
       return
     }
 
@@ -646,8 +754,8 @@ class RepairEngine extends MonsterEngine {
     })
     this.donor = {
       session: candidate,
-      pages: msg.repairPages,
-      requestSig: Buffer.from(util.asBuffer(msg.sig)),
+      pages: repairPages,
+      requestSig: Buffer.from(util.asBuffer(sig)),
       phase: PHASE_DRAINING,
       boundary: null,
       boundarySyncQc: null,
@@ -655,13 +763,14 @@ class RepairEngine extends MonsterEngine {
       manifestQc: null,
       verified: null,
       dissenters: new Set(),
-      notifiedDissenters: new Set(),
       timer,
     }
-    this.send(msg.from, {
-      type: 'repair_ack', cid: msg.cid, accepted: true,
-      attempt: msg.attempt, leader: this.id, view: this.view,
-    })
+    if (cid !== null) {
+      this.send(target, {
+        type: 'repair_ack', cid, accepted: true,
+        attempt, leader: this.id, view: this.view,
+      })
+    }
     this.pumpLeader()
   }
 
@@ -697,6 +806,7 @@ class RepairEngine extends MonsterEngine {
       return
     }
     this.localRepair.reportAcked = true
+    this.localRepair.reportAckedAt = this.now
     this.executor.cancel(this.reportRetryTimer)
     this.reportRetryTimer = null
   }
@@ -757,7 +867,13 @@ class RepairEngine extends MonsterEngine {
       const { entries, done } = this.repairDb1.readLog(msg.session, msg.toSeq, maxEntries, maxBytes)
       this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, entries, done })
     } catch (err) {
-      this._repairErr(msg.from, msg.cid, Err.wrapError(err))
+      const wrapped = Err.wrapError(err)
+      this._repairErr(msg.from, msg.cid, wrapped)
+      // M-6: Fence corrupted donor immediately when its own DB1 bft_log fails verification!
+      if (Err.isCorruptionError(wrapped)) {
+        this._persistRepairState(Err.REPAIR_CORRUPT)
+        this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
+      }
     }
   }
 
@@ -780,20 +896,29 @@ class RepairEngine extends MonsterEngine {
       const { pages } = this.repairDb2.read(msg.session, msg.group)
       this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, pages })
     } catch (err) {
-      this._repairErr(msg.from, msg.cid, Err.wrapError(err))
+      const wrapped = Err.wrapError(err)
+      this._repairErr(msg.from, msg.cid, wrapped)
+      // M-6: Fence corrupted donor immediately when its own DB2 page read hits corruption!
+      if (Err.isCorruptionError(wrapped)) {
+        this._persistRepairState(Err.REPAIR_CORRUPT)
+        this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
+      }
     }
   }
 
   _onRepairInstalled(msg) {
-    if (!util.isCid(msg.cid) || !msg.session) {
+    if (!util.isCid(msg.cid) || !msg.session || typeof msg.session !== 'object') {
       this.warn(failed(`repair_installed from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
       return
     }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
       this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
-      // P-2: If this is a retry of a blank-disk repair_installed in our current view, still advance view.
+      // C-3 + P-2: Only allow blank-disk view advance retry for a session that ACTUALLY completed
+      // a committed blank-disk repair in this view!
       if (msg.blankDisk === true && this.state === LEADER && msg.from === msg.session.target &&
-          util.isView(msg.session.view) && msg.session.view === this.view) {
+          util.isAttempt(msg.session.attempt) && util.isView(msg.session.view) &&
+          msg.session.view === this.view &&
+          this.completedBlankRepairs.has(utilr.attemptKey(msg.session))) {
         this.broadcast({
           type: 'repair_release',
           cid: this.nextRpcCid(),

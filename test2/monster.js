@@ -579,3 +579,53 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
     await cAsync.closeAll()
   }
 })
+
+test('monster: H-1 fast-restarted leader with persisted votedSeq > commitSeq rotates cleanly instead of stalling writes', async (t) => {
+  const c = makeTestCluster(4, kvApply(), { viewTimeout: 300 })
+  try {
+    await c.openAll()
+    await c.nodes.get('n0').awaitLeader(true)
+    t.equal(await waitUntil(() => [...c.nodes.values()].every((n) => n.engine.appliedSeq === 0n)), true, 'all 4 synced genesis seq 0')
+
+    // Simulate n0 crashing right after persisting votedView=0, votedSeq=1, votedHash=H(A) before PrepareQC formed!
+    const oldN0 = c.nodes.get('n0')
+    const n0Path = oldN0.databasePath
+    await oldN0.close()
+
+    const { DatabaseSync } = await import('node:sqlite')
+    const db1 = new DatabaseSync(`${n0Path}1`, { readBigInts: true })
+    try {
+      db1.prepare(
+        'UPDATE bft_state SET voted_view = 0, voted_seq = 1, voted_hash = ? WHERE id = 1',
+      ).run(Buffer.alloc(16, 0x77))
+    } finally {
+      db1.close()
+    }
+
+    // Reopen n0 quickly in view 0 (before followers time out view 0).
+    const sendN0 = (to, frame) => {
+      if (c.dropped.has('n0') || c.dropped.has(to)) { return }
+      const target = c.nodes.get(to)
+      if (target) { setImmediate(() => target.onReceive(frame)) }
+    }
+    const restartedN0 = new MonsterNode('n0', c.peers, c.keys.get('n0').secretKey, sendN0, n0Path, kvApply()('n0'), {
+      firstEver: false, walCheckpoint: false, viewTimeout: 300, heartbeatInterval: 60,
+      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
+    })
+    restartedN0.on('error', () => {})
+    c.nodes.set('n0', restartedN0)
+    await restartedN0.open()
+
+    // H-1 Option A: n0 immediately detects its persisted votedSeq=1 > commitSeq=0 in view 0 and triggers
+    // view rotation to view >= 1 so writes never stall behind the unrecoverable slot!
+    const rotated = await waitUntil(() => c.nodes.get('n1').commitView >= 1n && c.nodes.get('n1').state === 'leader')
+    t.equal(rotated, true, 'H-1: cluster rotated cleanly from view 0 to view 1 leader n1')
+
+    const [seq, val] = await c.nodes.get('n1').append(Buffer.from(JSON.stringify({ k: 'after-h1', v: 'ok' })))
+    t.ok(seq >= 1n, 'H-1: write committed cleanly after automatic view rotation')
+    t.equal(val, `after-h1=ok@1:${seq}`, 'H-1: returned value matches')
+    t.equal(await waitUntil(() => restartedN0.engine.appliedSeq >= seq), true, 'H-1: restarted n0 caught up and applied post-rotation write')
+  } finally {
+    await c.closeAll()
+  }
+})

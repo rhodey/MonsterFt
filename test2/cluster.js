@@ -437,4 +437,37 @@ test('cluster: C-12 Supervisor.drainCmd() stops restart loop cleanly without lea
     await sup.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
+
+  // M-6: Supervisor.drainCmd() still stops loop & awaits cleanup even when node.drainCmd() rejects!
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft2-sup-drain-err-'))
+  let cleanedUp2 = false
+  let setupCount2 = 0
+  const sup2 = new Supervisor(async () => {
+    setupCount2++
+    const node = new MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir2, 'n0'), () => {}, {
+      firstEver: true, walCheckpoint: false,
+    })
+    node.open = async () => { node._open = true }
+    node.drainCmd = async () => { throw new Error('drain-failed') }
+    node.close = async () => { node._open = false }
+    return { node, stop: () => {}, cleanup: async () => { cleanedUp2 = true } }
+  }, { restartDelay: 20, startupTimeout: 5_000 })
+  sup2.on('error', () => {})
+  try {
+    await sup2.open()
+    let drainErr = null
+    try {
+      await sup2.drainCmd()
+    } catch (err) {
+      drainErr = err
+    }
+    t.equal(drainErr?.message, 'drain-failed', 'M-6: Supervisor.drainCmd() propagated node.drainCmd() rejection')
+    t.equal(sup2.isStopped, true, 'M-6: Supervisor.drainCmd() still marked stopped on rejection')
+    t.equal(cleanedUp2, true, 'M-6: Supervisor.drainCmd() still ran cleanup in finally')
+    await sleep(60)
+    t.equal(setupCount2, 1, 'M-6: no spurious restarts after rejecting Supervisor.drainCmd()')
+  } finally {
+    await sup2.close()
+    fs.rmSync(dir2, { recursive: true, force: true })
+  }
 })

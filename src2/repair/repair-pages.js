@@ -281,6 +281,10 @@ function openRepairWriter(filename, format, { full = false, ...options } = {}) {
       repairFailed('recipient page size or auto-vacuum mode differs from the donor')
     }
     db.exec('PRAGMA repair.journal_mode=OFF; PRAGMA repair.synchronous=OFF; BEGIN IMMEDIATE')
+    const mode = String(scalar(db, 'PRAGMA repair.journal_mode') ?? '').toLowerCase()
+    if (mode !== 'off') {
+      repairFailed(`recipient database refused journal_mode=OFF (got '${mode}')`)
+    }
     const write = db.prepare('INSERT INTO main.sqlite_dbpage(pgno, data, schema) VALUES (?, ?, ?)')
     const lockPage = 0x40000000 / pageSize + 1
     let closed = false
@@ -348,6 +352,39 @@ function readRepairMarker(base) {
 
 function removeRepairMarker(base) {
   const filename = repairMarkerPath(base)
+  fs.rmSync(filename, { force: true })
+  syncDirectory(filename)
+}
+
+const installedMarkerPath = (base) => `${base}.installed`
+
+function writeInstalledMarker(base, session) {
+  const filename = installedMarkerPath(base)
+  fs.mkdirSync(path.dirname(filename), { recursive: true })
+  const temporary = `${filename}.tmp`
+  const fd = fs.openSync(temporary, 'w', 0o600)
+  try { fs.writeFileSync(fd, wire.encodeFrame(session)); fs.fsyncSync(fd) }
+  finally { fs.closeSync(fd) }
+  fs.renameSync(temporary, filename)
+  syncDirectory(filename)
+}
+
+function readInstalledMarker(base) {
+  try {
+    const data = wire.decodeFrame(fs.readFileSync(installedMarkerPath(base)))
+    if (!data || typeof data !== 'object' || typeof data.target !== 'string' ||
+        typeof data.leader !== 'string' || !util.isAttempt(data.attempt) ||
+        !util.isView(data.view) || !util.isNonNegSeq(data.seq) || !util.isHash(data.hash)) {
+      return null
+    }
+    return data
+  } catch {
+    return null
+  }
+}
+
+function removeInstalledMarker(base) {
+  const filename = installedMarkerPath(base)
   fs.rmSync(filename, { force: true })
   syncDirectory(filename)
 }
@@ -627,6 +664,10 @@ async function finalizeRepair(base, {
       // cannot sign PrepareVote(v) after having broadcast Timeout(v) prior to disk death!
       const timeoutView = safePreserved ? safePreserved.timeoutView : boundarySyncQc.view
       const commitQcBytes = wire.encodePayload(boundarySyncQc)
+      // M-4: Preserve justifying last_timeout_qc when keeping currentView > boundarySyncQc.view.
+      const lastTimeoutQcBytes = (safePreserved && view > boundarySyncQc.view && safePreserved.justifyTimeoutQc)
+        ? wire.encodePayload(safePreserved.justifyTimeoutQc)
+        : null
 
       const stateChanges = store.db.prepare(`
         UPDATE bft_state SET
@@ -640,12 +681,12 @@ async function finalizeRepair(base, {
           commit_seq = ?,
           commit_view = ?,
           commit_qc = ?,
-          last_timeout_qc = NULL,
+          last_timeout_qc = ?,
           last_high_entry = NULL
         WHERE id = 1
       `).run(
         newGeneration, view, votedView, votedSeq, votedHash, timeoutView,
-        boundary.seq, boundarySyncQc.view, commitQcBytes,
+        boundary.seq, boundarySyncQc.view, commitQcBytes, lastTimeoutQcBytes,
       ).changes
       if (stateChanges !== 1n) { repairFailed('DB1 bft_state row is missing') }
     })
@@ -673,6 +714,10 @@ export {
   writeRepairMarker,
   readRepairMarker,
   removeRepairMarker,
+  installedMarkerPath,
+  writeInstalledMarker,
+  readInstalledMarker,
+  removeInstalledMarker,
   readPreservedBftState,
   finalizeRepair,
 }
