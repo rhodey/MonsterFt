@@ -188,3 +188,182 @@ test('scrub: command cadence runs DB2 scrubs and detects silent cold-page bit-fl
     await cluster.closeAll()
   }
 })
+
+test('scrub: Option 1 local non-consensus DB1 scrubber catches cold bft_log & bft_state corruption, respects scrubPages=0, prune(), and command cadence', async (t) => {
+  const { Db1Scrubber } = await import('../src2/repair/scrub-db1.js')
+  const stubScrubReader = DBPAGE_OK
+    ? undefined
+    : (db) => ({ hash: Buffer.alloc(16), pageCount: Number(db.prepare('PRAGMA page_count').get().page_count) })
+
+  // 1. Timer cadence (scrubIntervalMs): catches cold bft_log bit-flip AND corrupted bft_state QC locally on replicas!
+  const c1 = makeScrubCluster(4, {
+    scrubPages: 4,
+    scrubIntervalCmd: 0,
+    scrubIntervalMs: 80,
+    keepTarget: 0,
+    ...(stubScrubReader ? { scrubReader: stubScrubReader } : {}),
+  })
+  try {
+    await c1.openAll()
+    const leader = c1.nodes.get('n0')
+    await leader.awaitLeader(true)
+    for (let i = 1; i <= 10; i++) {
+      await leader.append(Buffer.from(JSON.stringify({ id: i, size: 64, fill: 0x50 + i })))
+    }
+    t.equal(
+      await waitUntil(() => [...c1.nodes.values()].every((n) => n.engine.appliedSeq >= 10n && n.engine.db1Scrubber.completedCycles >= 1)),
+      true,
+      'DB1 scrub: all 4 nodes completed >= 1 clean local DB1 scrub cycle on timer cadence',
+    )
+
+    // Silently corrupt a cold historical bft_log row (seq = 2) on replica n3 -> local DB1 scrubber halts n3 with REPAIR_CORRUPT!
+    const n3 = c1.nodes.get('n3')
+    const n3ErrP = new Promise((resolve) => n3.once('error', resolve))
+    const ext3 = new DatabaseSync(databasePaths(n3.databasePath).db1, { readBigInts: true })
+    try {
+      ext3.prepare('UPDATE bft_log SET entry = ? WHERE seq = 2').run(Buffer.from('cold-bit-flip'))
+    } finally {
+      ext3.close()
+    }
+    const err3 = await Promise.race([n3ErrP, sleep(3_000).then(() => null)])
+    t.equal(err3?.code, Err.REPAIR_CORRUPT, 'DB1 scrub: cold bft_log bit-flip caught locally -> REPAIR_CORRUPT')
+    t.equal(n3.repairNeeded, true, 'DB1 scrub: n3 marked repairNeeded')
+    const check3 = new DatabaseSync(databasePaths(n3.databasePath).db1, { readBigInts: true })
+    try {
+      t.equal(Number(check3.prepare('SELECT repair_state FROM monsterft_meta WHERE id = 1').get().repair_state), Err.REPAIR_CORRUPT, 'DB1 scrub: persisted REPAIR_CORRUPT in DB1')
+    } finally {
+      check3.close()
+    }
+    t.equal(leader.isOpen && c1.nodes.get('n1').isOpen && c1.nodes.get('n2').isOpen, true, 'DB1 scrub: healthy 3-node quorum remained online')
+
+    // Stop leader DB2 scrub commits (drain leader) so bft_state sits untouched on n2's disk while n2's
+    // local non-consensus DB1 scrubber keeps running on its 80ms timer -> catches cold bft_state.last_timeout_qc corruption!
+    await leader.drainCmd()
+    await waitUntil(() => c1.nodes.get('n2').engine.appliedSeq === leader.commitSeq)
+    const n2 = c1.nodes.get('n2')
+    const n2ErrP = new Promise((resolve) => n2.once('error', resolve))
+    const ext2 = new DatabaseSync(databasePaths(n2.databasePath).db1, { readBigInts: true })
+    try {
+      const badTimeoutQc = {
+        kind: 'timeout',
+        view: 0n,
+        highQc: null,
+        votes: [
+          ['n0', null, Buffer.alloc(64, 0xaa)],
+          ['n1', null, Buffer.alloc(64, 0xbb)],
+          ['n2', null, Buffer.alloc(64, 0xcc)],
+        ],
+      }
+      ext2.prepare('UPDATE bft_state SET last_timeout_qc = ? WHERE id = 1').run(wire.encodePayload(badTimeoutQc))
+    } finally {
+      ext2.close()
+    }
+    const err2 = await Promise.race([n2ErrP, sleep(3_000).then(() => null)])
+    t.equal(err2?.code, Err.REPAIR_CORRUPT, 'DB1 scrub: corrupted cold bft_state.last_timeout_qc caught locally -> REPAIR_CORRUPT')
+    t.equal(n2.repairNeeded, true, 'DB1 scrub: n2 marked repairNeeded')
+
+    // Multi-step pacing, live prune() mid-cycle safety, interior gap detection, and commit_qc verify directly on Db1Scrubber:
+    const n1 = c1.nodes.get('n1')
+    const { pubKeys } = C.normalizePeers(c1.peers)
+    const cid = C.clusterId(pubKeys)
+    const db1Path = databasePaths(n1.databasePath).db1
+    const gen1 = n1.store.generation
+    const origCommitQc = n1.engine.commitQc
+    // Close cluster first so we can test multi-step walk, prune, gap, and commit_qc deterministically on n1's DB1 file.
+    await Promise.allSettled([...c1.nodes.values()].map((n) => n.close()))
+    const scrubber = new Db1Scrubber(db1Path, {
+      id: 'n1', pubKeys, quorum: 3, clusterId: cid, expectedGeneration: gen1, allowNullDigest: false,
+    })
+    try {
+      let steps = 0
+      while (true) {
+        const res = scrubber.step({ maxRows: 3, maxBytes: 1024 * 1024 })
+        steps++
+        if (res.cycleComplete) { break }
+      }
+      t.ok(steps >= 3, `DB1 scrub: multi-step backward scan walked full bft_log in ${steps} paced steps`)
+      t.equal(scrubber.completedCycles, 1, 'DB1 scrub: recorded 1 completed cycle')
+
+      // Start a 2nd cycle (leaving 4 rows above midCursor), then prune <= midCursor -> finishes cleanly with ZERO false error!
+      const s1 = scrubber.step({ maxRows: 4, maxBytes: 1024 * 1024 })
+      t.equal(s1.cycleComplete, false, 'DB1 scrub: paused mid-cycle')
+      const midCursor = scrubber.cursorSeq
+      const wdb = new DatabaseSync(db1Path, { readBigInts: true })
+      try {
+        wdb.prepare('DELETE FROM bft_log WHERE seq <= ?').run(midCursor)
+      } finally {
+        wdb.close()
+      }
+      const s2 = scrubber.step({ maxRows: 4, maxBytes: 1024 * 1024 })
+      t.equal(s2.cycleComplete, true, 'DB1 scrub: live prune() advancing log.begin past cursorSeq finishes cycle cleanly!')
+
+      // Now delete an interior row (creating a gap above log.begin) -> Db1Scrubber MUST throw LOG_CORRUPT!
+      const g1 = new DatabaseSync(db1Path, { readBigInts: true })
+      try {
+        const rows = g1.prepare('SELECT seq FROM bft_log ORDER BY seq ASC').all()
+        t.ok(rows.length >= 3, `DB1 scrub: ${rows.length} rows remain above pruned begin for interior gap test`)
+        g1.prepare('DELETE FROM bft_log WHERE seq = ?').run(rows[1].seq)
+      } finally {
+        g1.close()
+      }
+      t.throws(
+        () => scrubber.step({ maxRows: 100, maxBytes: 1024 * 1024 }),
+        (err) => err.code === Err.LOG_CORRUPT,
+        'DB1 scrub: interior bft_log gap detected and rejected with LOG_CORRUPT!',
+      )
+
+      // Also verify Db1Scrubber catches a corrupted bft_state.commit_qc signature on cycle start!
+      scrubber.cursorSeq = null
+      scrubber.expectedHash = null
+      const g2 = new DatabaseSync(db1Path, { readBigInts: true })
+      try {
+        const badCommitQc = {
+          ...origCommitQc,
+          signatures: origCommitQc.signatures.map(([id, sig], idx) => [id, idx === 0 ? Buffer.alloc(64, 0xaa) : sig]),
+        }
+        g2.prepare('UPDATE bft_state SET commit_qc = ? WHERE id = 1').run(wire.encodePayload(badCommitQc))
+      } finally {
+        g2.close()
+      }
+      t.throws(
+        () => scrubber.step({ maxRows: 10, maxBytes: 1024 * 1024 }),
+        (err) => err.code === Err.LOG_CORRUPT,
+        'DB1 scrub: corrupted bft_state.commit_qc signature rejected with LOG_CORRUPT!',
+      )
+    } finally {
+      scrubber.close()
+    }
+  } finally {
+    await c1.closeAll()
+  }
+
+  // 2. scrubPages: 0 disables BOTH DB2 and DB1 scrubbing; scrubIntervalCmd triggers DB1 scrub on command cadence!
+  const cOff = makeScrubCluster(4, { scrubPages: 0, scrubIntervalCmd: 0, scrubIntervalMs: 0 })
+  try {
+    await cOff.openAll()
+    await cOff.nodes.get('n0').awaitLeader(true)
+    t.equal(cOff.nodes.get('n0').engine.db1Scrubber, null, 'DB1 scrub: scrubPages=0 disables local DB1 scrubbing too')
+  } finally {
+    await cOff.closeAll()
+  }
+
+  const cCmd = makeScrubCluster(4, {
+    scrubPages: 4_096,
+    scrubIntervalCmd: 2,
+    scrubIntervalMs: 0,
+    ...(stubScrubReader ? { scrubReader: stubScrubReader } : {}),
+  })
+  try {
+    await cCmd.openAll()
+    await cCmd.nodes.get('n0').awaitLeader(true)
+    await cCmd.nodes.get('n0').append(Buffer.from(JSON.stringify({ id: 1, size: 32, fill: 0x41 })))
+    await cCmd.nodes.get('n0').append(Buffer.from(JSON.stringify({ id: 2, size: 32, fill: 0x42 })))
+    t.equal(
+      await waitUntil(() => [...cCmd.nodes.values()].every((n) => n.engine.db1Scrubber.completedCycles >= 1)),
+      true,
+      'DB1 scrub: command cadence (scrubIntervalCmd=2, scrubIntervalMs=0) triggered DB1 scrub across all 4 nodes!',
+    )
+  } finally {
+    await cCmd.closeAll()
+  }
+})

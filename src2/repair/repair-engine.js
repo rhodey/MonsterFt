@@ -8,6 +8,7 @@ import { databasePaths } from '../storage.js'
 import * as utilr from './utilr.js'
 import { RepairDb1 } from './repair-db1.js'
 import { RepairDb2 } from './repair-db2.js'
+import { Db1Scrubber } from './scrub-db1.js'
 
 const PHASE_DRAINING = 'draining'
 const PHASE_COMMITTING = 'committing'
@@ -35,6 +36,19 @@ class RepairEngine extends MonsterEngine {
     const paths = databasePaths(host.databasePath)
     this.repairDb1 = new RepairDb1(paths.db1)
     this.repairDb2 = new RepairDb2(paths.db2)
+    this.db1Scrubber = this.scrub
+      ? new Db1Scrubber(paths.db1, {
+        id: this.id,
+        pubKeys: this.pubKeys,
+        quorum: this.quorum,
+        clusterId: this.clusterId,
+        expectedGeneration: this.host.store.generation,
+        allowNullDigest: this.allowNullDigest,
+      })
+      : null
+    this.db1ScrubTimer = null
+    this._db1ScrubRunning = false
+    this._db1ScrubCmdCount = 0n
 
     this.donor = null // Leader repair coordination state
     this.localRepair = null // Survivor pinned snapshot & signed report state
@@ -52,31 +66,35 @@ class RepairEngine extends MonsterEngine {
       this._cacheScrubPageCount(this.host.initialPageCount)
     }
     super.start()
+    this._restartDb1ScrubTimer()
   }
 
   stop() {
     this.executor.cancel(this.scrubTimer)
+    this.executor.cancel(this.db1ScrubTimer)
     this.executor.cancel(this.reportRetryTimer)
     this.scrubTimer = null
+    this.db1ScrubTimer = null
     this.reportRetryTimer = null
+    this._db1ScrubRunning = false
     if (this.donor?.timer) { this.executor.cancel(this.donor.timer) }
     if (this.localRepair?.timer) { this.executor.cancel(this.localRepair.timer) }
+    this.db1Scrubber?.close()
     this.repairDb1.close()
     this.repairDb2.close()
     this.donor = null
     this.localRepair = null
     this.pendingPin = null
-    if (this._completedBlankView !== this.view) {
-      this.completedBlankRepairs.clear()
-      this._completedBlankView = this.view
-    }
+    this.completedBlankRepairs.clear()
     this.pendingRepairStalls.clear()
     super.stop()
   }
 
   drain(clientId) {
     this.executor.cancel(this.scrubTimer)
+    this.executor.cancel(this.db1ScrubTimer)
     this.scrubTimer = null
+    this.db1ScrubTimer = null
     this.scrubDue = false
     super.drain(clientId)
   }
@@ -110,6 +128,53 @@ class RepairEngine extends MonsterEngine {
         this.pumpLeader()
       })
     }
+  }
+
+  // Option 1: Local, non-consensus DB1 scrubber paced to finish 1 full DB1 sweep per DB2 scrub cycle,
+  // reusing scrubPages / scrubIntervalMs / scrubIntervalCmd with zero additional user configs!
+  _restartDb1ScrubTimer() {
+    this.executor.cancel(this.db1ScrubTimer)
+    this.db1ScrubTimer = null
+    if (!this.stopped && !this.fatalError && !this.draining && this.repairState === Err.REPAIR_NONE &&
+        this.scrub && this.db1Scrubber && this.scrub.intervalMs !== null) {
+      this.db1ScrubTimer = this.executor.after(this.scrub.intervalMs, () => {
+        this.db1ScrubTimer = null
+        this._scheduleDb1ScrubStep()
+      })
+    }
+  }
+
+  _scheduleDb1ScrubStep() {
+    if (this.stopped || this.fatalError || this.draining || this.repairState !== Err.REPAIR_NONE ||
+        !this.scrub || !this.db1Scrubber || this._db1ScrubRunning) {
+      return
+    }
+    const db2Pages = Math.max(1, this.scrubPageCount || this.host.applyPageCount?.() || 1)
+    const db2Steps = Math.max(1, Math.ceil(db2Pages / this.scrub.pages))
+    const db1RowCount = (this.commitSeq >= 0n && this.log.begin >= 0n && this.commitSeq >= this.log.begin)
+      ? Number(this.commitSeq - this.log.begin + 1n)
+      : 0
+    const maxRows = Math.max(1, Math.min(this.opts.rpcMax, Math.ceil(db1RowCount / db2Steps)))
+    const pageSize = this.host.applyPageSize?.() ?? 4096
+    const maxBytes = Math.min(this.opts.rpcMaxBytes, Math.max(256 * 1024, this.scrub.pages * pageSize))
+
+    this._db1ScrubCmdCount = 0n
+    this._db1ScrubRunning = true
+    const scrubber = this.db1Scrubber
+    this.host.runAsync(async () => {
+      if (this.stopped || this.fatalError || scrubber.closed) { return }
+      try {
+        const result = scrubber.step({ maxRows, maxBytes })
+        this.host.enqueueInternal({ type: 'db1_scrub_done', error: null, result })
+      } catch (err) {
+        const wrapped = Err.wrapError(err)
+        this.host.enqueueInternal({
+          type: 'db1_scrub_done',
+          error: wrapped,
+          corrupt: Err.isCorruptionError(wrapped),
+        })
+      }
+    })
   }
 
   hasStalledClientWork() {
@@ -260,6 +325,13 @@ class RepairEngine extends MonsterEngine {
         [this.scrubCmdCount],
         'increment scrub_cmd_count',
       )
+      if (this.scrub && this.scrub.intervalCmd !== null) {
+        this._db1ScrubCmdCount++
+        if (this._db1ScrubCmdCount >= this.scrub.intervalCmd) {
+          this._db1ScrubCmdCount = 0n
+          this._scheduleDb1ScrubStep()
+        }
+      }
     }
   }
 
@@ -412,6 +484,30 @@ class RepairEngine extends MonsterEngine {
 
   onInternalInput(input) {
     if (this.stopped || this.fatalError) { return }
+    if (input.type === 'db1_scrub_done') {
+      this._db1ScrubRunning = false
+      if (input.error) {
+        if (input.error.code === Err.GENERATION_DIFF) {
+          this.fatal(input.error)
+          return
+        }
+        if (input.corrupt) {
+          try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
+          this.fatal(Err.wrapError(input.error, Err.REPAIR_CORRUPT))
+          return
+        }
+        const sqlitePrimary = Number.isSafeInteger(input.error.sqlCode) ? (input.error.sqlCode & 0xff) : null
+        if (input.error.code === Err.SQLITE_ERROR && (sqlitePrimary === 5 || sqlitePrimary === 6)) {
+          this.warn(input.error)
+          this._restartDb1ScrubTimer()
+          return
+        }
+        this.fatal(input.error)
+        return
+      }
+      this._restartDb1ScrubTimer()
+      return
+    }
     if (input.type === 'repair_pinned_local') {
       this.applyNextReady()
       if (this.state === LEADER) { this.pumpLeader() }
