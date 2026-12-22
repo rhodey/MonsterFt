@@ -42,6 +42,7 @@ class RepairEngine extends MonsterEngine {
     this.pendingPin = null // Set during onApplyControl, pinned synchronously in afterCommit()
     this.retiredAttempts = new util.BoundedSet(1_024)
     this.completedBlankRepairs = new Set() // C-3: Verified blank-disk repairs completed in current view
+    this._completedBlankView = this.view
     this.pendingRepairStalls = new Map() // P-3: target -> { attempt, view, since } escalated repair requests
     this.reportRetryTimer = null
   }
@@ -65,7 +66,10 @@ class RepairEngine extends MonsterEngine {
     this.donor = null
     this.localRepair = null
     this.pendingPin = null
-    this.completedBlankRepairs.clear()
+    if (this._completedBlankView !== this.view) {
+      this.completedBlankRepairs.clear()
+      this._completedBlankView = this.view
+    }
     this.pendingRepairStalls.clear()
     super.stop()
   }
@@ -140,7 +144,10 @@ class RepairEngine extends MonsterEngine {
         this.leader !== this.localRepair.session.leader)) {
       this._releaseLocal(this.localRepair.session)
     }
-    this.completedBlankRepairs.clear()
+    if (this._completedBlankView !== this.view) {
+      this.completedBlankRepairs.clear()
+      this._completedBlankView = this.view
+    }
     this.pendingRepairStalls.clear()
     // H-3: Arm scrub timer cleanly instead of forcing immediate scrub on every boot/view change.
     this._restartScrubTimer()
@@ -597,6 +604,7 @@ class RepairEngine extends MonsterEngine {
     this.donor = null
     this.executor.cancel(donor.timer)
     if (installed && advanceView !== null && this.state === LEADER && donor.session.view === this.view) {
+      this._completedBlankView = this.view
       this.completedBlankRepairs.add(utilr.attemptKey(donor.session))
     }
     this.broadcast({
@@ -614,7 +622,9 @@ class RepairEngine extends MonsterEngine {
       const aliveSurvivors = new Set(this.replicas.filter((id) => id !== donor.session.target))
       if (this.id !== donor.session.target) { aliveSurvivors.add(this.id) }
       if (aliveSurvivors.size >= this.quorum) {
-        const remoteDissenters = [...donor.dissenters].filter((id) => id !== this.id).sort()
+        const remoteDissenters = [...donor.dissenters]
+          .filter((id) => id !== this.id && aliveSurvivors.has(id))
+          .sort()
         nominee = remoteDissenters.length > 0
           ? remoteDissenters[0]
           : (donor.dissenters.has(this.id) ? this.id : null)
@@ -705,7 +715,8 @@ class RepairEngine extends MonsterEngine {
             if ((msg.pendingStatus === true || msg.statusError === true) && this.localRepair.reportAcked &&
                 this.localRepair.reportAckedAt !== null) {
               const db2Pages = this.scrubPageCount || this.host.applyPageCount?.() || 1
-              const scaledInventoryGrace = Math.floor((db2Pages * 4096) / (256 * 1024 * 1024)) * 1_000
+              const pageSize = this.host.applyPageSize?.() ?? 4096
+              const scaledInventoryGrace = Math.floor((db2Pages * pageSize) / (256 * 1024 * 1024)) * 1_000
               const pendingGrace = Math.min(
                 Math.floor(this.repair.repairTimeout / 4),
                 Math.max(this.opts.viewTimeout * 2, scaledInventoryGrace),
@@ -716,9 +727,12 @@ class RepairEngine extends MonsterEngine {
               }
             }
           } else if (this.catchup === null && this.appliedSeq >= this.commitSeq) {
+            // S-2: Key stall start `since` on (target, view) so rotating `attempt` UUIDs cannot reset the stall timer!
             const existing = this.pendingRepairStalls.get(msg.from)
-            if (!existing || existing.view !== this.view || existing.attempt !== msg.attempt) {
+            if (!existing || existing.view !== this.view) {
               this.pendingRepairStalls.set(msg.from, { attempt: msg.attempt, view: this.view, since: this.now })
+            } else if (existing.attempt !== msg.attempt) {
+              existing.attempt = msg.attempt
             }
             this.send(this.leader, {
               type: 'repair_forward',
@@ -739,6 +753,10 @@ class RepairEngine extends MonsterEngine {
       this._repairErr(msg.from, msg.cid, failed('view differs', Err.VIEW_DIFF))
       return
     }
+    if (this.draining) {
+      this._repairErr(msg.from, msg.cid, failed('commands are draining', Err.DRAINING))
+      return
+    }
     if (this.commitView !== this.view || this.commitSeq < 0n || this.receiptSeq < 0n) {
       this._repairErr(msg.from, msg.cid, failed('leader not committed in view', Err.NOT_COMMIT))
       return
@@ -756,7 +774,7 @@ class RepairEngine extends MonsterEngine {
       this.warn(failed(`invalid target signature in repair_forward from ${msg.from}`, Err.SIG_INVALID))
       return
     }
-    if (this.state !== LEADER || msg.view !== this.view ||
+    if (this.state !== LEADER || this.draining || msg.view !== this.view ||
         this.repair.repairPages === 0 || msg.repairPages !== this.repair.repairPages ||
         this.commitView !== this.view || this.commitSeq < 0n || this.receiptSeq < 0n) {
       return
@@ -950,9 +968,10 @@ class RepairEngine extends MonsterEngine {
     }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
       this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
-      // C-3 + P-2: Only allow blank-disk view advance retry for a session that ACTUALLY completed
-      // a committed blank-disk repair in this view!
-      if (msg.blankDisk === true && this.state === LEADER && msg.from === msg.session.target &&
+      // C-3 + P-2 + S-10: Allow view-advance retry even after leader transitioned into VIEW_CHANGE(view)
+      // so a dropped repair_release({ advanceView }) broadcast is re-delivered on repair_installed retry!
+      if (msg.blankDisk === true && this.id === util.leaderOf(this.nodes, msg.session.view) &&
+          msg.from === msg.session.target &&
           util.isAttempt(msg.session.attempt) && util.isView(msg.session.view) &&
           msg.session.view === this.view &&
           this.completedBlankRepairs.has(utilr.attemptKey(msg.session))) {

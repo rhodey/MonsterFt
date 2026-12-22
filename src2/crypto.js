@@ -55,25 +55,11 @@ function isSafeQuorum(pubKeys, quorum) {
 
 function canonicalizeValue(value) {
   if (value === null || typeof value !== 'object' ||
-      value instanceof Uint8Array || value instanceof Date || value instanceof RegExp) {
+      value instanceof Uint8Array || value instanceof Date) {
     return value
   }
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue)
-  }
-  if (value instanceof Map) {
-    const out = new Map()
-    for (const [k, v] of value.entries()) {
-      out.set(canonicalizeValue(k), canonicalizeValue(v))
-    }
-    return out
-  }
-  if (value instanceof Set) {
-    const out = new Set()
-    for (const item of value.values()) {
-      out.add(canonicalizeValue(item))
-    }
-    return out
   }
   const sorted = {}
   for (const key of Object.keys(value).sort()) {

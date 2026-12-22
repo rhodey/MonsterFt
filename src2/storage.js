@@ -170,11 +170,19 @@ function readApply(db) {
   if (!row) {
     throw new Err.ErrorWithCode('monsterft_meta_apply row is missing', Err.MONSTER_CORRUPT)
   }
-  return {
-    seq: row.seq,
-    entryHash: row.entry_hash === null ? null : Buffer.from(util.asBuffer(row.entry_hash)),
-    localDigest: row.local_digest === null ? null : Buffer.from(util.asBuffer(row.local_digest)),
+  const entryHash = row.entry_hash === null ? null : Buffer.from(util.asBuffer(row.entry_hash))
+  const localDigest = row.local_digest === null ? null : Buffer.from(util.asBuffer(row.local_digest))
+  if (!util.isSeq(row.seq)) {
+    throw new Err.ErrorWithCode('monsterft_meta_apply seq is corrupt', Err.MONSTER_CORRUPT)
   }
+  if (row.seq >= 0n) {
+    if (!util.isHash(entryHash) || !util.isHash(localDigest)) {
+      throw new Err.ErrorWithCode('monsterft_meta_apply hashes are corrupt', Err.MONSTER_CORRUPT)
+    }
+  } else if (entryHash !== null || localDigest !== null) {
+    throw new Err.ErrorWithCode('monsterft_meta_apply hashes present at seq -1', Err.MONSTER_CORRUPT)
+  }
+  return { seq: row.seq, entryHash, localDigest }
 }
 
 function writeReceipt(db, receipt) {

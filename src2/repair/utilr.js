@@ -72,6 +72,9 @@ function isValidRepairBegin(entry, nodes, entryView, pubKeys = null, localRepair
   if (!nodes.includes(s.target) || !nodes.includes(s.leader) || s.target === s.leader) {
     return false
   }
+  if (s.leader !== util.leaderOf(nodes, s.view)) {
+    return false
+  }
   if (!Number.isSafeInteger(entry.repairPages) || entry.repairPages < 1 || entry.repairPages > MAX_PAGE) {
     return false
   }

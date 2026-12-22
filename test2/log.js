@@ -124,6 +124,38 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     fs.writeFileSync(`${zeroBase}1`, Buffer.alloc(0))
     const zeroStore = new ProtocolStore(zeroBase)
     t.throws(() => zeroStore.open(null, { requireExisting: true }), (err) => err.code === Err.REPAIR_CORRUPT, 'C-2b: 0-byte DB1 with requireExisting throws REPAIR_CORRUPT')
+
+    // S-14: BftLog.putEntry validates genesis prevHash === ZERO_HASH & uncommitted overwrite prevHash;
+    // rangeReverse enforces 160-byte per-row framing overhead!
+    const s14Base = path.join(dir, 's14')
+    const s14Store = new ProtocolStore(s14Base)
+    s14Store.open()
+    try {
+      t.throws(() => {
+        s14Store.log.putEntry({
+          seq: 0n, entryView: 0n, prevHash: Buffer.alloc(16, 0xaa), prevDigest: ZERO_HASH, entry: Buffer.alloc(0),
+        })
+      }, (err) => err.code === Err.BFT_ILLEGAL, 'S-14: putEntry rejected non-ZERO_HASH genesis prevHash')
+      const g0 = s14Store.log.putEntry({
+        seq: 0n, entryView: 0n, prevHash: ZERO_HASH, prevDigest: ZERO_HASH, entry: Buffer.alloc(0),
+      })
+      const r1 = s14Store.log.putEntry({
+        seq: 1n, entryView: 0n, prevHash: g0.entryHash, prevDigest: ZERO_HASH, entry: Buffer.from('a'),
+      })
+      t.throws(() => {
+        s14Store.log.putEntry({
+          seq: 1n, entryView: 1n, prevHash: Buffer.alloc(16, 0xbb), prevDigest: ZERO_HASH, entry: Buffer.from('b'),
+        })
+      }, (err) => err.code === Err.BFT_ILLEGAL, 'S-14: putEntry rejected broken prevHash on uncommitted overwrite')
+      const r2 = s14Store.log.putEntry({
+        seq: 2n, entryView: 0n, prevHash: r1.entryHash, prevDigest: ZERO_HASH, entry: Buffer.from('c'),
+      })
+      // With 160-byte overhead per row, 2 rows need >= 322 bytes -> maxBytes = 250 returns only 1 row!
+      const limited = s14Store.log.rangeReverse(r2.seq, 10, 250)
+      t.equal(limited.length, 1, 'S-14: rangeReverse respected 160-byte row overhead estimate')
+    } finally {
+      s14Store.close()
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -1,4 +1,6 @@
 import test from 'tape'
+import * as Err from '../src2/error.js'
+import * as util from '../src2/util.js'
 import * as C from '../src2/crypto.js'
 import { createBftCluster } from './bft.js'
 
@@ -928,6 +930,259 @@ test('bft view-change: C-1 viewTimer freeze blocked, C-3 immutable TimeoutVote, 
     t.equal(n3.engine.commitSeq, 1n, 'C-11: restarted n3 automatically resumed catch-up from persisted highest_commit_qc!')
   } finally {
     c10.close()
+  }
+
+  // --- 7. Round-6: S-1/P-3 (propose_req storm prevention + higher-view PrepareQC unlock),
+  //        S-4 (persisted TimeoutVote across crash-restart), S-7 (exile timer reschedule + SyncQC backoff clear),
+  //        P-2 (equivocation warn emission), S-13 (parentQc sig check + pre-_enterView guard) ---
+  // (a) S-1: Equivocation suppresses propose_req (0 storm), and higher-view PrepareQC unlocks stale lock in 1 RTT!
+  const cs1 = createBftCluster(4, { viewTimeout: 1_000, retryMs: 50 })
+  try {
+    cs1.start()
+    const n0 = cs1.instances.get('n0')
+    const n1 = cs1.instances.get('n1')
+    const n2 = cs1.instances.get('n2')
+    const n3 = cs1.instances.get('n3')
+    const pred = n0.store.log.get(0n)
+
+    // Same-view equivocation on n3: n3 votes forkA, leader sends forkB -> equivocation warn AND 0 propose_req on Prepare(forkB)!
+    const n3Warns = []
+    n3.host.warn = (err) => n3Warns.push(err)
+    let n3ProposeReqs = 0
+    const origN3Out = n3.host.output
+    n3.host.output = (to, msg) => {
+      if (msg.type === 'propose_req') { n3ProposeReqs++ }
+      origN3Out(to, msg)
+    }
+    const forkA = Buffer.from('s1-fork-A')
+    const forkB = Buffer.from('s1-fork-B')
+    const hashA = C.entryHash(1n, 0n, pred.entryHash, util.ZERO_HASH, forkA)
+    const hashB = C.entryHash(1n, 0n, pred.entryHash, util.ZERO_HASH, forkB)
+    n3.store.inTransaction(() => n3.executor.run(cs1.now, () => {
+      n3.engine.onMessage({
+        type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+        prevHash: pred.entryHash, prevDigest: util.ZERO_HASH,
+        entry: forkA, entryHash: hashA, parentQc: n0.engine.commitQc, newView: null,
+      })
+      n3.engine.onMessage({
+        type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+        prevHash: pred.entryHash, prevDigest: util.ZERO_HASH,
+        entry: forkB, entryHash: hashB, parentQc: n0.engine.commitQc, newView: null,
+      })
+    }))
+    t.equal(n3Warns.some((w) => w.code === Err.BFT_ILLEGAL && /equivocation/i.test(w.message)), true, 'P-2: leader equivocation emitted BFT_ILLEGAL warn')
+    // Now deliver valid PrepareQC(0, 1, forkB) to n3 -> MUST suppress propose_req (0 storm)!
+    const sigsB = new Map()
+    for (const id of ['n0', 'n1', 'n2']) {
+      sigsB.set(id, C.signPrepareVote(0n, 1n, pred.entryHash, util.ZERO_HASH, hashB, cs1.secrets.get(id), cs1.cid))
+    }
+    const pqcB = C.buildPrepareQc(0n, 1n, pred.entryHash, util.ZERO_HASH, hashB, sigsB)
+    n3.store.inTransaction(() => n3.executor.run(cs1.now, () => {
+      n3.engine.onMessage({ type: 'prepare', from: 'n0', prepareQc: pqcB })
+    }))
+    t.equal(n3ProposeReqs, 0, 'S-1: equivocated replica sent 0 propose_req messages (zero packet storm!)')
+
+    // S-13a: parentQc with corrupted signature matching commitQc metadata MUST emit QC_INVALID!
+    const badPqc = {
+      ...n0.engine.commitQc,
+      signatures: n0.engine.commitQc.signatures.map(([id, sig], idx) => [id, idx === 0 ? Buffer.alloc(64, 0xaa) : sig]),
+    }
+    const prevWarnCount = n3Warns.length
+    n3.store.inTransaction(() => n3.executor.run(cs1.now, () => {
+      n3.engine.onMessage({
+        type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+        prevHash: pred.entryHash, prevDigest: util.ZERO_HASH,
+        entry: forkA, entryHash: hashA, parentQc: badPqc, newView: null,
+      })
+    }))
+    t.equal(n3Warns.slice(prevWarnCount).some((w) => w.code === Err.QC_INVALID), true, 'S-13: corrupted parentQc signature emitted QC_INVALID instead of being skipped')
+
+    // S-13b: Propose for view 1 with uncommitted newView.highQc withholding highEntry must NOT enter view 1!
+    const tqVotes0 = ['n0', 'n1', 'n2'].map((id) => [
+      id, C.highQcRef(pqcB), C.signTimeoutVote(0n, pqcB, cs1.secrets.get(id), cs1.cid),
+    ])
+    const tqcWithHigh = C.buildTimeoutQc(0n, tqVotes0, pqcB)
+    const forkC = Buffer.from('s13-fork-C')
+    const hashC = C.entryHash(1n, 1n, pred.entryHash, util.ZERO_HASH, forkC)
+    n3.store.inTransaction(() => n3.executor.run(cs1.now, () => {
+      n3.engine.onMessage({
+        type: 'propose', from: 'n1', view: 1n, seq: 1n, entryView: 1n,
+        prevHash: pred.entryHash, prevDigest: util.ZERO_HASH,
+        entry: forkC, entryHash: hashC, parentQc: n0.engine.commitQc, newView: tqcWithHigh,
+      })
+    }))
+    t.equal(n3.engine.view, 0n, 'S-13: rejected propose with conflicting/uncommitted newView.highQc BEFORE _enterView')
+
+    // P-3 + S-1: Stale lower-view lockedQc(0, 1, forkA) unlocks cleanly on valid Prepare(PrepareQC(1, 1, noop)) via 1 propose_req!
+    const sigsA = new Map()
+    for (const id of ['n0', 'n1', 'n3']) {
+      sigsA.set(id, C.signPrepareVote(0n, 1n, pred.entryHash, util.ZERO_HASH, hashA, cs1.secrets.get(id), cs1.cid))
+    }
+    const pqcA = C.buildPrepareQc(0n, 1n, pred.entryHash, util.ZERO_HASH, hashA, sigsA)
+    n3.engine.lockedQc = pqcA
+    n3.store.inTransaction(() => n3.store.log.saveState({ lockedQc: pqcA }))
+    const nullVotes = ['n0', 'n1', 'n2'].map((id) => [
+      id, null, C.signTimeoutVote(0n, null, cs1.secrets.get(id), cs1.cid),
+    ])
+    const tqcNull = C.buildTimeoutQc(0n, nullVotes, null)
+    let droppedToN3 = false
+    let n1PrepareReplies = 0
+    const origN1Out = n1.host.output
+    n1.host.output = (to, msg) => {
+      if (to === 'n3' && msg.type === 'propose' && msg.seq === 1n && !droppedToN3) {
+        droppedToN3 = true
+        return
+      }
+      if (to === 'n3' && msg.type === 'prepare' && msg.prepareQc?.seq === 1n) {
+        n1PrepareReplies++
+        cs1.isolated.add('n2')
+      }
+      origN1Out(to, msg)
+    }
+    n3ProposeReqs = 0
+    for (const inst of [n0, n2, n3]) {
+      inst.store.inTransaction(() => inst.executor.run(cs1.now, () => inst.engine._enterView(1n, tqcNull, null)))
+    }
+    cs1.queue.length = 0
+    // Entering view 1 on leader n1 naturally proposes the view-1 no-op at seq 1 (conflicting with n3's stale forkA lock!).
+    n1.store.inTransaction(() => n1.executor.run(cs1.now, () => n1.engine._enterView(1n, tqcNull, null)))
+    cs1.stepAll(0)
+    const hashNoop = C.entryHash(1n, 1n, pred.entryHash, util.ZERO_HASH, Buffer.alloc(0))
+    t.equal(n3ProposeReqs, 1, 'S-1 + P-3: stale-locked n3 sent exactly 1 propose_req (zero storm!)')
+    t.equal(n1PrepareReplies, 1, 'S-1: leader _onProposeReq replied with Propose ONLY (did not re-send Prepare!)')
+    t.equal(n3.engine.commitSeq, 1n, 'P-3: n3 unlocked stale lock via valid higher-view PrepareQC and committed seq 1!')
+    t.ok(n3.store.log.get(1n).entryHash.equals(hashNoop), 'P-3: n3 committed view-1 no-op cleanly')
+  } finally {
+    cs1.close()
+  }
+
+  // (b) S-4: Persisted TimeoutVote(v) prevents honest equivocation across crash-restart in VIEW_CHANGE(v)!
+  const cs4 = createBftCluster(4, { viewTimeout: 500, retryMs: 50 })
+  try {
+    cs4.start()
+    const n0 = cs4.instances.get('n0')
+    const n2 = cs4.instances.get('n2')
+    const pred = n0.store.log.get(0n)
+    const forkA = Buffer.from('s4-fork-A')
+    const forkB = Buffer.from('s4-fork-B')
+    const hashA = C.entryHash(1n, 0n, pred.entryHash, util.ZERO_HASH, forkA)
+    const hashB = C.entryHash(1n, 0n, pred.entryHash, util.ZERO_HASH, forkB)
+    const sigsA = new Map()
+    for (const id of ['n0', 'n1', 'n2']) {
+      sigsA.set(id, C.signPrepareVote(0n, 1n, pred.entryHash, util.ZERO_HASH, hashA, cs4.secrets.get(id), cs4.cid))
+    }
+    const pqcA = C.buildPrepareQc(0n, 1n, pred.entryHash, util.ZERO_HASH, hashA, sigsA)
+    n2.store.inTransaction(() => {
+      n2.store.log.putEntry({ seq: 1n, entryView: 0n, prevHash: pred.entryHash, prevDigest: util.ZERO_HASH, entry: forkA, entryHash: hashA })
+      n2.store.log.saveState({ lockedQc: pqcA })
+      n2.engine.lockedQc = pqcA
+    })
+    const votesBefore = []
+    n2.host.output = (_to, msg) => { if (msg.type === 'timeout') { votesBefore.push(msg) } }
+    n2.store.inTransaction(() => n2.executor.run(cs4.now, () => n2.engine._triggerTimeout(0n)))
+    t.ok(votesBefore.length >= 1 && votesBefore[0].highQc?.seq === 1n, 'S-4: initial TimeoutVote(0) carried lockedQc(0, 1, forkA)')
+    const origSig = Buffer.from(votesBefore[0].sig)
+
+    // Supersede forkA with committed forkB (clears lockedQc = null while staying in view 0, timeoutView = 0)
+    const syncSigsB = new Map()
+    for (const id of ['n0', 'n1', 'n3']) {
+      syncSigsB.set(id, C.signSyncVote(0n, 1n, hashB, null, cs4.secrets.get(id), cs4.cid))
+    }
+    const sqcB = C.buildSyncQc(0n, 1n, hashB, null, syncSigsB)
+    n2.store.inTransaction(() => {
+      n2.store.log.putEntry({ seq: 1n, entryView: 0n, prevHash: pred.entryHash, prevDigest: util.ZERO_HASH, entry: forkB, entryHash: hashB })
+      n2.executor.run(cs4.now, () => n2.engine._tryApplyCommitQc(sqcB, 'n0'))
+    })
+    t.equal(n2.engine.lockedQc, null, 'S-4: lockedQc cleared to null after superseded forkB committed')
+
+    // Crash and restart n2 from DB1 -> start() MUST rebroadcast exact same TimeoutVote(0, forkA, origSig)!
+    n2.engine.stop()
+    n2.store.close()
+    n2.store.open()
+    const votesAfter = []
+    n2.host.output = (_to, msg) => { if (msg.type === 'timeout') { votesAfter.push(msg) } }
+    n2.engine = new n2.engine.constructor(n2.host, { viewTimeout: 500, retryMs: 50 })
+    n2.store.inTransaction(() => n2.executor.run(cs4.now, () => n2.engine.start()))
+    t.ok(votesAfter.length >= 1, 'S-4: restarted n2 rebroadcast TimeoutVote(0)')
+    t.equal(votesAfter[0].highQc?.seq, 1n, 'S-4: restarted n2 preserved original highQc(1) instead of equivocating with null!')
+    t.equal(Buffer.from(votesAfter[0].sig).equals(origSig), true, 'S-4: restarted n2 emitted identical Ed25519 signature!')
+  } finally {
+    cs4.close()
+  }
+
+  // (c) S-7 + P-2: Exile-advance timer reschedules for earlier peer, heartbeat_ack cannot bypass backoff,
+  //     SyncQC clears backoff after cooldown, and vote/timeout equivocation emits BFT_ILLEGAL warn!
+  // Use N=7 (Q=5, b+1=3) so 2 exiled peers (n3 + n2) do NOT Bracha-amplify out of view 0.
+  const cs7 = createBftCluster(7, { viewTimeout: 500, retryMs: 50 })
+  try {
+    cs7.start()
+    const n0 = cs7.instances.get('n0')
+    const n0Warns = []
+    n0.host.warn = (err) => n0Warns.push(err)
+
+    // Place n3 into deep backoff (nextAllowedMs = now + 20_000), then exile n3, then exile honest n2 (0 backoff, due at now + 1_000)!
+    n0.engine._peerExileBackoff.set('n3', { count: 3, nextAllowedMs: cs7.now + 20_000 })
+    const sigT3 = C.signTimeoutVote(0n, null, cs7.secrets.get('n3'), cs7.cid)
+    const sigT2 = C.signTimeoutVote(0n, null, cs7.secrets.get('n2'), cs7.cid)
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => {
+      n0.engine.onMessage({ type: 'timeout', from: 'n3', view: 0n, highQc: null, highEntry: null, commitQc: null, sig: sigT3 })
+    }))
+    const dueAfterN3 = n0.engine._exileAdvanceDueMs
+    t.ok(dueAfterN3 >= cs7.now + 20_000, 'S-7: backed-off n3 scheduled exile check at >= +20s')
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => {
+      n0.engine.onMessage({ type: 'timeout', from: 'n2', view: 0n, highQc: null, highEntry: null, commitQc: null, sig: sigT2 })
+    }))
+    t.ok(n0.engine._exileAdvanceDueMs <= cs7.now + 1_005, 'S-7: honest exiled n2 rescheduled timer to ~2*viewTimeout (no 20s starvation!)')
+
+    // Sending heartbeat_ack from n3 must NOT clear _peerExileBackoff!
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => {
+      n0.engine.onMessage({ type: 'heartbeat_ack', from: 'n3', view: 0n, commitSeq: 0n })
+    }))
+    t.equal(n0.engine._peerExileBackoff.has('n3'), true, 'S-7: single heartbeat_ack cannot bypass _peerExileBackoff!')
+
+    // P-2: Equivocating TimeoutVote from n3 for view 0 (different highQcRef) emits BFT_ILLEGAL warn!
+    const pred0 = n0.store.log.get(0n)
+    const e1 = Buffer.from('eq-1')
+    const h1 = C.entryHash(1n, 0n, pred0.entryHash, util.ZERO_HASH, e1)
+    const pqc1 = C.buildPrepareQc(0n, 1n, pred0.entryHash, util.ZERO_HASH, h1, new Map(
+      ['n0', 'n1', 'n2', 'n3', 'n4'].map((id) => [id, C.signPrepareVote(0n, 1n, pred0.entryHash, util.ZERO_HASH, h1, cs7.secrets.get(id), cs7.cid)]),
+    ))
+    const sigT3Conflict = C.signTimeoutVote(0n, pqc1, cs7.secrets.get('n3'), cs7.cid)
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => {
+      n0.engine.onMessage({
+        type: 'timeout', from: 'n3', view: 0n, highQc: pqc1,
+        highEntry: { entryView: 0n, entry: e1 }, commitQc: null, sig: sigT3Conflict,
+      })
+    }))
+    t.equal(n0Warns.some((w) => w.code === Err.BFT_ILLEGAL && /equivocation.*timeout/i.test(w.message)), true, 'P-2: conflicting TimeoutVote(0) emitted BFT_ILLEGAL equivocation warn!')
+
+    // P-2: Equivocating PrepareVote & SyncVote on activeProposal emit BFT_ILLEGAL warn!
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => n0.engine.proposeEntry(e1)))
+    const fakeHash = Buffer.alloc(16, 0x55)
+    const badPvSig = C.signPrepareVote(0n, 1n, pred0.entryHash, util.ZERO_HASH, fakeHash, cs7.secrets.get('n3'), cs7.cid)
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => {
+      n0.engine.onMessage({ type: 'prepare_vote', from: 'n3', view: 0n, seq: 1n, entryHash: fakeHash, sig: badPvSig })
+    }))
+    t.equal(n0Warns.some((w) => w.code === Err.BFT_ILLEGAL && /equivocation.*prepare_vote/i.test(w.message)), true, 'P-2: conflicting PrepareVote emitted BFT_ILLEGAL equivocation warn!')
+
+    // Advance past PrepareQC, then send two conflicting SyncVotes from n3!
+    n0.engine.activeProposal.prepareQc = pqc1
+    const d1 = Buffer.alloc(16, 0x11)
+    const d2 = Buffer.alloc(16, 0x22)
+    n0.store.inTransaction(() => n0.executor.run(cs7.now, () => {
+      n0.engine.onMessage({ type: 'sync_vote', from: 'n3', view: 0n, seq: 1n, entryHash: h1, localDigest: d1, sig: C.signSyncVote(0n, 1n, h1, d1, cs7.secrets.get('n3'), cs7.cid) })
+      n0.engine.onMessage({ type: 'sync_vote', from: 'n3', view: 0n, seq: 1n, entryHash: h1, localDigest: d2, sig: C.signSyncVote(0n, 1n, h1, d2, cs7.secrets.get('n3'), cs7.cid) })
+    }))
+    t.equal(n0Warns.some((w) => w.code === Err.BFT_ILLEGAL && /equivocation.*sync_vote/i.test(w.message)), true, 'P-2: conflicting SyncVote emitted BFT_ILLEGAL equivocation warn!')
+
+    // S-7: Once cooldown elapsed (now >= nextAllowedMs) and n3 signs a committed SyncQC, backoff clears cleanly!
+    const sqcWithN3 = C.buildSyncQc(0n, 1n, h1, null, new Map(
+      ['n0', 'n1', 'n2', 'n3', 'n4'].map((id) => [id, C.signSyncVote(0n, 1n, h1, null, cs7.secrets.get(id), cs7.cid)]),
+    ))
+    n0.store.inTransaction(() => n0.executor.run(cs7.now + 25_000, () => n0.engine._tryApplyCommitQc(sqcWithN3, 'n1')))
+    t.equal(n0.engine._peerExileBackoff.has('n3'), false, 'S-7: SyncQC participation after cooldown cleared _peerExileBackoff cleanly!')
+  } finally {
+    cs7.close()
   }
   t.end()
 })

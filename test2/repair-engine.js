@@ -837,4 +837,100 @@ test('repair-engine: C-2 stale aliveSurvivors does not fence below quorum; P-1 a
   } finally {
     await cp1.closeAll()
   }
+
+  // --- 3. Round-6: S-9 (RepairDb2.pin checks localDigest), S-10 (dead dissenter filtered by aliveSurvivors,
+  //        actual PRAGMA page_size exposed, completedBlankRepairs retry works in VIEW_CHANGE),
+  //        S-11 (RepairTarget ignores VIEW_DIFF during pure-local finalizeRepair) ---
+  const { RepairDb2 } = await import('../src2/repair/repair-db2.js')
+  const { RepairTarget } = await import('../src2/repair/repair-target.js')
+  const cr6 = makeRepairCluster(4, { repairPages: 4, viewTimeout: 300, rpcTimeout: 100 })
+  try {
+    await cr6.openAll()
+    const n0 = cr6.nodes.get('n0')
+    await n0.awaitLeader(true)
+    await n0.append(Buffer.from(JSON.stringify({ k: 1, v: 'r6-ok' })))
+    t.equal(await waitUntil(() => [...cr6.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'R6: all 4 synced seq 1')
+
+    // S-10b: ApplyRunner exposes actual PRAGMA page_size via host.applyPageSize().
+    t.equal(n0.applyRunner.pageSize, 4096, 'S-10: ApplyRunner exposes real PRAGMA page_size')
+
+    // S-9: RepairDb2.pin() throws REPAIR_CORRUPT when expectedReceipt.localDigest differs from DB2!
+    const rdb2 = new RepairDb2(databasePaths(n0.databasePath).db2)
+    const n0Meta = n0.store.loadMeta()
+    let pinErr = null
+    try {
+      rdb2.pin(
+        { target: 'n3', leader: 'n0', attempt: 'a'.repeat(32), view: 0n, seq: 1n, hash: n0Meta.receipt_entry_hash },
+        { seq: n0Meta.receipt_seq, entryHash: n0Meta.receipt_entry_hash, localDigest: Buffer.alloc(16, 0xdd) },
+        4,
+      )
+    } catch (e) {
+      pinErr = e
+    } finally {
+      rdb2.close()
+    }
+    t.equal(pinErr?.code, Err.REPAIR_CORRUPT, 'S-9: RepairDb2.pin() rejected mismatched local_digest with REPAIR_CORRUPT')
+
+    // S-10a: Dead dissenter is filtered out of remoteDissenters so live dissenter gets nominated!
+    const sentNominees = []
+    const origNotify = n0.engine._notifyDissenter.bind(n0.engine)
+    n0.engine._notifyDissenter = (_donor, target) => { sentNominees.push(target) }
+    n0.engine.donor = {
+      session: { target: 'n3', leader: 'n0', attempt: 'b'.repeat(32), view: 0n, seq: 1n, hash: n0Meta.receipt_entry_hash },
+      manifestQc: { signers: [] },
+      dissenters: new Set(['n1', 'n2']), // n1 is dead (not in replicas), n2 is live!
+      timer: null,
+    }
+    // Expire n1 from n0.peerSeen while keeping n2 and n3 live (Wait: target is n3, so simulate N=5 style aliveSurvivors >= quorum:
+    // add n4? Better: test with live {n0, n2} + temporary quorum=2 on unit check!)
+    const origQuorum = n0.engine.quorum
+    n0.engine.quorum = 2
+    n0.engine.peerSeen.set('n1', -1_000_000)
+    n0.engine.peerSeen.set('n2', n0.engine.now)
+    n0.engine._endDonorSession(true, null)
+    n0.engine.quorum = origQuorum
+    n0.engine._notifyDissenter = origNotify
+    t.deepEqual(sentNominees, ['n2'], 'S-10a: filtered dead dissenter n1 and nominated live dissenter n2!')
+
+    // S-10c: completedBlankRepairs retry branch fires even after leader enters VIEW_CHANGE(view)!
+    const retryReleases = []
+    const origBcast = n0.engine.broadcast.bind(n0.engine)
+    n0.engine.broadcast = (m) => { if (m.type === 'repair_release' && m.advanceView === 0n) { retryReleases.push(m) }; origBcast(m) }
+    const s10Sess = { target: 'n3', leader: 'n0', attempt: 'c'.repeat(32), view: 0n, seq: 1n, hash: n0Meta.receipt_entry_hash }
+    n0.engine.completedBlankRepairs.add(`${JSON.stringify(['n3', s10Sess.attempt, 'n0', '0'])}`)
+    n0.store.inTransaction(() => n0.executor.run(n0._nextTimems(), () => {
+      n0.engine.triggerVoluntaryViewAdvance(0n)
+      n0.engine._onRepairInstalled({ from: 'n3', cid: 99n, session: s10Sess, blankDisk: true })
+    }))
+    n0.engine.broadcast = origBcast
+    t.equal(n0.engine.state, 'view_change', 'S-10c: leader is in VIEW_CHANGE(0)')
+    t.ok(retryReleases.length >= 1, 'S-10c: completedBlankRepairs retry re-broadcast repair_release({ advanceView: 0n }) in VIEW_CHANGE!')
+
+    // S-11: RepairTarget.receive() ignores VIEW_DIFF once this.finalizing === true!
+    const n3 = cr6.nodes.get('n3')
+    const target = new RepairTarget(n3, {
+      databasePath: n3.databasePath,
+      repairPages: 4,
+      rpcTimeout: 100,
+      deadline: Date.now() + 10_000,
+    })
+    try {
+      target.session = { target: 'n3', leader: 'n0', attempt: 'd'.repeat(32), view: 0n, seq: 1n, hash: n0Meta.receipt_entry_hash }
+      target.installing = true
+      target.finalizing = true
+      const tqVotes = ['n0', 'n1', 'n2'].map((id) => [
+        id, null, C.signTimeoutVote(0n, null, cr6.keys.get(id).secretKey, cr6.cid),
+      ])
+      const tqc0 = C.buildTimeoutQc(0n, tqVotes, null)
+      target.receive(C.encodeSignedFrame({
+        from: 'n1', type: 'new_view', view: 1n, timeoutQc: tqc0, highEntry: null, commitQc: null,
+      }, cr6.keys.get('n1').secretKey, cr6.cid))
+      t.equal(target.observedView, 1n, 'S-11: RepairTarget observed view 1 during finalizeRepair')
+      t.equal(target.active, true, 'S-11: RepairTarget did NOT abort pure-local finalizeRepair on VIEW_DIFF!')
+    } finally {
+      target.close()
+    }
+  } finally {
+    await cr6.closeAll()
+  }
 })

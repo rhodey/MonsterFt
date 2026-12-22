@@ -769,4 +769,115 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
   } finally {
     await c12.closeAll()
   }
+
+  // --- 5. Round-6: S-3 (Map/Set/RegExp/Error/class rejected; Date+Buffer+plain round-trip verified),
+  //        S-6 (forward_err carries request's msg.view), S-12 (_forwardDedup byte cap),
+  //        S-1 (honest async Apply suppresses propose_req until appliedSeq === commitSeq) ---
+  class CustomBox { constructor(x) { this.x = x } }
+  const cs3 = makeTestCluster(4, kvApply({
+    override: (_id, _db, op) => {
+      if (op.k === 'bad_map') { return new Map([['a', 1]]) }
+      if (op.k === 'bad_set') { return new Set([1, 2]) }
+      if (op.k === 'bad_re') { return /abc/gi }
+      if (op.k === 'bad_err') { return new Error('fulfilled-error') }
+      if (op.k === 'bad_cls') { return new CustomBox(42) }
+      if (op.k === 'good_plain') { return { when: new Date(1700000000000), bytes: Buffer.from([1, 2, 3]), n: 9n } }
+    },
+  }), { viewTimeout: 1_500, appendTimeout: 1_500 })
+  try {
+    await cs3.openAll()
+    await cs3.nodes.get('n0').awaitLeader(true)
+    const n1 = cs3.nodes.get('n1')
+    await n1.awaitLeader(true)
+
+    for (const key of ['bad_map', 'bad_set', 'bad_re', 'bad_err', 'bad_cls']) {
+      let err = null
+      try { await n1.append(Buffer.from(JSON.stringify({ k: key, v: 'x' }))) } catch (e) { err = e }
+      t.equal(err?.code, Err.APPLY_ERROR, `S-3: ${key} rejected cleanly with APPLY_ERROR`)
+    }
+    const [seqOk, valOk, qcOk] = await n1.appendWithProof(Buffer.from(JSON.stringify({ k: 'good_plain', v: 'y' })))
+    t.equal(valOk.when instanceof Date, true, 'S-3: Date round-tripped cleanly across forward_ack')
+    t.equal(valOk.n, 9n, 'S-3: BigInt round-tripped cleanly across forward_ack')
+    t.equal(
+      C.verifyClientReceipt(cs3.peers, 3, seqOk, [{ status: 'fulfilled', value: valOk }], qcOk, [Buffer.from(JSON.stringify({ k: 'good_plain', v: 'y' }))]),
+      true,
+      'S-3: plain object + Date + Buffer + BigInt passed off-host verifySyncQc!',
+    )
+
+    // S-12: Leader _forwardDedup enforces byte cap alongside entry count cap!
+    const n0 = cs3.nodes.get('n0')
+    n0.engine._maxForwardDedupBytes = 4_096
+    for (let i = 0; i < 6; i++) {
+      await n1.append(Buffer.from(JSON.stringify({ k: `big-${i}`, v: 'Z'.repeat(800) })))
+    }
+    t.ok(n0.engine._forwardDedupBytes <= 4_096, `S-12: _forwardDedupBytes=${n0.engine._forwardDedupBytes} stayed <= 4096 byte cap`)
+    t.ok(n0.engine._forwardDedup.size < 6, 'S-12: evicted oldest cached forward_ack entries to enforce byte cap')
+
+    // S-6: Leader moves to view 1 while lagging n3 in view 0 sends forward(view=0) ->
+    // leader replies forward_err(view=0, NOT_LEADER) and n3 fails fast with ZERO RPC_ILLEGAL warnings!
+    const n3 = cs3.nodes.get('n3')
+    await waitUntil(() => n3.engine.appliedSeq === n0.engine.commitSeq)
+    const n3Warns = []
+    n3.on('warn', (w) => n3Warns.push(w))
+    // Isolate n3 from view-1 messages so n3 stays in view 0 (leader=n0) while {n0, n1, n2} advance to view 1!
+    cs3.setIntercept((from, to, msg) => {
+      if (to === 'n3' && msg.type !== 'forward_err') { return false }
+      return true
+    })
+    n0.store.inTransaction(() => n0.executor.run(n0._nextTimems(), () => n0.engine._executeExileAdvance()))
+    t.equal(await waitUntil(() => n0.view >= 1n && n0.state === 'replica'), true, 'S-6: n0 stepped down into view 1')
+    let fwdErr = null
+    try {
+      await n3.append(Buffer.from(JSON.stringify({ k: 's6-stale', v: '1' })))
+    } catch (e) {
+      fwdErr = e
+    }
+    t.equal(fwdErr?.code, Err.NOT_LEADER, 'S-6: lagging replica accepted forward_err(view=0, NOT_LEADER) immediately instead of APPEND_TIMEOUT!')
+    t.equal(n3Warns.some((w) => w.code === Err.RPC_ILLEGAL), false, 'S-6: zero RPC_ILLEGAL warnings on legitimate view-transition forward_err')
+  } finally {
+    await cs3.closeAll()
+  }
+
+  // S-1 (Layer 2 honest async Apply): while n3 is mid-async-Apply(seq 1), Prepare(seq 2) sends 0 propose_req until Apply finishes!
+  let holdN3Apply = null
+  const slowN3Apply = (id) => async (db, data, view, seq) => {
+    if (seq === 0n) {
+      db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT')
+      return null
+    }
+    if (id === 'n3' && seq === 1n) {
+      await new Promise((resolve) => { holdN3Apply = resolve })
+    }
+    const op = JSON.parse(data.toString('utf8'))
+    db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, op.v)
+    return `${op.k}=${op.v}@${view}:${seq}`
+  }
+  const cAsyncS1 = makeTestCluster(4, slowN3Apply, { viewTimeout: 1_500, retryMs: 25 })
+  try {
+    await cAsyncS1.openAll()
+    await cAsyncS1.nodes.get('n0').awaitLeader(true)
+    let proposeReqsDuringApply = 0
+    let droppedSeq2Propose = false
+    let released = false
+    cAsyncS1.setIntercept((from, to, msg) => {
+      if (from === 'n0' && to === 'n3' && msg.type === 'propose' && msg.seq === 2n && !droppedSeq2Propose) {
+        droppedSeq2Propose = true
+        return false
+      }
+      if (from === 'n3' && msg.type === 'propose_req' && !released) {
+        proposeReqsDuringApply++
+      }
+      return true
+    })
+    await cAsyncS1.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'a1', v: '1' })))
+    t.equal(await waitUntil(() => holdN3Apply !== null), true, 'S-1: n3 paused mid-async-Apply(seq 1)')
+    await cAsyncS1.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'a2', v: '2' })))
+    await sleep(60)
+    t.equal(proposeReqsDuringApply, 0, 'S-1: honest replica mid-async-Apply sent 0 propose_req messages!')
+    released = true
+    holdN3Apply()
+    t.equal(await waitUntil(() => cAsyncS1.nodes.get('n3').engine.appliedSeq === 2n), true, 'S-1: n3 resumed and converged to seq 2 after Apply finished!')
+  } finally {
+    await cAsyncS1.closeAll()
+  }
 })

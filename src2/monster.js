@@ -108,7 +108,9 @@ class MonsterEngine extends BftEngine {
     this.commands = [] // leader queue: { to, clientId?, cid?, items, scrub?, replied }
     this.leaderRequest = null // { view, seq, request }
     this.forwarded = new Map() // cid -> { clientId, items, leader, view, submittedCommitSeq, timer, retryTimer }
-    this._forwardDedup = new Map() // `${from}\0${cid}` -> { status: 'pending' | 'done', reply }
+    this._forwardDedup = new Map() // `${from}\0${cid}` -> { status: 'pending' | 'done', reply, bytes }
+    this._forwardDedupBytes = 0 // S-12: total cached byte footprint in _forwardDedup
+    this._maxForwardDedupBytes = this.opts.rpcMaxBytes // S-12: byte cap alongside entry count cap
     this._consumedForwardSeqs = new Set() // cmdSeqs already settled via forward_ack (prevents C-5 / S-5 replay)
     this._commitMeta = new Map() // seq -> { syncQc, disagree }
     this.draining = false
@@ -309,6 +311,10 @@ class MonsterEngine extends BftEngine {
       !this.applyBlocked()
   }
 
+  canAcceptPreparePull() {
+    return this.appliedSeq === this.commitSeq && !this.applyBlocked()
+  }
+
   nextEntryToPropose() {
     const control = this.nextControlEntryToPropose()
     if (control !== null) { return control }
@@ -353,7 +359,8 @@ class MonsterEngine extends BftEngine {
 
   finishDrain() {
     if (!this.draining || this.pendingApply !== null || this.pendingCommand !== null ||
-        this.appliedSeq < this.commitSeq || this.activeProposal !== null) {
+        this.appliedSeq < this.commitSeq || this.activeProposal !== null ||
+        this.forwarded.size > 0) {
       return false
     }
     for (const clientId of this.drainRequests.splice(0)) {
@@ -382,6 +389,7 @@ class MonsterEngine extends BftEngine {
   // --- Layer 1 Hook Implementations ---
   onLeaderChanged() {
     this._forwardDedup.clear()
+    this._forwardDedupBytes = 0
     if (this.state !== LEADER || (this.leaderRequest && this.leaderRequest.view !== this.view)) {
       const err = failure('node not leader', Err.NOT_LEADER)
       if (this.leaderRequest) {
@@ -403,6 +411,8 @@ class MonsterEngine extends BftEngine {
       this.forwarded.clear()
       this._pruneConsumedForwardSeqs()
     }
+    // S-8: Unblock leader or replica drainCmd() once step-down cancels activeProposal / forwards.
+    this.finishDrain()
   }
 
   onPrepared(row, prepareQc) {
@@ -831,6 +841,13 @@ class MonsterEngine extends BftEngine {
       }
     }
 
+    // S-1: If a verified PrepareQC arrived while async Apply(commitSeq) was in progress, pull Propose now.
+    if (this._pendingPrepareQc && this._pendingPrepareQc.view === this.view &&
+        this._pendingPrepareQc.seq === this.commitSeq + 1n && !this.stopped && !this.fatalError) {
+      this._applyPrepareQc(this._pendingPrepareQc)
+      if (this.pendingApply !== null || this.stopped || this.fatalError) { return }
+    }
+
     if (this.state === LEADER && !this.stopped && !this.fatalError) {
       this.pumpLeader()
     }
@@ -839,13 +856,30 @@ class MonsterEngine extends BftEngine {
   // --- Client Submission & Forwarding ---
   _cacheForwardReply(dedupKey, reply) {
     if (!dedupKey || !this._forwardDedup.has(dedupKey)) { return }
-    this._forwardDedup.set(dedupKey, { status: 'done', reply })
+    const prev = this._forwardDedup.get(dedupKey)
+    if (prev && prev.bytes) { this._forwardDedupBytes = Math.max(0, this._forwardDedupBytes - prev.bytes) }
+    let bytes = 0
+    try {
+      bytes = wire.encodePayload(reply).length
+    } catch {
+      this._forwardDedup.delete(dedupKey)
+      return
+    }
+    if (bytes > this._maxForwardDedupBytes) {
+      this._forwardDedup.delete(dedupKey)
+      return
+    }
+    this._forwardDedup.set(dedupKey, { status: 'done', reply, bytes })
+    this._forwardDedupBytes += bytes
     const maxCache = this.maxCommands * 2
-    if (this._forwardDedup.size > maxCache) {
+    if (this._forwardDedup.size > maxCache || this._forwardDedupBytes > this._maxForwardDedupBytes) {
       for (const [k, v] of this._forwardDedup.entries()) {
         if (v.status === 'done') {
           this._forwardDedup.delete(k)
-          if (this._forwardDedup.size <= maxCache) { break }
+          this._forwardDedupBytes = Math.max(0, this._forwardDedupBytes - (v.bytes ?? 0))
+          if (this._forwardDedup.size <= maxCache && this._forwardDedupBytes <= this._maxForwardDedupBytes) {
+            break
+          }
         }
       }
     }
@@ -861,7 +895,8 @@ class MonsterEngine extends BftEngine {
       const reply = {
         type: 'forward_err',
         cid: request.cid,
-        view: this.view,
+        // S-6: Bind forward_err to the forwarded request's view (not a newer this.view) so lagging replicas accept it.
+        view: request.view ?? this.view,
         error: wireErr,
       }
       this._cacheForwardReply(request.dedupKey, reply)
@@ -928,6 +963,7 @@ class MonsterEngine extends BftEngine {
       this.executor.cancel(pending.retryTimer)
       this._pruneConsumedForwardSeqs()
       this.host.clientReply(clientId, failure('forward append timeout', Err.APPEND_TIMEOUT), null)
+      this.finishDrain()
     })
     // S-3: Retry forward at retryMs so a single dropped frame never stalls the replica into VIEW_CHANGE exile.
     const retryTimer = this.executor.after(this.opts.retryMs, () => {
@@ -974,7 +1010,13 @@ class MonsterEngine extends BftEngine {
       this.warn(failure(`forward from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
       return
     }
-    const request = { to: msg.from, cid: msg.cid, items: null, replied: false }
+    const request = {
+      to: msg.from,
+      cid: msg.cid,
+      view: util.isView(msg.view) ? msg.view : this.view,
+      items: null,
+      replied: false,
+    }
     try {
       if (!util.isView(msg.view) || !Array.isArray(msg.items) || msg.items.length === 0 ||
           !msg.items.every((item) => item instanceof Uint8Array)) {
@@ -1001,10 +1043,12 @@ class MonsterEngine extends BftEngine {
         throw failure('leader command queue is full', Err.SEND_ERROR)
       }
       request.dedupKey = dedupKey
-      this._forwardDedup.set(dedupKey, { status: 'pending', reply: null })
+      this._forwardDedup.set(dedupKey, { status: 'pending', reply: null, bytes: 0 })
     } catch (err) {
       this._replyRequest(request, err)
-      this.warn(err)
+      if (![Err.NOT_LEADER, Err.VIEW_DIFF, Err.DRAINING, Err.SEND_ERROR].includes(err?.code)) {
+        this.warn(err)
+      }
       return
     }
     this.commands.push(request)
@@ -1077,6 +1121,7 @@ class MonsterEngine extends BftEngine {
     if (msg.syncQc.seq > this.commitSeq) {
       this._tryApplyCommitQc(msg.syncQc, msg.from)
     }
+    this.finishDrain()
   }
 
   _onForwardErr(msg) {
@@ -1100,6 +1145,7 @@ class MonsterEngine extends BftEngine {
     this.executor.cancel(pending.retryTimer)
     this._pruneConsumedForwardSeqs()
     this.host.clientReply(pending.clientId, wire.errorFromWire(msg.error ?? msg), null)
+    this.finishDrain()
   }
 }
 

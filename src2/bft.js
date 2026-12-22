@@ -11,6 +11,24 @@ function randomCid() {
   return (crypto.randomBytes(8).readBigUInt64BE(0) % util.MAX_UINT64) + 1n
 }
 
+function sameHighQcRef(a, b) {
+  if (a === null && b === null) { return true }
+  if (a === null || b === null) { return false }
+  return a[0] === b[0] && a[1] === b[1] && util.asBuffer(a[2]).equals(util.asBuffer(b[2]))
+}
+
+function sameQcSignatures(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) { return false }
+  for (let i = 0; i < a.length; i++) {
+    const ai = a[i]
+    const bi = b[i]
+    if (!Array.isArray(ai) || !Array.isArray(bi) || ai.length !== 2 || bi.length !== 2) { return false }
+    if (ai[0] !== bi[0] || !(ai[1] instanceof Uint8Array) || !(bi[1] instanceof Uint8Array)) { return false }
+    if (!util.asBuffer(ai[1]).equals(util.asBuffer(bi[1]))) { return false }
+  }
+  return true
+}
+
 // Layer 1: 2-round Ed25519 Quorum-Certificate BFT consensus & log replication.
 // Synchronous inside a single Executor turn + DB1 SQLite transaction.
 // Upper layers (MonsterEngine, RepairEngine) extend this class and override
@@ -49,6 +67,16 @@ class BftEngine {
     if (st.highestCommitQc !== null && st.highestCommitQc !== undefined &&
         !C.verifySyncQc(st.highestCommitQc, this.pubKeys, this.quorum)) {
       throw new Err.ErrorWithCode('stored highest_commit_qc failed verification', Err.LOG_CORRUPT)
+    }
+    if (st.timeoutVote !== null && st.timeoutVote !== undefined) {
+      const tv = st.timeoutVote
+      const selfPk = this.pubKeys.get(this.id)
+      const validHigh = tv.highQc === null ||
+        (C.verifyPrepareQc(tv.highQc, this.pubKeys, this.quorum) && tv.highQc.view <= tv.view)
+      if (!validHigh || !selfPk ||
+          !C.verifyTimeoutVote(tv.view, C.highQcRef(tv.highQc), tv.sig, selfPk, this.clusterId)) {
+        throw new Err.ErrorWithCode('stored timeout_vote failed verification', Err.LOG_CORRUPT)
+      }
     }
 
     this.view = st.currentView
@@ -89,13 +117,19 @@ class BftEngine {
       ? { view: this.view, timeoutQc: this.lastTimeoutQc, highEntry: this.lastHighEntry }
       : null
     this.lastSyncVote = null // { view, seq, entryHash, localDigest, sig } for idempotent retry
-    this._sentTimeoutVote = null // C-3: immutable { view, msg } so a node never equivocates TimeoutVote(v)
+    // S-4: Restore persisted immutable TimeoutVote(v) so crash-restart in VIEW_CHANGE(v) can never equivocate!
+    this._sentTimeoutVote = (st.timeoutVote && st.timeoutVote.view === this.view)
+      ? { view: st.timeoutVote.view, highQc: st.timeoutVote.highQc ?? null, sig: Buffer.from(util.asBuffer(st.timeoutVote.sig)) }
+      : null
+    this._pendingPrepareQc = null // S-1 + P-3: verified PrepareQC waiting for pulled Propose / async Apply
+    this._lastProposeReq = null // S-1: per-(view, seq, entryHash) throttle timestamp for propose_req
     this.currentViewTimeouts = new Map() // from -> { ref, sig, highQc, highEntry } for this.view (<= N entries)
     this.futureTimeouts = new Map() // from -> { view, ref, sig, highQc, highEntry } highest future view per peer (<= N entries)
     this.timeoutRetryTimer = null
     this.viewTimer = null
     this.heartbeatTimer = null
     this._exileAdvanceTimer = null
+    this._exileAdvanceDueMs = null // S-7: earliest scheduled exile-advance deadline (rescheduled if earlier peer arrives)
     this._exiledPeers = new Map() // peerId -> { firstSeenMs, lastSeenMs, count }
     this._peerExileBackoff = new Map() // P-2: cluster-wide per-peer backoff { count, nextAllowedMs }
     this._pendingExileAdvance = false
@@ -180,6 +214,7 @@ class BftEngine {
   nextEntryToPropose() { return null }
   onProposeRejected() {}
   isValidProposedEntry(_msg, _entryBuf, _isLockedReproposal) { return true }
+  canAcceptPreparePull() { return true }
   hasStalledClientWork() { return false }
   canVoluntaryViewAdvance() { return true }
 
@@ -223,11 +258,14 @@ class BftEngine {
     this.heartbeatTimer = null
     this.timeoutRetryTimer = null
     this._exileAdvanceTimer = null
+    this._exileAdvanceDueMs = null
     this._exiledPeers.clear()
     this._peerExileBackoff.clear()
     this._pendingExileAdvance = false
     this._pendingExilePeer = null
     this._sentTimeoutVote = null
+    this._pendingPrepareQc = null
+    this._lastProposeReq = null
   }
 
   _armViewTimer(delay) {
@@ -532,18 +570,20 @@ class BftEngine {
       validNewView = msg.newView
     }
 
-    // Validate parentQc for seq > 0 (skip redundant Q Ed25519 verifications when matching local commitQc).
+    // Validate parentQc for seq > 0 (S-13: require exact kind + signatures match before skipping Ed25519 verify).
     if (msg.seq > 0n) {
       const pqc = msg.parentQc
       const matchesLocalCommit = Boolean(
         pqc && this.commitQc &&
+        pqc.kind === 'sync' &&
         pqc.seq === this.commitSeq &&
         pqc.view === this.commitQc.view &&
         util.isHash(pqc.entryHash) &&
         util.asBuffer(pqc.entryHash).equals(util.asBuffer(this.commitQc.entryHash)) &&
         ((pqc.localDigest === null && this.commitQc.localDigest === null) ||
           (util.isHash(pqc.localDigest) && this.commitQc.localDigest !== null &&
-            util.asBuffer(pqc.localDigest).equals(util.asBuffer(this.commitQc.localDigest)))),
+            util.asBuffer(pqc.localDigest).equals(util.asBuffer(this.commitQc.localDigest)))) &&
+        sameQcSignatures(pqc.signatures, this.commitQc.signatures),
       )
       if (!pqc || pqc.seq !== msg.seq - 1n || pqc.view > msg.view ||
           (!this.allowNullDigest && pqc.localDigest === null) ||
@@ -569,11 +609,19 @@ class BftEngine {
       validLockQc = msg.lockQc
     }
 
+    const matchingPendingPrepare = (this._pendingPrepareQc &&
+      this._pendingPrepareQc.view === msg.view &&
+      this._pendingPrepareQc.seq === msg.seq &&
+      util.asBuffer(this._pendingPrepareQc.entryHash).equals(computed))
+      ? this._pendingPrepareQc
+      : null
+
     // Re-proposals of a locked PrepareQC preserve original entryView; fresh proposals must use msg.view.
     const isLockedReproposal = Boolean(
       (validNewView?.highQc && validNewView.highQc.seq === msg.seq &&
         util.asBuffer(msg.entryHash).equals(util.asBuffer(validNewView.highQc.entryHash))) ||
       (validLockQc !== null) ||
+      (matchingPendingPrepare !== null) ||
       (this.lockedQc && this.lockedQc.seq === msg.seq &&
         util.asBuffer(msg.entryHash).equals(util.asBuffer(this.lockedQc.entryHash))),
     )
@@ -586,13 +634,24 @@ class BftEngine {
     if (msg.view > this.view) {
       const justified = validNewView !== null || (msg.parentQc && msg.parentQc.view >= msg.view)
       if (!justified) { return }
-      // M-5: If msg itself carries the matching entry for validNewView.highQc, pass it to _enterView
-      // so the gossiped new_view includes highEntry instead of null.
-      const matchedEntry = (validNewView?.highQc &&
-        validNewView.highQc.seq === msg.seq &&
-        util.asBuffer(validNewView.highQc.entryHash).equals(computed))
+      // M-5 + S-13: Validate uncommitted newView.highQc entry availability before entering/gossiping new_view.
+      const hqc = validNewView?.highQc ?? null
+      const matchedEntry = (hqc &&
+        hqc.seq === msg.seq &&
+        util.asBuffer(hqc.entryHash).equals(computed))
         ? { entryView: msg.entryView, entry: Buffer.from(entryBuf) }
         : null
+      if (hqc) {
+        if (hqc.seq === msg.seq && !util.asBuffer(hqc.entryHash).equals(computed) && !validLockQc) {
+          return
+        }
+        const resolved = matchedEntry ?? this._resolveVerifiedEntry(hqc, null)
+        const coveredByParent = Boolean(msg.parentQc && msg.parentQc.seq >= hqc.seq)
+        if (hqc.seq > this.commitSeq && !resolved && !coveredByParent) {
+          this._warnRpc(`propose from ${msg.from} withheld highEntry for uncommitted newView highQc`)
+          return
+        }
+      }
       this._enterView(msg.view, validNewView, matchedEntry)
     } else if (msg.view < this.view) {
       return
@@ -663,16 +722,20 @@ class BftEngine {
     }
 
     // Safe locking rule: if locked on this slot, accept only matching entryHash OR
-    // a valid higher-view unlock proof for the EXACT same slot (bestQc.seq === msg.seq).
+    // a valid higher-view unlock proof for the EXACT same slot (bestQc or verified same-view PrepareQC).
     if (this.lockedQc !== null && this.lockedQc.seq === msg.seq) {
       const matchesLock = util.asBuffer(msg.entryHash).equals(util.asBuffer(this.lockedQc.entryHash))
-      const unlocked = Boolean(
+      const unlockedByBest = Boolean(
         bestQc &&
         bestQc.seq === msg.seq &&
         bestQc.view > this.lockedQc.view &&
         util.asBuffer(msg.entryHash).equals(util.asBuffer(bestQc.entryHash)),
       )
-      if (!matchesLock && !unlocked) { return }
+      const unlockedByPrepare = Boolean(
+        matchingPendingPrepare &&
+        matchingPendingPrepare.view > this.lockedQc.view,
+      )
+      if (!matchesLock && !unlockedByBest && !unlockedByPrepare) { return }
     }
 
     // Upper-layer payload validation BEFORE storing or signing PrepareVote (prevents 1-RTT crash!).
@@ -682,10 +745,21 @@ class BftEngine {
 
     // Non-equivocation: never sign two distinct entryHashes for the same (view, seq).
     if (st.votedView === msg.view && st.votedSeq === msg.seq) {
-      if (!st.votedHash || !st.votedHash.equals(computed)) { return }
+      if (!st.votedHash || !st.votedHash.equals(computed)) {
+        // P-2 Option A: Surface verified leader equivocation for external monitoring / quarantine.
+        this._warnRpc(
+          `equivocation: leader ${msg.from} proposed conflicting entries for (${msg.view}, ${msg.seq})`,
+          Err.BFT_ILLEGAL,
+        )
+        return
+      }
       // Idempotent retry of already-persisted vote (C-1: do NOT reset viewTimer on duplicate vote).
       const sig = C.signPrepareVote(msg.view, msg.seq, msg.prevHash, msg.prevDigest, computed, this.secretKey, this.clusterId)
       this.send(msg.from, { type: 'prepare_vote', view: msg.view, seq: msg.seq, entryHash: computed, sig })
+      if (matchingPendingPrepare) {
+        this._pendingPrepareQc = null
+        this._applyPrepareQc(matchingPendingPrepare)
+      }
       return
     }
 
@@ -702,6 +776,10 @@ class BftEngine {
     this.send(msg.from, { type: 'prepare_vote', view: msg.view, seq: msg.seq, entryHash: computed, sig })
     this._armViewTimer(this.opts.viewTimeout)
     this.emitChange()
+    if (matchingPendingPrepare) {
+      this._pendingPrepareQc = null
+      this._applyPrepareQc(matchingPendingPrepare)
+    }
   }
 
   _onPrepareVote(msg) {
@@ -710,18 +788,27 @@ class BftEngine {
       return
     }
     const p = this.activeProposal
-    if (!p || this.state !== LEADER || p.prepareQc !== null) { return }
+    if (!p || this.state !== LEADER) { return }
     if (msg.view !== p.view || msg.seq !== p.seq) { return }
-    if (!util.asBuffer(msg.entryHash).equals(p.entryHash)) { return }
-    if (p.prepareSigs.has(msg.from)) { return }
-
     const pk = this.pubKeys.get(msg.from)
+    const voteHash = util.asBuffer(msg.entryHash)
+    if (!voteHash.equals(p.entryHash)) {
+      // P-2 Option A: Surface peer equivocation / corrupted prepare_vote signed for a conflicting hash.
+      if (C.verifyPrepareVote(p.view, p.seq, p.prevHash, p.prevDigest, voteHash, msg.sig, pk, this.clusterId)) {
+        this._warnRpc(
+          `equivocation: peer ${msg.from} signed conflicting prepare_vote for (${p.view}, ${p.seq})`,
+          Err.BFT_ILLEGAL,
+        )
+      }
+      return
+    }
+    if (p.prepareQc !== null || p.prepareSigs.has(msg.from)) { return }
+
     if (!C.verifyPrepareVote(p.view, p.seq, p.prevHash, p.prevDigest, p.entryHash, msg.sig, pk, this.clusterId)) {
       this._warnRpc(`invalid prepare_vote signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
     this._markSeen(msg.from)
-    this._peerExileBackoff.delete(msg.from)
     p.prepareSigs.set(msg.from, Buffer.from(util.asBuffer(msg.sig)))
     if (p.prepareSigs.size < this.quorum) { return }
 
@@ -741,10 +828,8 @@ class BftEngine {
       return
     }
     this._markSeen(msg.from)
+    // S-1: Reply with Propose ONLY (never re-send Prepare) so rejected proposals can never create a ping-pong storm!
     this.send(msg.from, this._proposalMessage(p))
-    if (p.prepareQc !== null) {
-      this.send(msg.from, { type: 'prepare', prepareQc: p.prepareQc })
-    }
   }
 
   _onPrepare(msg) {
@@ -759,19 +844,42 @@ class BftEngine {
 
   _applyPrepareQc(prepareQc) {
     if (prepareQc.seq <= this.commitSeq || this.log.state.timeoutView >= prepareQc.view) { return }
+    const qcHash = util.asBuffer(prepareQc.entryHash)
     const row = this.log.get(prepareQc.seq)
-    if (!row || !row.entryHash.equals(util.asBuffer(prepareQc.entryHash))) {
-      // P-3 Option A: Missing/mismatched local row for valid PrepareQC -> pull active Propose from leader!
+    if (!row || !row.entryHash.equals(qcHash)) {
+      // S-1 + P-3 Option A: Cache verified PrepareQC and pull active Propose from leader (throttled & guarded).
       const ldr = util.leaderOf(this.nodes, prepareQc.view)
       if (ldr !== this.id && prepareQc.view === this.view && prepareQc.seq === this.commitSeq + 1n) {
+        this._pendingPrepareQc = prepareQc
+        const st = this.log.state
+        if (st.votedView === prepareQc.view && st.votedSeq === prepareQc.seq &&
+            st.votedHash && !st.votedHash.equals(qcHash)) {
+          return
+        }
+        if (!this.canAcceptPreparePull()) { return }
+        const last = this._lastProposeReq
+        if (last && last.view === prepareQc.view && last.seq === prepareQc.seq &&
+            last.entryHash.equals(qcHash) && this.now - last.atMs < this.opts.retryMs) {
+          return
+        }
+        this._lastProposeReq = {
+          view: prepareQc.view,
+          seq: prepareQc.seq,
+          entryHash: Buffer.from(qcHash),
+          atMs: this.now,
+        }
         this.send(ldr, {
           type: 'propose_req',
           view: prepareQc.view,
           seq: prepareQc.seq,
-          entryHash: Buffer.from(util.asBuffer(prepareQc.entryHash)),
+          entryHash: Buffer.from(qcHash),
         })
       }
       return
+    }
+
+    if (this._pendingPrepareQc && this._pendingPrepareQc.seq === prepareQc.seq) {
+      this._pendingPrepareQc = null
     }
 
     const isNewLock = C.qcRankCompare(prepareQc, this.lockedQc) > 0
@@ -822,15 +930,26 @@ class BftEngine {
     if (!p || this.state !== LEADER || p.prepareQc === null) { return }
     if (msg.view !== p.view || msg.seq !== p.seq) { return }
     if (!util.asBuffer(msg.entryHash).equals(p.entryHash)) { return }
-    if (p.syncVotes.has(msg.from)) { return }
-
     const pk = this.pubKeys.get(msg.from)
+    const existingVote = p.syncVotes.get(msg.from)
+    if (existingVote) {
+      const incomingKey = msg.localDigest === null ? 'null' : util.asBuffer(msg.localDigest).toString('hex')
+      if (incomingKey !== existingVote.key &&
+          C.verifySyncVote(p.view, p.seq, p.entryHash, msg.localDigest, msg.sig, pk, this.clusterId)) {
+        // P-2 Option A: Surface verified peer equivocation on SyncVote localDigest.
+        this._warnRpc(
+          `equivocation: peer ${msg.from} signed conflicting sync_vote for (${p.view}, ${p.seq})`,
+          Err.BFT_ILLEGAL,
+        )
+      }
+      return
+    }
+
     if (!C.verifySyncVote(p.view, p.seq, p.entryHash, msg.localDigest, msg.sig, pk, this.clusterId)) {
       this._warnRpc(`invalid sync_vote signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
     this._markSeen(msg.from)
-    this._peerExileBackoff.delete(msg.from)
     this._recordSyncVote(
       msg.from, p.view, p.seq, p.entryHash,
       msg.localDigest === null ? null : Buffer.from(util.asBuffer(msg.localDigest)),
@@ -928,6 +1047,19 @@ class BftEngine {
 
   _tryApplyCommitQc(syncQc, hintPeer, disagree = []) {
     this._noteVerifiedCommitQc(syncQc)
+    // S-7: Symmetrically clear per-peer exile backoff across all nodes once cooldown elapsed and peer signed a committed SyncQC.
+    if (this._peerExileBackoff.size > 0 && Array.isArray(syncQc.signatures)) {
+      const now = this.now
+      for (const [signer] of syncQc.signatures) {
+        const entry = this._peerExileBackoff.get(signer)
+        if (entry && now >= entry.nextAllowedMs) {
+          this._peerExileBackoff.delete(signer)
+        }
+      }
+    }
+    if (this._pendingPrepareQc && this._pendingPrepareQc.seq <= syncQc.seq) {
+      this._pendingPrepareQc = null
+    }
     if (syncQc.seq <= this.commitSeq) {
       if (syncQc.view > this.view) {
         this._enterView(syncQc.view, null, null)
@@ -1025,40 +1157,55 @@ class BftEngine {
 
   _triggerTimeout(view) {
     if (this.stopped || view < this.view || view >= util.MAX_INT) { return }
-    // C-3: Never sign a second conflicting TimeoutVote for the same view!
-    if (this._sentTimeoutVote && this._sentTimeoutVote.view === view) {
-      this.broadcast(this._sentTimeoutVote.msg)
-      return
-    }
+    const hasPersistedVote = this._sentTimeoutVote !== null && this._sentTimeoutVote.view === view
+    const alreadyInViewChange = this.state === VIEW_CHANGE && this.view === view && this.timeoutRetryTimer !== null
+
     if (view > this.view) {
       this.view = view
       this.log.saveState({ currentView: view })
     }
-    this._cancelActiveProposal()
-    this.pendingNewView = null
-    this.state = VIEW_CHANGE
-    this.leader = null
-    this.executor.cancel(this.viewTimer)
-    this.viewTimer = null
-    this.executor.cancel(this.heartbeatTimer)
-    this.heartbeatTimer = null
-    this.executor.cancel(this._exileAdvanceTimer)
-    this._exileAdvanceTimer = null
-    this._exiledPeers.clear()
-    this._pendingExileAdvance = false
-    this._pendingExilePeer = null
-
-    if (this.log.state.timeoutView < view) {
-      this.log.saveState({ timeoutView: view })
+    if (!alreadyInViewChange) {
+      this._cancelActiveProposal()
+      this.pendingNewView = null
+      this.state = VIEW_CHANGE
+      this.leader = null
+      this.executor.cancel(this.viewTimer)
+      this.viewTimer = null
+      this.executor.cancel(this.heartbeatTimer)
+      this.heartbeatTimer = null
+      this.executor.cancel(this._exileAdvanceTimer)
+      this._exileAdvanceTimer = null
+      this._exileAdvanceDueMs = null
+      this._exiledPeers.clear()
+      this._pendingExileAdvance = false
+      this._pendingExilePeer = null
     }
 
-    const highQc = this.lockedQc
+    let highQc
+    let sig
+    if (hasPersistedVote) {
+      // C-3 + S-4: Reuse the persisted immutable TimeoutVote(view) so neither retries nor crash-restarts equivocate!
+      highQc = this._sentTimeoutVote.highQc
+      sig = this._sentTimeoutVote.sig
+    } else {
+      highQc = this.lockedQc
+      sig = C.signTimeoutVote(view, highQc, this.secretKey, this.clusterId)
+      const persisted = { view, highQc, sig }
+      this._sentTimeoutVote = persisted
+      const patch = { timeoutVote: persisted }
+      if (this.log.state.timeoutView < view) { patch.timeoutView = view }
+      this.log.saveState(patch)
+    }
+
     const highEntry = (highQc && highQc.seq > this.commitSeq)
       ? this._resolveVerifiedEntry(highQc, null)
       : null
-    const sig = C.signTimeoutVote(view, highQc, this.secretKey, this.clusterId)
     const msg = { type: 'timeout', view, highQc, highEntry, commitQc: this._bestCommitQc(), sig }
-    this._sentTimeoutVote = { view, msg }
+
+    if (alreadyInViewChange) {
+      this.broadcast(msg)
+      return
+    }
 
     // Always broadcast our signed timeout vote even if recording it locally
     // immediately completes a TimeoutQC and advances this.view.
@@ -1068,7 +1215,10 @@ class BftEngine {
       this.executor.cancel(this.timeoutRetryTimer)
       this.timeoutRetryTimer = this.executor.after(this.opts.retryMs, () => {
         if (this.stopped || this.state !== VIEW_CHANGE || this.view !== view) { return }
-        this.broadcast(msg)
+        const freshEntry = (highQc && highQc.seq > this.commitSeq)
+          ? this._resolveVerifiedEntry(highQc, null)
+          : null
+        this.broadcast({ type: 'timeout', view, highQc, highEntry: freshEntry, commitQc: this._bestCommitQc(), sig })
       }, this.opts.retryMs)
       // C-3: Do NOT arm viewTimer while in VIEW_CHANGE — timeoutRetryTimer handles rebroadcasting
       // the immutable signed TimeoutVote(view) without re-signing or churning onLeaderChanged()!
@@ -1161,17 +1311,17 @@ class BftEngine {
 
   _recordPeerExileBackoff(peer) {
     if (typeof peer !== 'string' || !this.pubKeys.has(peer)) { return }
-    const prev = this._peerExileBackoff.get(peer)
-    const count = (prev?.count ?? 0) + 1
     const base = this.opts.viewTimeout * 8
     const maxBackoff = Math.max(base, Math.min(60_000, this.opts.viewTimeout * 40))
+    const prev = this._peerExileBackoff.get(peer)
+    // S-7: Decay backoff count cleanly after a quiet window (nextAllowedMs + maxBackoff) without relying on single heartbeat_ack.
+    const count = (prev && this.now < prev.nextAllowedMs + maxBackoff) ? (prev.count + 1) : 1
     const delay = Math.min(maxBackoff, base * (2 ** Math.min(count - 1, 6)))
     this._peerExileBackoff.set(peer, { count, nextAllowedMs: this.now + delay })
   }
 
   _scheduleExileCheck() {
-    if (this.stopped || this.state !== LEADER || this._exileAdvanceTimer !== null ||
-        this.log.state.timeoutView >= this.view) {
+    if (this.stopped || this.state !== LEADER || this.log.state.timeoutView >= this.view) {
       return
     }
     const grace = this.opts.viewTimeout * 2
@@ -1187,9 +1337,18 @@ class BftEngine {
       if (peerReadyAt < readyAt) { readyAt = peerReadyAt }
     }
     if (!Number.isFinite(readyAt)) { return }
+    // S-7: Reschedule whenever a newly exiled peer becomes eligible earlier than the currently armed timer!
+    if (this._exileAdvanceTimer !== null) {
+      if (this._exileAdvanceDueMs !== null && readyAt >= this._exileAdvanceDueMs) { return }
+      this.executor.cancel(this._exileAdvanceTimer)
+      this._exileAdvanceTimer = null
+      this._exileAdvanceDueMs = null
+    }
     const delay = Math.max(1, readyAt - now)
+    this._exileAdvanceDueMs = now + delay
     this._exileAdvanceTimer = this.executor.after(delay, () => {
       this._exileAdvanceTimer = null
+      this._exileAdvanceDueMs = null
       this._checkExileAdvance()
     })
   }
@@ -1218,8 +1377,10 @@ class BftEngine {
     if (this.commitView < this.view || this.activeProposal !== null || !this.canVoluntaryViewAdvance()) {
       this._pendingExileAdvance = true
       this._pendingExilePeer = readyPeer
+      this._exileAdvanceDueMs = now + this.opts.retryMs
       this._exileAdvanceTimer = this.executor.after(this.opts.retryMs, () => {
         this._exileAdvanceTimer = null
+        this._exileAdvanceDueMs = null
         this._checkExileAdvance()
       })
       return
@@ -1258,14 +1419,23 @@ class BftEngine {
   _recordTimeoutVote(from, view, highQc, highEntry, sig) {
     if (view < this.view || view >= util.MAX_INT) { return }
     const ampThreshold = 2 * this.quorum - this.nodes.length // b + 1 (UpRight-safe!)
+    const newRef = C.highQcRef(highQc)
 
     if (view === this.view) {
       const existing = this.currentViewTimeouts.get(from)
       if (existing) {
+        if (!sameHighQcRef(existing.ref, newRef)) {
+          // P-2 Option A: Surface verified peer equivocation on TimeoutVote(view).
+          this._warnRpc(
+            `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
+            Err.BFT_ILLEGAL,
+          )
+          return
+        }
         if (!existing.highEntry && highEntry) { existing.highEntry = highEntry }
         return
       }
-      this.currentViewTimeouts.set(from, { ref: C.highQcRef(highQc), sig, highQc, highEntry })
+      this.currentViewTimeouts.set(from, { ref: newRef, sig, highQc, highEntry })
 
       if (this.currentViewTimeouts.size >= ampThreshold && this.log.state.timeoutView < view) {
         this._triggerTimeout(view)
@@ -1279,8 +1449,16 @@ class BftEngine {
     // Future view (> this.view): bound memory strictly to O(N) by storing at most
     // one highest future timeout vote per peer (prevents Byzantine future-view spam!).
     const prev = this.futureTimeouts.get(from)
-    if (prev && prev.view >= view) { return }
-    this.futureTimeouts.set(from, { view, ref: C.highQcRef(highQc), sig, highQc, highEntry })
+    if (prev && prev.view >= view) {
+      if (prev.view === view && !sameHighQcRef(prev.ref, newRef)) {
+        this._warnRpc(
+          `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
+          Err.BFT_ILLEGAL,
+        )
+      }
+      return
+    }
+    this.futureTimeouts.set(from, { view, ref: newRef, sig, highQc, highEntry })
 
     // Check if >= b+1 distinct peers have timed out at views > this.view (Bracha amplification).
     const futureViews = [...this.futureTimeouts.values()].map((v) => v.view)
@@ -1385,10 +1563,13 @@ class BftEngine {
     this.timeoutRetryTimer = null
     this.executor.cancel(this._exileAdvanceTimer)
     this._exileAdvanceTimer = null
+    this._exileAdvanceDueMs = null
     this._exiledPeers.clear()
     this._pendingExileAdvance = false
     this._pendingExilePeer = null
     this._sentTimeoutVote = null
+    this._pendingPrepareQc = null
+    this._lastProposeReq = null
     this.heartbeatAcks.clear()
     this.currentViewTimeouts.clear()
     for (const [id, v] of [...this.futureTimeouts.entries()]) {
@@ -1401,7 +1582,7 @@ class BftEngine {
     }
 
     this.view = nextView
-    const statePatch = { currentView: nextView }
+    const statePatch = { currentView: nextView, timeoutVote: null }
     let resolvedEntry = highEntry ?? null
     if (timeoutQc) {
       if (!resolvedEntry && timeoutQc.highQc) {
@@ -1518,7 +1699,6 @@ class BftEngine {
     }
     if (this.state !== LEADER || msg.view !== this.view) { return }
     this._markSeen(msg.from)
-    this._peerExileBackoff.delete(msg.from)
     this.heartbeatAcks.add(msg.from)
     // Keep healthy idle leader sticky once a quorum of peers confirms liveness; never mask stalled proposals.
     if (this.heartbeatAcks.size >= this.quorum - 1 &&
@@ -1730,6 +1910,18 @@ class BftEngine {
     this.commitView = targetQc.view
     this.commitQc = targetQc
     this._noteVerifiedCommitQc(targetQc)
+    if (this._peerExileBackoff.size > 0 && Array.isArray(targetQc.signatures)) {
+      const now = this.now
+      for (const [signer] of targetQc.signatures) {
+        const entry = this._peerExileBackoff.get(signer)
+        if (entry && now >= entry.nextAllowedMs) {
+          this._peerExileBackoff.delete(signer)
+        }
+      }
+    }
+    if (this._pendingPrepareQc && this._pendingPrepareQc.seq <= this.commitSeq) {
+      this._pendingPrepareQc = null
+    }
     // M-5: Clear stale pendingNewView and any superseded lockedQc after catch-up completes.
     if (this.pendingNewView && this.commitView >= this.pendingNewView.view) {
       this.pendingNewView = null

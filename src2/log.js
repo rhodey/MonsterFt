@@ -68,6 +68,7 @@ class BftLog {
     let lastTimeoutQc = null
     let lastHighEntry = null
     let highestCommitQc = null
+    let timeoutVote = null
     try {
       if (row.locked_qc !== null) {
         lockedQc = wire.decodePayload(Buffer.from(util.asBuffer(row.locked_qc)))
@@ -84,8 +85,15 @@ class BftLog {
       if (row.highest_commit_qc !== null && row.highest_commit_qc !== undefined) {
         highestCommitQc = wire.decodePayload(Buffer.from(util.asBuffer(row.highest_commit_qc)))
       }
+      if (row.timeout_vote !== null && row.timeout_vote !== undefined) {
+        timeoutVote = wire.decodePayload(Buffer.from(util.asBuffer(row.timeout_vote)))
+      }
     } catch (err) {
       throw Err.wrapError(err, Err.LOG_CORRUPT, 'bft_state qc decode ')
+    }
+    if (timeoutVote !== null && (typeof timeoutVote !== 'object' ||
+        !util.isView(timeoutVote.view) || !(timeoutVote.sig instanceof Uint8Array))) {
+      throw new Err.ErrorWithCode('bft_state timeout_vote is corrupt', Err.LOG_CORRUPT)
     }
     if (!util.isHash(gen) || !util.isView(row.current_view) ||
         !util.isSeq(row.voted_view) || !util.isSeq(row.voted_seq) ||
@@ -112,6 +120,7 @@ class BftLog {
       lastTimeoutQc,
       lastHighEntry,
       highestCommitQc,
+      timeoutVote,
     }
   }
 
@@ -137,10 +146,6 @@ class BftLog {
         const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
         if (!existing) {
           throw new Err.ErrorWithCode('DB1 missing bft_state row', Err.REPAIR_CORRUPT)
-        }
-        const cols = db.prepare('PRAGMA table_info(bft_state)').all()
-        if (!cols.some((c) => c.name === 'highest_commit_qc')) {
-          db.exec('ALTER TABLE bft_state ADD COLUMN highest_commit_qc BLOB')
         }
         db.exec(`
           CREATE TABLE IF NOT EXISTS bft_catchup_stage (
@@ -177,7 +182,8 @@ class BftLog {
             commit_qc BLOB,
             last_timeout_qc BLOB,
             last_high_entry BLOB,
-            highest_commit_qc BLOB
+            highest_commit_qc BLOB,
+            timeout_vote BLOB
           ) STRICT;
           CREATE TABLE IF NOT EXISTS bft_catchup_stage (
             seq INTEGER PRIMARY KEY,
@@ -189,6 +195,15 @@ class BftLog {
           ) STRICT;
         `)
         db.exec('DELETE FROM bft_catchup_stage')
+      }
+      const cols = db.prepare('PRAGMA table_info(bft_state)').all()
+      if (!cols.some((c) => c.name === 'highest_commit_qc')) {
+        db.exec('ALTER TABLE bft_state ADD COLUMN highest_commit_qc BLOB')
+      }
+      if (!cols.some((c) => c.name === 'timeout_vote')) {
+        db.exec('ALTER TABLE bft_state ADD COLUMN timeout_vote BLOB')
+      }
+      if (!requireExisting) {
         const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
         if (!existing) {
           const gen = crypto.randomBytes(16)
@@ -197,8 +212,8 @@ class BftLog {
             INSERT INTO bft_state (
               id, generation, current_view, voted_view, voted_seq, voted_hash,
               timeout_view, locked_qc, commit_seq, commit_view, commit_qc,
-              last_timeout_qc, last_high_entry, highest_commit_qc
-            ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL, NULL)
+              last_timeout_qc, last_high_entry, highest_commit_qc, timeout_vote
+            ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL, NULL, NULL)
           `).run(gen)
         }
       }
@@ -229,7 +244,7 @@ class BftLog {
           UPDATE bft_state SET
             current_view = ?, voted_view = ?, voted_seq = ?, voted_hash = ?,
             timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?,
-            last_timeout_qc = ?, last_high_entry = ?, highest_commit_qc = ?
+            last_timeout_qc = ?, last_high_entry = ?, highest_commit_qc = ?, timeout_vote = ?
           WHERE id = 1
         `),
       }
@@ -290,7 +305,7 @@ class BftLog {
         if (i === 0) { return [] }
         break
       }
-      const size = row.entry.length + 64
+      const size = row.entry.length + 160
       if (rows.length > 0 && bytes + size > maxBytes) { break }
       bytes += size
       rows.push(row)
@@ -307,8 +322,12 @@ class BftLog {
     if (record.entryHash && !computed.equals(util.asBuffer(record.entryHash))) {
       throw new Err.ErrorWithCode('entryHash does not match record contents', Err.BFT_ILLEGAL)
     }
+    const prevHashBuf = util.asBuffer(record.prevHash)
+    if (record.seq === 0n && !prevHashBuf.equals(util.ZERO_HASH)) {
+      throw new Err.ErrorWithCode('genesis prevHash must be ZERO_HASH', Err.BFT_ILLEGAL)
+    }
     if (record.seq === this.seq + 1n) {
-      if (this.seq >= 0n && !util.asBuffer(record.prevHash).equals(this.headHash)) {
+      if (this.seq >= 0n && !prevHashBuf.equals(this.headHash)) {
         throw new Err.ErrorWithCode('prevHash breaks hash chain', Err.BFT_ILLEGAL)
       }
     } else if (record.seq <= this.seq) {
@@ -316,6 +335,12 @@ class BftLog {
         const existing = this.get(record.seq)
         if (existing && existing.entryHash.equals(computed)) { return existing }
         throw new Err.ErrorWithCode('cannot overwrite committed log slot', Err.BFT_ILLEGAL)
+      }
+      if (record.seq > 0n) {
+        const pred = this.get(record.seq - 1n)
+        if (!pred || !prevHashBuf.equals(pred.entryHash)) {
+          throw new Err.ErrorWithCode('prevHash breaks hash chain on overwrite', Err.BFT_ILLEGAL)
+        }
       }
       this._stmts.trimAfter.run(record.seq - 1n)
     } else {
@@ -424,6 +449,7 @@ class BftLog {
       next.lastTimeoutQc === null || next.lastTimeoutQc === undefined ? null : wire.encodePayload(next.lastTimeoutQc),
       next.lastHighEntry === null || next.lastHighEntry === undefined ? null : wire.encodePayload(next.lastHighEntry),
       next.highestCommitQc === null || next.highestCommitQc === undefined ? null : wire.encodePayload(next.highestCommitQc),
+      next.timeoutVote === null || next.timeoutVote === undefined ? null : wire.encodePayload(next.timeoutVote),
     )
     this.state = next
   }

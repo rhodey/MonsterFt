@@ -13,11 +13,13 @@ function checkResultDepth(value, depth = 0) {
     throw new Err.ErrorWithCode('apply result nesting exceeds protocol limit', Err.APPLY_ERROR)
   }
   if (value === null || typeof value !== 'object' ||
-      value instanceof Uint8Array || value instanceof Date || value instanceof RegExp) {
+      value instanceof Uint8Array || value instanceof Date) {
     return
   }
-  // C-9: Reject non-Uint8Array ArrayBufferViews (Int32Array, Float64Array, DataView, etc.) because
-  // msgpackr decodes them as raw Buffers, causing pre-wire vs post-wire digest mismatches.
+  // C-9 + S-3: Only MessagePack-round-trip-safe plain values (primitives, Uint8Array/Buffer, Date,
+  // Array, and plain Objects) are permitted in apply() return values — Map, Set, RegExp, fulfilled
+  // Error instances, non-Uint8Array TypedArrays, and custom class instances fail wire round-trip
+  // digest verification even on homogeneous clusters.
   if (ArrayBuffer.isView(value)) {
     throw new Err.ErrorWithCode('apply result TypedArray/DataView must be Buffer or Uint8Array', Err.APPLY_ERROR)
   }
@@ -25,16 +27,9 @@ function checkResultDepth(value, depth = 0) {
     for (const item of value) { checkResultDepth(item, depth + 1) }
     return
   }
-  if (value instanceof Map) {
-    for (const [k, v] of value) {
-      checkResultDepth(k, depth + 1)
-      checkResultDepth(v, depth + 1)
-    }
-    return
-  }
-  if (value instanceof Set) {
-    for (const item of value) { checkResultDepth(item, depth + 1) }
-    return
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) {
+    throw new Err.ErrorWithCode('apply result must be plain values (no Map, Set, RegExp, Error, or class instances)', Err.APPLY_ERROR)
   }
   for (const key of Object.keys(value)) {
     checkResultDepth(value[key], depth + 1)
@@ -117,6 +112,7 @@ class ApplyRunner {
     this._onError = opts.onError ?? (() => {})
     this._useWalCheckpointer = opts.walCheckpoint !== false
     this.db = null
+    this._pageSize = 4096
     this._generation = null
     this._generationGet = null
     this._staged = null
@@ -128,6 +124,7 @@ class ApplyRunner {
 
   get isOpen() { return this.db !== null && !this._stopped }
   get generation() { return this._generation }
+  get pageSize() { return this._pageSize }
 
   setScrubReader(fn) {
     this._scrubReader = fn
@@ -141,6 +138,7 @@ class ApplyRunner {
       throw new Err.ErrorWithCode('ApplyRunner is already open', Err.MONSTER_ILLEGAL)
     }
     this.db = openApplyDatabase(this.db2Path, generation, opts)
+    this._pageSize = Number(this.db.prepare('PRAGMA page_size').get()?.page_size) || 4096
     this._generation = generation === null ? null : Buffer.from(generation)
     this._generationGet = generation === null
       ? null

@@ -690,7 +690,9 @@ async function finalizeRepair(base, {
           commit_view = ?,
           commit_qc = ?,
           last_timeout_qc = ?,
-          last_high_entry = NULL
+          last_high_entry = NULL,
+          highest_commit_qc = NULL,
+          timeout_vote = NULL
         WHERE id = 1
       `).run(
         newGeneration, view, votedView, votedSeq, votedHash, timeoutView,

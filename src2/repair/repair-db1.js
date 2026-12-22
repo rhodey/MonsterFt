@@ -78,7 +78,7 @@ class RepairDb1 {
       if (!computed.equals(entryHash)) {
         throw new Err.ErrorWithCode(`DB1 donor snapshot hash mismatch at seq ${r.seq}`, Err.LOG_CORRUPT)
       }
-      const rowBytes = entry.length + 128
+      const rowBytes = entry.length + 160
       if (entries.length > 0 && bytes + rowBytes > maxBytes) { break }
       entries.push({
         seq: r.seq,

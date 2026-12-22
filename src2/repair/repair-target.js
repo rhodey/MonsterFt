@@ -42,6 +42,7 @@ class RepairTarget {
     this.session = null
     this.admission = null
     this.installing = false
+    this.finalizing = false // S-11: once all donor fetches finish, pure-local finalizeRepair ignores VIEW_DIFF
     this.blankDisk = false
     this.observedView = -1n
     this.active = true
@@ -49,6 +50,7 @@ class RepairTarget {
     this.waiters = new Set()
     this.writers = []
     this._stalledSinceByView = new Map() // S-6 + C-5: persists across re-admission retries
+    this._repairFailedCountByView = new Map() // S-2: escalates repeated REPAIR_FAILED from a faulty sticky leader
     this.failure = null
     this.nextCid = randomRpcCid()
     this.rpcTimeout = settings.rpcTimeout ?? 500
@@ -124,7 +126,7 @@ class RepairTarget {
       if (v > this.observedView) { this.observedView = v }
     }
     const session = this.session ?? this.admission
-    if (session && this.observedView > session.view) {
+    if (!this.finalizing && session && this.observedView > session.view) {
       if (this.installing) {
         this.close(fail('repair view changed', Err.VIEW_DIFF))
       } else {
@@ -415,11 +417,20 @@ class RepairTarget {
         } catch (err) {
           this.checkActive()
           if ([Err.VIEW_DIFF, Err.NOT_LEADER].includes(err?.code)) { throw err }
-          // C-5: If leader lost/retired the repair session (e.g., fast leader restart in same view),
-          // rotate to a brand-new attempt UUID and re-admit cleanly instead of hitting retiredAttempts deadlock!
+          // C-5 + S-2: Rotate to a fresh attempt UUID on REPAIR_FAILED AND escalate to replicas if
+          // repeated/stalled in the same view so a faulty sticky leader cannot trap target until repairTimeout!
           if (err?.code === Err.REPAIR_FAILED) {
             this.node._emitSafe('warn', Err.wrapError(err))
+            const now = Date.now()
+            if (!this._stalledSinceByView.has(admission.view)) {
+              this._stalledSinceByView.set(admission.view, now)
+            }
+            const failCount = (this._repairFailedCountByView.get(admission.view) ?? 0) + 1
+            this._repairFailedCountByView.set(admission.view, failCount)
             this.attempt = crypto.randomUUID()
+            if (failCount >= 2 || now - this._stalledSinceByView.get(admission.view) >= escalateDelay) {
+              this._escalateRepairRequest(admission.view, admission.leader, false, true)
+            }
             throw err
           }
           if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err?.code)) {
@@ -695,6 +706,8 @@ class RepairTarget {
     this.writers.length = 0
 
     // 3. Stream-verify installed DB1 & DB2 and finalize certified metadata & safe bft_state!
+    // S-11: All donor fetches are complete; boundarySyncQc + manifestQc remain permanently valid across view changes.
+    this.finalizing = true
     await finalizeRepair(this.settings.databasePath, {
       db2,
       boundary,

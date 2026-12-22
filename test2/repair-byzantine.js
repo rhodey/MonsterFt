@@ -719,4 +719,108 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
   } finally {
     await cc56.closeAll()
   }
+
+  // --- 6. Round-6: S-2 (sticky leader returning accepted=true then REPAIR_FAILED on repair_status rotates out
+  //        instead of hanging for 1 hr!) & S-5 (isValidRepairBegin rejects spoofed session.leader !== leaderOf) ---
+  const utilr = await import('../src2/repair/utilr.js')
+  const { default: crypto } = await import('node:crypto')
+  const s5Nodes = ['n0', 'n1', 'n2', 'n3']
+  const s5Peers = {}
+  const s5Keys = new Map()
+  for (let i = 0; i < 4; i++) {
+    const kp = C.generateKeyPair(Buffer.alloc(32, i + 121))
+    s5Peers[`n${i}`] = kp.publicKey
+    s5Keys.set(`n${i}`, kp)
+  }
+  const { pubKeys: s5Pub } = C.normalizePeers(s5Peers)
+  const s5Cid = C.clusterId(s5Pub)
+  const s5Attempt = crypto.randomUUID()
+  const s5Sig = C.signRepairRequest(0n, s5Attempt, 4, s5Keys.get('n3').secretKey, s5Cid)
+  t.equal(
+    utilr.isValidRepairBegin({
+      type: 'repair_begin',
+      session: { target: 'n3', leader: 'n2', attempt: s5Attempt, view: 0n },
+      repairPages: 4,
+      requestSig: s5Sig,
+    }, s5Nodes, 0n, s5Pub, 4),
+    false,
+    'S-5: isValidRepairBegin rejected spoofed session.leader n2 !== leaderOf(nodes, 0n) (n0)!',
+  )
+  t.equal(
+    utilr.isValidRepairBegin({
+      type: 'repair_begin',
+      session: { target: 'n3', leader: 'n0', attempt: s5Attempt, view: 0n },
+      repairPages: 4,
+      requestSig: s5Sig,
+    }, s5Nodes, 0n, s5Pub, 4),
+    true,
+    'S-5: isValidRepairBegin accepted genuine session.leader n0 === leaderOf(nodes, 0n)',
+  )
+
+  const cs2 = makeByzantineRepairCluster(4, { viewTimeout: 250, rpcTimeout: 120 })
+  try {
+    await cs2.openAll()
+    await cs2.nodes.get('n0').awaitLeader(true)
+    await cs2.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 's2-ok' })))
+    t.equal(await waitUntil(() => [...cs2.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'S-2: all 4 synced seq 1')
+
+    const oldN3 = cs2.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    // Faulty sticky leader n0 accepts every repair_request in view 0 without committing RepairBegin,
+    // and replies REPAIR_FAILED to every repair_status in view 0 (dropping repair_forward too)!
+    let fakeAccepts = 0
+    let fakeFails = 0
+    let escalations = 0
+    cs2.setIntercept((from, to, msg) => {
+      if (from === 'n3' && msg.type === 'repair_request' && msg.escalate === true) {
+        escalations++
+      }
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_request' && msg.view === 0n) {
+        fakeAccepts++
+        const reply = {
+          type: 'repair_ack', from: 'n0', cid: msg.cid,
+          accepted: true, attempt: msg.attempt, leader: 'n0', view: 0n,
+        }
+        setImmediate(() => cs2.nodes.get('n3')?.onReceive(C.encodeSignedFrame(reply, cs2.keys.get('n0').secretKey, cs2.cid)))
+        return false
+      }
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_status' && msg.view === 0n) {
+        fakeFails++
+        const reply = {
+          type: 'repair_err', from: 'n0', cid: msg.cid,
+          error: { message: 'fake failed', code: Err.REPAIR_FAILED, sqlCode: null },
+        }
+        setImmediate(() => cs2.nodes.get('n3')?.onReceive(C.encodeSignedFrame(reply, cs2.keys.get('n0').secretKey, cs2.cid)))
+        return false
+      }
+      if (to === 'n0' && msg.type === 'repair_forward' && msg.view === 0n) {
+        return false
+      }
+      return true
+    })
+
+    const n3s2 = cs2.createNode('n3', false)
+    await n3s2.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 120,
+      deadline: Date.now() + 10_000,
+    })
+    cs2.setIntercept(null)
+    t.ok(fakeAccepts >= 2 && fakeFails >= 2, 'S-2: sticky leader n0 repeatedly accepted & returned REPAIR_FAILED')
+    t.ok(escalations >= 1, 'S-2: RepairTarget escalated on repeated REPAIR_FAILED despite attempt rotation!')
+    await n3s2.open()
+    t.ok(n3s2.view >= 1n, 'S-2: cluster rotated past sticky REPAIR_FAILED leader n0 (did not deadlock until repairTimeout!)')
+    const rows = n3s2.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 's2-ok' }], 'S-2: repaired cleanly on view >= 1!')
+  } finally {
+    await cs2.closeAll()
+  }
 })

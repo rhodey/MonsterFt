@@ -379,6 +379,7 @@ class MonsterNode extends EventEmitter {
         this.applyRunner.rollbackStaged()
       },
       applyPageCount: () => (this.applyRunner ? this.applyRunner.pageCount() : 0),
+      applyPageSize: () => (this.applyRunner ? this.applyRunner.pageSize : 4096),
       runAsync: (fn) => {
         if (this._activeTurn) { this._activeTurn.asyncTasks.push(fn) }
         else { this._launchAsync(fn) }
@@ -425,8 +426,9 @@ class MonsterNode extends EventEmitter {
       (a !== null && b !== null && util.asBuffer(a).equals(util.asBuffer(b)))
 
     if (db2Receipt.seq === meta.receipt_seq) {
-      if (!sameHash(db2Receipt.entryHash, meta.receipt_entry_hash)) {
-        throw new Err.ErrorWithCode('DB1/DB2 receipt entry_hash mismatch', Err.REPAIR_CORRUPT)
+      if (!sameHash(db2Receipt.entryHash, meta.receipt_entry_hash) ||
+          !sameHash(db2Receipt.localDigest, meta.applied_local_digest)) {
+        throw new Err.ErrorWithCode('DB1/DB2 receipt entry_hash or local_digest mismatch', Err.REPAIR_CORRUPT)
       }
       return
     }

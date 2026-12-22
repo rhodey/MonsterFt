@@ -25,6 +25,10 @@ class RepairDb2 {
           !util.asBuffer(receipt.entryHash).equals(util.asBuffer(expectedReceipt.entryHash))) {
         throw new Err.ErrorWithCode('DB2 repair receipt coordinates differ', Err.MONSTER_ILLEGAL)
       }
+      if (expectedReceipt.localDigest !== undefined &&
+          !util.asBuffer(receipt.localDigest).equals(util.asBuffer(expectedReceipt.localDigest))) {
+        throw new Err.ErrorWithCode('DB2 repair receipt local_digest differs', Err.REPAIR_CORRUPT)
+      }
       const state = {
         key,
         session,

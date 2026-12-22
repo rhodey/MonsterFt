@@ -312,23 +312,65 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
       t.equal(node2.repairNeeded, true, 'runtime engine.fatal(MONSTER_CORRUPT) sets repairNeeded = true')
       await node2.close()
 
-      // 6. Corrupt stored repair_state (999 or REPAIR_CORRUPT) throws MONSTER_CORRUPT -> startup REPAIR_CORRUPT.
-      const ext2 = new DatabaseSync(databasePaths(dbPath2).db1, { readBigInts: true })
-      try {
-        ext2.prepare('UPDATE monsterft_meta SET repair_state = ? WHERE id = 1').run(api.ErrorCodes.REPAIR_CORRUPT)
-      } finally {
-        ext2.close()
+      // 6. Invalid integer repair_state (999) AND persisted REPAIR_CORRUPT both fail closed with startup REPAIR_CORRUPT.
+      for (const badState of [999, api.ErrorCodes.REPAIR_CORRUPT]) {
+        const ext2 = new DatabaseSync(databasePaths(dbPath2).db1, { readBigInts: true })
+        try {
+          ext2.prepare('UPDATE monsterft_meta SET repair_state = ? WHERE id = 1').run(badState)
+        } finally {
+          ext2.close()
+        }
+        const reopened2 = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
+          firstEver: false,
+          walCheckpoint: false,
+        })
+        reopened2.on('error', () => {})
+        let metaErr = null
+        try { await reopened2.open() } catch (err) { metaErr = err }
+        t.equal(metaErr?.code, api.ErrorCodes.REPAIR_CORRUPT, `stored repair_state=${badState} classifies as startup REPAIR_CORRUPT`)
+        t.equal(reopened2.repairNeeded, true, `stored repair_state=${badState} sets repairNeeded = true`)
+        await reopened2.close().catch(() => {})
       }
-      const reopened2 = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
-        firstEver: false,
+
+      // 6b. S-9: Corrupt DB2 monsterft_meta_apply.local_digest (wrong hash & invalid length) fails open() with REPAIR_CORRUPT!
+      const s9Path = path.join(dir2, 's9.db')
+      const s9Node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, s9Path, () => {}, {
+        firstEver: true,
         walCheckpoint: false,
       })
-      reopened2.on('error', () => {})
-      let metaErr = null
-      try { await reopened2.open() } catch (err) { metaErr = err }
-      t.equal(metaErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'invalid stored repair_state classifies as startup REPAIR_CORRUPT')
-      t.equal(reopened2.repairNeeded, true, 'invalid stored repair_state sets repairNeeded = true')
-      await reopened2.close().catch(() => {})
+      s9Node.on('error', () => {})
+      await s9Node.open()
+      // Write a committed receipt at seq 0 in both DB1 and DB2, then close cleanly.
+      const zeroHash = Buffer.alloc(16, 0x00)
+      const h0 = Buffer.alloc(16, 0x42)
+      s9Node.store.inTransaction(() => {
+        s9Node.store.db.prepare(
+          'UPDATE monsterft_meta SET applied_seq = 0, applied_entry_hash = ?, receipt_seq = 0, receipt_entry_hash = ?, applied_local_digest = ? WHERE id = 1',
+        ).run(h0, h0, zeroHash)
+      })
+      s9Node.applyRunner.db.prepare(
+        'UPDATE monsterft_meta_apply SET seq = 0, entry_hash = ?, local_digest = ? WHERE id = 1',
+      ).run(h0, zeroHash)
+      await s9Node.close()
+
+      for (const [label, badDigest] of [['wrong-hash', Buffer.alloc(16, 0xee)], ['bad-len', Buffer.from([1, 2, 3])]]) {
+        const db2Ext = new DatabaseSync(databasePaths(s9Path).db2, { readBigInts: true })
+        try {
+          db2Ext.prepare('UPDATE monsterft_meta_apply SET local_digest = ? WHERE id = 1').run(badDigest)
+        } finally {
+          db2Ext.close()
+        }
+        const s9Reopen = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, s9Path, () => {}, {
+          firstEver: false,
+          walCheckpoint: false,
+        })
+        s9Reopen.on('error', () => {})
+        let s9Err = null
+        try { await s9Reopen.open() } catch (err) { s9Err = err }
+        t.equal(s9Err?.code, api.ErrorCodes.REPAIR_CORRUPT, `S-9 (${label}): corrupt DB2 local_digest fails open() with REPAIR_CORRUPT`)
+        t.equal(s9Reopen.repairNeeded, true, `S-9 (${label}): marks repairNeeded = true`)
+        await s9Reopen.close().catch(() => {})
+      }
 
       // 7. C-2b: Opening with firstEver=false over 0-byte DB1/DB2 files fails closed with REPAIR_CORRUPT!
       const zeroPath = path.join(dir2, 'zero.db')
