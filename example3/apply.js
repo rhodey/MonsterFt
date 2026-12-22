@@ -1,6 +1,6 @@
-import { MonsterApply, udxClient, ErrorCodes } from '../src/index.js'
+import { MonsterApply, udxClient } from '../src2/index.js'
 
-const [id, socketPath, databasePath, serverUrl] = process.argv.slice(3)
+const [id, superSocketPath, applySocketPath, databasePath, serverUrl] = process.argv.slice(3)
 
 const requestJson = async (url, options) => {
   const response = await fetch(url, options)
@@ -9,7 +9,7 @@ const requestJson = async (url, options) => {
   return value
 }
 
-const apply = async (db, data, term, seq) => {
+const apply = async (db, data, view, seq) => {
   if (seq === 0n) { return }
 
   const command = JSON.parse(data.toString())
@@ -32,25 +32,39 @@ const apply = async (db, data, term, seq) => {
   throw new Error(`unknown method: ${command.method}`)
 }
 
-const socket = await udxClient(socketPath)
+// Connect direct 'apply' <-> 'node' UDS before announcing ready to 'super'.
+const nodeSocket = await udxClient(applySocketPath)
+const superSocket = await udxClient(superSocketPath)
+
 const localSend = (to, frame) => {
-  if (to !== 'gate') { throw new Error(`unexpected local destination: ${to}`) }
-  socket.write(frame)
+  if (to === 'node') { nodeSocket.write(frame); return }
+  if (to === 'super') { superSocket.write(frame); return }
+  throw new Error(`unexpected local destination: ${to}`)
 }
 
-const proc = new MonsterApply(id, localSend, databasePath, apply)
+const proc = new MonsterApply(id, localSend, databasePath, apply, {
+  supervised: true,
+})
 
-let repairExit = null
+let fatalExit = null
 proc.on('error', (err) => {
   console.error(`${id}/apply`, err.message, err)
-  if (err.code === ErrorCodes.REPAIR_CORRUPT) {
-    // Give Gate time to receive the startup failure and coordinate shutdown.
-    repairExit ??= setTimeout(() => process.exit(1), 5_000)
-  } else { process.exit(1) }
+  // Give Supervisor time to receive sup_fatal and coordinate shutdown.
+  fatalExit ??= setTimeout(() => process.exit(1), 5_000)
 })
-socket.on('data', (frame) => proc.onReceive(frame, 'gate'))
-socket.on('error', (err) => {
-  console.error(`${id}/apply/socket`, err.message, err)
+
+nodeSocket.on('data', (frame) => proc.onReceive(frame, 'node'))
+nodeSocket.on('error', (err) => {
+  console.error(`${id}/apply/node-socket`, err.message, err)
   process.exit(1)
 })
-socket.on('close', () => process.exit(1))
+nodeSocket.on('close', () => { if (!proc.isStopped) { process.exit(1) } })
+
+superSocket.on('data', (frame) => proc.onReceive(frame, 'super'))
+superSocket.on('error', (err) => {
+  console.error(`${id}/apply/super-socket`, err.message, err)
+  process.exit(1)
+})
+superSocket.on('close', () => process.exit(proc.isStopped ? 0 : 1))
+
+proc.start()

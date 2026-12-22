@@ -23,7 +23,7 @@ db.exec(`
     PRIMARY KEY (request_id, observation_id)
   ) STRICT;
 `)
-const quorum = 2
+const quorum = 3
 const httpError = (statusCode, message) => Object.assign(new Error(message), { statusCode })
 const hashFact = (fact) => createHash('sha256').update(JSON.stringify(fact)).digest('hex')
 
@@ -32,7 +32,7 @@ async function postFact(req) {
   const chunks = []
   for await (const chunk of req) { chunks.push(chunk) }
   const { requestId, fact } = JSON.parse(Buffer.concat(chunks).toString())
-  if (nodeIds.length !== 1 || !['1', '2', '3'].includes(nodeIds[0]) ||
+  if (nodeIds.length !== 1 || !['1', '2', '3', '4'].includes(nodeIds[0]) ||
       typeof requestId !== 'string' || !requestId || fact === undefined) {
     throw httpError(400, 'POST requires a node ID, request ID, and fact')
   }

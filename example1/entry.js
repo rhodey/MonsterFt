@@ -1,11 +1,14 @@
 import { mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { Gate, MonsterProc, MonsterApply } from '../src/index.js'
+import { MonsterNode, MonsterApply, generateKeyPair } from '../src2/index.js'
 
 const directory = process.env.MONSTERFT_DATA ?? fileURLToPath(new URL('data/', import.meta.url))
 mkdirSync(directory, { recursive: true })
 
-const nodeIds = ['1', '2', '3']
+const nodeIds = ['1', '2', '3', '4']
+// Deterministic demo keys; generate and distribute real Ed25519 keys in production.
+const keys = new Map(nodeIds.map((id, index) => [id, generateKeyPair(Buffer.alloc(32, index + 1))]))
+const peers = Object.fromEntries(nodeIds.map((id) => [id, keys.get(id).publicKey]))
 const nodesById = new Map()
 
 function createNode(id) {
@@ -13,7 +16,7 @@ function createNode(id) {
     return nodesById.get(to).onReceive(frame)
   }
 
-  const apply = (db, data, term, seq, index) => {
+  const apply = (db, data, view, seq, index) => {
     if (seq === 0n) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS counters (
@@ -44,39 +47,31 @@ function createNode(id) {
     return local.get(to).onReceive(frame, from)
   }
 
-  const gate = new Gate(id, nodeIds, send, localSend('gate'))
-  local.set('gate', gate)
-
-  const opts = { electionTimeout: 100 }
   const databasePath = `${directory}/node-${id}.db`
-  for (const role of ['procA', 'procB', 'procC']) {
-    local.set(role, new MonsterProc(
-      role, id, nodeIds, localSend(role), databasePath, opts
-    ))
-  }
-  local.set('apply', new MonsterApply(
-    id, localSend('apply'), databasePath, apply,
-  ))
+  const node = new MonsterNode(id, peers, keys.get(id).secretKey, send, localSend('node'), databasePath)
+  const applyProc = new MonsterApply(id, localSend('apply'), databasePath, apply)
+  local.set('node', node)
+  local.set('apply', applyProc)
 
   for (const [role, proc] of local) {
     proc.on('error', (err) => console.error(`${id}/${role}`, err))
   }
 
-  nodesById.set(id, gate)
-  return gate
+  nodesById.set(id, node)
+  return { node, applyProc }
 }
 
-const nodes = nodeIds.map(createNode)
+const members = nodeIds.map(createNode)
 try {
-  await Promise.all(nodes.map((node) => node.open()))
-  await Promise.all(nodes.map((node) => node.awaitLeader(true)))
+  await Promise.all(members.map(({ node }) => node.open()))
+  await Promise.all(members.map(({ node }) => node.awaitLeader(true)))
 
   const command = Buffer.from(JSON.stringify({
     type: 'increment',
     name: 'count',
   }))
-  const [cmdSeq, value] = await nodes[0].append(command)
+  const [cmdSeq, value] = await members[0].node.append(command)
   console.log('count =', value)
 } finally {
-  await Promise.all(nodes.map((node) => node.close()))
+  await Promise.all(members.flatMap(({ node, applyProc }) => [node.close(), applyProc.close()]))
 }

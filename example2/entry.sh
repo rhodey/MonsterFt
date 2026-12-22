@@ -23,5 +23,6 @@ trap 'exit 143' TERM
 "$node_bin" entry.js 1 & pids+=("$!")
 "$node_bin" entry.js 2 & pids+=("$!")
 "$node_bin" entry.js 3 & pids+=("$!")
+"$node_bin" entry.js 4 & pids+=("$!")
 wait "${pids[0]}"
 exit "$?"
