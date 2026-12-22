@@ -684,15 +684,16 @@ class MonsterNode extends EventEmitter {
       this._repairTarget.receive(frame)
       return
     }
-    if (this._repairInstalled?.receive(frame)) {
-      return
-    }
     if (this._stopped || !this._open) { return }
     let msg
     try {
       msg = C.decodeSignedFrame(frame, this.pubKeys)
     } catch (err) {
       this._emitSafe('warn', Err.wrapError(err, null, 'cluster frame: '))
+      return
+    }
+    // S-14.2: Decode signed frame once and let RepairInstalled consume its own ack/err before cluster dispatch.
+    if (this._repairInstalled?.handleMessage(msg)) {
       return
     }
     this._enqueue({ type: 'cluster_message', msg })
@@ -841,6 +842,13 @@ class MonsterNode extends EventEmitter {
     if (this._opening || this._open || this._stopped || context?.id !== this.id) {
       return Promise.reject(new Err.ErrorWithCode('repair requires a fresh MonsterNode for the same id', Err.MONSTER_ILLEGAL))
     }
+    // S-14.5: Validate repair context fields up front.
+    if (typeof context.databasePath !== 'string' || context.databasePath.length === 0 ||
+        context.databasePath === ':memory:' ||
+        !Number.isSafeInteger(context.repairPages) || context.repairPages < 1 ||
+        typeof context.deadline !== 'number' || !Number.isFinite(context.deadline)) {
+      return Promise.reject(new Err.ErrorWithCode('repair context has illegal databasePath, repairPages, or deadline', Err.ARGUMENT_ILLEGAL))
+    }
     if (!this._repairTargetClass) {
       return Promise.reject(new Err.ErrorWithCode('RepairTarget not registered', Err.MONSTER_ILLEGAL))
     }
@@ -855,6 +863,7 @@ class MonsterNode extends EventEmitter {
       target.close()
       if (this._repairTarget === target) { this._repairTarget = null }
     })
+    this._trackBg(this._repairWork.catch(noop))
     return this._repairWork
   }
 

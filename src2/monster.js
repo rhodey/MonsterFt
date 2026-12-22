@@ -341,6 +341,20 @@ class MonsterEngine extends BftEngine {
         this.commands.splice(i, 1)
       }
     }
+    // S-09: Also cancel timed-out forwarded commands on replicas so retryTimer and drainCmd() don't linger.
+    let removedForward = false
+    for (const [cid, fwd] of [...this.forwarded.entries()]) {
+      if (fwd.clientId === clientId) {
+        this.executor.cancel(fwd.timer)
+        this.executor.cancel(fwd.retryTimer)
+        this.forwarded.delete(cid)
+        removedForward = true
+      }
+    }
+    if (removedForward) {
+      this._pruneConsumedForwardSeqs()
+      this.finishDrain()
+    }
   }
 
   onProposeRejected() {

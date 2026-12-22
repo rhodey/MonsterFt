@@ -339,5 +339,30 @@ test('crypto: UpRight b+1 RepairManifestQC, signed raw frames (P-4), clusterId (
     'C-12: verifyClientReceipt rejects entryView > view',
   )
 
+  // 7. S-14.4: All exported QC verification helpers accept plain-object PeersMap (not just Map)!
+  t.equal(C.verifyPrepareQc(pqc4, c4.peers, 3), true, 'S-14.4: verifyPrepareQc accepts plain-object PeersMap')
+  t.equal(C.verifySyncQc(sqcGood, c4.peers, 3), true, 'S-14.4: verifySyncQc accepts plain-object PeersMap')
+  const tqc4 = C.buildTimeoutQc(0n, ['n0', 'n1', 'n2'].map((id) => [
+    id, null, C.signTimeoutVote(0n, null, c4.keys.get(id).secretKey, c4.cid),
+  ]), null)
+  t.equal(C.verifyTimeoutQc(tqc4, c4.peers, 3), true, 'S-14.4: verifyTimeoutQc accepts plain-object PeersMap')
+  const validNqProof = {
+    kind: 'no_quorum',
+    view: 0n,
+    seq: 1n,
+    entryHash: h0,
+    prepareQc: pqc4,
+    votes: [
+      ['n0', dA, C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n0').secretKey, c4.cid)],
+      ['n1', dA, C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n1').secretKey, c4.cid)],
+      ['n2', hash(Buffer.from('B')), C.signSyncVote(0n, 1n, h0, hash(Buffer.from('B')), c4.keys.get('n2').secretKey, c4.cid)],
+      ['n3', hash(Buffer.from('C')), C.signSyncVote(0n, 1n, h0, hash(Buffer.from('C')), c4.keys.get('n3').secretKey, c4.cid)],
+    ],
+  }
+  t.equal(C.verifyNoQuorumProof(validNqProof, c4.peers, 3), true, 'S-14.4: verifyNoQuorumProof accepts plain-object PeersMap')
+  const builtObj = C.buildRepairManifestQc(withFullDiffDissenter, session, c5.peers, q5)
+  t.ok(builtObj !== null, 'S-14.4: buildRepairManifestQc accepts plain-object PeersMap')
+  t.ok(C.verifyRepairManifestQc(builtObj, session, boundarySyncQc, c5.peers, q5) !== null, 'S-14.4: verifyRepairManifestQc accepts plain-object PeersMap')
+
   t.end()
 })

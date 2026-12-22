@@ -157,6 +157,19 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
       // With 160-byte overhead per row, 2 rows need >= 322 bytes -> maxBytes = 250 returns only 1 row!
       const limited = s14Store.log.rangeReverse(r2.seq, 10, 250)
       t.equal(limited.length, 1, 'S-14: rangeReverse respected 160-byte row overhead estimate')
+
+      // S-02: Interior bft_log gap at toSeq (begin <= toSeq <= seq) MUST throw LOG_CORRUPT, not return []!
+      s14Store.db.prepare('DELETE FROM bft_log WHERE seq = 1').run()
+      t.throws(
+        () => s14Store.log.rangeReverse(1n, 10, 1024 * 1024),
+        (err) => err.code === Err.LOG_CORRUPT,
+        'S-02: rangeReverse throws LOG_CORRUPT on missing interior row at toSeq (not [])',
+      )
+      t.throws(
+        () => s14Store.log.rangeReverse(2n, 10, 1024 * 1024),
+        (err) => err.code === Err.LOG_CORRUPT,
+        'S-02: rangeReverse throws LOG_CORRUPT on interior gap below toSeq',
+      )
     } finally {
       s14Store.close()
     }

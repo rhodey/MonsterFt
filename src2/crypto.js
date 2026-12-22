@@ -309,14 +309,20 @@ function buildPrepareQc(view, seq, prevHash, prevDigest, hashOfEntry, sigMap) {
   }
 }
 
+function toPubKeys(peers) {
+  if (peers instanceof Map) { return peers }
+  try { return normalizePeers(peers).pubKeys } catch { return null }
+}
+
 function verifyPrepareQc(qc, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return false }
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return false }
   if (!qc || typeof qc !== 'object' || qc.kind !== 'prepare') { return false }
   if (!isView(qc.view) || !isNonNegSeq(qc.seq) || !isHash(qc.prevHash) ||
       !isHash(qc.prevDigest) || !isHash(qc.entryHash)) { return false }
   return verifySignatureList('prepare', [
     qc.view, qc.seq, asBuffer(qc.prevHash), asBuffer(qc.prevDigest), asBuffer(qc.entryHash),
-  ], qc.signatures, pubKeys, quorum)
+  ], qc.signatures, keys, quorum)
 }
 
 function signSyncVote(view, seq, hashOfEntry, localDigest, secretKey, cid) {
@@ -345,37 +351,39 @@ function buildSyncQc(view, seq, hashOfEntry, localDigest, sigMap) {
 }
 
 function verifySyncQc(qc, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return false }
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return false }
   if (!qc || typeof qc !== 'object' || qc.kind !== 'sync') { return false }
   if (!isView(qc.view) || !isNonNegSeq(qc.seq) || !isHash(qc.entryHash)) { return false }
   if (qc.localDigest !== null && !isHash(qc.localDigest)) { return false }
   return verifySignatureList('sync', [
     qc.view, qc.seq, asBuffer(qc.entryHash),
     qc.localDigest === null ? null : asBuffer(qc.localDigest),
-  ], qc.signatures, pubKeys, quorum)
+  ], qc.signatures, keys, quorum)
 }
 
 function noQuorumConflictCount(proof, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return 0 }
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return 0 }
   if (!proof || typeof proof !== 'object' || proof.kind !== 'no_quorum') { return 0 }
   if (!isView(proof.view) || !isNonNegSeq(proof.seq) || !isHash(proof.entryHash)) { return 0 }
-  if (!proof.prepareQc || !verifyPrepareQc(proof.prepareQc, pubKeys, quorum) ||
+  if (!proof.prepareQc || !verifyPrepareQc(proof.prepareQc, keys, quorum) ||
       proof.prepareQc.view !== proof.view || proof.prepareQc.seq !== proof.seq ||
       !asBuffer(proof.prepareQc.entryHash).equals(asBuffer(proof.entryHash))) {
     return 0
   }
   if (!Array.isArray(proof.votes)) { return 0 }
-  const n = pubKeys.size
+  const n = keys.size
   const requiredConflicts = n - quorum + 1
   if (proof.votes.length < requiredConflicts) { return 0 }
-  const cid = clusterId(pubKeys)
+  const cid = clusterId(keys)
   const seen = new Set()
   const counts = new Map()
   for (const vote of proof.votes) {
     if (!Array.isArray(vote) || vote.length !== 3) { return 0 }
     const [id, digest, sig] = vote
     if (typeof id !== 'string' || seen.has(id) || !isHash(digest)) { return 0 }
-    const pk = pubKeys.get(id)
+    const pk = keys.get(id)
     if (!pk) { return 0 }
     if (!verifySyncVote(proof.view, proof.seq, proof.entryHash, digest, sig, pk, cid)) { return 0 }
     seen.add(id)
@@ -389,7 +397,9 @@ function noQuorumConflictCount(proof, pubKeys, quorum) {
 }
 
 function verifyNoQuorumProof(proof, pubKeys, quorum) {
-  return noQuorumConflictCount(proof, pubKeys, quorum) >= pubKeys.size - quorum + 1
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return false }
+  return noQuorumConflictCount(proof, keys, quorum) >= keys.size - quorum + 1
 }
 
 function signTimeoutVote(view, highQc, secretKey, cid) {
@@ -418,10 +428,11 @@ function buildTimeoutQc(view, voteEntries, highestQc) {
 }
 
 function verifyTimeoutQc(tqc, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return false }
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return false }
   if (!tqc || typeof tqc !== 'object' || tqc.kind !== 'timeout') { return false }
   if (!isView(tqc.view) || !Array.isArray(tqc.votes) || tqc.votes.length < quorum) { return false }
-  const cid = clusterId(pubKeys)
+  const cid = clusterId(keys)
   const seen = new Set()
   let prevId = null
   let maxRef = null
@@ -430,7 +441,7 @@ function verifyTimeoutQc(tqc, pubKeys, quorum) {
     const [id, ref, sig] = item
     if (typeof id !== 'string' || seen.has(id)) { return false }
     if (prevId !== null && id < prevId) { return false }
-    const pk = pubKeys.get(id)
+    const pk = keys.get(id)
     if (!pk || !validHighQcRef(ref)) { return false }
     if (ref !== null && ref[0] > tqc.view) { return false }
     if (!verifyTimeoutVote(tqc.view, ref, sig, pk, cid)) { return false }
@@ -445,7 +456,7 @@ function verifyTimeoutQc(tqc, pubKeys, quorum) {
   if (maxRef === null) {
     return tqc.highQc === null
   }
-  if (!tqc.highQc || !verifyPrepareQc(tqc.highQc, pubKeys, quorum)) { return false }
+  if (!tqc.highQc || !verifyPrepareQc(tqc.highQc, keys, quorum)) { return false }
   if (tqc.highQc.view > tqc.view) { return false }
   // Attached highQc must match the exact maxRef reported across the TimeoutQC votes.
   return tqc.highQc.view === maxRef[0] &&
@@ -624,14 +635,15 @@ function verifyRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes
 // Build a deduplicated RepairManifestQC (ONE shared db2GroupHashes buffer + per-signer
 // compact { from, sig, diffs } tuples) once >= b+1 (2Q - N) signed reports agree on context and every group.
 function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return null }
-  const cid = clusterId(pubKeys)
-  const required = 2 * quorum - pubKeys.size
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return null }
+  const cid = clusterId(keys)
+  const required = 2 * quorum - keys.size
   const valid = []
   const seen = new Set()
   for (const r of signedReports) {
     if (!r || typeof r.from !== 'string' || r.from === session.target || seen.has(r.from)) { continue }
-    const pk = pubKeys.get(r.from)
+    const pk = keys.get(r.from)
     if (!pk) { continue }
     if (!verifyRepairReport(session, r.receipt, r.scrubMeta, r.db2Info, r.db2GroupHashes, r.sig, pk, cid)) {
       continue
@@ -751,7 +763,8 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
 }
 
 function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return null }
+  const keys = toPubKeys(pubKeys)
+  if (!keys || !isSafeQuorum(keys, quorum)) { return null }
   if (!manifestQc || typeof manifestQc !== 'object') { return null }
   if (!session || typeof session !== 'object' ||
       typeof session.target !== 'string' || typeof session.leader !== 'string' ||
@@ -760,7 +773,7 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
     return null
   }
   if (!boundarySyncQc || boundarySyncQc.localDigest === null ||
-      !verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
+      !verifySyncQc(boundarySyncQc, keys, quorum)) { return null }
   if (boundarySyncQc.view !== session.view || boundarySyncQc.seq !== session.seq ||
       !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
     return null
@@ -776,8 +789,8 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
   if (!sharedBuf || sharedBuf.length !== groupCount * HASH_BYTES) { return null }
   if (!Array.isArray(signers)) { return null }
 
-  const cid = clusterId(pubKeys)
-  const required = 2 * quorum - pubKeys.size
+  const cid = clusterId(keys)
+  const required = 2 * quorum - keys.size
   if (signers.length < required) { return null }
 
   const seen = new Set()
@@ -787,7 +800,7 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
   for (const s of signers) {
     // C-12: Strictly reject any malformed, duplicate, unknown, or invalid-signature signer entry.
     if (!s || typeof s.from !== 'string' || s.from === session.target || seen.has(s.from)) { return null }
-    const pk = pubKeys.get(s.from)
+    const pk = keys.get(s.from)
     if (!pk || !Array.isArray(s.diffs)) { return null }
 
     let reconstructed = sharedBuf

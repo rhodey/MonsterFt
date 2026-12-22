@@ -213,6 +213,28 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       fixLogDb.prepare('UPDATE bft_log SET entry = ? WHERE seq = 1').run(Buffer.from('payload-1'))
       fixLogDb.close()
 
+      // S-02: Interior bft_log gap at toSeq (begin <= toSeq <= session.seq) MUST throw LOG_CORRUPT, not done: true!
+      const s02Base = path.join(dir, 's02-gap')
+      const s02Store = new ProtocolStore(s02Base)
+      s02Store.open()
+      const s02R0 = s02Store.log.putEntry({ seq: 0n, entryView: 0n, prevHash: util.ZERO_HASH, prevDigest: util.ZERO_HASH, entry: Buffer.alloc(0) })
+      const s02R1 = s02Store.log.putEntry({ seq: 1n, entryView: 0n, prevHash: s02R0.entryHash, prevDigest: util.ZERO_HASH, entry: Buffer.from('r1') })
+      const s02R2 = s02Store.log.putEntry({ seq: 2n, entryView: 0n, prevHash: s02R1.entryHash, prevDigest: util.ZERO_HASH, entry: Buffer.from('r2') })
+      s02Store.db.prepare('DELETE FROM bft_log WHERE seq = 1').run()
+      s02Store.close()
+      const rdb1Gap = new RepairDb1(databasePaths(s02Base).db1)
+      let gapErr = null
+      try {
+        const gapSess = { attempt: 'g'.repeat(32), leader: 'n0', target: 'n3', view: 0n, seq: 2n, hash: s02R2.entryHash }
+        rdb1Gap.pin(gapSess, null)
+        rdb1Gap.readLog(gapSess, 1n, 10, 1024 * 1024)
+      } catch (err) {
+        gapErr = err
+      } finally {
+        rdb1Gap.close()
+      }
+      t.equal(gapErr?.code, Err.LOG_CORRUPT, 'S-02: RepairDb1.readLog throws LOG_CORRUPT on missing interior row at toSeq (not done: true)!')
+
       // --- P5/C7: readPreservedBftState rejects corrupted current_view / illegal timeout_view without QC justification! ---
       // 1) Corrupted current_view = 9e15 with no justifying QC -> discarded (returns null)
       const rawDb1 = new DatabaseSync(blankPaths.db1, { readBigInts: true })

@@ -277,20 +277,20 @@ export declare function verifySyncQc(
   syncQc: SyncQC,
   items?: Uint8Array[] | null,
 ): boolean
-export declare function verifyPrepareQc(qc: PrepareQC, pubKeys: Map<string, Buffer>, quorum: number): boolean
-export declare function verifyTimeoutQc(tqc: TimeoutQC, pubKeys: Map<string, Buffer>, quorum: number): boolean
-export declare function verifyNoQuorumProof(proof: NoQuorumProof, pubKeys: Map<string, Buffer>, quorum: number): boolean
+export declare function verifyPrepareQc(qc: PrepareQC, pubKeys: PeersMap, quorum: number): boolean
+export declare function verifyTimeoutQc(tqc: TimeoutQC, pubKeys: PeersMap, quorum: number): boolean
+export declare function verifyNoQuorumProof(proof: NoQuorumProof, pubKeys: PeersMap, quorum: number): boolean
 export declare function buildRepairManifestQc(
   signedReports: unknown[],
   session: Record<string, unknown>,
-  pubKeys: Map<string, Buffer>,
+  pubKeys: PeersMap,
   quorum: number,
 ): RepairManifestQC | null
 export declare function verifyRepairManifestQc(
   manifestQc: RepairManifestQC,
   session: Record<string, unknown>,
   boundarySyncQc: SyncQC,
-  pubKeys: Map<string, Buffer>,
+  pubKeys: PeersMap,
   quorum: number,
 ): {
   receipt: { seq: bigint; entryHash: Buffer; localDigest: Buffer }

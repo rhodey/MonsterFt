@@ -346,12 +346,22 @@ class BftLog {
       return []
     }
     const raw = this._stmts.rangeDesc.all(toSeq, maxEntries)
+    const inRetainedRange = this.begin >= 0n && toSeq >= this.begin && toSeq <= this.seq
+    if (raw.length === 0) {
+      if (inRetainedRange) {
+        throw new Err.ErrorWithCode(`stored bft_log missing retained row at seq ${toSeq}`, Err.LOG_CORRUPT)
+      }
+      return []
+    }
     const rows = []
     let bytes = 0
     for (let i = 0; i < raw.length; i++) {
       const row = this._decodeRow(raw[i])
       const expectedSeq = toSeq - BigInt(i)
       if (row.seq !== expectedSeq) {
+        if (inRetainedRange && expectedSeq >= this.begin) {
+          throw new Err.ErrorWithCode(`stored bft_log interior gap at seq ${expectedSeq}`, Err.LOG_CORRUPT)
+        }
         if (i === 0) { return [] }
         break
       }

@@ -112,6 +112,7 @@ export {
   MAX_PAGE,
   normalizeScrubOptions,
   normalizeRepairOptions,
+  isAttemptSession,
   attemptKey,
   sameAttempt,
   sameSession,

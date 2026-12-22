@@ -1317,5 +1317,141 @@ test('bft view-change: C-1 viewTimer freeze blocked, C-3 immutable TimeoutVote, 
   } finally {
     cr7.close()
   }
+
+  // --- 9. Round-8: S-05 (MAX_INT SyncQC rejected), S-06 (_onPropose parentQc noted before _enterView),
+  //        S-07 + P-04 (lagging peer futureTimeouts benign post-repair TimeoutVote(v, null)),
+  //        S-10 (heartbeatAcks Map across heartbeatInterval), S-13 (_checkExileAdvance clears stale pending),
+  //        S-14.1 (_jumpToTimeoutView resets stale state), S-14.6 (forgot retryMs backoff) ---
+  const cr8 = createBftCluster(4, { viewTimeout: 1_000, retryMs: 50 })
+  try {
+    cr8.start()
+    const n0 = cr8.instances.get('n0')
+    const n1 = cr8.instances.get('n1')
+    const n2 = cr8.instances.get('n2')
+    const n3 = cr8.instances.get('n3')
+    const pred0 = n0.store.log.get(0n)
+
+    // (a) S-05: SyncQC at view === MAX_INT MUST be rejected without corrupting bft_state (commit_view > current_view)!
+    const n2Warns = []
+    n2.host.warn = (err) => n2Warns.push(err)
+    const sqcMaxView = C.buildSyncQc(util.MAX_INT, 0n, pred0.entryHash, null, new Map(
+      ['n0', 'n1', 'n2'].map((id) => [id, C.signSyncVote(util.MAX_INT, 0n, pred0.entryHash, null, cr8.secrets.get(id), cr8.cid)]),
+    ))
+    n2.store.inTransaction(() => n2.executor.run(cr8.now, () => {
+      n2.engine.onMessage({ type: 'commit', from: 'n0', syncQc: sqcMaxView })
+    }))
+    t.equal(n2Warns.some((w) => w.code === Err.QC_INVALID), true, 'S-05: SyncQC(view=MAX_INT) rejected with QC_INVALID')
+    t.equal(n2.store.log.state.commitView, 0n, 'S-05: bft_state.commitView did NOT corrupt to MAX_INT')
+
+    // (b) S-07 + P-04: Lagging peer (view=0, commitSeq=0) receiving future TimeoutVote(1, pqc1) then post-repair
+    //     TimeoutVote(1, null, commitQc=sqc1) suppresses false-positive equivocation warn!
+    const e1 = Buffer.from('r8-e1')
+    const h1 = C.entryHash(1n, 1n, pred0.entryHash, util.ZERO_HASH, e1)
+    const pqc1 = C.buildPrepareQc(1n, 1n, pred0.entryHash, util.ZERO_HASH, h1, new Map(
+      ['n0', 'n1', 'n2'].map((id) => [id, C.signPrepareVote(1n, 1n, pred0.entryHash, util.ZERO_HASH, h1, cr8.secrets.get(id), cr8.cid)]),
+    ))
+    const sqc1 = C.buildSyncQc(1n, 1n, h1, null, new Map(
+      ['n0', 'n1', 'n2'].map((id) => [id, C.signSyncVote(1n, 1n, h1, null, cr8.secrets.get(id), cr8.cid)]),
+    ))
+    const prevN2WarnLen = n2Warns.length
+    n2.store.inTransaction(() => n2.executor.run(cr8.now, () => {
+      n2.engine.onMessage({
+        type: 'timeout', from: 'n3', view: 1n, highQc: pqc1,
+        highEntry: { entryView: 1n, entry: e1 }, commitQc: null,
+        sig: C.signTimeoutVote(1n, pqc1, cr8.secrets.get('n3'), cr8.cid),
+      })
+      n2.engine.onMessage({
+        type: 'timeout', from: 'n3', view: 1n, highQc: null,
+        highEntry: null, commitQc: sqc1,
+        sig: C.signTimeoutVote(1n, null, cr8.secrets.get('n3'), cr8.cid),
+      })
+    }))
+    t.equal(
+      n2Warns.slice(prevN2WarnLen).some((w) => /equivocation/i.test(w.message)),
+      false,
+      'S-07 + P-04: lagging peer futureTimeouts suppressed false equivocation warn on post-repair TimeoutVote(1, null) with commitQc(1)!',
+    )
+
+    // (c) S-06: _onPropose records verified parentQc BEFORE _enterView so gossiped new_view carries fresh commitQc!
+    const e2 = Buffer.from('r8-e2')
+    const h2 = C.entryHash(2n, 1n, h1, util.ZERO_HASH, e2)
+    const tqc0 = C.buildTimeoutQc(0n, ['n0', 'n1', 'n2'].map((id) => [
+      id, null, C.signTimeoutVote(0n, null, cr8.secrets.get(id), cr8.cid),
+    ]), null)
+    let gossipedNv = null
+    const origN3Out = n3.host.output
+    n3.host.output = (to, msg) => {
+      if (msg.type === 'new_view' && !gossipedNv) { gossipedNv = msg }
+      origN3Out(to, msg)
+    }
+    n3.store.inTransaction(() => n3.executor.run(cr8.now, () => {
+      n3.engine.onMessage({
+        type: 'propose', from: 'n1', view: 1n, seq: 2n, entryView: 1n,
+        prevHash: h1, prevDigest: util.ZERO_HASH, entry: e2, entryHash: h2,
+        parentQc: sqc1, newView: tqc0,
+      })
+    }))
+    n3.host.output = origN3Out
+    t.equal(gossipedNv?.commitQc?.seq, 1n, 'S-06: new_view gossiped during _onPropose carried fresh parentQc (seq=1, not stale seq=0)!')
+
+    // (d) S-10: Idle leader heartbeatAcks persists across heartbeatInterval (only expiring at viewTimeout)!
+    n0.store.inTransaction(() => n0.executor.run(cr8.now + 200, () => {
+      n0.engine._sendHeartbeat()
+      n0.engine.onMessage({ type: 'heartbeat_ack', from: 'n1', view: 0n, commitSeq: 0n })
+    }))
+    // Second heartbeat fires at +500ms (would previously wipe n1's ack!), then n2 acks at +700ms!
+    n0.store.inTransaction(() => n0.executor.run(cr8.now + 500, () => n0.engine._sendHeartbeat()))
+    n0.store.inTransaction(() => n0.executor.run(cr8.now + 700, () => {
+      n0.engine.onMessage({ type: 'heartbeat_ack', from: 'n2', view: 0n, commitSeq: 0n })
+    }))
+    // Advance to +1_300ms (> initial viewTimeout=1_000ms) -> leader MUST remain LEADER because Q-1=2 acked within viewTimeout!
+    n0.store.inTransaction(() => n0.executor.run(cr8.now + 1_300, () => {}))
+    t.equal(n0.engine.state, 'leader', 'S-10: idle leader stayed LEADER when Q-1 heartbeat_acks straddled heartbeatInterval!')
+
+    // (e) S-13: _checkExileAdvance clears _pendingExileAdvance if exiled peer goes silent during repair!
+    const exileT0 = n0.engine.now
+    n0.engine._armViewTimer(10_000)
+    n0.engine.canVoluntaryViewAdvance = () => false
+    n0.engine._exiledPeers.set('n3', { firstSeenMs: exileT0 - 2_100, lastSeenMs: exileT0 - 100, count: 3 })
+    n0.store.inTransaction(() => n0.executor.run(exileT0, () => n0.engine._checkExileAdvance()))
+    t.equal(n0.engine._pendingExileAdvance, true, 'S-13: deferred exile advance while repair active')
+    // Now n3 goes silent past grace (2_000 ms) -> _checkExileAdvance MUST clear _pendingExileAdvance!
+    n0.store.inTransaction(() => n0.executor.run(exileT0 + 2_500, () => n0.engine._checkExileAdvance()))
+    t.equal(n0.engine._pendingExileAdvance, false, 'S-13: cleared stale _pendingExileAdvance after exiled peer went silent!')
+    t.equal(n0.engine._pendingExilePeer, null, 'S-13: cleared stale _pendingExilePeer')
+
+    // (f) S-14.1: _jumpToTimeoutView clears _pendingPrepareQc, _lastProposeReq, heartbeatAcks, and stale lastTimeoutQc/lastHighEntry!
+    n1.store.inTransaction(() => n1.executor.run(cr8.now, () => {
+      n1.engine._enterView(1n, tqc0, { entryView: 0n, entry: Buffer.alloc(0) })
+      n1.engine._pendingPrepareQc = pqc1
+      n1.engine._lastProposeReq = { key: 'x', at: cr8.now }
+      n1.engine.heartbeatAcks.set('n0', cr8.now)
+      n1.engine._jumpToTimeoutView(3n)
+    }))
+    t.equal(n1.engine._pendingPrepareQc, null, 'S-14.1: _jumpToTimeoutView cleared _pendingPrepareQc')
+    t.equal(n1.engine._lastProposeReq, null, 'S-14.1: _jumpToTimeoutView cleared _lastProposeReq')
+    t.equal(n1.engine.heartbeatAcks.size, 0, 'S-14.1: _jumpToTimeoutView cleared heartbeatAcks')
+    t.equal(n1.engine.lastTimeoutQc, null, 'S-14.1: _jumpToTimeoutView cleared stale lastTimeoutQc')
+    t.equal(n1.store.log.state.lastTimeoutQc, null, 'S-14.1: _jumpToTimeoutView persisted cleared lastTimeoutQc')
+
+    // (g) S-14.6: Catch-up msg.forgot=true routes through _retryNextCatchupPeer so full round applies retryMs backoff!
+    let reqs = 0
+    n3.host.output = (_to, msg) => { if (msg.type === 'catchup_req') { reqs++ } }
+    n3.store.inTransaction(() => n3.executor.run(cr8.now, () => {
+      n3.engine._cancelCatchup()
+      n3.engine._startCatchup(sqc1, 'n0')
+      // Peer 0 replies forgot=true (1 < b+1=2), peer 1 & 2 reply entries=[] -> must hit retryMs backoff (cid === null)!
+      const p0 = n3.engine.catchup.peers[0]
+      n3.engine.onMessage({ type: 'catchup_res', from: p0, cid: n3.engine.catchup.cid, entries: [], forgot: true })
+      const p1 = n3.engine.catchup.peers[1]
+      n3.engine.onMessage({ type: 'catchup_res', from: p1, cid: n3.engine.catchup.cid, entries: [], forgot: false })
+      const p2 = n3.engine.catchup.peers[2]
+      n3.engine.onMessage({ type: 'catchup_res', from: p2, cid: n3.engine.catchup.cid, entries: [], forgot: false })
+    }))
+    t.equal(reqs, 3, 'S-14.6: queried each peer once across round including forgot=true')
+    t.equal(n3.engine.catchup?.cid, null, 'S-14.6: entered retryMs backoff after forgot=true round instead of tight spinning!')
+  } finally {
+    cr8.close()
+  }
   t.end()
 })

@@ -790,6 +790,9 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
       if (op.k === 'bad_err') { return new Error('fulfilled-error') }
       if (op.k === 'bad_cls') { return new CustomBox(42) }
       if (op.k === 'bad_proto') { return JSON.parse('{"__proto__": 42, "a": 1}') }
+      if (op.k === 'bad_fn') { return () => 1 }
+      if (op.k === 'bad_sym') { return Symbol('s') }
+      if (op.k === 'bad_nan_date') { return new Date(Number.NaN) }
       if (op.k === 'good_plain') { return { when: new Date(1700000000000), bytes: Buffer.from([1, 2, 3]), n: 9n } }
     },
   }), { viewTimeout: 1_500, appendTimeout: 1_500 })
@@ -799,10 +802,10 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     const n1 = cs3.nodes.get('n1')
     await n1.awaitLeader(true)
 
-    for (const key of ['bad_map', 'bad_set', 'bad_re', 'bad_err', 'bad_cls', 'bad_proto']) {
+    for (const key of ['bad_map', 'bad_set', 'bad_re', 'bad_err', 'bad_cls', 'bad_proto', 'bad_fn', 'bad_sym', 'bad_nan_date']) {
       let err = null
       try { await n1.append(Buffer.from(JSON.stringify({ k: key, v: 'x' }))) } catch (e) { err = e }
-      t.equal(err?.code, Err.APPLY_ERROR, `S-3/F-11: ${key} rejected cleanly with APPLY_ERROR`)
+      t.equal(err?.code, Err.APPLY_ERROR, `S-3/F-11/S-08: ${key} rejected cleanly with APPLY_ERROR`)
     }
     const [seqOk, valOk, qcOk] = await n1.appendWithProof(Buffer.from(JSON.stringify({ k: 'good_plain', v: 'y' })))
     t.equal(valOk.when instanceof Date, true, 'S-3: Date round-tripped cleanly across forward_ack')
@@ -928,7 +931,81 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     t.equal(nextSeq, 2n, 'F-13.5: cancelled unproposed command was dequeued (next command took seq 2, not seq 3!)')
     const ghost = n0.applyRunner.db.prepare('SELECT v FROM kv WHERE k = ?').get('cancelled_cmd')
     t.equal(ghost, undefined, 'F-13.5: timed-out unproposed local append was NEVER executed!')
+
+    // S-09: Timed-out forwarded append on replica cancels engine.forwarded entry and retryTimer via cancel_append!
+    const n1 = cCancel.nodes.get('n1')
+    await waitUntil(() => n1.engine.appliedSeq === 2n)
+    cCancel.setIntercept((from, to, msg) => {
+      if (from === 'n1' && to === 'n0' && msg.type === 'forward') { return false }
+      return true
+    })
+    let fwdToErr = null
+    try {
+      await n1.append(Buffer.from(JSON.stringify({ k: 'fwd_cancel', v: 'x' })))
+    } catch (err) {
+      fwdToErr = err
+    }
+    cCancel.setIntercept(null)
+    t.equal(fwdToErr?.code, Err.APPEND_TIMEOUT, 'S-09: forwarded append on replica timed out with APPEND_TIMEOUT')
+    await sleep(30)
+    t.equal(n1.engine.forwarded.size, 0, 'S-09: cancel_append immediately removed timed-out entry from replica engine.forwarded!')
   } finally {
     await cCancel.closeAll()
+  }
+
+  // Round-8 Part III #10: Crash-B recovery on a CMD immediately following a post-view-change no-op (applied_seq > receipt_seq)!
+  const cNoopCrashB = makeTestCluster(4, kvApply(), { viewTimeout: 300 })
+  try {
+    await cNoopCrashB.openAll()
+    const n0 = cNoopCrashB.nodes.get('n0')
+    await n0.awaitLeader(true)
+    t.equal(await waitUntil(() => [...cNoopCrashB.nodes.values()].every((n) => n.engine.appliedSeq === 0n)), true, 'Noop-CrashB: all 4 synced seq 0')
+    // Rotate view 0 -> view 1 so seq 1 is the post-view-change no-op (applied_seq=1, receipt_seq=0)!
+    n0.store.inTransaction(() => n0.executor.run(n0._nextTimems(), () => n0.engine._executeExileAdvance()))
+    t.equal(await waitUntil(() => cNoopCrashB.nodes.get('n1').commitView === 1n && cNoopCrashB.nodes.get('n1').commitSeq === 1n), true, 'Noop-CrashB: rotated to view 1 with post-view-change no-op at seq 1')
+    t.equal(await waitUntil(() => [...cNoopCrashB.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'Noop-CrashB: all 4 applied view-1 no-op at seq 1')
+    const [cmdSeq] = await cNoopCrashB.nodes.get('n1').append(Buffer.from(JSON.stringify({ k: 'post_noop', v: 'ok' })))
+    t.equal(cmdSeq, 2n, 'Noop-CrashB: committed CMD at seq 2 right after no-op')
+    t.equal(await waitUntil(() => [...cNoopCrashB.nodes.values()].every((n) => n.engine.appliedSeq === 2n)), true, 'Noop-CrashB: all 4 applied seq 2')
+
+    const oldN2 = cNoopCrashB.nodes.get('n2')
+    const n2Path = oldN2.databasePath
+    const row0 = oldN2.store.log.get(0n)
+    const row1 = oldN2.store.log.get(1n)
+    await oldN2.close()
+    // Simulate Crash B right after no-op: DB1 meta rolled back to (applied_seq=1, receipt_seq=0) while DB2 committed seq 2!
+    const st = new ProtocolStore(n2Path)
+    st.open()
+    try {
+      st.inTransaction(() => {
+        st.updateMeta({
+          applied_seq: 1n,
+          applied_entry_hash: row1.entryHash,
+          receipt_seq: 0n,
+          receipt_entry_hash: row0.entryHash,
+          pending_cmd_seq: null,
+        })
+      })
+    } finally {
+      st.close()
+    }
+    const sendN2 = (to, frame) => {
+      const target = cNoopCrashB.nodes.get(to)
+      if (target) { setImmediate(() => target.onReceive(frame)) }
+    }
+    const reopenedN2 = new MonsterNode('n2', cNoopCrashB.peers, cNoopCrashB.keys.get('n2').secretKey, sendN2, n2Path, kvApply()('n2'), {
+      firstEver: false, walCheckpoint: false, viewTimeout: 300, heartbeatInterval: 60,
+      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
+    })
+    reopenedN2.on('error', () => {})
+    cNoopCrashB.nodes.set('n2', reopenedN2)
+    await reopenedN2.open()
+    t.equal(reopenedN2.engine.appliedSeq, 2n, 'Noop-CrashB: reconciled DB2(seq 2) ahead of DB1(applied=1, receipt=0) cleanly!')
+    t.equal(reopenedN2.engine.receiptSeq, 2n, 'Noop-CrashB: updated receiptSeq to 2n')
+    const [s3] = await cNoopCrashB.nodes.get('n1').append(Buffer.from(JSON.stringify({ k: 'post_noop_3', v: 'yes' })))
+    t.equal(s3, 3n, 'Noop-CrashB: cluster committed seq 3 cleanly')
+    t.equal(await waitUntil(() => reopenedN2.engine.appliedSeq === 3n), true, 'Noop-CrashB: reopened n2 applied seq 3 seamlessly')
+  } finally {
+    await cNoopCrashB.closeAll()
   }
 })

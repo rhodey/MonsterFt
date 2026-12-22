@@ -560,7 +560,8 @@ async function finalizeRepair(base, {
       let expSeq = boundary.seq
       let expHash = Buffer.from(util.asBuffer(boundary.hash))
       for (const r of iter) {
-        if (count % STEP_PAGES === 0) { active(options) }
+        // S-12: Yield every STEP_PAGES rows so multi-hundred-thousand row DB1 verification never blocks the event loop.
+        if (count > 0 && count % STEP_PAGES === 0) { await yieldWork(options) }
         if (r.seq !== expSeq) {
           repairFailed(`DB1 logical hash chain discontinuity at seq ${r.seq} (expected ${expSeq})`)
         }

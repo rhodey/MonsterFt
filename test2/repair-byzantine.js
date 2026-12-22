@@ -918,7 +918,140 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     rep._repairEscalateBackoff.delete('n3')
     t.equal(rep.hasStalledClientWork(), true, 'F-06b: clearing backoff restores immediate escalation responsiveness')
     rep.pendingRepairStalls.clear()
+
+    // S-04 + S-11 + S-14.7: Reject duplicate active & retired RepairBegin, validate _onRepairRelease session,
+    // and honor reportAckGrace >= max(2*viewTimeout, 8*retryMs)!
+    const curView = rep.view
+    const curLdr = util.leaderOf(rep.nodes, curView)
+    const dupAtt = 'd'.repeat(32)
+    const dupSig = C.signRepairRequest(curView, dupAtt, 4, cr7.keys.get('n3').secretKey, cr7.cid)
+    const dupEntry = {
+      type: 'repair_begin',
+      session: { target: 'n3', leader: curLdr, attempt: dupAtt, view: curView },
+      repairPages: 4,
+      requestSig: dupSig,
+    }
+    const fakeMsg = { from: curLdr, entryView: curView }
+    t.equal(rep.isValidControlEntry(fakeMsg, dupEntry, false), true, 'S-04: fresh RepairBegin accepted')
+    rep.localRepair = {
+      session: { ...dupEntry.session, seq: 1n, hash: Buffer.alloc(16, 1) },
+      report: { ok: true },
+      reportAcked: false,
+      reportReadyAt: rep.now - rep.opts.viewTimeout - 10,
+      statusStalled: false,
+    }
+    t.equal(rep.isValidControlEntry(fakeMsg, dupEntry, false), false, 'S-04: duplicate active RepairBegin rejected when !isLockedReproposal')
+    t.equal(rep.isValidControlEntry(fakeMsg, dupEntry, true), true, 'S-04: locked reproposal of active RepairBegin still accepted for safety')
+    t.equal(rep.hasStalledClientWork(), false, 'S-11: unacked report at 1*viewTimeout does NOT falsely stall before reportAckGrace!')
+    rep.localRepair = null
+    rep.retiredAttempts.add(utilr.attemptKey(dupEntry.session))
+    t.equal(rep.isValidControlEntry(fakeMsg, dupEntry, false), false, 'S-04: already-retired RepairBegin rejected when !isLockedReproposal')
+
+    const repWarns = []
+    const origWarn = rep.warn.bind(rep)
+    rep.warn = (err) => repWarns.push(err)
+    rep._onRepairRelease({ from: curLdr, session: { leader: curLdr, target: 123 } })
+    rep.warn = origWarn
+    t.equal(repWarns.some((w) => w.code === Err.RPC_ILLEGAL), true, 'S-14.7: _onRepairRelease rejected malformed session with RPC_ILLEGAL')
   } finally {
     await cr7.closeAll()
+  }
+
+  // --- Round-8 S-01 (REPAIR_FAILED after replicas pinned localRepair + reportAcked breaks deadlock cleanly!)
+  //     and S-03 (MonsterNode.close() awaits active _repairWork before resolving!) ---
+  const cs01 = makeByzantineRepairCluster(4, { viewTimeout: 250, rpcTimeout: 80 })
+  try {
+    await cs01.openAll()
+    await cs01.nodes.get('n0').awaitLeader(true)
+    await cs01.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 's01-ok' })))
+    t.equal(await waitUntil(() => [...cs01.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'S-01: all 4 synced seq 1')
+
+    const oldN3 = cs01.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    // S-03: Start a repair on n3 and abort via await n3.close() -> _repairWork MUST settle before close() resolves!
+    const n3CloseRace = cs01.createNode('n3', false)
+    let repairSettled = false
+    cs01.setIntercept((from, to, msg) => {
+      if (from === 'n3' && msg.type === 'repair_discover') { return false } // keep repair() active until close()
+      return true
+    })
+    const repP = n3CloseRace.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 80,
+      deadline: Date.now() + 10_000,
+    }).then(() => { repairSettled = true }, () => { repairSettled = true })
+    await sleep(40)
+    await n3CloseRace.close()
+    t.equal(repairSettled, true, 'S-03: MonsterNode.close() awaited active _repairWork settlement before resolving!')
+    await repP
+
+    // S-01: Faulty sticky leader n0 lets attempt_1 commit RepairBegin AND acks survivor reports (so n1/n2 have
+    // localRepair !== null && reportAcked === true!), then returns REPAIR_FAILED on repair_status WITHOUT releasing
+    // replicas and returns REPAIR_BUSY on attempt_2!
+    let pinnedAttempt = null
+    let failedStatusSent = 0
+    let busyOnRotated = 0
+    cs01.setIntercept((from, to, msg) => {
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_request' && msg.view === 0n) {
+        if (pinnedAttempt === null) {
+          pinnedAttempt = msg.attempt
+          return true // let honest RepairBegin(attempt_1) commit on replicas!
+        }
+        if (msg.attempt !== pinnedAttempt) {
+          busyOnRotated++
+          const busy = {
+            type: 'repair_err', from: 'n0', cid: msg.cid,
+            error: { message: 'busy on attempt_1', code: Err.REPAIR_BUSY, sqlCode: null },
+          }
+          setImmediate(() => cs01.nodes.get('n3')?.onReceive(C.encodeSignedFrame(busy, cs01.keys.get('n0').secretKey, cs01.cid)))
+          return false
+        }
+      }
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_status' && msg.view === 0n) {
+        const n1Pinned = cs01.nodes.get('n1').engine.localRepair?.reportAcked === true
+        const n2Pinned = cs01.nodes.get('n2').engine.localRepair?.reportAcked === true
+        if (n1Pinned && n2Pinned) {
+          failedStatusSent++
+          const failReply = {
+            type: 'repair_err', from: 'n0', cid: msg.cid,
+            error: { message: 'stuck repair failed', code: Err.REPAIR_FAILED, sqlCode: null },
+          }
+          setImmediate(() => cs01.nodes.get('n3')?.onReceive(C.encodeSignedFrame(failReply, cs01.keys.get('n0').secretKey, cs01.cid)))
+          return false
+        }
+        // Hold back manifest until BOTH n1 and n2 have pinned localRepair + reportAcked === true!
+        const pend = { type: 'repair_ack', from: 'n0', cid: msg.cid, pending: true }
+        setImmediate(() => cs01.nodes.get('n3')?.onReceive(C.encodeSignedFrame(pend, cs01.keys.get('n0').secretKey, cs01.cid)))
+        return false
+      }
+      return true
+    })
+
+    const n3s01 = cs01.createNode('n3', false)
+    await n3s01.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 80,
+      deadline: Date.now() + 10_000,
+    })
+    cs01.setIntercept(null)
+    t.ok(failedStatusSent >= 1, 'S-01: faulty sticky leader n0 returned REPAIR_FAILED AFTER replicas pinned localRepair + reportAcked!')
+    await n3s01.open()
+    t.ok(n3s01.view >= 1n, `S-01: cluster rotated past pinned-session sticky leader n0 (view=${n3s01.view}, busyOnRotated=${busyOnRotated}) instead of 1hr deadlock!`)
+    const rowsS01 = n3s01.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rowsS01, [{ k: 1, v: 's01-ok' }], 'S-01: completed repair cleanly after rotating off faulty sticky leader!')
+  } finally {
+    await cs01.closeAll()
   }
 })

@@ -57,6 +57,11 @@ class RepairDb1 {
       return { entries: [], done: true }
     }
     const rawRows = state.rangeDesc.all(toSeq, maxEntries)
+    // S-02: Since state.begin <= toSeq <= session.seq, an empty result or missing row at toSeq
+    // is an interior DB1 corruption gap, NOT legitimately pruned history!
+    if (rawRows.length === 0) {
+      throw new Err.ErrorWithCode(`DB1 donor snapshot missing retained row at seq ${toSeq}`, Err.LOG_CORRUPT)
+    }
     const entries = []
     let bytes = 0
     for (let i = 0; i < rawRows.length; i++) {
@@ -67,7 +72,6 @@ class RepairDb1 {
         throw new Err.ErrorWithCode('DB1 donor snapshot row is corrupt', Err.LOG_CORRUPT)
       }
       if (r.seq !== expectedSeq) {
-        if (i === 0) { return { entries: [], done: true } }
         throw new Err.ErrorWithCode(`DB1 donor snapshot gap at seq ${expectedSeq}`, Err.LOG_CORRUPT)
       }
       const entry = Buffer.from(util.asBuffer(r.entry))

@@ -193,13 +193,19 @@ class RepairTarget {
     let image = null
     try {
       image = pinRepairImage(databasePaths(this.settings.databasePath).db2)
+      // S-03: Register temporary pinRepairImage in writers so close() aborts & closes it deterministically.
+      this.writers.push(image)
       const result = await image.inventory(this.settings.repairPages, { checkActive: this.checkActive })
       return { ...result, pageSize: image.pageSize, autoVacuum: image.autoVacuum }
     } catch {
       this.checkActive()
       return null
     } finally {
-      image?.close()
+      if (image) {
+        const idx = this.writers.indexOf(image)
+        if (idx >= 0) { this.writers.splice(idx, 1) }
+        image.close()
+      }
     }
   }
 
@@ -417,8 +423,8 @@ class RepairTarget {
         } catch (err) {
           this.checkActive()
           if ([Err.VIEW_DIFF, Err.NOT_LEADER].includes(err?.code)) { throw err }
-          // C-5 + S-2: Rotate to a fresh attempt UUID on REPAIR_FAILED AND escalate to replicas if
-          // repeated/stalled in the same view so a faulty sticky leader cannot trap target until repairTimeout!
+          // C-5 + S-2 + S-01: Escalate with the FAILED attempt (pendingStatus=true, statusError=true) BEFORE
+          // rotating this.attempt so replicas already pinned to attempt_1 immediately mark statusStalled!
           if (err?.code === Err.REPAIR_FAILED) {
             this.node._emitSafe('warn', Err.wrapError(err))
             const now = Date.now()
@@ -427,10 +433,10 @@ class RepairTarget {
             }
             const failCount = (this._repairFailedCountByView.get(admission.view) ?? 0) + 1
             this._repairFailedCountByView.set(admission.view, failCount)
-            this.attempt = crypto.randomUUID()
-            if (failCount >= 2 || now - this._stalledSinceByView.get(admission.view) >= escalateDelay) {
-              this._escalateRepairRequest(admission.view, admission.leader, false, true)
+            if (failCount >= 1 || now - this._stalledSinceByView.get(admission.view) >= escalateDelay) {
+              this._escalateRepairRequest(admission.view, admission.leader, true, true)
             }
+            this.attempt = crypto.randomUUID()
             throw err
           }
           if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err?.code)) {
@@ -821,10 +827,9 @@ class RepairInstalled {
     this.timer = setTimeout(() => this.send(), this.retryMs)
   }
 
-  receive(frame) {
+  // S-14.2: Consume an already-decoded signed message from MonsterNode.onReceive() (zero double Ed25519 verify).
+  handleMessage(msg) {
     if (!this.active) { return false }
-    let msg
-    try { msg = C.decodeSignedFrame(frame, this.node.pubKeys) } catch { return false }
     if (msg.cid !== this.cid || msg.from !== this.session.leader) { return false }
     if (msg.type === 'repair_ack') {
       this.close(true)
@@ -837,6 +842,13 @@ class RepairInstalled {
       return true
     }
     return false
+  }
+
+  receive(frame) {
+    if (!this.active) { return false }
+    let msg
+    try { msg = C.decodeSignedFrame(frame, this.node.pubKeys) } catch { return false }
+    return this.handleMessage(msg)
   }
 
   close(completed = false) {

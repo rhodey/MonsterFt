@@ -12,8 +12,16 @@ function checkResultDepth(value, depth = 0) {
   if (depth >= MAX_RESULT_DEPTH) {
     throw new Err.ErrorWithCode('apply result nesting exceeds protocol limit', Err.APPLY_ERROR)
   }
-  if (value === null || typeof value !== 'object' ||
-      value instanceof Uint8Array || value instanceof Date) {
+  if (typeof value === 'function' || typeof value === 'symbol') {
+    throw new Err.ErrorWithCode('apply result cannot contain functions or symbols', Err.APPLY_ERROR)
+  }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new Err.ErrorWithCode('apply result cannot contain invalid Date(NaN)', Err.APPLY_ERROR)
+    }
+    return
+  }
+  if (value === null || typeof value !== 'object' || value instanceof Uint8Array) {
     return
   }
   // C-9 + S-3: Only MessagePack-round-trip-safe plain values (primitives, Uint8Array/Buffer, Date,

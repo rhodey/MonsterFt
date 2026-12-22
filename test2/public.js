@@ -596,6 +596,21 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
       if (prevMaxF08 === undefined) { delete process.env.FT_MAX_FRAME_BYTES }
       else { process.env.FT_MAX_FRAME_BYTES = prevMaxF08 }
     }
+
+    // 6. S-14.5: MonsterNode.repair() validates context.databasePath, repairPages, and deadline!
+    const ctxNode = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 's145'), () => {}, {
+      firstEver: false, walCheckpoint: false,
+    })
+    for (const [label, badCtx] of [
+      ['empty databasePath', { id: 'n0', databasePath: '', repairPages: 4, deadline: Date.now() + 1_000 }],
+      ['bad repairPages', { id: 'n0', databasePath: path.join(dir, 's145'), repairPages: 0, deadline: Date.now() + 1_000 }],
+      ['NaN deadline', { id: 'n0', databasePath: path.join(dir, 's145'), repairPages: 4, deadline: Number.NaN }],
+    ]) {
+      let repErr = null
+      try { await ctxNode.repair(badCtx) } catch (err) { repErr = err }
+      t.equal(repErr?.code, api.ErrorCodes.ARGUMENT_ILLEGAL, `S-14.5: repair() rejected ${label} with ARGUMENT_ILLEGAL`)
+    }
+    await ctxNode.close()
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

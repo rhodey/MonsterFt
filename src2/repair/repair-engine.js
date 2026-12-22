@@ -210,8 +210,10 @@ class RepairEngine extends MonsterEngine {
         }
       }
     } else if (this.localRepair.session.view === this.view) {
+      // S-11: Give reportRetryTimer enough room for retries before declaring leader stalled on report_ack.
+      const reportAckGrace = Math.max(timeout * 2, this.opts.retryMs * 8)
       if (this.localRepair.report !== null && !this.localRepair.reportAcked &&
-          this.localRepair.reportReadyAt !== null && this.now - this.localRepair.reportReadyAt >= timeout) {
+          this.localRepair.reportReadyAt !== null && this.now - this.localRepair.reportReadyAt >= reportAckGrace) {
         return true
       }
       if (this.localRepair.statusStalled &&
@@ -280,7 +282,7 @@ class RepairEngine extends MonsterEngine {
     return true
   }
 
-  isValidControlEntry(msg, entry, _isLockedReproposal) {
+  isValidControlEntry(msg, entry, isLockedReproposal) {
     if (entry.type !== 'repair_begin') {
       this.warn(failed(`unknown control entry '${entry.type}' in propose from ${msg.from}`, Err.RPC_ILLEGAL))
       return false
@@ -288,6 +290,15 @@ class RepairEngine extends MonsterEngine {
     if (!utilr.isValidRepairBegin(entry, this.nodes, msg.entryView, this.pubKeys, this.repair.repairPages)) {
       this.warn(failed(`invalid or unauthorized repair_begin in propose from ${msg.from}`, Err.RPC_ILLEGAL))
       return false
+    }
+    // S-04: Reject active-duplicate and already-retired RepairBegin replays (except locked reproposals).
+    if (!isLockedReproposal) {
+      const key = utilr.attemptKey(entry.session)
+      if (this.retiredAttempts.has(key) ||
+          (this.localRepair && utilr.sameAttempt(this.localRepair.session, entry.session))) {
+        this.warn(failed(`duplicate or retired repair_begin attempt from ${msg.from}`, Err.RPC_ILLEGAL))
+        return false
+      }
     }
     return true
   }
@@ -606,9 +617,9 @@ class RepairEngine extends MonsterEngine {
     }
     transmit()
     this.executor.cancel(this.reportRetryTimer)
-    // P-6: Exponential backoff starting at retryMs*4 capped at bulkTimeout so multi-MiB
-    // repair_report frames do not flood outbound TCP queues.
-    let delay = this.opts.retryMs * 4
+    // P-6 + S-11: Exponential backoff capped at bulkTimeout with initial delay bounded below viewTimeout/4
+    // so transient drops retry multiple times before reportAckGrace triggers view rotation.
+    let delay = Math.min(this.opts.retryMs * 4, Math.max(10, Math.floor(this.opts.viewTimeout / 4)))
     const maxDelay = Math.max(delay, Math.min(this.opts.rpcTimeout * 20, this.repair.repairTimeout))
     const schedule = () => {
       this.reportRetryTimer = this.executor.after(delay, () => {
@@ -837,8 +848,19 @@ class RepairEngine extends MonsterEngine {
         const candidate = { target: msg.from, attempt: msg.attempt, leader: this.leader, view: this.view }
         const key = utilr.attemptKey(candidate)
         if (!this.retiredAttempts.has(key)) {
-          if (this.localRepair && utilr.sameAttempt(this.localRepair.session, candidate)) {
-            if ((msg.pendingStatus === true || msg.statusError === true) && this.localRepair.reportAcked &&
+          const samePinnedAttempt = Boolean(this.localRepair && utilr.sameAttempt(this.localRepair.session, candidate))
+          // S-01: Also match any escalated repair_request from the SAME pinned target in this view
+          // (either statusError: true or a rotated attempt UUID after REPAIR_FAILED) so a faulty sticky
+          // leader cannot deadlock pinned replicas until repairTimeout!
+          const samePinnedTargetStall = Boolean(
+            this.localRepair &&
+            this.localRepair.session.target === msg.from &&
+            this.localRepair.session.view === this.view &&
+            (msg.statusError === true || !samePinnedAttempt),
+          )
+          if (samePinnedAttempt || samePinnedTargetStall) {
+            const treatAsErr = msg.statusError === true || !samePinnedAttempt
+            if ((msg.pendingStatus === true || treatAsErr) && this.localRepair.reportAcked &&
                 this.localRepair.reportAckedAt !== null) {
               const db2Pages = this.scrubPageCount || this.host.applyPageCount?.() || 1
               const pageSize = this.host.applyPageSize?.() ?? 4096
@@ -847,10 +869,10 @@ class RepairEngine extends MonsterEngine {
                 Math.floor(this.repair.repairTimeout / 4),
                 Math.max(this.opts.viewTimeout * 2, scaledInventoryGrace),
               )
-              const threshold = msg.statusError === true ? this.opts.viewTimeout * 2 : pendingGrace
+              const threshold = treatAsErr ? this.opts.viewTimeout * 2 : pendingGrace
               if (this.now - this.localRepair.reportAckedAt >= threshold) {
                 this.localRepair.statusStalled = true
-              } else if (msg.statusError !== true && this.localRepair.statusStalled) {
+              } else if (!treatAsErr && this.localRepair.statusStalled) {
                 this.localRepair.statusStalled = false
               }
             }
@@ -1138,8 +1160,9 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairRelease(msg) {
-    if (!msg.session) {
-      this.warn(failed(`repair_release from ${msg.from} missing session`, Err.RPC_ILLEGAL))
+    // S-14.7: Validate attempt session shape before inserting into retiredAttempts.
+    if (!utilr.isAttemptSession(msg.session)) {
+      this.warn(failed(`repair_release from ${msg.from} has illegal session`, Err.RPC_ILLEGAL))
       return
     }
     if (msg.from !== msg.session.leader) {

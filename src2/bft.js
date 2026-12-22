@@ -138,7 +138,7 @@ class BftEngine {
     this._peerExileBackoff = new Map() // P-2: cluster-wide per-peer backoff { count, nextAllowedMs }
     this._pendingExileAdvance = false
     this._pendingExilePeer = null
-    this.heartbeatAcks = new Set() // peers that signed heartbeat_ack in current idle heartbeat window
+    this.heartbeatAcks = new Map() // S-10: peerId -> timems of last heartbeat_ack in current view
     this.peerSeen = new Map() // peerId -> timems of last valid signed message
     this.catchup = null // backward hash-chain catch-up state
     this.nextCid = randomCid()
@@ -492,7 +492,6 @@ class BftEngine {
   }
 
   _sendHeartbeat() {
-    this.heartbeatAcks.clear()
     this.broadcast({
       type: 'heartbeat',
       view: this.view,
@@ -541,7 +540,8 @@ class BftEngine {
 
   // --- Round 1: Propose & PrepareVote ---
   _onPropose(msg) {
-    if (!util.isView(msg.view) || !util.isNonNegSeq(msg.seq) || !util.isView(msg.entryView) ||
+    if (!util.isView(msg.view) || msg.view >= util.MAX_INT || !util.isNonNegSeq(msg.seq) ||
+        !util.isView(msg.entryView) ||
         !util.isHash(msg.prevHash) || !util.isHash(msg.prevDigest) || !util.isHash(msg.entryHash) ||
         !(msg.entry instanceof Uint8Array)) {
       this._warnRpc(`propose from ${msg.from} has illegal fields`)
@@ -662,6 +662,8 @@ class BftEngine {
         }
         if (supersededByLockQc && !resolved) { skipNewViewGossip = true }
       }
+      // S-06: Record verified parentQc BEFORE _enterView so gossiped new_view carries fresh commitQc!
+      if (msg.seq > 0n) { this._noteVerifiedCommitQc(msg.parentQc) }
       this._enterView(msg.view, validNewView, matchedEntry, { skipGossip: skipNewViewGossip })
     } else if (msg.view < this.view) {
       return
@@ -1017,6 +1019,7 @@ class BftEngine {
   _onCommit(msg) {
     const qc = msg.syncQc
     if (!C.verifySyncQc(qc, this.pubKeys, this.quorum) ||
+        qc.view >= util.MAX_INT ||
         (!this.allowNullDigest && qc.localDigest === null)) {
       this._warnRpc(`invalid SyncQC in commit from ${msg.from}`, Err.QC_INVALID)
       return
@@ -1056,6 +1059,7 @@ class BftEngine {
   }
 
   _tryApplyCommitQc(syncQc, hintPeer, disagree = []) {
+    if (!syncQc || syncQc.view >= util.MAX_INT) { return false }
     this._noteVerifiedCommitQc(syncQc)
     // S-7: Symmetrically clear per-peer exile backoff across all nodes once cooldown elapsed and peer signed a committed SyncQC.
     if (this._peerExileBackoff.size > 0 && Array.isArray(syncQc.signatures)) {
@@ -1381,6 +1385,9 @@ class BftEngine {
       }
     }
     if (readyPeer === null) {
+      // S-13: Clear any deferred exile advance if the exiled peer went silent during repair.
+      this._pendingExileAdvance = false
+      this._pendingExilePeer = null
       this._scheduleExileCheck()
       return
     }
@@ -1430,14 +1437,19 @@ class BftEngine {
     if (view < this.view || view >= util.MAX_INT) { return }
     const ampThreshold = 2 * this.quorum - this.nodes.length // b + 1 (UpRight-safe!)
     const newRef = C.highQcRef(highQc)
+    // S-07 + P-04: Compare against highest known verified commitSeq (including attached commitQc)
+    // so even lagging peers suppress false-positive equivocation alarms on post-repair TimeoutVote(v, null).
+    const knownCommitSeq = (this.highestSeenCommitQc && this.highestSeenCommitQc.seq > this.commitSeq)
+      ? this.highestSeenCommitQc.seq
+      : this.commitSeq
 
     if (view === this.view) {
       const existing = this.currentViewTimeouts.get(from)
       if (existing) {
         if (!sameHighQcRef(existing.ref, newRef)) {
           // P-2 Option A + F-04: Suppress false-positive equivocation alarms on benign post-repair
-          // TimeoutVote(v, null) when the previously cached highQc is already committed (<= commitSeq).
-          const benignPostRepairNull = newRef === null && existing.ref !== null && existing.ref[1] <= this.commitSeq
+          // TimeoutVote(v, null) when the previously cached highQc is already committed (<= knownCommitSeq).
+          const benignPostRepairNull = newRef === null && existing.ref !== null && existing.ref[1] <= knownCommitSeq
           if (!benignPostRepairNull) {
             this._warnRpc(
               `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
@@ -1465,10 +1477,13 @@ class BftEngine {
     const prev = this.futureTimeouts.get(from)
     if (prev && prev.view >= view) {
       if (prev.view === view && !sameHighQcRef(prev.ref, newRef)) {
-        this._warnRpc(
-          `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
-          Err.BFT_ILLEGAL,
-        )
+        const benignPostRepairNull = newRef === null && prev.ref !== null && prev.ref[1] <= knownCommitSeq
+        if (!benignPostRepairNull) {
+          this._warnRpc(
+            `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
+            Err.BFT_ILLEGAL,
+          )
+        }
       }
       return
     }
@@ -1493,6 +1508,15 @@ class BftEngine {
   }
 
   _jumpToTimeoutView(targetView) {
+    // S-14.1: Reset transient view state and stale lastTimeoutQc/lastHighEntry on Bracha view jump.
+    this._pendingPrepareQc = null
+    this._lastProposeReq = null
+    this.heartbeatAcks.clear()
+    if (this.lastTimeoutQc !== null || this.lastHighEntry !== null) {
+      this.lastTimeoutQc = null
+      this.lastHighEntry = null
+      this.log.saveState({ lastTimeoutQc: null, lastHighEntry: null })
+    }
     this.currentViewTimeouts.clear()
     for (const [id, v] of [...this.futureTimeouts.entries()]) {
       if (v.view < targetView) {
@@ -1527,7 +1551,7 @@ class BftEngine {
   }
 
   _onNewView(msg) {
-    if (!util.isView(msg.view) || msg.view === 0n) {
+    if (!util.isView(msg.view) || msg.view === 0n || msg.view >= util.MAX_INT) {
       this._warnRpc(`new_view from ${msg.from} has illegal view`)
       return
     }
@@ -1719,9 +1743,15 @@ class BftEngine {
     }
     if (this.state !== LEADER || msg.view !== this.view) { return }
     this._markSeen(msg.from)
-    this.heartbeatAcks.add(msg.from)
+    // S-10: Track per-peer heartbeat_ack timestamps over the full viewTimeout window (not cleared
+    // every heartbeatInterval) so WAN RTTs straddling heartbeatInterval never cause spurious step-downs.
+    this.heartbeatAcks.set(msg.from, this.now)
+    let recentAcks = 0
+    for (const ts of this.heartbeatAcks.values()) {
+      if (this.now - ts < this.opts.viewTimeout) { recentAcks++ }
+    }
     // Keep healthy idle leader sticky once a quorum of peers confirms liveness; never mask stalled proposals.
-    if (this.heartbeatAcks.size >= this.quorum - 1 &&
+    if (recentAcks >= this.quorum - 1 &&
         this.commitView >= this.view && this.activeProposal === null) {
       this._armViewTimer(this.opts.viewTimeout)
     }
@@ -1837,8 +1867,8 @@ class BftEngine {
         this.onReplicationForgotten()
         return
       }
-      cu.peerIndex++
-      this._requestNextCatchupPage()
+      // S-14.6: Route through _retryNextCatchupPeer so full-round retries apply retryMs backoff.
+      this._retryNextCatchupPeer(cu, false)
       return
     }
 
