@@ -1,10 +1,12 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'tape'
 import * as C from '../src2/crypto.js'
 import * as Err from '../src2/error.js'
-import { ProtocolStore } from '../src2/storage.js'
+import { ProtocolStore, computeMetaHash, randomGeneration } from '../src2/storage.js'
+import { computeBftStateHash } from '../src2/log.js'
 import { ZERO_HASH, hash } from '../src2/util.js'
 
 test('log & storage: hash-chained entries, backward catchup query, rollback safety, and persistence', (t) => {
@@ -53,9 +55,11 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
         lastTimeoutQc: timeoutQc0,
         lastHighEntry: { seq: 5n, entryView: 0n, prevHash: hashes[4], prevDigest: ZERO_HASH, entry: Buffer.from('cmd-5'), entryHash: hashes[5] },
       })
-      store.db.prepare(
-        'UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?, applied_patchset_hash = ? WHERE id = 1',
-      ).run(5n, hashes[5], hash(Buffer.from('ps-5')))
+      store.updateMeta({
+        applied_seq: 5n,
+        applied_entry_hash: hashes[5],
+        applied_patchset_hash: hash(Buffer.from('ps-5')),
+      })
     })
 
     // Backward catch-up query returns descending seq order with verified hash links.
@@ -156,6 +160,56 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     } finally {
       s14Store.close()
     }
+
+    // F-05: bft_state & monsterft_meta XXH3-128 row_hash + claimGeneration pre-overwrite check + cross-field invariants!
+    const f05Base = path.join(dir, 'f05')
+    const f05 = new ProtocolStore(f05Base)
+    f05.open(randomGeneration())
+    f05.inTransaction(() => {
+      f05.log.saveState({ currentView: 3n, timeoutView: 2n, votedView: 2n, votedSeq: 0n, votedHash: hash(Buffer.from('v')) })
+      f05.updateMeta({ applied_seq: 0n, applied_entry_hash: hash(Buffer.from('e0')), receipt_seq: 0n, receipt_entry_hash: hash(Buffer.from('e0')) })
+    })
+    // (a) Silent scalar flip in monsterft_meta (without updating row_hash) -> loadMeta() throws MONSTER_CORRUPT!
+    f05.db.prepare('UPDATE monsterft_meta SET scrub_next_page = 9 WHERE id = 1').run()
+    t.throws(() => f05.loadMeta(), (err) => err.code === Err.MONSTER_CORRUPT, 'F-05: silent scalar flip in monsterft_meta caught by row_hash')
+    // (b) Cross-field invariant violation WITH valid recomputed row_hash: receipt_seq > applied_seq when pending_cmd_seq=NULL!
+    f05.db.prepare('UPDATE monsterft_meta SET scrub_next_page = 1, receipt_seq = 1 WHERE id = 1').run()
+    const badMetaRow = f05.db.prepare('SELECT * FROM monsterft_meta WHERE id = 1').get()
+    f05.db.prepare('UPDATE monsterft_meta SET row_hash = ? WHERE id = 1').run(computeMetaHash(badMetaRow))
+    t.throws(() => f05.loadMeta(), (err) => err.code === Err.MONSTER_CORRUPT, 'F-05: receipt_seq > applied_seq invariant enforced even with valid row_hash')
+    // Restore valid meta row.
+    f05.db.prepare('UPDATE monsterft_meta SET receipt_seq = 0 WHERE id = 1').run()
+    const goodMetaRow = f05.db.prepare('SELECT * FROM monsterft_meta WHERE id = 1').get()
+    f05.db.prepare('UPDATE monsterft_meta SET row_hash = ? WHERE id = 1').run(computeMetaHash(goodMetaRow))
+    t.equal(f05.loadMeta().receipt_seq, 0n, 'F-05: restored valid monsterft_meta loads cleanly')
+
+    // (c) Silent scalar flip in bft_state (timeout_view 2 -> 0) -> open(newGen) MUST fail in claimGeneration BEFORE overwriting generation!
+    f05.db.prepare('UPDATE bft_state SET timeout_view = 0 WHERE id = 1').run()
+    f05.close()
+    const f05Reopen1 = new ProtocolStore(f05Base)
+    t.throws(
+      () => f05Reopen1.open(randomGeneration(), { requireExisting: true }),
+      (err) => err.code === Err.LOG_CORRUPT,
+      'F-05: silent scalar flip in bft_state.timeout_view caught BEFORE claimGeneration overwrote generation!',
+    )
+    f05Reopen1.close()
+
+    // (d) Cross-field bft_state invariant violation WITH valid recomputed row_hash: voted_view > current_view!
+    const rawF05 = new DatabaseSync(`${f05Base}1`, { readBigInts: true })
+    try {
+      rawF05.prepare('UPDATE bft_state SET timeout_view = 2, voted_view = 9 WHERE id = 1').run()
+      const badStRow = rawF05.prepare('SELECT * FROM bft_state WHERE id = 1').get()
+      rawF05.prepare('UPDATE bft_state SET row_hash = ? WHERE id = 1').run(computeBftStateHash(badStRow))
+    } finally {
+      rawF05.close()
+    }
+    const f05Reopen2 = new ProtocolStore(f05Base)
+    t.throws(
+      () => f05Reopen2.open(null, { requireExisting: true }),
+      (err) => err.code === Err.LOG_CORRUPT,
+      'F-05: voted_view > current_view rejected with LOG_CORRUPT even with valid row_hash',
+    )
+    f05Reopen2.close()
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

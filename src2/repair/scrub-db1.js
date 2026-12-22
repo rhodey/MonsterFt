@@ -4,6 +4,7 @@ import * as util from '../util.js'
 import * as wire from '../wire.js'
 import * as C from '../crypto.js'
 import { checkGeneration, readMeta } from '../storage.js'
+import { computeBftStateHash } from '../log.js'
 
 // Local, non-consensus background DB1 scrubber (Option 1: cycle-coupled to DB2 scrub config).
 // Uses a dedicated read-only SQLite connection that evicts clean PCache pages via
@@ -39,6 +40,7 @@ class Db1Scrubber {
       this._stmts = {
         stateGet: db.prepare('SELECT * FROM bft_state WHERE id = 1'),
         begin: db.prepare('SELECT seq FROM bft_log ORDER BY seq ASC LIMIT 1'),
+        rowGet: db.prepare('SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq = ?'),
         rangeDesc: db.prepare(
           'SELECT seq, entry_view, prev_hash, prev_digest, entry, entry_hash FROM bft_log WHERE seq <= ? ORDER BY seq DESC LIMIT ?',
         ),
@@ -67,14 +69,27 @@ class Db1Scrubber {
       throw new Err.ErrorWithCode('DB1 scrub found missing bft_state row', Err.LOG_CORRUPT)
     }
     const gen = util.asBuffer(row.generation)
+    const rowHash = row.row_hash === null || row.row_hash === undefined ? null : util.asBuffer(row.row_hash)
     const votedHash = row.voted_hash === null ? null : util.asBuffer(row.voted_hash)
-    if (!util.isHash(gen) || !util.isView(row.current_view) ||
+    if (!util.isHash(gen) || !util.isHash(rowHash) || !util.isView(row.current_view) ||
         !util.isSeq(row.voted_view) || !util.isSeq(row.voted_seq) ||
         !util.isSeq(row.timeout_view) || !util.isSeq(row.commit_seq) || !util.isSeq(row.commit_view)) {
       throw new Err.ErrorWithCode('DB1 scrub found corrupt bft_state scalars', Err.LOG_CORRUPT)
     }
-    if (row.voted_view >= 0n && (!util.isNonNegSeq(row.voted_seq) || !util.isHash(votedHash))) {
-      throw new Err.ErrorWithCode('DB1 scrub found inconsistent bft_state voted fields', Err.LOG_CORRUPT)
+    // F-05: Verify XXH3-128 row checksum over all bft_state columns!
+    if (!computeBftStateHash(row).equals(rowHash)) {
+      throw new Err.ErrorWithCode('DB1 scrub found bft_state row_hash mismatch', Err.LOG_CORRUPT)
+    }
+    if (row.voted_view > row.current_view || row.timeout_view > row.current_view ||
+        row.commit_view > row.current_view) {
+      throw new Err.ErrorWithCode('DB1 scrub found bft_state view invariant violation', Err.LOG_CORRUPT)
+    }
+    if (row.voted_view >= 0n) {
+      if (!util.isNonNegSeq(row.voted_seq) || !util.isHash(votedHash)) {
+        throw new Err.ErrorWithCode('DB1 scrub found inconsistent bft_state voted fields', Err.LOG_CORRUPT)
+      }
+    } else if (row.voted_seq !== -1n || votedHash !== null) {
+      throw new Err.ErrorWithCode('DB1 scrub found voted fields with voted_view -1', Err.LOG_CORRUPT)
     }
 
     const lockedQc = this._decodeBlob(row.locked_qc, 'locked_qc')
@@ -84,7 +99,7 @@ class Db1Scrubber {
     const highestCommitQc = this._decodeBlob(row.highest_commit_qc, 'highest_commit_qc')
     const timeoutVote = this._decodeBlob(row.timeout_vote, 'timeout_vote')
 
-    if (lockedQc !== null && !C.verifyPrepareQc(lockedQc, this.pubKeys, this.quorum)) {
+    if (lockedQc !== null && (!C.verifyPrepareQc(lockedQc, this.pubKeys, this.quorum) || lockedQc.view > row.current_view)) {
       throw new Err.ErrorWithCode('DB1 scrub found invalid locked_qc', Err.LOG_CORRUPT)
     }
     if (row.commit_seq >= 0n) {
@@ -177,11 +192,27 @@ class Db1Scrubber {
       }
       if (this.cursorSeq === null) {
         const st = this._verifyStateRow(this._stmts.stateGet.get())
-        readMeta(this.db)
+        const meta = readMeta(this.db)
+        // F-05: Enforce cross-table invariants between monsterft_meta, bft_state, and bft_log!
+        if (meta.applied_seq > st.commitSeq) {
+          throw new Err.ErrorWithCode('DB1 scrub found applied_seq > commit_seq', Err.MONSTER_CORRUPT)
+        }
         if (st.commitSeq < 0n) {
           this._verifyUncommittedTail(-1n, util.ZERO_HASH)
           this.completedCycles++
           return { done: true, checkedRows: 0, cycleComplete: true }
+        }
+        const beginRowAtStart = this._stmts.begin.get()
+        const startBegin = beginRowAtStart ? beginRowAtStart.seq : -1n
+        if (meta.applied_seq >= 0n && startBegin >= 0n && meta.applied_seq >= startBegin) {
+          const appliedRow = this._stmts.rowGet.get(meta.applied_seq)
+          if (!appliedRow) {
+            throw new Err.ErrorWithCode('DB1 scrub missing bft_log row for applied_seq', Err.MONSTER_CORRUPT)
+          }
+          const verifiedApplied = this._verifyRowHash(appliedRow)
+          if (!verifiedApplied.entryHash.equals(util.asBuffer(meta.applied_entry_hash))) {
+            throw new Err.ErrorWithCode('DB1 scrub applied_entry_hash mismatch with bft_log', Err.MONSTER_CORRUPT)
+          }
         }
         const anchorHash = Buffer.from(util.asBuffer(st.commitQc.entryHash))
         this._verifyUncommittedTail(st.commitSeq, anchorHash)

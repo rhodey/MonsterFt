@@ -32,6 +32,9 @@ function checkResultDepth(value, depth = 0) {
     throw new Err.ErrorWithCode('apply result must be plain values (no Map, Set, RegExp, Error, or class instances)', Err.APPLY_ERROR)
   }
   for (const key of Object.keys(value)) {
+    if (key === '__proto__') {
+      throw new Err.ErrorWithCode('apply result cannot contain own __proto__ key', Err.APPLY_ERROR)
+    }
     checkResultDepth(value[key], depth + 1)
   }
 }

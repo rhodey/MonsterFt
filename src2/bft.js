@@ -103,14 +103,18 @@ class BftEngine {
     this.activeProposal = null // leader's in-flight slot { view, seq, entryView, prevHash, prevDigest, entry, entryHash, parentQc, newView, sig, prepareSigs, prepareQc, syncVotes, syncByDigest, retryTimer }
     this.lastTimeoutQc = st.lastTimeoutQc ?? null // persisted TimeoutQC (gossiped & restored across restarts)
     this.lastHighEntry = null
-    if (this.lastTimeoutQc?.highQc && st.lastHighEntry &&
-        util.isView(st.lastHighEntry.entryView) && st.lastHighEntry.entry instanceof Uint8Array) {
-      const hqc = this.lastTimeoutQc.highQc
+    if (st.lastHighEntry !== null && st.lastHighEntry !== undefined) {
+      // F-12: Fail closed with LOG_CORRUPT on corrupt persisted last_high_entry (matching Db1Scrubber).
+      const hqc = this.lastTimeoutQc?.highQc ?? null
+      if (!hqc || !util.isView(st.lastHighEntry.entryView) || !(st.lastHighEntry.entry instanceof Uint8Array)) {
+        throw new Err.ErrorWithCode('stored last_high_entry is corrupt', Err.LOG_CORRUPT)
+      }
       const buf = util.asBuffer(st.lastHighEntry.entry)
       const h = C.entryHash(hqc.seq, st.lastHighEntry.entryView, hqc.prevHash, hqc.prevDigest, buf)
-      if (h.equals(util.asBuffer(hqc.entryHash))) {
-        this.lastHighEntry = { entryView: st.lastHighEntry.entryView, entry: Buffer.from(buf) }
+      if (!h.equals(util.asBuffer(hqc.entryHash))) {
+        throw new Err.ErrorWithCode('stored last_high_entry hash mismatch', Err.LOG_CORRUPT)
       }
+      this.lastHighEntry = { entryView: st.lastHighEntry.entryView, entry: Buffer.from(buf) }
     }
     this.pendingNewView = (this.state === LEADER && this.commitView < this.view &&
       this.lastTimeoutQc && this.lastTimeoutQc.view + 1n === this.view)
@@ -634,25 +638,31 @@ class BftEngine {
     if (msg.view > this.view) {
       const justified = validNewView !== null || (msg.parentQc && msg.parentQc.view >= msg.view)
       if (!justified) { return }
-      // M-5 + S-13: Validate uncommitted newView.highQc entry availability before entering/gossiping new_view.
+      // M-5 + S-13 + F-02: Validate uncommitted newView.highQc entry availability before entering/gossiping new_view,
+      // while allowing an honest leader's strictly higher lockQc (seq === hqc.seq && view > hqc.view) to supersede hqc!
       const hqc = validNewView?.highQc ?? null
       const matchedEntry = (hqc &&
         hqc.seq === msg.seq &&
         util.asBuffer(hqc.entryHash).equals(computed))
         ? { entryView: msg.entryView, entry: Buffer.from(entryBuf) }
         : null
+      const supersededByLockQc = Boolean(
+        validLockQc && hqc && validLockQc.seq === hqc.seq && validLockQc.view > hqc.view,
+      )
+      let skipNewViewGossip = false
       if (hqc) {
-        if (hqc.seq === msg.seq && !util.asBuffer(hqc.entryHash).equals(computed) && !validLockQc) {
+        if (hqc.seq === msg.seq && !util.asBuffer(hqc.entryHash).equals(computed) && !supersededByLockQc) {
           return
         }
         const resolved = matchedEntry ?? this._resolveVerifiedEntry(hqc, null)
         const coveredByParent = Boolean(msg.parentQc && msg.parentQc.seq >= hqc.seq)
-        if (hqc.seq > this.commitSeq && !resolved && !coveredByParent) {
+        if (hqc.seq > this.commitSeq && !resolved && !coveredByParent && !supersededByLockQc) {
           this._warnRpc(`propose from ${msg.from} withheld highEntry for uncommitted newView highQc`)
           return
         }
+        if (supersededByLockQc && !resolved) { skipNewViewGossip = true }
       }
-      this._enterView(msg.view, validNewView, matchedEntry)
+      this._enterView(msg.view, validNewView, matchedEntry, { skipGossip: skipNewViewGossip })
     } else if (msg.view < this.view) {
       return
     } else if (this.state === VIEW_CHANGE) {
@@ -1407,11 +1417,11 @@ class BftEngine {
       this._warnRpc(`view_advance from non-leader ${msg.from} for view ${msg.view}`)
       return
     }
-    // P-2 Option A: Propagate cluster-wide per-peer backoff across all future leaders.
-    if (typeof msg.peer === 'string' && this.pubKeys.has(msg.peer)) {
-      this._recordPeerExileBackoff(msg.peer)
-    }
     if (msg.view === this.view && this.log.state.timeoutView < this.view) {
+      // P-2 Option A + F-07: Propagate cluster-wide per-peer backoff ONLY for the active view from its real leader!
+      if (typeof msg.peer === 'string' && this.pubKeys.has(msg.peer)) {
+        this._recordPeerExileBackoff(msg.peer)
+      }
       this.triggerVoluntaryViewAdvance(msg.view)
     }
   }
@@ -1425,11 +1435,15 @@ class BftEngine {
       const existing = this.currentViewTimeouts.get(from)
       if (existing) {
         if (!sameHighQcRef(existing.ref, newRef)) {
-          // P-2 Option A: Surface verified peer equivocation on TimeoutVote(view).
-          this._warnRpc(
-            `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
-            Err.BFT_ILLEGAL,
-          )
+          // P-2 Option A + F-04: Suppress false-positive equivocation alarms on benign post-repair
+          // TimeoutVote(v, null) when the previously cached highQc is already committed (<= commitSeq).
+          const benignPostRepairNull = newRef === null && existing.ref !== null && existing.ref[1] <= this.commitSeq
+          if (!benignPostRepairNull) {
+            this._warnRpc(
+              `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
+              Err.BFT_ILLEGAL,
+            )
+          }
           return
         }
         if (!existing.highEntry && highEntry) { existing.highEntry = highEntry }
@@ -1463,7 +1477,7 @@ class BftEngine {
     // Check if >= b+1 distinct peers have timed out at views > this.view (Bracha amplification).
     const futureViews = [...this.futureTimeouts.values()].map((v) => v.view)
     if (futureViews.length >= ampThreshold) {
-      // Pick the smallest view v > this.view such that >= b+1 peers are at >= v.
+      // Pick the largest view v > this.view such that >= b+1 peers are at >= v.
       futureViews.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       const targetView = futureViews[futureViews.length - ampThreshold]
       if (targetView > this.view && targetView < util.MAX_INT) {
@@ -1556,8 +1570,8 @@ class BftEngine {
     this._enterView(msg.view, msg.timeoutQc, highEntry)
   }
 
-  _enterView(nextView, timeoutQc, highEntry) {
-    if (nextView <= this.view || nextView > util.MAX_INT) { return }
+  _enterView(nextView, timeoutQc, highEntry, { skipGossip = false } = {}) {
+    if (nextView <= this.view || nextView >= util.MAX_INT) { return }
     this._cancelActiveProposal()
     this.executor.cancel(this.timeoutRetryTimer)
     this.timeoutRetryTimer = null
@@ -1592,9 +1606,15 @@ class BftEngine {
       this.lastHighEntry = resolvedEntry
       statePatch.lastTimeoutQc = timeoutQc
       statePatch.lastHighEntry = this.lastHighEntry
+    } else {
+      // F-13: Clear stale lastTimeoutQc/lastHighEntry when advancing via commit/heartbeat so old payloads don't linger.
+      this.lastTimeoutQc = null
+      this.lastHighEntry = null
+      statePatch.lastTimeoutQc = null
+      statePatch.lastHighEntry = null
     }
     this.log.saveState(statePatch)
-    if (timeoutQc) {
+    if (timeoutQc && !skipGossip) {
       // Gossip TimeoutQC + resolved highEntry + highest verified commitQc (H-4) to all peers.
       this.broadcast({
         type: 'new_view',

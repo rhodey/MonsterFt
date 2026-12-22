@@ -74,6 +74,10 @@ class MonsterEngine extends BftEngine {
     }
 
     const meta = this.store.loadMeta()
+    // F-05: Enforce cross-table invariant applied_seq <= commit_seq on startup.
+    if (meta.applied_seq > this.commitSeq) {
+      throw failure('monsterft_meta applied_seq exceeds bft_state commit_seq', Err.MONSTER_CORRUPT)
+    }
     this.appliedSeq = meta.applied_seq
     this.appliedEntryHash = meta.applied_entry_hash ? Buffer.from(meta.applied_entry_hash) : null
     this.receiptSeq = meta.receipt_seq
@@ -182,44 +186,41 @@ class MonsterEngine extends BftEngine {
     }
   }
 
-  writeMetaOne(query, args, context) {
+  updateMeta(patch, context) {
     try {
-      if (this.store.db.prepare(query).run(...args).changes !== 1n) {
-        throw failure('update count not one', Err.SQLITE_ERROR)
-      }
+      this.store.updateMeta(patch)
     } catch (err) {
-      throw Err.wrapError(err, Err.SQLITE_ERROR, `DB1 ${context} `)
+      const code = err instanceof Err.ErrorWithCode ? err.code : Err.SQLITE_ERROR
+      throw Err.wrapError(err, code, `DB1 ${context} `)
     }
   }
 
   _persistRepairState(state) {
     this._rollbackStagedIfAny()
-    this.writeMetaOne(
-      'UPDATE monsterft_meta SET repair_state = ?, pending_cmd_seq = NULL WHERE id = 1',
-      [state],
-      'write repair_state',
-    )
+    this.updateMeta({ repair_state: state, pending_cmd_seq: null }, 'write repair_state')
     this.repairState = state
     this.pendingCommand = null
   }
 
   _advanceApplied(seq, entryHash, receipt = null) {
     if (receipt !== null) {
-      this.writeMetaOne(
-        `UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?,
-         receipt_seq = ?, receipt_entry_hash = ?, pending_cmd_seq = NULL,
-         applied_local_digest = ?, applied_patchset_hash = ? WHERE id = 1`,
-        [seq, entryHash, seq, entryHash, receipt.localDigest, receipt.patchsetHash ?? null],
-        'advance applied with receipt',
-      )
+      this.updateMeta({
+        applied_seq: seq,
+        applied_entry_hash: entryHash,
+        receipt_seq: seq,
+        receipt_entry_hash: entryHash,
+        pending_cmd_seq: null,
+        applied_local_digest: receipt.localDigest,
+        applied_patchset_hash: receipt.patchsetHash ?? null,
+      }, 'advance applied with receipt')
       this.receiptSeq = seq
       this.receiptEntryHash = Buffer.from(entryHash)
     } else {
-      this.writeMetaOne(
-        'UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?, pending_cmd_seq = NULL WHERE id = 1',
-        [seq, entryHash],
-        'advance applied',
-      )
+      this.updateMeta({
+        applied_seq: seq,
+        applied_entry_hash: entryHash,
+        pending_cmd_seq: null,
+      }, 'advance applied')
     }
     this.appliedSeq = seq
     this.appliedEntryHash = Buffer.from(entryHash)
@@ -319,13 +320,27 @@ class MonsterEngine extends BftEngine {
     const control = this.nextControlEntryToPropose()
     if (control !== null) { return control }
     if (this.draining) { return null }
-    const request = this.commands.shift() ?? null
+    let request = null
+    while (this.commands.length > 0) {
+      const next = this.commands.shift()
+      if (!next.cancelled) { request = next; break }
+    }
     if (request === null) { return null }
     const seq = this.commitSeq + 1n
     this.leaderRequest = { view: this.view, seq, request }
     return encodeCmdEntry(request.items, {
       scrub: request.scrub,
     })
+  }
+
+  cancelLocalCommand(clientId) {
+    for (let i = this.commands.length - 1; i >= 0; i--) {
+      const req = this.commands[i]
+      if (req.to === 'local' && req.clientId === clientId) {
+        req.cancelled = true
+        this.commands.splice(i, 1)
+      }
+    }
   }
 
   onProposeRejected() {
@@ -349,8 +364,7 @@ class MonsterEngine extends BftEngine {
     if (this.appliedSeq - this.log.begin + 1n < this.keep.trigger) { return }
     try {
       const cutSeq = this.appliedSeq - this.keep.target + 1n
-      this.store.db.prepare('DELETE FROM bft_log WHERE seq < ?').run(cutSeq)
-      this.log.readHead()
+      this.log.pruneBefore(cutSeq)
     } catch (err) {
       const code = err instanceof Err.ErrorWithCode ? err.code : Err.SQLITE_ERROR
       throw Err.wrapError(err, code, 'DB1 retention ')
@@ -632,12 +646,13 @@ class MonsterEngine extends BftEngine {
     const staged = Boolean(result.staged)
     if (!staged) {
       // Already-committed DB2 receipt (Crash B recovery): keep DB1 metadata in sync.
-      this.writeMetaOne(
-        `UPDATE monsterft_meta SET receipt_seq = ?, receipt_entry_hash = ?,
-         pending_cmd_seq = ?, applied_local_digest = ?, applied_patchset_hash = ? WHERE id = 1`,
-        [pending.seq, pending.entryHash, pending.seq, localDigest, patchsetHash],
-        'record apply receipt',
-      )
+      this.updateMeta({
+        receipt_seq: pending.seq,
+        receipt_entry_hash: pending.entryHash,
+        pending_cmd_seq: pending.seq,
+        applied_local_digest: localDigest,
+        applied_patchset_hash: patchsetHash,
+      }, 'record apply receipt')
       this.receiptSeq = pending.seq
       this.receiptEntryHash = Buffer.from(pending.entryHash)
     }

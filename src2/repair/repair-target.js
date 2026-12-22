@@ -283,11 +283,10 @@ class RepairTarget {
           const tv = r.timeoutQc.view + 1n
           if (view === null || tv > view) { view = tv; verified = true }
         }
-        if (view === null && util.isView(r.view)) {
-          view = r.view
-        }
-        if (view === null) { continue }
-        if (verified && view > this.observedView) { this.observedView = view }
+        // F-01: Never accept unverified repair_discover views (every repairable cluster has a verified
+        // commitQc or timeoutQc); prevents 1 faulty peer from blackholing repair for repairTimeout (1 hr)!
+        if (!verified || view === null) { continue }
+        if (view > this.observedView) { this.observedView = view }
         const leader = util.leaderOf(this.node.nodes, view)
         if (leader === this.node.id) { continue }
         const key = `${view}`
@@ -360,9 +359,10 @@ class RepairTarget {
     let forceEscalate = false
     let hadStatusError = false
     let probing = false
+    let manifestDone = false
 
     const probeAndEscalate = async (immediate = false, isError = false) => {
-      if (!this.active || peers.length === 0 || probing) { return }
+      if (!this.active || manifestDone || peers.length === 0 || probing) { return }
       if (isError) { hadStatusError = true }
       const now = Date.now()
       const shouldEscalate = (immediate || forceEscalate || now - startedAt >= escalateDelay) &&
@@ -376,7 +376,7 @@ class RepairTarget {
       probing = true
       try {
         const responses = await this._discoverPeers(peers)
-        if (!this.active) { return }
+        if (!this.active || manifestDone) { return }
         for (const r of responses) {
           if (r.commitQc && C.verifySyncQc(r.commitQc, this.node.pubKeys, this.node.quorum) &&
               r.commitQc.view > this.observedView) {
@@ -451,6 +451,10 @@ class RepairTarget {
           throw err
         }
         if (reply.pending === true) {
+          // F-06: Clear sticky error flags once leader replies cleanly with pending: true so a single
+          // transient packet drop cannot collapse scaled multi-minute 100 GiB DB2 inventory grace!
+          hadStatusError = false
+          forceEscalate = false
           await probeAndEscalate(false, false)
           await this.wait()
           continue
@@ -499,6 +503,7 @@ class RepairTarget {
         }
       }
     } finally {
+      manifestDone = true
       clearInterval(watchdog)
     }
   }
@@ -714,6 +719,7 @@ class RepairTarget {
       boundarySyncQc,
       scrubMeta,
       preservedState,
+      nodeId: this.node.id,
       pubKeys: this.node.pubKeys,
       quorum: this.node.quorum,
     }, options)

@@ -823,4 +823,102 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
   } finally {
     await cs2.closeAll()
   }
+
+  // --- Round-7: F-01 (drop unverified repair_discover future view) & F-06 (pending:true resets hadStatusError + per-target escalation backoff) ---
+  const cr7 = makeByzantineRepairCluster(4, { viewTimeout: 250, rpcTimeout: 30 })
+  try {
+    await cr7.openAll()
+    await cr7.nodes.get('n0').awaitLeader(true)
+    await cr7.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'r7-ok' })))
+    t.equal(await waitUntil(() => [...cr7.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'R7: all 4 synced seq 1')
+
+    const oldN3 = cr7.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    let droppedFirstDiscover = new Set()
+    let droppedFirstStatus = false
+    let spoofPendingUntil = 0
+    let f01FakeDiscoverSent = 0
+    let statusErrorsAfterPending = 0
+    let pendingRepliesSent = 0
+
+    cr7.setIntercept((from, to, msg) => {
+      if (from === 'n3' && msg.type === 'repair_request' && msg.statusError === true && pendingRepliesSent >= 1) {
+        statusErrorsAfterPending++
+      }
+      // F-01: On round 1 of repair_discover, drop honest n0/n1 so ONLY Byzantine n2's unverified view=999_996n arrives!
+      if (from === 'n3' && (to === 'n0' || to === 'n1') && msg.type === 'repair_discover' && !droppedFirstDiscover.has(to)) {
+        droppedFirstDiscover.add(to)
+        return false
+      }
+      if (from === 'n3' && to === 'n2' && msg.type === 'repair_discover') {
+        f01FakeDiscoverSent++
+        const fake = {
+          type: 'repair_ack', from: 'n2', cid: msg.cid,
+          view: 999_996n, leader: 'n2', commitQc: null, timeoutQc: null,
+        }
+        setImmediate(() => cr7.nodes.get('n3')?.onReceive(C.encodeSignedFrame(fake, cr7.keys.get('n2').secretKey, cr7.cid)))
+        return false
+      }
+      // F-06a: Drop the VERY FIRST repair_status request to n0 (causing 1 bulkTimeout=600ms RPC_TIMEOUT),
+      //        then reply clean pending:true until 1_500ms (> 600ms + 3*viewTimeout=750ms) so we prove
+      //        pending:true resets hadStatusError and stops sending statusError:true escalations!
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_status') {
+        if (!droppedFirstStatus) {
+          droppedFirstStatus = true
+          spoofPendingUntil = Date.now() + 1_500
+          return false
+        }
+        if (Date.now() < spoofPendingUntil) {
+          pendingRepliesSent++
+          const pend = { type: 'repair_ack', from: 'n0', cid: msg.cid, pending: true }
+          setImmediate(() => cr7.nodes.get('n3')?.onReceive(C.encodeSignedFrame(pend, cr7.keys.get('n0').secretKey, cr7.cid)))
+          return false
+        }
+      }
+      return true
+    })
+
+    const n3r7 = cr7.createNode('n3', false)
+    await n3r7.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 30,
+      deadline: Date.now() + 10_000,
+    })
+    cr7.setIntercept(null)
+    t.ok(f01FakeDiscoverSent >= 1 && droppedFirstDiscover.size === 2, 'F-01: round-1 discover saw ONLY faulty n2 unverified view=999_996n')
+    t.equal(droppedFirstStatus, true, 'F-06a: injected 1 transient repair_status RPC_TIMEOUT')
+    t.ok(pendingRepliesSent >= 2, `F-06a: served ${pendingRepliesSent} clean pending:true replies past 3*viewTimeout`)
+    t.equal(statusErrorsAfterPending, 0, 'F-06a: clean pending:true cleared hadStatusError (0 statusError:true escalations after pending:true!)')
+    await n3r7.open()
+    t.ok(n3r7.view <= 2n, `F-01 + F-06a: repaired cleanly in low view=${n3r7.view} (ignored fake view=999_996n!)`)
+    const rowsR7 = n3r7.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rowsR7, [{ k: 1, v: 'r7-ok' }], 'F-01 + F-06a: restored authentic DB2 state')
+
+    // F-06b: Per-target exponential backoff on RepairEngine prevents 1 faulty target from thrashing honest leaders!
+    await waitUntil(() => [...cr7.nodes.values()].every((n) => n.engine.localRepair === null) &&
+      [...cr7.nodes.values()].some((n) => n.state === 'replica' && n.id !== 'n3'))
+    const rep = [...cr7.nodes.values()].find((n) => n.state === 'replica' && n.id !== 'n3').engine
+    rep._repairEscalateBackoff.clear()
+    const baseNow = rep.now
+    rep.pendingRepairStalls.set('n3', { view: rep.view, since: baseNow - rep.opts.viewTimeout - 10 })
+    t.equal(rep.hasStalledClientWork(), true, 'F-06b: first stalled escalation triggers hasStalledClientWork()')
+    rep.store.inTransaction(() => rep.executor.run(baseNow, () => rep.onLeaderChanged()))
+    t.equal(rep._repairEscalateBackoff.get('n3')?.count, 1, 'F-06b: onLeaderChanged recorded per-target escalation backoff (count=1)')
+    rep.pendingRepairStalls.set('n3', { view: rep.view, since: baseNow - rep.opts.viewTimeout - 10 })
+    t.equal(rep.hasStalledClientWork(), false, 'F-06b: subsequent escalation from backed-off target suppressed (0 thrashing!)')
+    // Completed repair clears backoff immediately!
+    rep._repairEscalateBackoff.delete('n3')
+    t.equal(rep.hasStalledClientWork(), true, 'F-06b: clearing backoff restores immediate escalation responsiveness')
+    rep.pendingRepairStalls.clear()
+  } finally {
+    await cr7.closeAll()
+  }
 })

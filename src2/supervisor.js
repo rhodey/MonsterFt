@@ -203,6 +203,10 @@ class Supervisor extends EventEmitter {
       } finally {
         if (run) { await this._stopRun(run) }
         await this._loopWork
+        if (!this._closed) {
+          this._closed = true
+          this._emitSafe('close')
+        }
       }
     })
     return this._drainWork

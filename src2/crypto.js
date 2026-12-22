@@ -61,7 +61,7 @@ function canonicalizeValue(value) {
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue)
   }
-  const sorted = {}
+  const sorted = Object.create(null)
   for (const key of Object.keys(value).sort()) {
     sorted[key] = canonicalizeValue(value[key])
   }

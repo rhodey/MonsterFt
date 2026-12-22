@@ -471,4 +471,15 @@ test('cluster: C-12 Supervisor.drainCmd() stops restart loop cleanly without lea
     await sup2.close()
     fs.rmSync(dir2, { recursive: true, force: true })
   }
+
+  // F-13.7: Supervisor.drainCmd() called BEFORE open() marks _closed = true and emits 'close' once!
+  const sup3 = new Supervisor(async () => { throw new Error('should-not-run') }, { restartDelay: 20 })
+  let closed3 = 0
+  sup3.on('close', () => { closed3++ })
+  await sup3.drainCmd()
+  t.equal(sup3.isStopped, true, 'F-13.7: Supervisor.drainCmd() before open() sets isStopped = true')
+  t.equal(sup3._closed, true, 'F-13.7: Supervisor.drainCmd() before open() sets _closed = true')
+  t.equal(closed3, 1, 'F-13.7: Supervisor.drainCmd() before open() emits close event')
+  await sup3.close()
+  t.equal(closed3, 1, 'F-13.7: subsequent close() does not duplicate close event')
 })

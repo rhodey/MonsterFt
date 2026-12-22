@@ -344,9 +344,13 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
       const zeroHash = Buffer.alloc(16, 0x00)
       const h0 = Buffer.alloc(16, 0x42)
       s9Node.store.inTransaction(() => {
-        s9Node.store.db.prepare(
-          'UPDATE monsterft_meta SET applied_seq = 0, applied_entry_hash = ?, receipt_seq = 0, receipt_entry_hash = ?, applied_local_digest = ? WHERE id = 1',
-        ).run(h0, h0, zeroHash)
+        s9Node.store.updateMeta({
+          applied_seq: 0n,
+          applied_entry_hash: h0,
+          receipt_seq: 0n,
+          receipt_entry_hash: h0,
+          applied_local_digest: zeroHash,
+        })
       })
       s9Node.applyRunner.db.prepare(
         'UPDATE monsterft_meta_apply SET seq = 0, entry_hash = ?, local_digest = ? WHERE id = 1',
@@ -552,6 +556,46 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
     fs.mkdirSync(`${dirDb}1`)
     t.throws(() => fileExists(`${dirDb}1`), (err) => err.code === api.ErrorCodes.MONSTER_CORRUPT, 'C-13: fileExists preserves MONSTER_CORRUPT on directory')
     t.throws(() => countDatabaseFiles(dirDb), (err) => err.code === api.ErrorCodes.MONSTER_CORRUPT, 'C-13: countDatabaseFiles preserves MONSTER_CORRUPT on directory')
+
+    // 5. F-08: repairPages * pageSize bounded against FT_MAX_FRAME_BYTES in constructor & open()!
+    t.throws(
+      () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'f08-huge'), () => {}, {
+        repairPages: 200_000,
+      }),
+      (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL,
+      'F-08: constructor rejects repairPages exceeding FT_MAX_FRAME_BYTES even at 512 B min pageSize',
+    )
+    const f08Path = path.join(dir, 'f08-frame.db')
+    const prevMaxF08 = process.env.FT_MAX_FRAME_BYTES
+    process.env.FT_MAX_FRAME_BYTES = String(512 * 1024) // 512 KiB max frame -> 128 * 4 KiB > 512 KiB - overhead!
+    try {
+      const f08Small = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, f08Path, () => {}, {
+        firstEver: true,
+        walCheckpoint: false,
+        repairPages: 128, // fits at 512 B min pageSize (74 KiB), but 128 * (4096 + 64) + 4096 = 536_576 > 524_224!
+      })
+      f08Small.on('error', () => {})
+      let f08Err = null
+      try { await f08Small.open() } catch (err) { f08Err = err }
+      t.equal(f08Err?.code, api.ErrorCodes.ARGUMENT_ILLEGAL, 'F-08: open() rejects repairPages * actual pageSize exceeding FT_MAX_FRAME_BYTES with ARGUMENT_ILLEGAL')
+      await f08Small.close().catch(() => {})
+      for (const p of [databasePaths(f08Path).db1, databasePaths(f08Path).db2]) {
+        for (const s of ['', '-wal', '-shm']) { fs.rmSync(p + s, { force: true }) }
+      }
+
+      const f08Ok = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, f08Path, () => {}, {
+        firstEver: true,
+        walCheckpoint: false,
+        repairPages: 64, // 64 * (4096 + 64) + 4096 = 270_336 <= 524_224!
+      })
+      f08Ok.on('error', () => {})
+      await f08Ok.open()
+      t.equal(f08Ok.isOpen, true, 'F-08: open() accepts repairPages fitting safely inside FT_MAX_FRAME_BYTES')
+      await f08Ok.close()
+    } finally {
+      if (prevMaxF08 === undefined) { delete process.env.FT_MAX_FRAME_BYTES }
+      else { process.env.FT_MAX_FRAME_BYTES = prevMaxF08 }
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

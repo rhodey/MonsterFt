@@ -58,6 +58,7 @@ class RepairEngine extends MonsterEngine {
     this.completedBlankRepairs = new Set() // C-3: Verified blank-disk repairs completed in current view
     this._completedBlankView = this.view
     this.pendingRepairStalls = new Map() // P-3: target -> { attempt, view, since } escalated repair requests
+    this._repairEscalateBackoff = new Map() // F-06: per-target exponential backoff against repair escalation thrashing
     this.reportRetryTimer = null
   }
 
@@ -87,6 +88,7 @@ class RepairEngine extends MonsterEngine {
     this.pendingPin = null
     this.completedBlankRepairs.clear()
     this.pendingRepairStalls.clear()
+    this._repairEscalateBackoff.clear()
     super.stop()
   }
 
@@ -113,7 +115,7 @@ class RepairEngine extends MonsterEngine {
 
   _cacheScrubPageCount(pageCount) {
     if (!Number.isInteger(pageCount) || pageCount < 1) { return }
-    this.writeMetaOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1', [pageCount], 'cache scrub page count')
+    this.updateMeta({ scrub_page_count: pageCount }, 'cache scrub page count')
     this.scrubPageCount = pageCount
   }
 
@@ -177,15 +179,33 @@ class RepairEngine extends MonsterEngine {
     })
   }
 
+  _recordRepairEscalateBackoff(target, view) {
+    if (typeof target !== 'string' || !this.pubKeys.has(target)) { return }
+    const prev = this._repairEscalateBackoff.get(target)
+    if (prev && prev.lastView === view) { return }
+    const base = this.opts.viewTimeout * 8
+    const maxBackoff = Math.max(base, Math.min(60_000, this.opts.viewTimeout * 40))
+    const count = (prev && this.now < prev.nextAllowedMs + maxBackoff) ? (prev.count + 1) : 1
+    const delay = Math.min(maxBackoff, base * (2 ** Math.min(count - 1, 6)))
+    this._repairEscalateBackoff.set(target, { count, nextAllowedMs: this.now + delay, lastView: view })
+  }
+
+  _isRepairEscalateBackedOff(target) {
+    const entry = this._repairEscalateBackoff.get(target)
+    return Boolean(entry && this.now < entry.nextAllowedMs)
+  }
+
   hasStalledClientWork() {
     if (super.hasStalledClientWork()) { return true }
     if (this.state !== REPLICA) { return false }
-    // P-3 Option A: Suppress heartbeat resets if leader stalls an escalated repair_request,
-    // ignores a survivor's RepairReport, or stalls repair_status past viewTimeout.
+    // P-3 Option A + F-06: Suppress heartbeat resets if leader stalls an escalated repair_request,
+    // ignores a survivor's RepairReport, or stalls repair_status past viewTimeout — gated by per-target
+    // exponential backoff so 1 faulty host cannot thrash honest sticky leaders every 3 s!
     const timeout = this.opts.viewTimeout
     if (this.localRepair === null) {
-      for (const req of this.pendingRepairStalls.values()) {
-        if (req.view === this.view && this.now - req.since >= timeout) {
+      for (const [target, req] of this.pendingRepairStalls.entries()) {
+        if (req.view === this.view && this.now - req.since >= timeout &&
+            !this._isRepairEscalateBackedOff(target)) {
           return true
         }
       }
@@ -194,7 +214,8 @@ class RepairEngine extends MonsterEngine {
           this.localRepair.reportReadyAt !== null && this.now - this.localRepair.reportReadyAt >= timeout) {
         return true
       }
-      if (this.localRepair.statusStalled) {
+      if (this.localRepair.statusStalled &&
+          !this._isRepairEscalateBackedOff(this.localRepair.session.target)) {
         return true
       }
     }
@@ -202,6 +223,16 @@ class RepairEngine extends MonsterEngine {
   }
 
   onLeaderChanged() {
+    // F-06: Record per-target backoff whenever a stalled escalation triggered view change/rotation.
+    const timeout = this.opts.viewTimeout
+    for (const [target, req] of this.pendingRepairStalls.entries()) {
+      if (this.now - req.since >= timeout && !this._isRepairEscalateBackedOff(target)) {
+        this._recordRepairEscalateBackoff(target, req.view)
+      }
+    }
+    if (this.localRepair?.statusStalled && !this._isRepairEscalateBackedOff(this.localRepair.session.target)) {
+      this._recordRepairEscalateBackoff(this.localRepair.session.target, this.localRepair.session.view)
+    }
     if (this.donor && (this.state !== LEADER || this.donor.session.view !== this.view)) {
       this._endDonorSession(false)
     }
@@ -312,19 +343,15 @@ class RepairEngine extends MonsterEngine {
       this.scrubNextPage = next > cmd.scrub.cycleEnd ? 1 : next
       this.scrubCycleEnd = next > cmd.scrub.cycleEnd ? 0 : cmd.scrub.cycleEnd
       this.scrubCmdCount = 0n
-      this.writeMetaOne(
-        'UPDATE monsterft_meta SET scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ? WHERE id = 1',
-        [this.scrubNextPage, this.scrubCycleEnd, this.scrubCmdCount],
-        'advance scrub progress',
-      )
+      this.updateMeta({
+        scrub_next_page: this.scrubNextPage,
+        scrub_cycle_end: this.scrubCycleEnd,
+        scrub_cmd_count: this.scrubCmdCount,
+      }, 'advance scrub progress')
       this._restartScrubTimer()
     } else {
       this.scrubCmdCount++
-      this.writeMetaOne(
-        'UPDATE monsterft_meta SET scrub_cmd_count = ? WHERE id = 1',
-        [this.scrubCmdCount],
-        'increment scrub_cmd_count',
-      )
+      this.updateMeta({ scrub_cmd_count: this.scrubCmdCount }, 'increment scrub_cmd_count')
       if (this.scrub && this.scrub.intervalCmd !== null) {
         this._db1ScrubCmdCount++
         if (this._db1ScrubCmdCount >= this.scrub.intervalCmd) {
@@ -699,6 +726,9 @@ class RepairEngine extends MonsterEngine {
     if (!donor) { return }
     this.donor = null
     this.executor.cancel(donor.timer)
+    if (installed) {
+      this._repairEscalateBackoff.delete(donor.session.target)
+    }
     if (installed && advanceView !== null && this.state === LEADER && donor.session.view === this.view) {
       this._completedBlankView = this.view
       this.completedBlankRepairs.add(utilr.attemptKey(donor.session))
@@ -820,6 +850,8 @@ class RepairEngine extends MonsterEngine {
               const threshold = msg.statusError === true ? this.opts.viewTimeout * 2 : pendingGrace
               if (this.now - this.localRepair.reportAckedAt >= threshold) {
                 this.localRepair.statusStalled = true
+              } else if (msg.statusError !== true && this.localRepair.statusStalled) {
+                this.localRepair.statusStalled = false
               }
             }
           } else if (this.catchup === null && this.appliedSeq >= this.commitSeq) {
@@ -1118,6 +1150,9 @@ class RepairEngine extends MonsterEngine {
     // P-2 Option A: Coordinated voluntary view rotation v -> v + 1 after a blank-disk repair!
     if (util.isView(msg.advanceView) && msg.advanceView === this.view &&
         msg.from === util.leaderOf(this.nodes, this.view)) {
+      if (typeof msg.session.target === 'string') {
+        this._repairEscalateBackoff.delete(msg.session.target)
+      }
       this.triggerVoluntaryViewAdvance(msg.advanceView)
     }
   }

@@ -3,7 +3,30 @@ import crypto from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import * as Err from './error.js'
 import * as util from './util.js'
-import { BftLog } from './log.js'
+import * as wire from './wire.js'
+import { BftLog, computeBftStateHash } from './log.js'
+
+const META_DOMAIN = Buffer.from('monsterft:meta:v1\0')
+
+function computeMetaHash(row) {
+  return util.hashParts(
+    META_DOMAIN,
+    wire.encodePayload([
+      row.applied_seq,
+      row.applied_entry_hash === null || row.applied_entry_hash === undefined ? null : util.asBuffer(row.applied_entry_hash),
+      row.receipt_seq,
+      row.receipt_entry_hash === null || row.receipt_entry_hash === undefined ? null : util.asBuffer(row.receipt_entry_hash),
+      BigInt(row.repair_state),
+      row.pending_cmd_seq === null || row.pending_cmd_seq === undefined ? null : row.pending_cmd_seq,
+      row.applied_local_digest === null || row.applied_local_digest === undefined ? null : util.asBuffer(row.applied_local_digest),
+      row.applied_patchset_hash === null || row.applied_patchset_hash === undefined ? null : util.asBuffer(row.applied_patchset_hash),
+      BigInt(row.scrub_next_page),
+      BigInt(row.scrub_cycle_end),
+      row.scrub_cmd_count,
+      BigInt(row.scrub_page_count),
+    ]),
+  )
+}
 
 function databasePaths(base) {
   if (typeof base !== 'string' || base.length === 0 || base === ':memory:') {
@@ -40,18 +63,33 @@ function createMetaTable(db) {
       scrub_next_page INTEGER NOT NULL,
       scrub_cycle_end INTEGER NOT NULL,
       scrub_cmd_count INTEGER NOT NULL,
-      scrub_page_count INTEGER NOT NULL
+      scrub_page_count INTEGER NOT NULL,
+      row_hash BLOB NOT NULL
     ) STRICT;
   `)
   const row = db.prepare('SELECT id FROM monsterft_meta WHERE id = 1').get()
   if (!row) {
+    const initRow = {
+      applied_seq: -1n,
+      applied_entry_hash: null,
+      receipt_seq: -1n,
+      receipt_entry_hash: null,
+      repair_state: 0,
+      pending_cmd_seq: null,
+      applied_local_digest: null,
+      applied_patchset_hash: null,
+      scrub_next_page: 1,
+      scrub_cycle_end: 0,
+      scrub_cmd_count: 0n,
+      scrub_page_count: 1,
+    }
     db.prepare(`
       INSERT INTO monsterft_meta (
         id, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
         repair_state, pending_cmd_seq, applied_local_digest, applied_patchset_hash,
-        scrub_next_page, scrub_cycle_end, scrub_cmd_count, scrub_page_count
-      ) VALUES (1, -1, NULL, -1, NULL, 0, NULL, NULL, NULL, 1, 0, 0, 1)
-    `).run()
+        scrub_next_page, scrub_cycle_end, scrub_cmd_count, scrub_page_count, row_hash
+      ) VALUES (1, -1, NULL, -1, NULL, 0, NULL, NULL, NULL, 1, 0, 0, 1, ?)
+    `).run(computeMetaHash(initRow))
   }
 }
 
@@ -78,14 +116,17 @@ function readMeta(db) {
   const appliedPatchset = row.applied_patchset_hash === null || row.applied_patchset_hash === undefined
     ? null
     : util.asBuffer(row.applied_patchset_hash)
+  const rowHash = row.row_hash === null || row.row_hash === undefined ? null : util.asBuffer(row.row_hash)
   const scrubNextPage = Number(row.scrub_next_page)
   const scrubCycleEnd = Number(row.scrub_cycle_end)
   const scrubPageCount = Number(row.scrub_page_count)
 
   if (!util.isSeq(row.applied_seq) || !util.isSeq(row.receipt_seq) ||
+      !util.isHash(rowHash) ||
       (row.applied_seq >= 0n ? !util.isHash(appliedHash) : appliedHash !== null) ||
       (row.receipt_seq >= 0n ? !util.isHash(receiptHash) : receiptHash !== null) ||
       (row.pending_cmd_seq !== null && !util.isNonNegSeq(row.pending_cmd_seq)) ||
+      (row.pending_cmd_seq === null ? row.receipt_seq > row.applied_seq : row.receipt_seq > row.applied_seq + 1n) ||
       (appliedDigest !== null && !util.isHash(appliedDigest)) ||
       (appliedPatchset !== null && !util.isHash(appliedPatchset)) ||
       !Number.isSafeInteger(scrubNextPage) || scrubNextPage < 1 ||
@@ -93,6 +134,10 @@ function readMeta(db) {
       typeof row.scrub_cmd_count !== 'bigint' || row.scrub_cmd_count < 0n || row.scrub_cmd_count > util.MAX_INT ||
       !Number.isSafeInteger(scrubPageCount) || scrubPageCount < 1) {
     throw new Err.ErrorWithCode('monsterft_meta row has corrupt fields', Err.MONSTER_CORRUPT)
+  }
+  // F-05: Verify XXH3-128 row checksum over all monsterft_meta columns.
+  if (!computeMetaHash(row).equals(rowHash)) {
+    throw new Err.ErrorWithCode('monsterft_meta row_hash mismatch', Err.MONSTER_CORRUPT)
   }
   return {
     applied_seq: row.applied_seq,
@@ -108,6 +153,47 @@ function readMeta(db) {
     scrub_cmd_count: row.scrub_cmd_count,
     scrub_page_count: scrubPageCount,
   }
+}
+
+function updateMeta(db, patch) {
+  const cur = readMeta(db)
+  const next = { ...cur, ...patch }
+  const rowHash = computeMetaHash(next)
+  const changes = db.prepare(`
+    UPDATE monsterft_meta SET
+      applied_seq = ?,
+      applied_entry_hash = ?,
+      receipt_seq = ?,
+      receipt_entry_hash = ?,
+      repair_state = ?,
+      pending_cmd_seq = ?,
+      applied_local_digest = ?,
+      applied_patchset_hash = ?,
+      scrub_next_page = ?,
+      scrub_cycle_end = ?,
+      scrub_cmd_count = ?,
+      scrub_page_count = ?,
+      row_hash = ?
+    WHERE id = 1
+  `).run(
+    next.applied_seq,
+    next.applied_entry_hash === null ? null : util.asBuffer(next.applied_entry_hash),
+    next.receipt_seq,
+    next.receipt_entry_hash === null ? null : util.asBuffer(next.receipt_entry_hash),
+    next.repair_state,
+    next.pending_cmd_seq,
+    next.applied_local_digest === null ? null : util.asBuffer(next.applied_local_digest),
+    next.applied_patchset_hash === null ? null : util.asBuffer(next.applied_patchset_hash),
+    next.scrub_next_page,
+    next.scrub_cycle_end,
+    next.scrub_cmd_count,
+    next.scrub_page_count,
+    rowHash,
+  ).changes
+  if (changes !== 1n) {
+    throw new Err.ErrorWithCode('monsterft_meta update count not one', Err.SQLITE_ERROR)
+  }
+  return next
 }
 
 function randomGeneration() {
@@ -126,6 +212,21 @@ function claimGeneration(db, table, generation) {
   }
   if (!db.isTransaction) {
     throw new Err.ErrorWithCode('generation claim requires a transaction', Err.MONSTER_ILLEGAL)
+  }
+  if (table === 'bft_state') {
+    const row = db.prepare('SELECT * FROM bft_state WHERE id = 1').get()
+    if (!row) {
+      throw new Err.ErrorWithCode('bft_state row is missing', Err.MONSTER_CORRUPT)
+    }
+    const oldHash = row.row_hash === null || row.row_hash === undefined ? null : util.asBuffer(row.row_hash)
+    if (!util.isHash(oldHash) || !computeBftStateHash(row).equals(oldHash)) {
+      throw new Err.ErrorWithCode('bft_state row_hash mismatch before generation claim', Err.LOG_CORRUPT)
+    }
+    const nextHash = computeBftStateHash({ ...row, generation })
+    if (db.prepare('UPDATE bft_state SET generation = ?, row_hash = ? WHERE id = 1').run(generation, nextHash).changes !== 1n) {
+      throw new Err.ErrorWithCode('bft_state row is missing', Err.MONSTER_CORRUPT)
+    }
+    return
   }
   if (db.prepare(`UPDATE ${table} SET generation = ? WHERE id = 1`).run(generation).changes !== 1n) {
     throw new Err.ErrorWithCode(`${table} row is missing`, Err.MONSTER_CORRUPT)
@@ -281,6 +382,10 @@ class ProtocolStore {
     return readMeta(this.db)
   }
 
+  updateMeta(patch) {
+    return updateMeta(this.db, patch)
+  }
+
   inTransaction(fn) {
     const db = this.db
     db.exec('BEGIN IMMEDIATE')
@@ -313,6 +418,8 @@ export {
   checkGeneration,
   createMetaTable,
   readMeta,
+  updateMeta,
+  computeMetaHash,
   createApplyTables,
   readApply,
   writeReceipt,

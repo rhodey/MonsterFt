@@ -8,6 +8,7 @@ import * as util from '../util.js'
 import * as wire from '../wire.js'
 import * as C from '../crypto.js'
 import { ProtocolStore, databasePaths, readApply } from '../storage.js'
+import { computeBftStateHash } from '../log.js'
 import {
   ORDINARY,
   HEADER,
@@ -434,14 +435,15 @@ function readPreservedBftState(base, opts = {}) {
     try {
       const check = db.prepare('PRAGMA quick_check').get()
       if (!check || Object.values(check)[0] !== 'ok') { return null }
-      const row = db.prepare(`
-        SELECT current_view, voted_view, voted_seq, voted_hash, timeout_view, commit_qc, last_timeout_qc
-        FROM bft_state WHERE id = 1
-      `).get()
+      const row = db.prepare('SELECT * FROM bft_state WHERE id = 1').get()
       if (!row) { return null }
+      // F-05: Verify bft_state XXH3-128 row_hash before preserving any fields across repair.
+      const rowHash = row.row_hash === null || row.row_hash === undefined ? null : util.asBuffer(row.row_hash)
+      if (!util.isHash(rowHash) || !computeBftStateHash(row).equals(rowHash)) { return null }
       // C-9: Decode BOTH last_timeout_qc and commit_qc so a stale last_timeout_qc never masks a newer commit_qc!
       let justifyTimeoutQc = null
       let justifyCommitQc = null
+      let timeoutVote = null
       try {
         if (row.last_timeout_qc !== null && row.last_timeout_qc !== undefined) {
           justifyTimeoutQc = wire.decodePayload(Buffer.from(util.asBuffer(row.last_timeout_qc)))
@@ -452,6 +454,11 @@ function readPreservedBftState(base, opts = {}) {
           justifyCommitQc = wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
         }
       } catch {}
+      try {
+        if (row.timeout_vote !== null && row.timeout_vote !== undefined) {
+          timeoutVote = wire.decodePayload(Buffer.from(util.asBuffer(row.timeout_vote)))
+        }
+      } catch {}
       const candidate = {
         currentView: row.current_view,
         votedView: row.voted_view,
@@ -460,6 +467,7 @@ function readPreservedBftState(base, opts = {}) {
         timeoutView: row.timeout_view,
         justifyTimeoutQc,
         justifyCommitQc,
+        timeoutVote,
       }
       return isValidPreservedState(candidate, opts) ? candidate : null
     } finally { db.close() }
@@ -536,7 +544,7 @@ function openDb1LogWriter(base, options = {}) {
 // verifies installed DB2 against >= f+1 certified group hashes & boundary receipt,
 // and atomically writes certified monsterft_meta & safe bft_state into DB1.
 async function finalizeRepair(base, {
-  db2, boundary, boundarySyncQc, scrubMeta, preservedState = null, pubKeys = null, quorum = null,
+  db2, boundary, boundarySyncQc, scrubMeta, preservedState = null, pubKeys = null, quorum = null, nodeId = null,
 }, options = {}) {
   const paths = databasePaths(base)
   active(options)
@@ -621,33 +629,20 @@ async function finalizeRepair(base, {
   store.open()
   try {
     store.inTransaction(() => {
-      const metaChanges = store.db.prepare(`
-        UPDATE monsterft_meta SET
-          applied_seq = ?,
-          applied_entry_hash = ?,
-          receipt_seq = ?,
-          receipt_entry_hash = ?,
-          repair_state = 0,
-          pending_cmd_seq = NULL,
-          applied_local_digest = ?,
-          applied_patchset_hash = NULL,
-          scrub_next_page = ?,
-          scrub_cycle_end = ?,
-          scrub_cmd_count = ?,
-          scrub_page_count = ?
-        WHERE id = 1
-      `).run(
-        boundary.seq,
-        util.asBuffer(boundary.hash),
-        receipt.seq,
-        util.asBuffer(receipt.entryHash),
-        util.asBuffer(receipt.localDigest),
-        scrubMeta.nextPage,
-        scrubMeta.cycleEnd,
-        scrubMeta.cmdCount,
-        db2.pageCount,
-      ).changes
-      if (metaChanges !== 1n) { repairFailed('DB1 monsterft_meta row is missing') }
+      store.updateMeta({
+        applied_seq: boundary.seq,
+        applied_entry_hash: util.asBuffer(boundary.hash),
+        receipt_seq: receipt.seq,
+        receipt_entry_hash: util.asBuffer(receipt.entryHash),
+        repair_state: 0,
+        pending_cmd_seq: null,
+        applied_local_digest: util.asBuffer(receipt.localDigest),
+        applied_patchset_hash: null,
+        scrub_next_page: scrubMeta.nextPage,
+        scrub_cycle_end: scrubMeta.cycleEnd,
+        scrub_cmd_count: scrubMeta.cmdCount,
+        scrub_page_count: db2.pageCount,
+      })
 
       const safePreserved = isValidPreservedState(preservedState, {
         pubKeys,
@@ -657,25 +652,63 @@ async function finalizeRepair(base, {
       const view = safePreserved && safePreserved.currentView > boundarySyncQc.view
         ? safePreserved.currentView
         : boundarySyncQc.view
-      // P-1: Never trust unauthenticated timeout_view / voted_* <= boundarySyncQc.view from a faulted DB1
-      // (PRAGMA quick_check does not checksum row contents). Always enforce timeout_view >= boundarySyncQc.view
-      // so single-host common-mode faults can never induce double-voting in boundarySyncQc.view!
-      const timeoutView = safePreserved && safePreserved.timeoutView > boundarySyncQc.view
-        ? safePreserved.timeoutView
-        : boundarySyncQc.view
-      const votedView = (safePreserved && safePreserved.votedView > boundarySyncQc.view)
-        ? safePreserved.votedView
-        : -1n
-      const votedSeq = votedView >= 0n ? safePreserved.votedSeq : -1n
-      const votedHash = (votedView >= 0n && safePreserved.votedHash) ? util.asBuffer(safePreserved.votedHash) : null
+      // F-10 + P-1: Always clamp timeout_view = view and clear voted_* across repair!
+      // Because bft_log after repair only extends up to boundary.seq (in boundarySyncQc.view),
+      // leaving timeout_view < view when safePreserved.currentView > boundarySyncQc.view would
+      // let a restarted node vote in view without its discarded locked_qc or voted_* history.
+      const timeoutView = view
+      const votedView = -1n
+      const votedSeq = -1n
+      const votedHash = null
       const commitQcBytes = wire.encodePayload(boundarySyncQc)
-      // M-4 + S-11: Preserve justifying last_timeout_qc ONLY when it passes verification!
+      // M-4 + S-11 + F-10: Preserve justifying last_timeout_qc ONLY when it proves view (view === qc.view + 1)!
       const validLastTimeoutQc = safePreserved && view > boundarySyncQc.view &&
         safePreserved.justifyTimeoutQc &&
+        safePreserved.justifyTimeoutQc.view + 1n === view &&
         (!pubKeys || !quorum || C.verifyTimeoutQc(safePreserved.justifyTimeoutQc, pubKeys, quorum))
       const lastTimeoutQcBytes = validLastTimeoutQc
         ? wire.encodePayload(safePreserved.justifyTimeoutQc)
         : null
+      // F-04 Option A: On non-corrupt repair, preserve our own cryptographically verified
+      // immutable TimeoutVote(view) (if its highQc is null or <= boundary.seq) so reopening into
+      // VIEW_CHANGE(view) re-sends the exact same vote instead of re-signing TimeoutVote(view, null).
+      let timeoutVoteBytes = null
+      if (safePreserved?.timeoutVote && nodeId && pubKeys && quorum && pubKeys.has(nodeId)) {
+        const tv = safePreserved.timeoutVote
+        if (tv && typeof tv === 'object' && tv.view === view && tv.sig instanceof Uint8Array) {
+          const tvHighQc = tv.highQc ?? null
+          const highQcOk = tvHighQc === null || (
+            C.verifyPrepareQc(tvHighQc, pubKeys, quorum) &&
+            tvHighQc.view <= view &&
+            tvHighQc.seq <= boundary.seq
+          )
+          if (highQcOk && C.verifyTimeoutVote(
+            view, C.highQcRef(tvHighQc), tv.sig, pubKeys.get(nodeId), C.clusterId(pubKeys),
+          )) {
+            timeoutVoteBytes = wire.encodePayload({
+              view,
+              highQc: tvHighQc,
+              sig: Buffer.from(util.asBuffer(tv.sig)),
+            })
+          }
+        }
+      }
+      const bftRowHash = computeBftStateHash({
+        generation: newGeneration,
+        current_view: view,
+        voted_view: votedView,
+        voted_seq: votedSeq,
+        voted_hash: votedHash,
+        timeout_view: timeoutView,
+        locked_qc: null,
+        commit_seq: boundary.seq,
+        commit_view: boundarySyncQc.view,
+        commit_qc: commitQcBytes,
+        last_timeout_qc: lastTimeoutQcBytes,
+        last_high_entry: null,
+        highest_commit_qc: null,
+        timeout_vote: timeoutVoteBytes,
+      })
 
       const stateChanges = store.db.prepare(`
         UPDATE bft_state SET
@@ -692,11 +725,13 @@ async function finalizeRepair(base, {
           last_timeout_qc = ?,
           last_high_entry = NULL,
           highest_commit_qc = NULL,
-          timeout_vote = NULL
+          timeout_vote = ?,
+          row_hash = ?
         WHERE id = 1
       `).run(
         newGeneration, view, votedView, votedSeq, votedHash, timeoutView,
         boundary.seq, boundarySyncQc.view, commitQcBytes, lastTimeoutQcBytes,
+        timeoutVoteBytes, bftRowHash,
       ).changes
       if (stateChanges !== 1n) { repairFailed('DB1 bft_state row is missing') }
     })

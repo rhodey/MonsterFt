@@ -7,6 +7,7 @@ import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
 import * as Err from '../src2/error.js'
 import { ProtocolStore, openApplyDatabase, writeReceipt, databasePaths, randomGeneration } from '../src2/storage.js'
+import { computeBftStateHash } from '../src2/log.js'
 import { RepairDb1 } from '../src2/repair/repair-db1.js'
 import { RepairDb2 } from '../src2/repair/repair-db2.js'
 import {
@@ -130,7 +131,10 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       const restored = new ProtocolStore(baseTarget)
       restored.open()
       t.equal(restored.log.state.currentView, 5n, 'finalizeRepair preserved higher currentView (non-equivocation safety)')
-      t.equal(restored.log.state.votedView, 5n, 'finalizeRepair preserved votedView')
+      t.equal(restored.log.state.timeoutView, 5n, 'F-10: finalizeRepair clamped timeoutView = view (5n) to prevent voting without discarded lock/vote history')
+      t.equal(restored.log.state.votedView, -1n, 'F-10: finalizeRepair cleared votedView to -1n')
+      t.equal(restored.log.state.votedSeq, -1n, 'F-10: finalizeRepair cleared votedSeq to -1n')
+      t.equal(restored.log.state.votedHash, null, 'F-10: finalizeRepair cleared votedHash to null')
       t.equal(restored.log.state.commitSeq, 1n, 'finalizeRepair initialized commitSeq at boundary')
       t.equal(restored.log.state.commitQc.seq, 1n, 'finalizeRepair installed boundarySyncQc')
       t.equal(restored.log.get(0n).entryHash.equals(h0), true, 'rebuilt DB1 contains verified seq 0')
@@ -239,6 +243,8 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       const validStore = new ProtocolStore(baseBlank)
       const rawDb1c = new DatabaseSync(blankPaths.db1, { readBigInts: true })
       rawDb1c.prepare('UPDATE bft_state SET current_view = 4, timeout_view = 4 WHERE id = 1').run()
+      const restoredRow = rawDb1c.prepare('SELECT * FROM bft_state WHERE id = 1').get()
+      rawDb1c.prepare('UPDATE bft_state SET row_hash = ? WHERE id = 1').run(computeBftStateHash(restoredRow))
       rawDb1c.close()
       validStore.open()
       validStore.inTransaction(() => validStore.log.saveState({ currentView: 5n, timeoutView: 4n, lastTimeoutQc: tqc4 }))
@@ -341,8 +347,115 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       const s11Store = new ProtocolStore(baseBlank)
       s11Store.open()
       t.equal(s11Store.log.state.currentView, 10n, 'S-11: kept currentView=10 justified by valid justifyCommitQc')
+      t.equal(s11Store.log.state.timeoutView, 10n, 'F-10: clamped timeoutView = currentView (10n)')
       t.equal(s11Store.log.state.lastTimeoutQc, null, 'S-11: discarded corrupt justifyTimeoutQc instead of persisting into last_timeout_qc!')
       s11Store.close()
+
+      // 10) F-10: finalizeRepair drops VALID but stale justifyTimeoutQc (qc.view + 1 !== view)!
+      const presLogF10 = openDb1LogWriter(baseBlank)
+      presLogF10.writeBatch([db1Rows[1], db1Rows[0]])
+      presLogF10.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: {
+          currentView: 10n,
+          votedView: -1n,
+          votedSeq: -1n,
+          votedHash: null,
+          timeoutView: 9n,
+          justifyTimeoutQc: tqc4, // valid TimeoutQC(4), but 4 + 1 !== 10!
+          justifyCommitQc: sqcV10,
+        },
+        pubKeys,
+        quorum: 3,
+      })
+      const f10Store = new ProtocolStore(baseBlank)
+      f10Store.open()
+      t.equal(f10Store.log.state.currentView, 10n, 'F-10: kept currentView=10 justified by sqcV10')
+      t.equal(f10Store.log.state.lastTimeoutQc, null, 'F-10: dropped stale valid TimeoutQC(4) because 4 + 1 !== 10!')
+      f10Store.close()
+
+      // 11) F-04 Option A + F-05: readPreservedBftState verifies bft_state.row_hash & decodes timeout_vote,
+      //     and finalizeRepair preserves verified TimeoutVote(view) when highQc is null or <= boundary.seq!
+      // Reset baseBlank cleanly to boundaryView=4 first so advancing to view 5 does not regress from view 10!
+      const resetLogF04 = openDb1LogWriter(baseBlank)
+      resetLogF04.writeBatch([db1Rows[1], db1Rows[0]])
+      resetLogF04.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+      })
+      const pqc1 = C.buildPrepareQc(4n, 1n, h0, util.ZERO_HASH, h1, new Map([
+        ['n0', C.signPrepareVote(4n, 1n, h0, util.ZERO_HASH, h1, kp0.secretKey, cid)],
+        ['n1', C.signPrepareVote(4n, 1n, h0, util.ZERO_HASH, h1, kp1.secretKey, cid)],
+        ['n2', C.signPrepareVote(4n, 1n, h0, util.ZERO_HASH, h1, kp2.secretKey, cid)],
+      ]))
+      const tvSig = C.signTimeoutVote(5n, pqc1, kp0.secretKey, cid)
+      const tvObj = { view: 5n, highQc: pqc1, sig: tvSig }
+      const tvStore = new ProtocolStore(baseBlank)
+      tvStore.open()
+      tvStore.inTransaction(() => tvStore.log.saveState({
+        currentView: 5n,
+        timeoutView: 5n,
+        lastTimeoutQc: tqc4,
+        timeoutVote: tvObj,
+      }))
+      tvStore.close()
+      const presTv = readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n })
+      t.equal(presTv?.timeoutVote?.view, 5n, 'F-04: readPreservedBftState decoded persisted timeout_vote')
+
+      // Flip a scalar in bft_state without updating row_hash -> readPreservedBftState MUST return null (F-05)!
+      const badRowDb = new DatabaseSync(blankPaths.db1, { readBigInts: true })
+      badRowDb.prepare('UPDATE bft_state SET voted_view = 0 WHERE id = 1').run()
+      badRowDb.close()
+      t.equal(
+        readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n }),
+        null,
+        'F-05: silent scalar flip in bft_state rejected by readPreservedBftState via row_hash!',
+      )
+
+      const presLogF04 = openDb1LogWriter(baseBlank)
+      presLogF04.writeBatch([db1Rows[1], db1Rows[0]])
+      presLogF04.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: presTv,
+        pubKeys,
+        quorum: 3,
+        nodeId: 'n0',
+      })
+      const f04Store = new ProtocolStore(baseBlank)
+      f04Store.open()
+      t.equal(f04Store.log.state.timeoutVote?.view, 5n, 'F-04: finalizeRepair preserved cryptographically verified TimeoutVote(5)')
+      t.equal(Buffer.from(f04Store.log.state.timeoutVote?.sig ?? []).equals(tvSig), true, 'F-04: preserved exact TimeoutVote(5) signature')
+      f04Store.close()
+
+      // Tampered timeoutVote signature is discarded (not persisted)!
+      const presLogF04Bad = openDb1LogWriter(baseBlank)
+      presLogF04Bad.writeBatch([db1Rows[1], db1Rows[0]])
+      presLogF04Bad.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: { ...presTv, timeoutVote: { view: 5n, highQc: pqc1, sig: Buffer.alloc(64, 0xee) } },
+        pubKeys,
+        quorum: 3,
+        nodeId: 'n0',
+      })
+      const f04BadStore = new ProtocolStore(baseBlank)
+      f04BadStore.open()
+      t.equal(f04BadStore.log.state.timeoutVote, null, 'F-04: finalizeRepair rejected tampered TimeoutVote signature')
+      f04BadStore.close()
     } finally {
       imgA2.close()
       imgB2.close()

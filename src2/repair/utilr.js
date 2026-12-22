@@ -1,5 +1,6 @@
 import * as Err from '../error.js'
 import * as util from '../util.js'
+import * as wire from '../wire.js'
 import * as C from '../crypto.js'
 
 const MAX_PAGE = 0xfffffffe
@@ -35,6 +36,10 @@ function normalizeRepairOptions(opts = {}) {
       'repairPages and repairTimeout must both be positive or both zero',
       Err.ARGUMENT_ILLEGAL,
     )
+  }
+  // F-08: Conservatively reject repairPages that cannot fit inside FT_MAX_FRAME_BYTES even at SQLite's 512 B minimum page_size.
+  if (repairPages > 0 && repairPages * (512 + 64) + 4_096 > wire.maxFrameBytes() - 64) {
+    throw new Err.ErrorWithCode('repairPages exceeds FT_MAX_FRAME_BYTES frame budget', Err.ARGUMENT_ILLEGAL)
   }
   return { repairPages, repairTimeout }
 }

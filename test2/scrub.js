@@ -7,7 +7,8 @@ import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
-import { databasePaths } from '../src2/storage.js'
+import { databasePaths, computeMetaHash } from '../src2/storage.js'
+import { computeBftStateHash } from '../src2/log.js'
 
 function hasDbpage() {
   const db = new DatabaseSync(':memory:')
@@ -329,6 +330,55 @@ test('scrub: Option 1 local non-consensus DB1 scrubber catches cold bft_log & bf
         () => scrubber.step({ maxRows: 10, maxBytes: 1024 * 1024 }),
         (err) => err.code === Err.LOG_CORRUPT,
         'DB1 scrub: corrupted bft_state.commit_qc signature rejected with LOG_CORRUPT!',
+      )
+
+      // F-05: Restore valid commit_qc + row_hash, then verify Db1Scrubber catches silent scalar flips in bft_state & monsterft_meta
+      //       AND mismatched monsterft_meta.applied_entry_hash vs bft_log (even with valid row_hash)!
+      const g3 = new DatabaseSync(db1Path, { readBigInts: true })
+      try {
+        // Restore commit_qc & valid bft_state.row_hash, then flip timeout_view silently!
+        g3.prepare('UPDATE bft_state SET commit_qc = ? WHERE id = 1').run(wire.encodePayload(origCommitQc))
+        const goodSt = g3.prepare('SELECT * FROM bft_state WHERE id = 1').get()
+        g3.prepare('UPDATE bft_state SET row_hash = ? WHERE id = 1').run(computeBftStateHash(goodSt))
+        g3.prepare('UPDATE bft_state SET timeout_view = 99 WHERE id = 1').run()
+      } finally {
+        g3.close()
+      }
+      t.throws(
+        () => scrubber.step({ maxRows: 10, maxBytes: 1024 * 1024 }),
+        (err) => err.code === Err.LOG_CORRUPT,
+        'F-05 DB1 scrub: silent scalar flip in bft_state.timeout_view caught via row_hash -> LOG_CORRUPT!',
+      )
+
+      const g4 = new DatabaseSync(db1Path, { readBigInts: true })
+      try {
+        g4.prepare('UPDATE bft_state SET timeout_view = -1 WHERE id = 1').run()
+        const goodSt2 = g4.prepare('SELECT * FROM bft_state WHERE id = 1').get()
+        g4.prepare('UPDATE bft_state SET row_hash = ? WHERE id = 1').run(computeBftStateHash(goodSt2))
+        // Flip monsterft_meta.scrub_next_page silently without updating row_hash!
+        g4.prepare('UPDATE monsterft_meta SET scrub_next_page = 777 WHERE id = 1').run()
+      } finally {
+        g4.close()
+      }
+      t.throws(
+        () => scrubber.step({ maxRows: 10, maxBytes: 1024 * 1024 }),
+        (err) => err.code === Err.MONSTER_CORRUPT,
+        'F-05 DB1 scrub: silent scalar flip in monsterft_meta caught via row_hash -> MONSTER_CORRUPT!',
+      )
+
+      const g5 = new DatabaseSync(db1Path, { readBigInts: true })
+      try {
+        // Recompute valid monsterft_meta.row_hash, but point applied_entry_hash to wrong hash vs bft_log!
+        g5.prepare('UPDATE monsterft_meta SET scrub_next_page = 1, applied_entry_hash = ? WHERE id = 1').run(Buffer.alloc(16, 0xdd))
+        const badAppliedMeta = g5.prepare('SELECT * FROM monsterft_meta WHERE id = 1').get()
+        g5.prepare('UPDATE monsterft_meta SET row_hash = ? WHERE id = 1').run(computeMetaHash(badAppliedMeta))
+      } finally {
+        g5.close()
+      }
+      t.throws(
+        () => scrubber.step({ maxRows: 10, maxBytes: 1024 * 1024 }),
+        (err) => err.code === Err.MONSTER_CORRUPT,
+        'F-05 DB1 scrub: mismatched monsterft_meta.applied_entry_hash vs bft_log caught -> MONSTER_CORRUPT!',
       )
     } finally {
       scrubber.close()

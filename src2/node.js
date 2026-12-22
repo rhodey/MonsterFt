@@ -333,6 +333,16 @@ class MonsterNode extends EventEmitter {
       onError: (err) => this._fatal(err),
     })
     this.applyRunner.open(this._generation, { requireExisting })
+    // F-08: Verify repairPages * pageSize fits inside FT_MAX_FRAME_BYTES before opening consensus!
+    if (this.opts.repairPages > 0) {
+      const maxPayload = wire.maxFrameBytes() - 64
+      if (this.opts.repairPages * (this.applyRunner.pageSize + 64) + 4_096 > maxPayload) {
+        throw new Err.ErrorWithCode(
+          `repairPages (${this.opts.repairPages}) * pageSize (${this.applyRunner.pageSize}) exceeds FT_MAX_FRAME_BYTES`,
+          Err.ARGUMENT_ILLEGAL,
+        )
+      }
+    }
     this.store.checkGeneration()
 
     // Reconcile DB1 and DB2 receipts before starting protocol engine.
@@ -441,10 +451,13 @@ class MonsterNode extends EventEmitter {
         throw new Err.ErrorWithCode('DB2 receipt ahead of DB1 without matching log entry', Err.REPAIR_CORRUPT)
       }
       this.store.inTransaction(() => {
-        this.store.db.prepare(`
-          UPDATE monsterft_meta SET receipt_seq = ?, receipt_entry_hash = ?,
-          pending_cmd_seq = ?, applied_local_digest = ?, applied_patchset_hash = NULL WHERE id = 1
-        `).run(db2Receipt.seq, db2Receipt.entryHash, db2Receipt.seq, db2Receipt.localDigest)
+        this.store.updateMeta({
+          receipt_seq: db2Receipt.seq,
+          receipt_entry_hash: db2Receipt.entryHash,
+          pending_cmd_seq: db2Receipt.seq,
+          applied_local_digest: db2Receipt.localDigest,
+          applied_patchset_hash: null,
+        })
       })
       return
     }
@@ -546,6 +559,9 @@ class MonsterNode extends EventEmitter {
             }
             case 'append':
               this.engine.submit(input.clientId, input.items)
+              break
+            case 'cancel_append':
+              this.engine.cancelLocalCommand?.(input.clientId)
               break
             case 'drain':
               this.engine.drain(input.clientId)
@@ -704,6 +720,8 @@ class MonsterNode extends EventEmitter {
       if (type === 'append') {
         timer = setTimeout(() => {
           this._settleClient(clientId, new Err.ErrorWithCode('append timeout', Err.APPEND_TIMEOUT), null)
+          // F-13: Drop unproposed queued command on leader so timed-out calls don't execute later.
+          if (this.isOpen) { this._enqueue({ type: 'cancel_append', clientId }) }
         }, this.opts.appendTimeout)
       }
       this._clients.set(clientId, { resolve, reject, timer })
@@ -875,7 +893,11 @@ class MonsterNode extends EventEmitter {
     const err = Err.isCorruptionError(wrapped)
       ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
       : wrapped
-    if (REPAIR_CODES.has(err.code) && this._repairReason === null) {
+    // F-03: On asymmetric UpRight tiers (b > c), transient NoQuorumProof leaves DB1 repair_state = 0;
+    // keep node.repairNeeded = false so Supervisor restarts intact nodes instead of trapping them in RepairTarget!
+    const isTransientNoQuorum = err.code === Err.REPAIR_NO_QUORUM &&
+      this.engine && this.engine.repairState === Err.REPAIR_NONE
+    if (REPAIR_CODES.has(err.code) && !isTransientNoQuorum && this._repairReason === null) {
       this._repairReason = err
     }
     if (this._stopped) { return null }
@@ -884,7 +906,7 @@ class MonsterNode extends EventEmitter {
     if (err.code === Err.REPAIR_CORRUPT && this.store?.isOpen && !this.store.db?.isTransaction) {
       try {
         this.store.inTransaction(() => {
-          this.store.db.prepare('UPDATE monsterft_meta SET repair_state = ? WHERE id = 1').run(Err.REPAIR_CORRUPT)
+          this.store.updateMeta({ repair_state: Err.REPAIR_CORRUPT, pending_cmd_seq: null })
         })
       } catch {}
     }

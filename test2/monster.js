@@ -7,6 +7,7 @@ import * as C from '../src2/crypto.js'
 import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
 import { MonsterEngine, commandBytes } from '../src2/monster.js'
+import { ProtocolStore } from '../src2/storage.js'
 import * as util from '../src2/util.js'
 
 function makeTestCluster(n, applyFactory, opts = {}) {
@@ -513,6 +514,7 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
       const node = c5.nodes.get(id)
       const meta = node.store.loadMeta()
       t.equal(meta.repair_state, 0, `P-7: ${id} DB1 repair_state stayed 0 (NOT permanently bricked by b=2 conflicts)`)
+      t.equal(node.repairNeeded, false, `F-03: ${id} kept node.repairNeeded = false on transient N=5 Q=4 NoQuorumProof!`)
       const rows = node.applyRunner.db.prepare('SELECT COUNT(*) AS n FROM kv').get()
       t.equal(rows.n, 0n, `P-7: ${id} rolled back staged DB2 cleanly`)
     }
@@ -549,14 +551,20 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
     const row1 = oldN2.store.log.get(1n)
     await oldN2.close()
 
-    const { DatabaseSync } = await import('node:sqlite')
-    const db1 = new DatabaseSync(`${n2Path}1`, { readBigInts: true })
+    const crashBStore = new ProtocolStore(n2Path)
+    crashBStore.open()
     try {
-      db1.prepare(
-        'UPDATE monsterft_meta SET applied_seq = 1, applied_entry_hash = ?, receipt_seq = 1, receipt_entry_hash = ?, pending_cmd_seq = NULL WHERE id = 1',
-      ).run(row1.entryHash, row1.entryHash)
+      crashBStore.inTransaction(() => {
+        crashBStore.updateMeta({
+          applied_seq: 1n,
+          applied_entry_hash: row1.entryHash,
+          receipt_seq: 1n,
+          receipt_entry_hash: row1.entryHash,
+          pending_cmd_seq: null,
+        })
+      })
     } finally {
-      db1.close()
+      crashBStore.close()
     }
 
     const sendN2 = (to, frame) => {
@@ -598,14 +606,14 @@ test('monster: H-1 fast-restarted leader with persisted votedSeq > commitSeq rot
     const n0Path = oldN0.databasePath
     await oldN0.close()
 
-    const { DatabaseSync } = await import('node:sqlite')
-    const db1 = new DatabaseSync(`${n0Path}1`, { readBigInts: true })
+    const h1Store = new ProtocolStore(n0Path)
+    h1Store.open()
     try {
-      db1.prepare(
-        'UPDATE bft_state SET voted_view = 0, voted_seq = 1, voted_hash = ? WHERE id = 1',
-      ).run(Buffer.alloc(16, 0x77))
+      h1Store.inTransaction(() => {
+        h1Store.log.saveState({ votedView: 0n, votedSeq: 1n, votedHash: Buffer.alloc(16, 0x77) })
+      })
     } finally {
-      db1.close()
+      h1Store.close()
     }
 
     // Reopen n0 quickly in view 0 (before followers time out view 0).
@@ -781,6 +789,7 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
       if (op.k === 'bad_re') { return /abc/gi }
       if (op.k === 'bad_err') { return new Error('fulfilled-error') }
       if (op.k === 'bad_cls') { return new CustomBox(42) }
+      if (op.k === 'bad_proto') { return JSON.parse('{"__proto__": 42, "a": 1}') }
       if (op.k === 'good_plain') { return { when: new Date(1700000000000), bytes: Buffer.from([1, 2, 3]), n: 9n } }
     },
   }), { viewTimeout: 1_500, appendTimeout: 1_500 })
@@ -790,10 +799,10 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     const n1 = cs3.nodes.get('n1')
     await n1.awaitLeader(true)
 
-    for (const key of ['bad_map', 'bad_set', 'bad_re', 'bad_err', 'bad_cls']) {
+    for (const key of ['bad_map', 'bad_set', 'bad_re', 'bad_err', 'bad_cls', 'bad_proto']) {
       let err = null
       try { await n1.append(Buffer.from(JSON.stringify({ k: key, v: 'x' }))) } catch (e) { err = e }
-      t.equal(err?.code, Err.APPLY_ERROR, `S-3: ${key} rejected cleanly with APPLY_ERROR`)
+      t.equal(err?.code, Err.APPLY_ERROR, `S-3/F-11: ${key} rejected cleanly with APPLY_ERROR`)
     }
     const [seqOk, valOk, qcOk] = await n1.appendWithProof(Buffer.from(JSON.stringify({ k: 'good_plain', v: 'y' })))
     t.equal(valOk.when instanceof Date, true, 'S-3: Date round-tripped cleanly across forward_ack')
@@ -879,5 +888,47 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     t.equal(await waitUntil(() => cAsyncS1.nodes.get('n3').engine.appliedSeq === 2n), true, 'S-1: n3 resumed and converged to seq 2 after Apply finished!')
   } finally {
     await cAsyncS1.closeAll()
+  }
+
+  // F-13.5: Timed-out unproposed local leader append() is dequeued via cancel_append and NEVER executed!
+  let holdSeq1 = null
+  const holdSeq1Apply = () => async (db, data, view, seq) => {
+    if (seq === 0n) {
+      db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT')
+      return null
+    }
+    if (seq === 1n && holdSeq1 === null) {
+      await new Promise((resolve) => { holdSeq1 = resolve })
+    }
+    const op = JSON.parse(data.toString('utf8'))
+    db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, op.v)
+    return `${op.k}=${op.v}@${view}:${seq}`
+  }
+  const cCancel = makeTestCluster(4, holdSeq1Apply, { viewTimeout: 2_000, appendTimeout: 120 })
+  try {
+    await cCancel.openAll()
+    const n0 = cCancel.nodes.get('n0')
+    await n0.awaitLeader(true)
+    const p1 = n0.append(Buffer.from(JSON.stringify({ k: 'hold1', v: '1' }))).catch(() => {})
+    t.equal(await waitUntil(() => holdSeq1 !== null), true, 'F-13.5: seq 1 held mid-Apply while slot 1 is in flight')
+    // Queue a 2nd local leader append behind slot 1 and let it time out BEFORE slot 1 finishes!
+    let cancelErr = null
+    try {
+      await n0.append(Buffer.from(JSON.stringify({ k: 'cancelled_cmd', v: 'never' })))
+    } catch (err) {
+      cancelErr = err
+    }
+    t.equal(cancelErr?.code, Err.APPEND_TIMEOUT, 'F-13.5: queued local append timed out with APPEND_TIMEOUT')
+    // Give cancel_append 1 tick to dequeue, then release slot 1!
+    await sleep(30)
+    holdSeq1()
+    await p1
+    t.equal(await waitUntil(() => n0.engine.appliedSeq >= 1n && n0.engine.pendingCommand === null), true, 'F-13.5: slot 1 settled')
+    const [nextSeq] = await n0.append(Buffer.from(JSON.stringify({ k: 'after_cancel', v: 'ok' })))
+    t.equal(nextSeq, 2n, 'F-13.5: cancelled unproposed command was dequeued (next command took seq 2, not seq 3!)')
+    const ghost = n0.applyRunner.db.prepare('SELECT v FROM kv WHERE k = ?').get('cancelled_cmd')
+    t.equal(ghost, undefined, 'F-13.5: timed-out unproposed local append was NEVER executed!')
+  } finally {
+    await cCancel.closeAll()
   }
 })
