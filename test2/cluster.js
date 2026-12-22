@@ -401,3 +401,40 @@ test('cluster: TcpCluster N=4 with walCheckpoint: true commits cleanly and shuts
     await c.closeAll()
   }
 })
+
+test('cluster: C-12 Supervisor.drainCmd() stops restart loop cleanly without leaking', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft2-sup-drain-'))
+  const peers = {}
+  const kps = []
+  for (let i = 0; i < 4; i++) {
+    const kp = generateKeyPair(Buffer.alloc(32, i + 230))
+    peers[`n${i}`] = kp.publicKey
+    kps.push(kp)
+  }
+  let setupCount = 0
+  let drained = false
+  let cleanedUp = false
+  const sup = new Supervisor(async () => {
+    setupCount++
+    const node = new MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'n0'), () => {}, {
+      firstEver: true, walCheckpoint: false,
+    })
+    node.open = async () => { node._open = true }
+    node.drainCmd = async () => { drained = true }
+    node.close = async () => { node._open = false }
+    return { node, stop: () => {}, cleanup: async () => { cleanedUp = true } }
+  }, { restartDelay: 20, startupTimeout: 5_000 })
+  sup.on('error', () => {})
+  try {
+    await sup.open()
+    await sup.drainCmd()
+    t.equal(drained, true, 'C-12: Supervisor.drainCmd() delegated to node.drainCmd()')
+    t.equal(sup.isStopped, true, 'C-12: Supervisor.drainCmd() stopped supervisor loop')
+    t.equal(cleanedUp, true, 'C-12: Supervisor.drainCmd() awaited cleanup of running loop')
+    await sleep(60)
+    t.equal(setupCount, 1, 'C-12: no spurious restarts spawned after Supervisor.drainCmd()')
+  } finally {
+    await sup.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

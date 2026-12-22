@@ -1,23 +1,25 @@
 import test from 'tape'
 import * as C from '../src2/crypto.js'
+import * as Err from '../src2/error.js'
 import { ZERO_HASH, defaultQuorum, hash } from '../src2/util.js'
 
-function makeCluster(n) {
+function makeCluster(n, seedOffset = 1) {
   const keys = new Map()
   const peers = {}
   for (let i = 0; i < n; i++) {
     const id = `n${i}`
-    const seed = Buffer.alloc(32, i + 1)
+    const seed = Buffer.alloc(32, i + seedOffset)
     const kp = C.generateKeyPair(seed)
     keys.set(id, kp)
     peers[id] = kp.publicKey
   }
   const { nodes, pubKeys } = C.normalizePeers(peers)
-  return { nodes, peers, pubKeys, keys, quorum: defaultQuorum(n) }
+  const cid = C.clusterId(pubKeys)
+  return { nodes, peers, pubKeys, cid, keys, quorum: defaultQuorum(n) }
 }
 
 test('crypto: Ed25519 keypairs, PrepareQC, SyncQC, and forgery rejection', (t) => {
-  const { nodes, peers, pubKeys, keys, quorum } = makeCluster(4)
+  const { nodes, peers, pubKeys, cid, keys, quorum } = makeCluster(4)
   t.equal(quorum, 3, 'N=4 defaults to Q=3')
   t.equal(defaultQuorum(7), 5, 'N=7 defaults to Q=5')
   t.equal(defaultQuorum(10), 7, 'N=10 defaults to Q=7')
@@ -25,7 +27,7 @@ test('crypto: Ed25519 keypairs, PrepareQC, SyncQC, and forgery rejection', (t) =
   const h0 = C.entryHash(0n, 0n, ZERO_HASH, ZERO_HASH, Buffer.from('genesis'))
   const prepSigs = new Map()
   for (const id of nodes.slice(0, 3)) {
-    prepSigs.set(id, C.signPrepareVote(0n, 0n, ZERO_HASH, ZERO_HASH, h0, keys.get(id).secretKey))
+    prepSigs.set(id, C.signPrepareVote(0n, 0n, ZERO_HASH, ZERO_HASH, h0, keys.get(id).secretKey, cid))
   }
   const pqc = C.buildPrepareQc(0n, 0n, ZERO_HASH, ZERO_HASH, h0, prepSigs)
   t.equal(C.verifyPrepareQc(pqc, pubKeys, quorum), true, 'valid PrepareQC verifies')
@@ -35,6 +37,11 @@ test('crypto: Ed25519 keypairs, PrepareQC, SyncQC, and forgery rejection', (t) =
     kind: 'sync', view: 0n, seq: 0n, entryHash: h0, localDigest: ZERO_HASH, signatures: pqc.signatures,
   }
   t.equal(C.verifySyncQc(forgedSync, pubKeys, quorum), false, 'Prepare sig rejected for SyncQC')
+
+  // P-9: Cross-cluster domain separation (same n0..n2 keys, different n3 peer -> different clusterId).
+  const otherPeers = { ...peers, n3: C.generateKeyPair(Buffer.alloc(32, 99)).publicKey }
+  const { pubKeys: otherPubKeys } = C.normalizePeers(otherPeers)
+  t.equal(C.verifyPrepareQc(pqc, otherPubKeys, quorum), false, 'P-9: PrepareQC rejected across different cluster roster')
 
   // Duplicate signer attack rejected even if signatures.length >= Q.
   const dupPqc = { ...pqc, signatures: [pqc.signatures[0], pqc.signatures[0], pqc.signatures[1]] }
@@ -53,10 +60,11 @@ test('crypto: Ed25519 keypairs, PrepareQC, SyncQC, and forgery rejection', (t) =
   const localDigest = C.digestCmd(0n, 0n, h0, patchHash, outHash)
   const syncSigs = new Map()
   for (const id of nodes.slice(0, 3)) {
-    syncSigs.set(id, C.signSyncVote(0n, 0n, h0, localDigest, keys.get(id).secretKey))
+    syncSigs.set(id, C.signSyncVote(0n, 0n, h0, localDigest, keys.get(id).secretKey, cid))
   }
   const sqc = C.buildSyncQc(0n, 0n, h0, localDigest, syncSigs)
   t.equal(C.verifySyncQc(sqc, pubKeys, quorum), true, 'valid SyncQC verifies')
+  t.equal(C.verifySyncQc(sqc, otherPubKeys, quorum), false, 'P-9: SyncQC rejected across different cluster roster')
   t.equal(C.verifyClientSyncQc(peers, quorum, 0n, 0n, h0, patchHash, outcomes, sqc), true, 'client receipt verifies')
   t.equal(
     C.verifyClientSyncQc(peers, quorum, 0n, 0n, h0, patchHash, [{ status: 'fulfilled', value: 99 }], sqc),
@@ -66,31 +74,41 @@ test('crypto: Ed25519 keypairs, PrepareQC, SyncQC, and forgery rejection', (t) =
   t.end()
 })
 
-test('crypto: TimeoutQC enforces highest highQc dominance and NoQuorumProof requires f+1 conflicts', (t) => {
-  const { nodes, pubKeys, keys, quorum } = makeCluster(7) // N=7, Q=5, f=2
+test('crypto: TimeoutQC enforces exact maxRef match and NoQuorumProof requires PrepareQC + f+1 conflicts', (t) => {
+  const { nodes, pubKeys, cid, keys, quorum } = makeCluster(7) // N=7, Q=5, f=2
 
   // Build valid PrepareQC at view=1, seq=2.
   const h2 = C.entryHash(2n, 1n, ZERO_HASH, ZERO_HASH, Buffer.from('cmd2'))
   const pSigs = new Map()
   for (const id of nodes.slice(0, 5)) {
-    pSigs.set(id, C.signPrepareVote(1n, 2n, ZERO_HASH, ZERO_HASH, h2, keys.get(id).secretKey))
+    pSigs.set(id, C.signPrepareVote(1n, 2n, ZERO_HASH, ZERO_HASH, h2, keys.get(id).secretKey, cid))
   }
   const highQc = C.buildPrepareQc(1n, 2n, ZERO_HASH, ZERO_HASH, h2, pSigs)
+
+  // Also build a higher-seq PrepareQC at view=1, seq=3 to test strict maxRef match (C-12).
+  const h3 = C.entryHash(3n, 1n, h2, ZERO_HASH, Buffer.from('cmd3'))
+  const pSigs3 = new Map()
+  for (const id of nodes.slice(0, 5)) {
+    pSigs3.set(id, C.signPrepareVote(1n, 3n, h2, ZERO_HASH, h3, keys.get(id).secretKey, cid))
+  }
+  const higherQc = C.buildPrepareQc(1n, 3n, h2, ZERO_HASH, h3, pSigs3)
 
   const votes = []
   for (let i = 0; i < 5; i++) {
     const id = nodes[i]
     const qc = i === 0 ? highQc : null
-    votes.push([id, C.highQcRef(qc), C.signTimeoutVote(1n, qc, keys.get(id).secretKey)])
+    votes.push([id, C.highQcRef(qc), C.signTimeoutVote(1n, qc, keys.get(id).secretKey, cid)])
   }
   const validTqc = C.buildTimeoutQc(1n, votes, highQc)
   t.equal(C.verifyTimeoutQc(validTqc, pubKeys, quorum), true, 'TimeoutQC with matching highQc verifies')
 
-  // Byzantine leader attempts to drop highQc to null inside TimeoutQC -> rejected!
+  // Byzantine leader attempts to drop highQc to null or substitute a non-matching higher QC -> rejected!
   const droppedTqc = C.buildTimeoutQc(1n, votes, null)
   t.equal(C.verifyTimeoutQc(droppedTqc, pubKeys, quorum), false, 'dropping highQc in TimeoutQC rejected')
+  const substitutedTqc = C.buildTimeoutQc(1n, votes, higherQc)
+  t.equal(C.verifyTimeoutQc(substitutedTqc, pubKeys, quorum), false, 'C-12: TimeoutQC rejects substituted highQc not matching exact maxRef')
 
-  // NoQuorumProof on N=7, Q=5 (f=2): requires N-Q+1 = 3 votes disagreeing with every candidate digest.
+  // NoQuorumProof on N=7, Q=5 (f=2): requires matching PrepareQC + N-Q+1 = 3 votes disagreeing with every candidate digest.
   const dA = hash(Buffer.from('A'))
   const dB = hash(Buffer.from('B'))
   const dC = hash(Buffer.from('C'))
@@ -100,11 +118,12 @@ test('crypto: TimeoutQC enforces highest highQc dominance and NoQuorumProof requ
     view: 1n,
     seq: 2n,
     entryHash: h2,
+    prepareQc: highQc,
     votes: [
-      [nodes[0], dA, C.signSyncVote(1n, 2n, h2, dA, keys.get(nodes[0]).secretKey)],
-      [nodes[1], dA, C.signSyncVote(1n, 2n, h2, dA, keys.get(nodes[1]).secretKey)],
-      [nodes[2], dB, C.signSyncVote(1n, 2n, h2, dB, keys.get(nodes[2]).secretKey)],
-      [nodes[3], dB, C.signSyncVote(1n, 2n, h2, dB, keys.get(nodes[3]).secretKey)],
+      [nodes[0], dA, C.signSyncVote(1n, 2n, h2, dA, keys.get(nodes[0]).secretKey, cid)],
+      [nodes[1], dA, C.signSyncVote(1n, 2n, h2, dA, keys.get(nodes[1]).secretKey, cid)],
+      [nodes[2], dB, C.signSyncVote(1n, 2n, h2, dB, keys.get(nodes[2]).secretKey, cid)],
+      [nodes[3], dB, C.signSyncVote(1n, 2n, h2, dB, keys.get(nodes[3]).secretKey, cid)],
     ],
   }
   t.equal(C.verifyNoQuorumProof(fakeNoQuorum, pubKeys, quorum), false, 'f=2 dissenting votes cannot forge NoQuorumProof')
@@ -114,14 +133,18 @@ test('crypto: TimeoutQC enforces highest highQc dominance and NoQuorumProof requ
     ...fakeNoQuorum,
     votes: [
       ...fakeNoQuorum.votes,
-      [nodes[4], dC, C.signSyncVote(1n, 2n, h2, dC, keys.get(nodes[4]).secretKey)],
+      [nodes[4], dC, C.signSyncVote(1n, 2n, h2, dC, keys.get(nodes[4]).secretKey, cid)],
     ],
   }
-  t.equal(C.verifyNoQuorumProof(realNoQuorum, pubKeys, quorum), true, 'f+1=3 conflicting votes prove no quorum')
+  t.equal(C.verifyNoQuorumProof(realNoQuorum, pubKeys, quorum), true, 'f+1=3 conflicting votes + PrepareQC prove no quorum')
+
+  // P-7: NoQuorumProof without valid matching PrepareQC is rejected!
+  t.equal(C.verifyNoQuorumProof({ ...realNoQuorum, prepareQc: null }, pubKeys, quorum), false, 'P-7: NoQuorumProof without prepareQc rejected')
+  t.equal(C.verifyNoQuorumProof({ ...realNoQuorum, prepareQc: higherQc }, pubKeys, quorum), false, 'P-7: NoQuorumProof with mismatched prepareQc rejected')
   t.end()
 })
 
-test('crypto: UpRight b+1 RepairManifestQC, multi-bucket fallback, safe-quorum enforcement, canonical outcomes, and new RPC signatures', (t) => {
+test('crypto: UpRight b+1 RepairManifestQC, signed raw frames (P-4), clusterId (P-9), and C-12 bounds', (t) => {
   // 1. C16: digestOutcomes sorts object keys canonically regardless of insertion order.
   const o1 = [{ status: 'fulfilled', value: { b: 2, a: 1, nested: { y: true, x: false } } }]
   const o2 = [{ status: 'fulfilled', value: { nested: { x: false, y: true }, a: 1, b: 2 } }]
@@ -144,20 +167,20 @@ test('crypto: UpRight b+1 RepairManifestQC, multi-bucket fallback, safe-quorum e
   const goodHashes = Buffer.concat([hash(Buffer.from('g0')), hash(Buffer.from('g1'))])
   const evilHashes = Buffer.concat([hash(Buffer.from('evil0')), hash(Buffer.from('evil1'))])
 
-  const makeRep = (id, hashes, sm = scrubMeta) => ({
+  const makeRep = (id, hashes, sm = scrubMeta, rcpt = receipt, info = db2Info) => ({
     from: id,
-    receipt,
+    receipt: rcpt,
     scrubMeta: sm,
-    db2Info,
+    db2Info: info,
     db2GroupHashes: hashes,
-    sig: C.signRepairReport(session, receipt, sm, db2Info, hashes, c5.keys.get(id).secretKey),
+    sig: C.signRepairReport(session, rcpt, sm, info, hashes, c5.keys.get(id).secretKey, c5.cid),
   })
 
   const boundarySyncQc = C.buildSyncQc(0n, 2n, session.hash, hash(Buffer.from('bd')), new Map([
-    ['n0', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n0').secretKey)],
-    ['n1', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n1').secretKey)],
-    ['n2', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n2').secretKey)],
-    ['n3', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n3').secretKey)],
+    ['n0', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n0').secretKey, c5.cid)],
+    ['n1', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n1').secretKey, c5.cid)],
+    ['n2', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n2').secretKey, c5.cid)],
+    ['n3', C.signSyncVote(0n, 2n, session.hash, hash(Buffer.from('bd')), c5.keys.get('n3').secretKey, c5.cid)],
   ]))
 
   // Only 2 (c+1) Byzantine reports -> MUST NOT form a valid RepairManifestQC on N=5, Q=4!
@@ -189,57 +212,80 @@ test('crypto: UpRight b+1 RepairManifestQC, multi-bucket fallback, safe-quorum e
   const verified = C.verifyRepairManifestQc(built, session, boundarySyncQc, c5.pubKeys, q5)
   t.ok(verified !== null && verified.db2.hashes.equals(goodHashes), 'verifyRepairManifestQc verifies b+1=3 manifest')
 
-  // 3. C10: All QC verifiers reject unsafe quorums (e.g., Q=2 on N=4, Q=3 on N=5) and verifyClientReceipt binds optional items!
+  // C-12: verifyRepairManifestQc rejects null boundarySyncQc.localDigest, receipt.seq >= session.seq, and bad db2Info.
+  const nullBoundaryQc = C.buildSyncQc(0n, 2n, session.hash, null, new Map([
+    ['n0', C.signSyncVote(0n, 2n, session.hash, null, c5.keys.get('n0').secretKey, c5.cid)],
+    ['n1', C.signSyncVote(0n, 2n, session.hash, null, c5.keys.get('n1').secretKey, c5.cid)],
+    ['n2', C.signSyncVote(0n, 2n, session.hash, null, c5.keys.get('n2').secretKey, c5.cid)],
+    ['n3', C.signSyncVote(0n, 2n, session.hash, null, c5.keys.get('n3').secretKey, c5.cid)],
+  ]))
+  t.equal(C.verifyRepairManifestQc(built, session, nullBoundaryQc, c5.pubKeys, q5), null, 'C-12: rejects null-digest boundarySyncQc')
+
+  const badReceipt = { seq: 2n, entryHash: hash(Buffer.from('h2')), localDigest: hash(Buffer.from('d2')) }
+  const badRcptReps = ['n1', 'n2', 'n3'].map((id) => makeRep(id, goodHashes, scrubMeta, badReceipt, db2Info))
+  t.equal(C.buildRepairManifestQc(badRcptReps, session, c5.pubKeys, q5), null, 'C-12: rejects receipt.seq >= session.seq')
+
+  const badDb2Info = { pageSize: 1234, pageCount: 8, autoVacuum: 0, repairPages: 4 }
+  const badInfoReps = ['n1', 'n2', 'n3'].map((id) => makeRep(id, goodHashes, scrubMeta, receipt, badDb2Info))
+  t.equal(C.buildRepairManifestQc(badInfoReps, session, c5.pubKeys, q5), null, 'C-12: rejects non-power-of-2 pageSize')
+
+  // 3. C10: All QC verifiers reject unsafe quorums (e.g., Q=2 on N=4) and C11 rejects null localDigest votes.
   const c4 = makeCluster(4)
-  const items = [Buffer.from('payload-A')]
   const prevHash = hash(Buffer.from('prev'))
   const prevDigest = hash(Buffer.from('prevd'))
   const entry = Buffer.from('encoded-cmd')
   const h0 = C.entryHash(1n, 0n, prevHash, prevDigest, entry)
   const pSigs = new Map([
-    ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n0').secretKey)],
-    ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n1').secretKey)],
+    ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n0').secretKey, c4.cid)],
+    ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n1').secretKey, c4.cid)],
+    ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h0, c4.keys.get('n2').secretKey, c4.cid)],
   ])
-  const unsafePqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h0, pSigs)
-  t.equal(C.verifyPrepareQc(unsafePqc, c4.pubKeys, 2), false, 'verifyPrepareQc rejects unsafe quorum Q=2 on N=4')
+  const pqc4 = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h0, pSigs)
+  t.equal(C.verifyPrepareQc(pqc4, c4.pubKeys, 2), false, 'verifyPrepareQc rejects unsafe quorum Q=2 on N=4')
 
-  // C11: verifyNoQuorumProof rejects null localDigest votes.
   const dA = hash(Buffer.from('dA'))
   const nullVoteProof = {
     kind: 'no_quorum',
     view: 0n,
     seq: 1n,
     entryHash: h0,
+    prepareQc: pqc4,
     votes: [
-      ['n0', dA, C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n0').secretKey)],
-      ['n1', null, C.signSyncVote(0n, 1n, h0, null, c4.keys.get('n1').secretKey)],
-      ['n2', null, C.signSyncVote(0n, 1n, h0, null, c4.keys.get('n2').secretKey)],
+      ['n0', dA, C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n0').secretKey, c4.cid)],
+      ['n1', null, C.signSyncVote(0n, 1n, h0, null, c4.keys.get('n1').secretKey, c4.cid)],
+      ['n2', null, C.signSyncVote(0n, 1n, h0, null, c4.keys.get('n2').secretKey, c4.cid)],
     ],
   }
   t.equal(C.verifyNoQuorumProof(nullVoteProof, c4.pubKeys, 3), false, 'verifyNoQuorumProof rejects null localDigest votes (C11)')
 
-  // 4. C8: New RPC signatures round-trip & reject tampering.
+  // 4. P-4 & P-9: Signed raw RPC frame round-trip, tamper rejection, and cross-cluster rejection.
   const sk0 = c4.keys.get('n0').secretKey
-  const pk0 = c4.pubKeys.get('n0')
-  const hbSig = C.signHeartbeatAck(2n, 5n, sk0)
-  t.equal(C.verifyHeartbeatAck(2n, 5n, hbSig, pk0), true, 'HeartbeatAck verifies')
-  t.equal(C.verifyHeartbeatAck(2n, 6n, hbSig, pk0), false, 'HeartbeatAck rejects wrong commitSeq')
+  const sk1 = c4.keys.get('n1').secretKey
+  const msg = { type: 'heartbeat', from: 'n0', view: 2n, commitSeq: 5n }
+  const signedFrame = C.encodeSignedFrame(msg, sk0, c4.cid)
+  const decoded = C.decodeSignedFrame(signedFrame, c4.pubKeys)
+  t.equal(decoded.type, 'heartbeat', 'P-4: encodeSignedFrame/decodeSignedFrame round-trips cleanly')
+  t.equal(decoded.commitSeq, 5n, 'P-4: bigint fields preserved')
 
-  const cfSig = C.signCatchupForgot(42n, 10n, sk0)
-  t.equal(C.verifyCatchupForgot(42n, 10n, cfSig, pk0), true, 'CatchupForgot verifies')
-  t.equal(C.verifyCatchupForgot(43n, 10n, cfSig, pk0), false, 'CatchupForgot rejects wrong cid')
+  const flippedSig = Buffer.from(signedFrame)
+  flippedSig[0] ^= 0x01
+  t.throws(() => C.decodeSignedFrame(flippedSig, c4.pubKeys), (err) => err.code === Err.SIG_INVALID, 'P-4: flipped signature byte rejected with SIG_INVALID')
 
-  const feSig = C.signForwardErr(7n, 1n, 100, sk0)
-  t.equal(C.verifyForwardErr(7n, 1n, 100, feSig, pk0), true, 'ForwardErr verifies')
-  t.equal(C.verifyForwardErr(7n, 1n, 101, feSig, pk0), false, 'ForwardErr rejects wrong code')
+  const flippedBody = Buffer.from(signedFrame)
+  flippedBody[flippedBody.length - 1] ^= 0x01
+  t.throws(
+    () => C.decodeSignedFrame(flippedBody, c4.pubKeys),
+    (err) => err.code === Err.SIG_INVALID || err.code === Err.FRAME_CORRUPT,
+    'P-4: flipped payload byte rejected',
+  )
 
-  const rsSig = C.signRepairStatus(0n, session.attempt, sk0)
-  t.equal(C.verifyRepairStatus(0n, session.attempt, rsSig, pk0), true, 'RepairStatus verifies')
-  t.equal(C.verifyRepairStatus(1n, session.attempt, rsSig, pk0), false, 'RepairStatus rejects wrong view')
+  const wrongKeyFrame = C.encodeSignedFrame(msg, sk1, c4.cid)
+  t.throws(() => C.decodeSignedFrame(wrongKeyFrame, c4.pubKeys), (err) => err.code === Err.SIG_INVALID, 'P-4: mismatched sender key rejected with SIG_INVALID')
 
-  const rraSig = C.signRepairReportAck(11n, session, true, sk0)
-  t.equal(C.verifyRepairReportAck(11n, session, true, rraSig, pk0), true, 'RepairReportAck verifies')
-  t.equal(C.verifyRepairReportAck(11n, session, false, rraSig, pk0), false, 'RepairReportAck rejects flipped stale flag')
-  void items
+  t.throws(() => C.decodeSignedFrame(Buffer.alloc(10), c4.pubKeys), (err) => err.code === Err.FRAME_CORRUPT, 'P-4: truncated frame rejected with FRAME_CORRUPT')
+
+  const c4Other = makeCluster(4, 20)
+  t.throws(() => C.decodeSignedFrame(signedFrame, c4Other.pubKeys), (err) => err.code === Err.SIG_INVALID, 'P-9: signed frame rejected across different clusterId')
+
   t.end()
 })

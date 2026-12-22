@@ -188,16 +188,33 @@ function writeReceipt(db, receipt) {
   }
 }
 
-function openApplyDatabase(db2Path, generation = null) {
+function openApplyDatabase(db2Path, generation = null, { requireExisting = false } = {}) {
   if (generation !== null && !isGeneration(generation)) {
     throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
+  }
+  if (requireExisting) {
+    let size = 0
+    try { size = fs.statSync(db2Path).size } catch {}
+    if (size === 0) {
+      throw new Err.ErrorWithCode('DB2 file is missing or empty', Err.REPAIR_CORRUPT)
+    }
   }
   util.createSQLiteDirectory(db2Path)
   const db = new DatabaseSync(db2Path, { readBigInts: true })
   try {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0;')
     db.exec('BEGIN IMMEDIATE')
-    createApplyTables(db)
+    if (requireExisting) {
+      const genTbl = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'monsterft_generation'").get()
+      const appTbl = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'monsterft_meta_apply'").get()
+      if (!genTbl || !appTbl ||
+          !db.prepare('SELECT id FROM monsterft_generation WHERE id = 1').get() ||
+          !db.prepare('SELECT id FROM monsterft_meta_apply WHERE id = 1').get()) {
+        throw new Err.ErrorWithCode('DB2 is missing required metadata tables or rows', Err.REPAIR_CORRUPT)
+      }
+    } else {
+      createApplyTables(db)
+    }
     if (generation !== null) {
       claimGeneration(db, 'monsterft_generation', generation)
     }
@@ -222,16 +239,23 @@ class ProtocolStore {
   get isOpen() { return this.log.isOpen }
   get generation() { return this._generation }
 
-  open(generation = null) {
+  open(generation = null, { requireExisting = false } = {}) {
     if (generation !== null && !isGeneration(generation)) {
       throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
     }
     this.log.open((db) => {
-      createMetaTable(db)
+      if (requireExisting) {
+        const metaTbl = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'monsterft_meta'").get()
+        if (!metaTbl || !db.prepare('SELECT id FROM monsterft_meta WHERE id = 1').get()) {
+          throw new Err.ErrorWithCode('DB1 missing monsterft_meta table or row', Err.REPAIR_CORRUPT)
+        }
+      } else {
+        createMetaTable(db)
+      }
       if (generation !== null) {
         claimGeneration(db, 'bft_state', generation)
       }
-    })
+    }, { requireExisting })
     this._generation = generation === null ? null : Buffer.from(generation)
     this._generationGet = generation === null
       ? null

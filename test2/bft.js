@@ -19,6 +19,7 @@ function createBftCluster(n, opts = {}) {
     secrets.set(id, kp.secretKey)
   }
   const { nodes, pubKeys } = C.normalizePeers(peers)
+  const cid = C.clusterId(pubKeys)
   const queue = []
   const instances = new Map()
   const isolated = new Set()
@@ -90,7 +91,7 @@ function createBftCluster(n, opts = {}) {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 
-  return { dir, nodes, peers, pubKeys, secrets, instances, isolated, queue, stepAll, start, leader, close, get now() { return now } }
+  return { dir, nodes, peers, pubKeys, cid, secrets, instances, isolated, queue, stepAll, start, leader, close, get now() { return now } }
 }
 
 test('bft: N=4, N=7, N=10 genesis seq=0, 2-round commits, and backward hash-chain catch-up', (t) => {

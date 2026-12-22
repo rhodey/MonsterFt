@@ -21,6 +21,7 @@ class BftEngine {
     this.id = host.id
     this.nodes = host.nodes
     this.pubKeys = host.pubKeys
+    this.clusterId = C.clusterId(this.pubKeys)
     this.secretKey = host.secretKey
     this.store = host.store
     this.log = host.store.log
@@ -112,8 +113,9 @@ class BftEngine {
   }
 
   broadcast(message) {
+    const framed = { ...message, from: this.id }
     for (const peer of this.nodes) {
-      if (peer !== this.id) { this.send(peer, message) }
+      if (peer !== this.id) { this.host.output(peer, framed) }
     }
   }
 
@@ -322,10 +324,9 @@ class BftEngine {
     this.log.putEntry({
       seq, entryView, prevHash, prevDigest, entry: entryBuf, entryHash: hashOfEntry,
     })
-    const myPrepSig = C.signPrepareVote(this.view, seq, prevHash, prevDigest, hashOfEntry, this.secretKey)
+    const myPrepSig = C.signPrepareVote(this.view, seq, prevHash, prevDigest, hashOfEntry, this.secretKey, this.clusterId)
     this.log.saveState({ votedView: this.view, votedSeq: seq, votedHash: hashOfEntry })
 
-    const sig = C.signPropose(this.view, seq, entryView, prevHash, prevDigest, hashOfEntry, this.secretKey)
     const parentQc = seq === 0n ? null : this.commitQc
     const proposal = {
       view: this.view,
@@ -338,7 +339,6 @@ class BftEngine {
       parentQc,
       newView: newViewQc ?? null,
       lockQc: lockQc ?? null,
-      sig,
       prepareSigs: new Map([[this.id, myPrepSig]]),
       prepareQc: null,
       syncVotes: new Map(), // id -> { digestKey, localDigest, sig }
@@ -373,20 +373,16 @@ class BftEngine {
       parentQc: p.parentQc,
       newView: p.newView,
       ...(p.lockQc ? { lockQc: p.lockQc } : {}),
-      sig: p.sig,
     })
   }
 
   _sendHeartbeat() {
     this.heartbeatAcks.clear()
-    const commitHash = this.commitSeq < 0n ? null : this.commitQc.entryHash
-    const sig = C.signHeartbeat(this.view, this.commitSeq, commitHash, this.secretKey)
     this.broadcast({
       type: 'heartbeat',
       view: this.view,
       commitSeq: this.commitSeq,
       commitQc: this.commitQc,
-      sig,
     })
   }
 
@@ -443,14 +439,6 @@ class BftEngine {
       return
     }
 
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyPropose(
-      msg.view, msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, msg.entryHash, msg.sig, pk,
-    )) {
-      this._warnRpc(`invalid propose signature from ${msg.from}`, Err.SIG_INVALID)
-      return
-    }
-
     const entryBuf = util.asBuffer(msg.entry)
     const computed = C.entryHash(msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, entryBuf)
     if (!computed.equals(util.asBuffer(msg.entryHash))) {
@@ -469,11 +457,22 @@ class BftEngine {
       validNewView = msg.newView
     }
 
-    // Validate parentQc for seq > 0.
+    // Validate parentQc for seq > 0 (skip redundant Q Ed25519 verifications when matching local commitQc).
     if (msg.seq > 0n) {
-      if (!msg.parentQc || msg.parentQc.seq !== msg.seq - 1n || msg.parentQc.view > msg.view ||
-          (!this.allowNullDigest && msg.parentQc.localDigest === null) ||
-          !C.verifySyncQc(msg.parentQc, this.pubKeys, this.quorum)) {
+      const pqc = msg.parentQc
+      const matchesLocalCommit = Boolean(
+        pqc && this.commitQc &&
+        pqc.seq === this.commitSeq &&
+        pqc.view === this.commitQc.view &&
+        util.isHash(pqc.entryHash) &&
+        util.asBuffer(pqc.entryHash).equals(util.asBuffer(this.commitQc.entryHash)) &&
+        ((pqc.localDigest === null && this.commitQc.localDigest === null) ||
+          (util.isHash(pqc.localDigest) && this.commitQc.localDigest !== null &&
+            util.asBuffer(pqc.localDigest).equals(util.asBuffer(this.commitQc.localDigest)))),
+      )
+      if (!pqc || pqc.seq !== msg.seq - 1n || pqc.view > msg.view ||
+          (!this.allowNullDigest && pqc.localDigest === null) ||
+          (!matchesLocalCommit && !C.verifySyncQc(pqc, this.pubKeys, this.quorum))) {
         this._warnRpc(`invalid parentQc in propose from ${msg.from}`, Err.QC_INVALID)
         return
       }
@@ -567,25 +566,25 @@ class BftEngine {
       return
     }
 
-    // If newView carries an uncommitted highQC for this slot, leader MUST re-propose it.
-    if (validNewView?.highQc && validNewView.highQc.seq === msg.seq) {
-      if (!util.asBuffer(msg.entryHash).equals(util.asBuffer(validNewView.highQc.entryHash))) {
+    // Effective highest justified PrepareQC for this slot: prefer validLockQc when it outranks newView.highQc (C-3).
+    const bestQc = (validLockQc && (!validNewView?.highQc || C.qcRankCompare(validLockQc, validNewView.highQc) > 0))
+      ? validLockQc
+      : (validNewView?.highQc ?? null)
+    if (bestQc && bestQc.seq === msg.seq) {
+      if (!util.asBuffer(msg.entryHash).equals(util.asBuffer(bestQc.entryHash))) {
         return
       }
     }
 
     // Safe locking rule: if locked on this slot, accept only matching entryHash OR
-    // a valid higher-view unlock proof for the EXACT same slot (highQc.seq === msg.seq).
+    // a valid higher-view unlock proof for the EXACT same slot (bestQc.seq === msg.seq).
     if (this.lockedQc !== null && this.lockedQc.seq === msg.seq) {
       const matchesLock = util.asBuffer(msg.entryHash).equals(util.asBuffer(this.lockedQc.entryHash))
-      const unlockQc = (validLockQc && (!validNewView?.highQc || C.qcRankCompare(validLockQc, validNewView.highQc) > 0))
-        ? validLockQc
-        : validNewView?.highQc ?? null
       const unlocked = Boolean(
-        unlockQc &&
-        unlockQc.seq === msg.seq &&
-        unlockQc.view > this.lockedQc.view &&
-        util.asBuffer(msg.entryHash).equals(util.asBuffer(unlockQc.entryHash)),
+        bestQc &&
+        bestQc.seq === msg.seq &&
+        bestQc.view > this.lockedQc.view &&
+        util.asBuffer(msg.entryHash).equals(util.asBuffer(bestQc.entryHash)),
       )
       if (!matchesLock && !unlocked) { return }
     }
@@ -599,7 +598,7 @@ class BftEngine {
     if (st.votedView === msg.view && st.votedSeq === msg.seq) {
       if (!st.votedHash || !st.votedHash.equals(computed)) { return }
       // Idempotent retry of already-persisted vote.
-      const sig = C.signPrepareVote(msg.view, msg.seq, msg.prevHash, msg.prevDigest, computed, this.secretKey)
+      const sig = C.signPrepareVote(msg.view, msg.seq, msg.prevHash, msg.prevDigest, computed, this.secretKey, this.clusterId)
       this.send(msg.from, { type: 'prepare_vote', view: msg.view, seq: msg.seq, entryHash: computed, sig })
       this._armViewTimer(this.opts.viewTimeout)
       return
@@ -614,7 +613,7 @@ class BftEngine {
       entryHash: computed,
     })
     this.log.saveState({ votedView: msg.view, votedSeq: msg.seq, votedHash: computed })
-    const sig = C.signPrepareVote(msg.view, msg.seq, expectedPrevHash, expectedPrevDigest, computed, this.secretKey)
+    const sig = C.signPrepareVote(msg.view, msg.seq, expectedPrevHash, expectedPrevDigest, computed, this.secretKey, this.clusterId)
     this.send(msg.from, { type: 'prepare_vote', view: msg.view, seq: msg.seq, entryHash: computed, sig })
     this._armViewTimer(this.opts.viewTimeout)
     this.emitChange()
@@ -632,7 +631,7 @@ class BftEngine {
     if (p.prepareSigs.has(msg.from)) { return }
 
     const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyPrepareVote(p.view, p.seq, p.prevHash, p.prevDigest, p.entryHash, msg.sig, pk)) {
+    if (!C.verifyPrepareVote(p.view, p.seq, p.prevHash, p.prevDigest, p.entryHash, msg.sig, pk, this.clusterId)) {
       this._warnRpc(`invalid prepare_vote signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
@@ -651,14 +650,12 @@ class BftEngine {
       this._warnRpc(`invalid PrepareQC from ${msg.from}`, Err.QC_INVALID)
       return
     }
-    if (qc.view < this.view) { return }
-    if (qc.view > this.view) { return } // Wait for propose/newView to advance view & deliver entry.
-    this._markSeen(msg.from)
+    if (qc.view !== this.view || this.log.state.timeoutView >= qc.view) { return }
     this._applyPrepareQc(qc)
   }
 
   _applyPrepareQc(prepareQc) {
-    if (prepareQc.seq <= this.commitSeq) { return }
+    if (prepareQc.seq <= this.commitSeq || this.log.state.timeoutView >= prepareQc.view) { return }
     const row = this.log.get(prepareQc.seq)
     if (!row || !row.entryHash.equals(util.asBuffer(prepareQc.entryHash))) { return }
 
@@ -684,10 +681,10 @@ class BftEngine {
 
   // --- Round 2: SyncVote & Commit (SyncQC) ---
   submitSyncVote(view, seq, hashOfEntry, localDigest) {
-    if (this.stopped || view !== this.view || seq <= this.commitSeq) { return }
+    if (this.stopped || view !== this.view || this.log.state.timeoutView >= view || seq <= this.commitSeq) { return }
     const digestBuf = localDigest === null ? null : Buffer.from(util.asBuffer(localDigest))
     const entryHashBuf = Buffer.from(util.asBuffer(hashOfEntry))
-    const sig = C.signSyncVote(view, seq, entryHashBuf, digestBuf, this.secretKey)
+    const sig = C.signSyncVote(view, seq, entryHashBuf, digestBuf, this.secretKey, this.clusterId)
     this.lastSyncVote = { view, seq, entryHash: entryHashBuf, localDigest: digestBuf, sig }
 
     const ldr = util.leaderOf(this.nodes, view)
@@ -712,7 +709,7 @@ class BftEngine {
     if (p.syncVotes.has(msg.from)) { return }
 
     const pk = this.pubKeys.get(msg.from)
-    if (!C.verifySyncVote(p.view, p.seq, p.entryHash, msg.localDigest, msg.sig, pk)) {
+    if (!C.verifySyncVote(p.view, p.seq, p.entryHash, msg.localDigest, msg.sig, pk, this.clusterId)) {
       this._warnRpc(`invalid sync_vote signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
@@ -748,8 +745,8 @@ class BftEngine {
       return
     }
 
-    // Case 2: Unforgeable NoQuorumProof (strictly over non-null digest votes, self-verified).
-    if (localDigest !== null && !p.noQuorumSent) {
+    // Case 2: Unforgeable NoQuorumProof bound to PrepareQC (strictly over non-null digest votes).
+    if (localDigest !== null && p.prepareQc !== null && !p.noQuorumSent) {
       const nonNullVotes = [...p.syncVotes.entries()].filter(([, v]) => v.localDigest !== null)
       const total = nonNullVotes.length
       let largest = 0
@@ -761,7 +758,7 @@ class BftEngine {
         const votes = nonNullVotes
           .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
           .map(([id, v]) => [id, v.localDigest, v.sig])
-        const proof = { kind: 'no_quorum', view, seq, entryHash: entryHashBuf, votes }
+        const proof = { kind: 'no_quorum', view, seq, entryHash: entryHashBuf, prepareQc: p.prepareQc, votes }
         if (C.verifyNoQuorumProof(proof, this.pubKeys, this.quorum)) {
           p.noQuorumSent = true
           this.broadcast({ type: 'no_quorum', proof })
@@ -778,10 +775,6 @@ class BftEngine {
       this._warnRpc(`invalid SyncQC in commit from ${msg.from}`, Err.QC_INVALID)
       return
     }
-    this._markSeen(msg.from)
-    if (qc.view > this.view) {
-      this._enterView(qc.view, null, null)
-    }
     this._tryApplyCommitQc(qc, msg.from)
   }
 
@@ -792,11 +785,13 @@ class BftEngine {
       return
     }
     if (proof.seq <= this.commitSeq) { return }
-    this._markSeen(msg.from)
     this.onNoQuorum(proof)
   }
 
   _tryApplyCommitQc(syncQc, hintPeer, disagree = []) {
+    if (syncQc.view > this.view) {
+      this._enterView(syncQc.view, null, null)
+    }
     if (syncQc.seq <= this.commitSeq) { return true }
     // Never advance commitSeq inline while backward catchup is staging rows (prevents race!).
     if (this.catchup !== null) {
@@ -838,6 +833,31 @@ class BftEngine {
   }
 
   // --- View Changes (Timeout, Bracha Amplification, TimeoutQC, NewView) ---
+  _resolveVerifiedEntry(hqc, candidateEntry = null) {
+    if (!hqc) { return null }
+    const hqcHash = util.asBuffer(hqc.entryHash)
+    const localRow = this.log.get(hqc.seq)
+    if (localRow && localRow.entryHash.equals(hqcHash)) {
+      return { entryView: localRow.entryView, entry: Buffer.from(localRow.entry) }
+    }
+    if (candidateEntry && util.isView(candidateEntry.entryView) &&
+        candidateEntry.entryView <= hqc.view && candidateEntry.entry instanceof Uint8Array) {
+      const buf = util.asBuffer(candidateEntry.entry)
+      const h = C.entryHash(hqc.seq, candidateEntry.entryView, hqc.prevHash, hqc.prevDigest, buf)
+      if (h.equals(hqcHash)) {
+        return { entryView: candidateEntry.entryView, entry: Buffer.from(buf) }
+      }
+    }
+    return null
+  }
+
+  triggerVoluntaryViewAdvance(expectedView) {
+    if (this.stopped || this.view !== expectedView || this.log.state.timeoutView >= expectedView) {
+      return
+    }
+    this._triggerTimeout(expectedView)
+  }
+
   _triggerTimeout(view) {
     if (this.stopped || view < this.view || view >= util.MAX_INT) { return }
     if (view > this.view) {
@@ -857,14 +877,9 @@ class BftEngine {
 
     const highQc = this.lockedQc
     const highEntry = (highQc && highQc.seq > this.commitSeq)
-      ? (() => {
-        const r = this.log.get(highQc.seq)
-        return r && r.entryHash.equals(util.asBuffer(highQc.entryHash))
-          ? { entryView: r.entryView, entry: r.entry }
-          : null
-      })()
+      ? this._resolveVerifiedEntry(highQc, null)
       : null
-    const sig = C.signTimeoutVote(view, highQc, this.secretKey)
+    const sig = C.signTimeoutVote(view, highQc, this.secretKey, this.clusterId)
     const msg = { type: 'timeout', view, highQc, highEntry, commitQc: this.commitQc, sig }
 
     // Always broadcast our signed timeout vote even if recording it locally
@@ -888,18 +903,18 @@ class BftEngine {
       return
     }
     if (msg.commitQc && C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum) &&
-        (this.allowNullDigest || msg.commitQc.localDigest !== null) &&
-        msg.commitQc.seq > this.commitSeq) {
+        (this.allowNullDigest || msg.commitQc.localDigest !== null)) {
       this._tryApplyCommitQc(msg.commitQc, msg.from)
     }
     if (msg.view < this.view) {
       // Help lagging peer catch up to our view!
       if (this.lastTimeoutQc && this.lastTimeoutQc.view + 1n === this.view) {
+        const gossipEntry = this.lastHighEntry ?? this._resolveVerifiedEntry(this.lastTimeoutQc.highQc, null)
         this.send(msg.from, {
           type: 'new_view',
           view: this.view,
           timeoutQc: this.lastTimeoutQc,
-          highEntry: this.lastHighEntry,
+          highEntry: gossipEntry,
           commitQc: this.commitQc,
         })
       } else if (this.commitQc && this.commitQc.view >= this.view) {
@@ -916,19 +931,21 @@ class BftEngine {
         return
       }
       highQc = msg.highQc
-      if (msg.highEntry && util.isView(msg.highEntry.entryView) && msg.highEntry.entry instanceof Uint8Array) {
-        const buf = util.asBuffer(msg.highEntry.entry)
-        const h = C.entryHash(highQc.seq, msg.highEntry.entryView, highQc.prevHash, highQc.prevDigest, buf)
-        if (h.equals(util.asBuffer(highQc.entryHash))) {
-          highEntry = { entryView: msg.highEntry.entryView, entry: Buffer.from(buf) }
-        }
+      highEntry = this._resolveVerifiedEntry(highQc, msg.highEntry)
+      // P-1: Never accept an uncommitted highQc whose payload is withheld (prevents cluster deadlock!).
+      const coveredByCommit = Boolean(
+        msg.commitQc && msg.commitQc.seq >= highQc.seq &&
+        C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum),
+      )
+      if (highQc.seq > this.commitSeq && !highEntry && !coveredByCommit) {
+        this._warnRpc(`timeout from ${msg.from} withheld highEntry for uncommitted highQc`)
+        return
       }
     }
-    if (!C.verifyTimeoutVote(msg.view, C.highQcRef(highQc), msg.sig, pk)) {
+    if (!C.verifyTimeoutVote(msg.view, C.highQcRef(highQc), msg.sig, pk, this.clusterId)) {
       this._warnRpc(`invalid timeout signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
-    this._markSeen(msg.from)
     this._recordTimeoutVote(msg.from, msg.view, highQc, highEntry, Buffer.from(util.asBuffer(msg.sig)))
   }
 
@@ -1017,24 +1034,19 @@ class BftEngine {
       return
     }
     if (msg.commitQc && C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum) &&
-        (this.allowNullDigest || msg.commitQc.localDigest !== null) &&
-        msg.commitQc.seq > this.commitSeq) {
+        (this.allowNullDigest || msg.commitQc.localDigest !== null)) {
       this._tryApplyCommitQc(msg.commitQc, msg.from)
     }
     if (msg.view < this.view) { return }
     if (msg.view === this.view) {
-      // Allow a leader that first received a new_view with highEntry: null to recover highEntry!
+      // Allow a leader that lacks highEntry to recover it from a same-view new_view.
       const hqc = this.pendingNewView?.timeoutQc?.highQc
-      if (this.pendingNewView && !this.pendingNewView.highEntry && hqc &&
-          msg.highEntry && util.isView(msg.highEntry.entryView) && msg.highEntry.entry instanceof Uint8Array) {
-        const buf = util.asBuffer(msg.highEntry.entry)
-        const h = C.entryHash(hqc.seq, msg.highEntry.entryView, hqc.prevHash, hqc.prevDigest, buf)
-        if (h.equals(util.asBuffer(hqc.entryHash))) {
-          const verified = { entryView: msg.highEntry.entryView, entry: Buffer.from(buf) }
+      if (this.pendingNewView && !this.pendingNewView.highEntry && hqc) {
+        const verified = this._resolveVerifiedEntry(hqc, msg.highEntry)
+        if (verified) {
           this.pendingNewView.highEntry = verified
           this.lastHighEntry = verified
           this.log.saveState({ lastHighEntry: verified })
-          this._markSeen(msg.from)
           this.executor.enqueue(() => this.pumpLeader())
         }
       }
@@ -1045,16 +1057,17 @@ class BftEngine {
       this._warnRpc(`invalid TimeoutQC in new_view from ${msg.from}`, Err.QC_INVALID)
       return
     }
-    let highEntry = null
     const hqc = msg.timeoutQc.highQc
-    if (hqc && msg.highEntry && util.isView(msg.highEntry.entryView) && msg.highEntry.entry instanceof Uint8Array) {
-      const buf = util.asBuffer(msg.highEntry.entry)
-      const h = C.entryHash(hqc.seq, msg.highEntry.entryView, hqc.prevHash, hqc.prevDigest, buf)
-      if (h.equals(util.asBuffer(hqc.entryHash))) {
-        highEntry = { entryView: msg.highEntry.entryView, entry: Buffer.from(buf) }
-      }
+    const highEntry = hqc ? this._resolveVerifiedEntry(hqc, msg.highEntry) : null
+    // P-1: Never enter a new view on an uncommitted highQc whose payload was withheld!
+    const coveredByCommit = Boolean(
+      hqc && msg.commitQc && msg.commitQc.seq >= hqc.seq &&
+      C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum),
+    )
+    if (hqc && hqc.seq > this.commitSeq && !highEntry && !coveredByCommit) {
+      this._warnRpc(`new_view from ${msg.from} withheld highEntry for uncommitted highQc`)
+      return
     }
-    this._markSeen(msg.from)
     this._enterView(msg.view, msg.timeoutQc, highEntry)
   }
 
@@ -1076,15 +1089,19 @@ class BftEngine {
 
     this.view = nextView
     const statePatch = { currentView: nextView }
+    let resolvedEntry = highEntry ?? null
     if (timeoutQc) {
+      if (!resolvedEntry && timeoutQc.highQc) {
+        resolvedEntry = this._resolveVerifiedEntry(timeoutQc.highQc, null)
+      }
       this.lastTimeoutQc = timeoutQc
-      this.lastHighEntry = highEntry ?? null
+      this.lastHighEntry = resolvedEntry
       statePatch.lastTimeoutQc = timeoutQc
       statePatch.lastHighEntry = this.lastHighEntry
     }
     this.log.saveState(statePatch)
     if (timeoutQc) {
-      // Gossip TimeoutQC + commitQc to all peers for view synchronization and leader catch-up.
+      // Gossip TimeoutQC + resolved highEntry + commitQc to all peers for view sync and leader catch-up.
       this.broadcast({
         type: 'new_view',
         view: nextView,
@@ -1098,7 +1115,7 @@ class BftEngine {
     this.leader = newLeader
     if (newLeader === this.id) {
       this.state = LEADER
-      this.pendingNewView = timeoutQc ? { view: nextView, timeoutQc, highEntry } : null
+      this.pendingNewView = timeoutQc ? { view: nextView, timeoutQc, highEntry: resolvedEntry } : null
       this._armHeartbeatTimer()
       this._armViewTimer(this.opts.viewTimeout)
       this.onLeaderChanged()
@@ -1134,25 +1151,19 @@ class BftEngine {
       this._warnRpc(`heartbeat from non-leader ${msg.from} for view ${msg.view}`)
       return
     }
-    let commitHash = null
     if (msg.commitSeq >= 0n) {
       if (!msg.commitQc || msg.commitQc.seq !== msg.commitSeq ||
+          msg.commitQc.view > msg.view ||
           (!this.allowNullDigest && msg.commitQc.localDigest === null) ||
           !C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum)) {
         this._warnRpc(`invalid commitQc in heartbeat from ${msg.from}`, Err.QC_INVALID)
         return
       }
-      commitHash = msg.commitQc.entryHash
-    }
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyHeartbeat(msg.view, msg.commitSeq, commitHash, msg.sig, pk)) {
-      this._warnRpc(`invalid heartbeat signature from ${msg.from}`, Err.SIG_INVALID)
-      return
     }
 
     if (msg.view > this.view) {
-      // Only jump ahead on heartbeat if it carries a valid commitQc proving the higher view.
-      if (msg.commitQc && msg.commitQc.view >= msg.view) {
+      // Only jump ahead on heartbeat if it carries a valid commitQc proving this exact higher view (C-7).
+      if (msg.commitQc && msg.commitQc.view === msg.view) {
         this._enterView(msg.view, null, null)
       } else {
         return
@@ -1165,10 +1176,9 @@ class BftEngine {
     if (msg.commitQc && msg.commitQc.seq > this.commitSeq) {
       this._tryApplyCommitQc(msg.commitQc, msg.from)
     }
-    // Reply with signed heartbeat_ack so an idle honest leader stays sticky and tracks live replicas.
+    // Reply with heartbeat_ack so an idle honest leader stays sticky and tracks live replicas.
     if (this.state === REPLICA && this.view === msg.view) {
-      const ackSig = C.signHeartbeatAck(msg.view, this.commitSeq, this.secretKey)
-      this.send(msg.from, { type: 'heartbeat_ack', view: msg.view, commitSeq: this.commitSeq, sig: ackSig })
+      this.send(msg.from, { type: 'heartbeat_ack', view: msg.view, commitSeq: this.commitSeq })
       // Only reset viewTimer if leader has actually committed in this view AND no client work is stalled!
       if (this.commitView >= this.view && !this.hasStalledClientWork()) {
         this._armViewTimer(this.opts.viewTimeout)
@@ -1179,11 +1189,6 @@ class BftEngine {
   _onHeartbeatAck(msg) {
     if (!util.isView(msg.view) || !util.isSeq(msg.commitSeq)) {
       this._warnRpc(`heartbeat_ack from ${msg.from} has illegal fields`)
-      return
-    }
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyHeartbeatAck(msg.view, msg.commitSeq, msg.sig, pk)) {
-      this._warnRpc(`invalid heartbeat_ack signature from ${msg.from}`, Err.SIG_INVALID)
       return
     }
     if (this.state !== LEADER || msg.view !== this.view) { return }
@@ -1269,8 +1274,7 @@ class BftEngine {
       return
     }
     if (this.log.begin < 0n || msg.toSeq < this.log.begin) {
-      const sig = C.signCatchupForgot(msg.cid, msg.toSeq, this.secretKey)
-      this.send(msg.from, { type: 'catchup_res', cid: msg.cid, entries: [], forgot: true, sig })
+      this.send(msg.from, { type: 'catchup_res', cid: msg.cid, entries: [], forgot: true })
       return
     }
     const rows = this.log.rangeReverse(msg.toSeq, maxEntries, maxBytes)
@@ -1280,7 +1284,6 @@ class BftEngine {
       cid: msg.cid,
       entries: rows,
       forgot,
-      ...(forgot ? { sig: C.signCatchupForgot(msg.cid, msg.toSeq, this.secretKey) } : {}),
     })
   }
 
@@ -1295,15 +1298,8 @@ class BftEngine {
     cu.cid = null
 
     if (msg.forgot) {
-      const pk = this.pubKeys.get(msg.from)
-      if (!C.verifyCatchupForgot(msg.cid, cu.expectedSeq, msg.sig, pk)) {
-        this._warnRpc(`invalid catchup_res forgot signature from ${msg.from}`, Err.SIG_INVALID)
-        cu.peerIndex++
-        this._requestNextCatchupPage()
-        return
-      }
       cu.forgotPeers.add(msg.from)
-      // Require >= b+1 (2Q - N) distinct signed peers claiming forgot (UpRight-safe!).
+      // Require >= b+1 (2Q - N) distinct authenticated peers claiming forgot (UpRight-safe!).
       if (cu.forgotPeers.size >= 2 * this.quorum - this.nodes.length) {
         this._cancelCatchup()
         this.log.clearCatchupStage()
@@ -1393,6 +1389,9 @@ class BftEngine {
     const nextHintPeer = cu.nextHintPeer
     this._cancelCatchup()
 
+    if (targetQc.view > this.view) {
+      this._enterView(targetQc.view, null, null)
+    }
     this.log.promoteCatchupStage(this.commitSeq)
     this.commitSeq = targetQc.seq
     this.commitView = targetQc.view

@@ -17,6 +17,9 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     const kp0 = C.generateKeyPair(Buffer.alloc(32, 1))
     const kp1 = C.generateKeyPair(Buffer.alloc(32, 2))
     const kp2 = C.generateKeyPair(Buffer.alloc(32, 3))
+    const kp3 = C.generateKeyPair(Buffer.alloc(32, 4))
+    const { pubKeys } = C.normalizePeers({ n0: kp0.publicKey, n1: kp1.publicKey, n2: kp2.publicKey, n3: kp3.publicKey })
+    const cid = C.clusterId(pubKeys)
 
     let prevHash = ZERO_HASH
     let prevDigest = ZERO_HASH
@@ -33,14 +36,14 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
         prevDigest = hash(Buffer.from(`digest-${i}`))
       }
       commitQc5 = C.buildSyncQc(0n, 5n, hashes[5], null, new Map([
-        ['n0', C.signSyncVote(0n, 5n, hashes[5], null, kp0.secretKey)],
-        ['n1', C.signSyncVote(0n, 5n, hashes[5], null, kp1.secretKey)],
-        ['n2', C.signSyncVote(0n, 5n, hashes[5], null, kp2.secretKey)],
+        ['n0', C.signSyncVote(0n, 5n, hashes[5], null, kp0.secretKey, cid)],
+        ['n1', C.signSyncVote(0n, 5n, hashes[5], null, kp1.secretKey, cid)],
+        ['n2', C.signSyncVote(0n, 5n, hashes[5], null, kp2.secretKey, cid)],
       ]))
       timeoutQc0 = C.buildTimeoutQc(0n, [
-        ['n0', null, C.signTimeoutVote(0n, null, kp0.secretKey)],
-        ['n1', null, C.signTimeoutVote(0n, null, kp1.secretKey)],
-        ['n2', null, C.signTimeoutVote(0n, null, kp2.secretKey)],
+        ['n0', null, C.signTimeoutVote(0n, null, kp0.secretKey, cid)],
+        ['n1', null, C.signTimeoutVote(0n, null, kp1.secretKey, cid)],
+        ['n2', null, C.signTimeoutVote(0n, null, kp2.secretKey, cid)],
       ], null)
       store.log.saveState({
         currentView: 1n,
@@ -115,6 +118,12 @@ test('log & storage: hash-chained entries, backward catchup query, rollback safe
     raw.close()
     const badState = new ProtocolStore(base)
     t.throws(() => badState.open(), (err) => err.code === Err.LOG_CORRUPT, 'commit_seq >= 0 without commit_qc triggers LOG_CORRUPT')
+
+    // C-2b: ProtocolStore with requireExisting: true rejects 0-byte or missing DB1 files with REPAIR_CORRUPT.
+    const zeroBase = path.join(dir, 'zero')
+    fs.writeFileSync(`${zeroBase}1`, Buffer.alloc(0))
+    const zeroStore = new ProtocolStore(zeroBase)
+    t.throws(() => zeroStore.open(null, { requireExisting: true }), (err) => err.code === Err.REPAIR_CORRUPT, 'C-2b: 0-byte DB1 with requireExisting throws REPAIR_CORRUPT')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

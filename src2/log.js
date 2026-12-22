@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import * as Err from './error.js'
 import * as wire from './wire.js'
@@ -109,58 +110,87 @@ class BftLog {
     }
   }
 
-  open(initTables = null) {
+  open(initTables = null, { requireExisting = false } = {}) {
     if (this._open) { throw new Err.ErrorWithCode('log already open', Err.LOG_OPEN) }
+    if (requireExisting) {
+      let size = 0
+      try { size = fs.statSync(this.path).size } catch {}
+      if (size === 0) {
+        throw new Err.ErrorWithCode('DB1 file is missing or empty', Err.REPAIR_CORRUPT)
+      }
+    }
     util.createSQLiteDirectory(this.path)
     const db = new DatabaseSync(this.path, { readBigInts: true })
     try {
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 0;')
       db.exec('BEGIN IMMEDIATE')
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS bft_log (
-          seq INTEGER PRIMARY KEY,
-          entry_view INTEGER NOT NULL,
-          prev_hash BLOB NOT NULL,
-          prev_digest BLOB NOT NULL,
-          entry BLOB NOT NULL,
-          entry_hash BLOB NOT NULL
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS bft_state (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          generation BLOB NOT NULL,
-          current_view INTEGER NOT NULL,
-          voted_view INTEGER NOT NULL,
-          voted_seq INTEGER NOT NULL,
-          voted_hash BLOB,
-          timeout_view INTEGER NOT NULL,
-          locked_qc BLOB,
-          commit_seq INTEGER NOT NULL,
-          commit_view INTEGER NOT NULL,
-          commit_qc BLOB,
-          last_timeout_qc BLOB,
-          last_high_entry BLOB
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS bft_catchup_stage (
-          seq INTEGER PRIMARY KEY,
-          entry_view INTEGER NOT NULL,
-          prev_hash BLOB NOT NULL,
-          prev_digest BLOB NOT NULL,
-          entry BLOB NOT NULL,
-          entry_hash BLOB NOT NULL
-        ) STRICT;
-      `)
-      db.exec('DELETE FROM bft_catchup_stage')
-      const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
-      if (!existing) {
-        const gen = crypto.randomBytes(16)
-        if (!gen.some((b) => b !== 0)) { gen[0] = 1 }
-        db.prepare(`
-          INSERT INTO bft_state (
-            id, generation, current_view, voted_view, voted_seq, voted_hash,
-            timeout_view, locked_qc, commit_seq, commit_view, commit_qc,
-            last_timeout_qc, last_high_entry
-          ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL)
-        `).run(gen)
+      if (requireExisting) {
+        const tbl = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'bft_state'").get()
+        if (!tbl) {
+          throw new Err.ErrorWithCode('DB1 missing bft_state table', Err.REPAIR_CORRUPT)
+        }
+        const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
+        if (!existing) {
+          throw new Err.ErrorWithCode('DB1 missing bft_state row', Err.REPAIR_CORRUPT)
+        }
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS bft_catchup_stage (
+            seq INTEGER PRIMARY KEY,
+            entry_view INTEGER NOT NULL,
+            prev_hash BLOB NOT NULL,
+            prev_digest BLOB NOT NULL,
+            entry BLOB NOT NULL,
+            entry_hash BLOB NOT NULL
+          ) STRICT;
+        `)
+        db.exec('DELETE FROM bft_catchup_stage')
+      } else {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS bft_log (
+            seq INTEGER PRIMARY KEY,
+            entry_view INTEGER NOT NULL,
+            prev_hash BLOB NOT NULL,
+            prev_digest BLOB NOT NULL,
+            entry BLOB NOT NULL,
+            entry_hash BLOB NOT NULL
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS bft_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            generation BLOB NOT NULL,
+            current_view INTEGER NOT NULL,
+            voted_view INTEGER NOT NULL,
+            voted_seq INTEGER NOT NULL,
+            voted_hash BLOB,
+            timeout_view INTEGER NOT NULL,
+            locked_qc BLOB,
+            commit_seq INTEGER NOT NULL,
+            commit_view INTEGER NOT NULL,
+            commit_qc BLOB,
+            last_timeout_qc BLOB,
+            last_high_entry BLOB
+          ) STRICT;
+          CREATE TABLE IF NOT EXISTS bft_catchup_stage (
+            seq INTEGER PRIMARY KEY,
+            entry_view INTEGER NOT NULL,
+            prev_hash BLOB NOT NULL,
+            prev_digest BLOB NOT NULL,
+            entry BLOB NOT NULL,
+            entry_hash BLOB NOT NULL
+          ) STRICT;
+        `)
+        db.exec('DELETE FROM bft_catchup_stage')
+        const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
+        if (!existing) {
+          const gen = crypto.randomBytes(16)
+          if (!gen.some((b) => b !== 0)) { gen[0] = 1 }
+          db.prepare(`
+            INSERT INTO bft_state (
+              id, generation, current_view, voted_view, voted_seq, voted_hash,
+              timeout_view, locked_qc, commit_seq, commit_view, commit_qc,
+              last_timeout_qc, last_high_entry
+            ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL)
+          `).run(gen)
+        }
       }
       if (initTables) { initTables(db) }
       db.exec('COMMIT')

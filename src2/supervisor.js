@@ -193,10 +193,13 @@ class Supervisor extends EventEmitter {
   async drainCmd() {
     if (this._drainWork !== null) { return this._drainWork }
     const node = this._node
+    const run = this._run
     this._stopped = true
     this._wake?.()
     this._drainWork = Promise.resolve().then(async () => {
       if (node && node.isOpen) { await node.drainCmd() }
+      if (run) { await this._stopRun(run) }
+      await this._loopWork
     })
     return this._drainWork
   }

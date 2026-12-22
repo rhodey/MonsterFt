@@ -81,8 +81,7 @@ function runSimulation({ n, byzantineIds, seed, steps = 250, dropRate = 0.08 }) 
           if (halfIdx % 2 === 1) {
             const altEntry = Buffer.from(`byz-fork-${msg.view}-${msg.seq}`)
             const altHash = C.entryHash(msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, altEntry)
-            const altSig = C.signPropose(msg.view, msg.seq, msg.entryView, msg.prevHash, msg.prevDigest, altHash, keys.get(id).secretKey)
-            msg = { ...msg, entry: altEntry, entryHash: altHash, sig: altSig }
+            msg = { ...msg, entry: altEntry, entryHash: altHash }
           }
         }
         // Byzantine behavior: occasionally corrupt vote signatures or send bogus digest.
@@ -380,7 +379,7 @@ async function runLayer2Simulation({ n, byzantineIds, seed, steps = 160, dropRat
     await new Promise((r) => setImmediate(r))
 
     let nextCmd = 1
-    const tickAll = async (dt, faultsActive) => {
+    const tickAll = async (dt, faultsActive, allowSubmit = true) => {
       now += dt
       const due = []
       let writeIdx = 0
@@ -408,21 +407,23 @@ async function runLayer2Simulation({ n, byzantineIds, seed, steps = 160, dropRat
       await new Promise((r) => setImmediate(r))
 
       // Submit real client appends through honest nodes (both direct leader and forwarded replicas!).
-      for (const id of honestIds) {
-        if (offline.has(id)) { continue }
-        const eng = engines.get(id)
-        if (eng.state === LEADER && eng.canPropose() && eng.commitView === eng.view && !eng.pendingCommand && eng.appliedSeq >= 0n) {
-          const k = nextCmd++
-          const payload = Buffer.from(JSON.stringify({ k, v: `v-${k}` }))
-          stores.get(id).inTransaction(() => executors.get(id).run(now, () => {
-            eng.submit(BigInt(k), [payload])
-          }))
-        } else if (eng.state !== LEADER && eng.forwarded.size === 0 && eng.appliedSeq >= 0n && rng() < 0.08) {
-          const k = nextCmd++
-          const payload = Buffer.from(JSON.stringify({ k, v: `fwd-${k}` }))
-          stores.get(id).inTransaction(() => executors.get(id).run(now, () => {
-            eng.submit(BigInt(k), [payload])
-          }))
+      if (allowSubmit) {
+        for (const id of honestIds) {
+          if (offline.has(id)) { continue }
+          const eng = engines.get(id)
+          if (eng.state === LEADER && eng.canPropose() && eng.commitView === eng.view && !eng.pendingCommand && eng.appliedSeq >= 0n) {
+            const k = nextCmd++
+            const payload = Buffer.from(JSON.stringify({ k, v: `v-${k}` }))
+            stores.get(id).inTransaction(() => executors.get(id).run(now, () => {
+              eng.submit(BigInt(k), [payload])
+            }))
+          } else if (eng.state !== LEADER && eng.forwarded.size === 0 && eng.appliedSeq >= 0n && rng() < 0.08) {
+            const k = nextCmd++
+            const payload = Buffer.from(JSON.stringify({ k, v: `fwd-${k}` }))
+            stores.get(id).inTransaction(() => executors.get(id).run(now, () => {
+              eng.submit(BigInt(k), [payload])
+            }))
+          }
         }
       }
       await new Promise((r) => setImmediate(r))
@@ -463,8 +464,8 @@ async function runLayer2Simulation({ n, byzantineIds, seed, steps = 160, dropRat
       spawnNode(id, now)
     }
     await new Promise((r) => setImmediate(r))
-    for (let step = 0; step < 20; step++) {
-      await tickAll(12, false)
+    for (let step = 0; step < 30; step++) {
+      await tickAll(12, false, false)
     }
 
     const appliedSeqs = honestIds.map((id) => engines.get(id).appliedSeq)

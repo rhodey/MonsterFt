@@ -128,14 +128,14 @@ class ApplyRunner {
     this._scrubReader = fn
   }
 
-  open(generation = null) {
+  open(generation = null, opts = {}) {
     if (this._stopped) {
       throw new Err.ErrorWithCode('ApplyRunner is stopped', Err.NODE_NOT_OPEN)
     }
     if (this.db !== null) {
       throw new Err.ErrorWithCode('ApplyRunner is already open', Err.MONSTER_ILLEGAL)
     }
-    this.db = openApplyDatabase(this.db2Path, generation)
+    this.db = openApplyDatabase(this.db2Path, generation, opts)
     this._generation = generation === null ? null : Buffer.from(generation)
     this._generationGet = generation === null
       ? null

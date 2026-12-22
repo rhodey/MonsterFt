@@ -39,6 +39,7 @@ class RepairTarget {
     this.attempt = crypto.randomUUID()
     this.session = null
     this.admission = null
+    this.blankDisk = false
     this.observedView = -1n
     this.active = true
     this.requests = new Map()
@@ -97,13 +98,23 @@ class RepairTarget {
   receive(frame) {
     if (!this.active) { return }
     let msg
-    try { msg = wire.decodeFrame(frame) }
+    try { msg = C.decodeSignedFrame(frame, this.node.pubKeys) }
     catch (err) { this.node._emitSafe('warn', Err.wrapError(err)); return }
-    if (!msg || typeof msg.from !== 'string' || !this.node.pubKeys.has(msg.from) || msg.from === this.node.id) {
-      return
-    }
+    if (msg.from === this.node.id) { return }
+    // C-6: Observe higher views from commit, new_view, heartbeat, AND propose QCs!
     if (msg.type === 'commit' && C.verifySyncQc(msg.syncQc, this.node.pubKeys, this.node.quorum)) {
       if (msg.syncQc.view > this.observedView) { this.observedView = msg.syncQc.view }
+    } else if (msg.type === 'heartbeat' && msg.commitQc &&
+        C.verifySyncQc(msg.commitQc, this.node.pubKeys, this.node.quorum)) {
+      if (msg.commitQc.view > this.observedView) { this.observedView = msg.commitQc.view }
+    } else if (msg.type === 'propose') {
+      if (msg.parentQc && C.verifySyncQc(msg.parentQc, this.node.pubKeys, this.node.quorum)) {
+        if (msg.parentQc.view > this.observedView) { this.observedView = msg.parentQc.view }
+      }
+      if (msg.newView && C.verifyTimeoutQc(msg.newView, this.node.pubKeys, this.node.quorum)) {
+        const v = msg.newView.view + 1n
+        if (v > this.observedView) { this.observedView = v }
+      }
     } else if (msg.type === 'new_view' && C.verifyTimeoutQc(msg.timeoutQc, this.node.pubKeys, this.node.quorum)) {
       const v = msg.timeoutQc.view + 1n
       if (v > this.observedView) { this.observedView = v }
@@ -141,7 +152,11 @@ class RepairTarget {
       )
       this.requests.set(cid, { to, finish, timer })
       try {
-        const frame = wire.encodeFrame({ from: this.node.id, type, cid, ...fields })
+        const frame = C.encodeSignedFrame(
+          { from: this.node.id, type, cid, ...fields },
+          this.node.secretKey,
+          this.node.clusterId,
+        )
         Promise.resolve(this.node._send(to, frame)).catch((err) => finish(Err.wrapError(err, Err.SEND_ERROR)))
       } catch (err) {
         finish(Err.wrapError(err, Err.SEND_ERROR))
@@ -176,8 +191,8 @@ class RepairTarget {
   }
 
   async _discoverPeers(peers) {
-    // Collect repair_discover replies without waiting out full rpcTimeout for crashed peers:
-    // resolve once all peers reply, or once >= quorum - 1 reply, or shortly after a verified reply.
+    // C-6: Collect repair_discover replies until >= quorum arrive (or all peers settle),
+    // only arming a scaled grace timer once >= b+1 replies exist so 1 fast stale peer cannot win alone!
     return new Promise((resolve) => {
       const results = []
       let settled = 0
@@ -191,6 +206,8 @@ class RepairTarget {
       }
       if (peers.length === 0) { finish(); return }
       const targetCount = Math.min(peers.length, this.node.quorum)
+      const minGraceCount = Math.min(targetCount, 2 * this.node.quorum - this.node.nodes.length)
+      const graceMs = Math.max(this.retryMs, Math.min(this.rpcTimeout, 250))
       for (const id of peers) {
         this.requestOnce(id, 'repair_discover', {}).then(
           (value) => {
@@ -198,8 +215,8 @@ class RepairTarget {
             settled++
             if (results.length >= targetCount || settled === peers.length) {
               finish()
-            } else if (graceTimer === null) {
-              graceTimer = setTimeout(finish, Math.min(this.retryMs, 50))
+            } else if (graceTimer === null && results.length >= minGraceCount) {
+              graceTimer = setTimeout(finish, graceMs)
             }
           },
           () => {
@@ -255,7 +272,7 @@ class RepairTarget {
       for (const { view, leader } of sorted) {
         if (view < this.observedView) { continue }
         try {
-          const sig = C.signRepairRequest(view, this.attempt, this.settings.repairPages, this.node.secretKey)
+          const sig = C.signRepairRequest(view, this.attempt, this.settings.repairPages, this.node.secretKey, this.node.clusterId)
           const reply = await this.requestOnce(leader, 'repair_request', {
             view,
             attempt: this.attempt,
@@ -279,14 +296,34 @@ class RepairTarget {
   }
 
   async awaitManifest(admission) {
+    const peers = this.node.nodes.filter((id) => id !== this.node.id && id !== admission.leader)
+    const rediscoverInterval = Math.max(this.rpcTimeout * 4, 2_000)
+    let lastRediscover = Date.now()
     while (true) {
-      const sig = C.signRepairStatus(admission.view, this.attempt, this.node.secretKey)
       const reply = await this.request(admission.leader, 'repair_status', {
         attempt: this.attempt,
         view: admission.view,
-        sig,
       })
       if (reply.pending === true) {
+        // C-6: Periodically probe peers while pending so a stale ex-leader cannot trap us until repairTimeout!
+        if (peers.length > 0 && Date.now() - lastRediscover >= rediscoverInterval) {
+          lastRediscover = Date.now()
+          const responses = await this._discoverPeers(peers)
+          this.checkActive()
+          for (const r of responses) {
+            if (r.commitQc && C.verifySyncQc(r.commitQc, this.node.pubKeys, this.node.quorum) &&
+                r.commitQc.view > this.observedView) {
+              this.observedView = r.commitQc.view
+            }
+            if (r.timeoutQc && C.verifyTimeoutQc(r.timeoutQc, this.node.pubKeys, this.node.quorum) &&
+                r.timeoutQc.view + 1n > this.observedView) {
+              this.observedView = r.timeoutQc.view + 1n
+            }
+          }
+          if (this.observedView > admission.view) {
+            throw fail('repair view changed', Err.VIEW_DIFF)
+          }
+        }
         await this.wait()
         continue
       }
@@ -353,13 +390,11 @@ class RepairTarget {
         this.checkActive()
         const donor = donors[(donorCursor + attempt) % donors.length]
         try {
-          const sig = C.signRepairReadDb1Log(this.session, expectedSeq, remaining, maxBytes, this.node.secretKey)
           const reply = await this.requestOnce(donor, 'repair_read_db1_log', {
             session: this.session,
             toSeq: expectedSeq,
             maxEntries: remaining,
             maxBytes,
-            sig,
           }, this.bulkTimeout)
           if (!utilr.sameSession(reply.session, this.session) || !Array.isArray(reply.entries)) {
             throw fail(`donor ${donor} returned invalid DB1 log response`, Err.RPC_ILLEGAL)
@@ -454,9 +489,8 @@ class RepairTarget {
       this.checkActive()
       const donor = donors[(donorOffset + i) % donors.length]
       try {
-        const sig = C.signRepairReadDb2(this.session, group, this.node.secretKey)
         const reply = await this.requestOnce(donor, 'repair_read_db2', {
-          session: this.session, group, sig,
+          session: this.session, group,
         }, this.bulkTimeout)
         if (!utilr.sameSession(reply.session, this.session) ||
             !utilr.isValidPageTupleList(reply.pages, start, count, db2.pageSize)) {
@@ -484,6 +518,7 @@ class RepairTarget {
       quorum: this.node.quorum,
       boundaryView: boundarySyncQc.view,
     })
+    this.blankDisk = preservedState === null
     writeRepairMarker(this.settings.databasePath, {
       session: this.session,
       boundary,
@@ -529,6 +564,8 @@ class RepairTarget {
       boundarySyncQc,
       scrubMeta,
       preservedState,
+      pubKeys: this.node.pubKeys,
+      quorum: this.node.quorum,
     }, options)
     this.checkActive()
     this.close()
@@ -542,19 +579,17 @@ class RepairTarget {
       invPromise = this.localInventory()
       const [inventory, manifest] = await Promise.all([invPromise, this.awaitManifest(admission)])
       await this.install(inventory, manifest)
-      return this.session
+      return { ...this.session, blankDisk: this.blankDisk }
     } catch (err) {
       const session = this.session ?? this.admission
       if (session !== null) {
         try {
-          const sig = C.signRepairControl('repair_cancel', session, this.node.secretKey)
-          Promise.resolve(this.node._send(session.leader, wire.encodeFrame({
+          Promise.resolve(this.node._send(session.leader, C.encodeSignedFrame({
             from: this.node.id,
             type: 'repair_cancel',
             cid: this.nextRpcCid(),
             session,
-            sig,
-          }))).catch(noop)
+          }, this.node.secretKey, this.node.clusterId))).catch(noop)
         } catch {}
       }
       this.close(err)
@@ -589,18 +624,19 @@ class RepairInstalled {
 
   send() {
     if (!this.active || !this.node.isOpen) { return }
-    const cid = this.cid = this.nextCid === util.MAX_UINT64 ? 1n : this.nextCid++
+    const cid = this.nextCid
+    this.nextCid = cid === util.MAX_UINT64 ? 1n : cid + 1n
+    this.cid = cid
     const retry = () => { if (this.cid === cid) { this.retry() } }
     this.timer = setTimeout(retry, this.rpcTimeout)
     try {
-      const sig = C.signRepairControl('repair_installed', this.session, this.node.secretKey)
-      Promise.resolve(this.node._send(this.session.leader, wire.encodeFrame({
+      Promise.resolve(this.node._send(this.session.leader, C.encodeSignedFrame({
         from: this.node.id,
         type: 'repair_installed',
         cid,
         session: this.session,
-        sig,
-      }))).catch(retry)
+        blankDisk: Boolean(this.session.blankDisk),
+      }, this.node.secretKey, this.node.clusterId))).catch(retry)
     } catch { retry() }
   }
 
@@ -614,7 +650,7 @@ class RepairInstalled {
   receive(frame) {
     if (!this.active) { return false }
     let msg
-    try { msg = wire.decodeFrame(frame) } catch { return false }
+    try { msg = C.decodeSignedFrame(frame, this.node.pubKeys) } catch { return false }
     if (msg.cid !== this.cid || msg.from !== this.session.leader) { return false }
     if (msg.type === 'repair_ack') {
       this.close()

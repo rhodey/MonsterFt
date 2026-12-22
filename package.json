@@ -20,7 +20,8 @@
     "testnix": "./nix/run.sh npm run test",
     "test2": "tape test2/*.js",
     "test2nix": "./nix/run.sh npm run test2",
-    "test:types": "node test/types/run.js"
+    "test:types": "node test/types/run.js",
+    "test2:types": "tsc --noEmit --strict --types node --target es2022 --module nodenext --moduleResolution nodenext src2/index.d.ts"
   },
   "dependencies": {
     "@types/node": "24.19.2",

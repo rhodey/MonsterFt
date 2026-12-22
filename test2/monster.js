@@ -19,6 +19,8 @@ function makeTestCluster(n, applyFactory, opts = {}) {
     peers[id] = kp.publicKey
     keys.set(id, kp)
   }
+  const { pubKeys } = C.normalizePeers(peers)
+  const cid = C.clusterId(pubKeys)
   const nodes = new Map()
   const dropped = new Set()
   let intercept = null
@@ -28,7 +30,7 @@ function makeTestCluster(n, applyFactory, opts = {}) {
     const target = nodes.get(to)
     if (!target) { return }
     if (intercept) {
-      const msg = wire.decodeFrame(frame)
+      const msg = C.decodeSignedFrame(frame, pubKeys)
       const res = intercept(from, to, msg, frame)
       if (res === false) { return }
       if (Buffer.isBuffer(res)) {
@@ -36,7 +38,8 @@ function makeTestCluster(n, applyFactory, opts = {}) {
         return
       }
       if (res && typeof res === 'object') {
-        setImmediate(() => target.onReceive(wire.encodeFrame(res)))
+        const signer = res.from ?? from
+        setImmediate(() => target.onReceive(C.encodeSignedFrame(res, keys.get(signer).secretKey, cid)))
         return
       }
     }
@@ -65,6 +68,8 @@ function makeTestCluster(n, applyFactory, opts = {}) {
   return {
     dir,
     peers,
+    pubKeys,
+    cid,
     keys,
     nodes,
     dropped,
@@ -212,6 +217,14 @@ test('monster: local DB2 divergence fences corrupted replica with REPAIR_OUTSIDE
   try {
     await cluster.openAll()
     await cluster.nodes.get('n0').awaitLeader(true)
+    let syncObservedOpen = null
+    let syncObservedRepair = null
+    cluster.nodes.get('n3').on('sync', (ev) => {
+      if (ev.cmdSeq === 1n) {
+        syncObservedOpen = cluster.nodes.get('n3').isOpen
+        syncObservedRepair = cluster.nodes.get('n3').repairNeeded
+      }
+    })
     const n3Error = new Promise((resolve) => cluster.nodes.get('n3').once('error', resolve))
 
     const [seq1, val1] = await cluster.nodes.get('n0').append(
@@ -223,6 +236,8 @@ test('monster: local DB2 divergence fences corrupted replica with REPAIR_OUTSIDE
     const err = await n3Error
     t.equal(err.code, Err.REPAIR_OUTSIDE, 'divergent replica fenced itself with REPAIR_OUTSIDE')
     t.equal(cluster.nodes.get('n3').repairNeeded, true, 'n3 marked repairNeeded')
+    t.equal(syncObservedOpen, false, 'C-11: sync listener on fatal node observed isOpen === false')
+    t.equal(syncObservedRepair, true, 'C-11: sync listener on fatal node observed repairNeeded === true')
 
     // Healthy cluster continues serving commands cleanly.
     const [seq2] = await cluster.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'after', v: 'ok' })))
@@ -259,13 +274,14 @@ test('monster: forged NoQuorumProof ignored; genuine f+1 divergence halts with R
         view: 0n,
         seq: 1n,
         entryHash: hFake,
+        prepareQc: null,
         votes: [
-          ['n0', dA, C.signSyncVote(0n, 1n, hFake, dA, cluster.keys.get('n0').secretKey)],
-          ['n3', dB, C.signSyncVote(0n, 1n, hFake, dB, cluster.keys.get('n3').secretKey)],
+          ['n0', dA, C.signSyncVote(0n, 1n, hFake, dA, cluster.keys.get('n0').secretKey, cluster.cid)],
+          ['n3', dB, C.signSyncVote(0n, 1n, hFake, dB, cluster.keys.get('n3').secretKey, cluster.cid)],
         ],
       },
     }
-    cluster.nodes.get('n1').onReceive(wire.encodeFrame(forged))
+    cluster.nodes.get('n1').onReceive(C.encodeSignedFrame(forged, cluster.keys.get('n0').secretKey, cluster.cid))
     await sleep(40)
     t.equal(cluster.nodes.get('n1').isOpen, true, 'n1 ignored forged NoQuorumProof with only f=1 conflict')
 
@@ -390,9 +406,8 @@ test('monster: rejects malformed proposals (C2), forged repairComplete (C3), nul
         type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
         prevHash, prevDigest, entry: rawEntry, entryHash: h,
         parentQc: n0.engine.commitQc, newView: null,
-        sig: C.signPropose(0n, 1n, 0n, prevHash, prevDigest, h, cluster.keys.get('n0').secretKey),
       }
-      n1.onReceive(wire.encodeFrame(msg))
+      n1.onReceive(C.encodeSignedFrame(msg, cluster.keys.get('n0').secretKey, cluster.cid))
     }
 
     // C2: Corrupt MessagePack, empty cmd items, unknown control type
@@ -416,7 +431,7 @@ test('monster: rejects malformed proposals (C2), forged repairComplete (C3), nul
       if (heldN2Vote) {
         const msg = heldN2Vote
         heldN2Vote = null
-        setImmediate(() => n0.onReceive(wire.encodeFrame(msg)))
+        setImmediate(() => n0.onReceive(C.encodeSignedFrame(msg, cluster.keys.get('n2').secretKey, cluster.cid)))
       }
     }
     n0.on('warn', (err) => {
@@ -432,7 +447,7 @@ test('monster: rejects malformed proposals (C2), forged repairComplete (C3), nul
         return {
           ...msg,
           localDigest: null,
-          sig: C.signSyncVote(msg.view, msg.seq, msg.entryHash, null, cluster.keys.get('n3').secretKey),
+          sig: C.signSyncVote(msg.view, msg.seq, msg.entryHash, null, cluster.keys.get('n3').secretKey, cluster.cid),
         }
       }
       return true
@@ -466,5 +481,101 @@ test('monster: rejects malformed proposals (C2), forged repairComplete (C3), nul
     void util
   } finally {
     await cluster.closeAll()
+  }
+})
+
+test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) does NOT brick honest DB1 disks; Crash B reconciliation + async apply()', async (t) => {
+  // 1. P-7: On N=5 Q=4 (c=1, b=2, b+1=3), 2 Byzantine dissenters (n3, n4) produce c+1=2 < b+1=3 conflicts ->
+  //    nodes halt transiently with REPAIR_NO_QUORUM, roll back staged DB2, and leave DB1 repair_state = 0!
+  const c5 = makeTestCluster(5, kvApply({
+    override: (id, db, op) => {
+      if (op.k === 'asym_split' && (id === 'n3' || id === 'n4')) {
+        db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, 'BYZ')
+        return 'BYZ'
+      }
+      return undefined
+    },
+  }), { quorum: 4 })
+  try {
+    await c5.openAll()
+    await c5.nodes.get('n0').awaitLeader(true)
+    const errPromises = ['n0', 'n1', 'n2'].map((id) => new Promise((r) => c5.nodes.get(id).once('error', r)))
+    let appErr = null
+    try {
+      await c5.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'asym_split', v: 'HONEST' })))
+    } catch (err) {
+      appErr = err
+    }
+    t.equal(appErr?.code, Err.REPAIR_NO_QUORUM, 'P-7: N=5 Q=4 failed closed with REPAIR_NO_QUORUM when c+1=2 peers dissented')
+    const errs = await Promise.all(errPromises)
+    t.equal(errs.every((e) => e.code === Err.REPAIR_NO_QUORUM), true, 'P-7: honest nodes halted transiently')
+    for (const id of ['n0', 'n1', 'n2']) {
+      const node = c5.nodes.get(id)
+      const meta = node.store.loadMeta()
+      t.equal(meta.repair_state, 0, `P-7: ${id} DB1 repair_state stayed 0 (NOT permanently bricked by b=2 conflicts)`)
+      const rows = node.applyRunner.db.prepare('SELECT COUNT(*) AS n FROM kv').get()
+      t.equal(rows.n, 0n, `P-7: ${id} rolled back staged DB2 cleanly`)
+    }
+  } finally {
+    await c5.closeAll()
+  }
+
+  // 2. Async apply() callback + Crash B recovery (DB2 committed seq before DB1 persisted monsterft_meta)!
+  const asyncApply = () => async (db, data, view, seq) => {
+    await sleep(5)
+    if (seq === 0n) {
+      db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT')
+      return null
+    }
+    const op = JSON.parse(data.toString('utf8'))
+    db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, op.v)
+    return `${op.k}=${op.v}@${view}:${seq}`
+  }
+  const cAsync = makeTestCluster(4, asyncApply)
+  try {
+    await cAsync.openAll()
+    await cAsync.nodes.get('n0').awaitLeader(true)
+    const [s1, v1] = await cAsync.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'async1', v: 'ok' })))
+    const [s2, v2] = await cAsync.nodes.get('n1').append(Buffer.from(JSON.stringify({ k: 'async2', v: 'fwd' })))
+    t.equal(s1, 1n, 'async apply(): seq 1 committed')
+    t.equal(v1, 'async1=ok@0:1', 'async apply(): leader value matches')
+    t.equal(s2, 2n, 'async apply(): seq 2 committed')
+    t.equal(v2, 'async2=fwd@0:2', 'async apply(): forwarded value matches')
+    t.equal(await waitUntil(() => [...cAsync.nodes.values()].every((n) => n.engine.appliedSeq === 2n)), true, 'all 4 applied async seq 2')
+
+    // Simulate Crash B on n2: roll back DB1 monsterft_meta.applied_seq/receipt_seq to 1 while DB2 already committed seq 2!
+    const oldN2 = cAsync.nodes.get('n2')
+    const n2Path = oldN2.databasePath
+    const row1 = oldN2.store.log.get(1n)
+    await oldN2.close()
+
+    const { DatabaseSync } = await import('node:sqlite')
+    const db1 = new DatabaseSync(`${n2Path}1`, { readBigInts: true })
+    try {
+      db1.prepare(
+        'UPDATE monsterft_meta SET applied_seq = 1, applied_entry_hash = ?, receipt_seq = 1, receipt_entry_hash = ?, pending_cmd_seq = NULL WHERE id = 1',
+      ).run(row1.entryHash, row1.entryHash)
+    } finally {
+      db1.close()
+    }
+
+    const sendN2 = (to, frame) => {
+      const target = cAsync.nodes.get(to)
+      if (target) { setImmediate(() => target.onReceive(frame)) }
+    }
+    const reopenedN2 = new MonsterNode('n2', cAsync.peers, cAsync.keys.get('n2').secretKey, sendN2, n2Path, asyncApply(), {
+      firstEver: false, walCheckpoint: false, viewTimeout: 300, heartbeatInterval: 60,
+      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
+    })
+    reopenedN2.on('error', () => {})
+    cAsync.nodes.set('n2', reopenedN2)
+    await reopenedN2.open()
+    t.equal(await waitUntil(() => reopenedN2.engine.appliedSeq === 2n), true, 'Crash B: reopened n2 reconciled DB2 ahead of DB1 cleanly to seq 2')
+
+    const [s3] = await cAsync.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'async3', v: 'post-crash-b' })))
+    t.equal(s3, 3n, 'cluster committed seq 3 after Crash B recovery')
+    t.equal(await waitUntil(() => reopenedN2.engine.appliedSeq === 3n), true, 'Crash B: n2 applied seq 3 seamlessly')
+  } finally {
+    await cAsync.closeAll()
   }
 })

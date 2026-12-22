@@ -1,5 +1,7 @@
 import type { EventEmitter } from 'node:events'
+import type { Server } from 'node:net'
 import type { DatabaseSync } from 'node:sqlite'
+import type { Duplex } from 'node:stream'
 
 export const LEADER: 'leader'
 export const REPLICA: 'replica'
@@ -44,16 +46,6 @@ export interface SyncQC {
   patchsetHash?: Buffer
 }
 
-export interface PrepareQC {
-  kind: 'prepare'
-  view: bigint
-  seq: bigint
-  prevHash: Buffer
-  prevDigest: Buffer
-  entryHash: Buffer
-  signatures: Array<[string, Buffer]>
-}
-
 export interface TimeoutQC {
   kind: 'timeout'
   view: bigint
@@ -74,14 +66,8 @@ export interface NoQuorumProof {
   view: bigint
   seq: bigint
   entryHash: Buffer
+  prepareQc: PrepareQC
   votes: Array<[string, Buffer, Buffer]>
-}
-
-export interface TimeoutQC {
-  kind: 'timeout'
-  view: bigint
-  highQc: PrepareQC | null
-  votes: Array<[string, [bigint, bigint, Buffer] | null, Buffer]>
 }
 
 export interface ChangeEvent {
@@ -325,9 +311,37 @@ export declare class RepairEngine extends MonsterEngine {
   constructor(host: Record<string, unknown>, opts?: Record<string, unknown>)
 }
 
+export interface FrameOptions {
+  maxFrameBytes?: number
+  maxQueuedBytes?: number
+  maxQueuedMessages?: number
+  bodyTimeout?: number
+}
+
+export interface FrameConnectOptions extends FrameOptions {
+  connectTimeout?: number
+  signal?: AbortSignal
+}
+
+export interface FrameListenOptions extends FrameOptions {
+  signal?: AbortSignal
+}
+
+export interface TcpServerOptions extends FrameListenOptions {
+  host?: string
+  onConnection?: (connection: Duplex) => void
+}
+
+export declare function tcpClient(
+  port: number,
+  host: string,
+  msgCb?: (frame: Buffer) => void,
+  opts?: FrameConnectOptions,
+): Promise<Duplex>
+
 export declare function tcpServer(
-  options: Record<string, unknown>,
-  onConnection: (conn: unknown) => void,
-  onError?: (err: Error, conn: unknown) => void,
-): Promise<unknown>
-export declare function tcpClient(options: Record<string, unknown>): Promise<unknown>
+  port: number,
+  msgCb: (connection: Duplex, frame: Buffer) => void,
+  errCb: (error: Error, connection: Duplex | null) => void,
+  opts?: TcpServerOptions,
+): Promise<Server>

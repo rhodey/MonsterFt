@@ -146,6 +146,7 @@ function readRepairImage(db, schema = 'main') {
         throw new Err.ErrorWithCode('repair page is outside the prepared image', Err.MONSTER_ILLEGAL)
       }
       const raw = read(pgno)
+      const lockPage = 0x40000000 / pageSize + 1
       let type = ORDINARY
       let canonical = raw
       if (pgno === 1) {
@@ -156,7 +157,7 @@ function readRepairImage(db, schema = 'main') {
       } else if (pgno === generationRoot) {
         type = GENERATION
         canonical = generationTemplate
-      } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
+      } else if (pgno === lockPage || (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7)))) {
         type = FREE_LEAF
         canonical = zero
       }
@@ -365,24 +366,31 @@ function isValidPreservedState(st, { pubKeys = null, quorum = null, boundaryView
   }
   // Never preserve a corrupted high currentView above boundaryView without a verified QC justifying it.
   if (boundaryView !== null && st.currentView > boundaryView && pubKeys && quorum) {
-    const qc = st.justifyQc
-    const justifiedByTimeout = Boolean(qc && C.verifyTimeoutQc(qc, pubKeys, quorum) && qc.view + 1n >= st.currentView)
-    const justifiedByCommit = Boolean(qc && C.verifySyncQc(qc, pubKeys, quorum) && qc.view >= st.currentView)
-    if (!justifiedByTimeout && !justifiedByCommit) { return false }
+    const candidates = []
+    if (st.justifyTimeoutQc) { candidates.push(st.justifyTimeoutQc) }
+    if (st.justifyCommitQc) { candidates.push(st.justifyCommitQc) }
+    if (st.justifyQc) { candidates.push(st.justifyQc) }
+    const justified = candidates.some((qc) =>
+      (C.verifyTimeoutQc(qc, pubKeys, quorum) && qc.view + 1n >= st.currentView) ||
+      (C.verifySyncQc(qc, pubKeys, quorum) && qc.view >= st.currentView),
+    )
+    if (!justified) { return false }
   }
   return true
 }
 
 function readPreservedBftState(base, opts = {}) {
-  try {
-    const marker = readRepairMarker(base)
-    if (marker && typeof marker === 'object' && marker.preservedState) {
-      if (isValidPreservedState(marker.preservedState, opts)) {
+  // C-2a: If a .repair marker exists, NEVER fall through to reading a half-written DB1!
+  if (fs.existsSync(repairMarkerPath(base))) {
+    try {
+      const marker = readRepairMarker(base)
+      if (marker && typeof marker === 'object' && marker.preservedState &&
+          isValidPreservedState(marker.preservedState, opts)) {
         return marker.preservedState
       }
-      return null
-    }
-  } catch {}
+    } catch {}
+    return null
+  }
   const { db1 } = databasePaths(base)
   try {
     const db = new DatabaseSync(db1, { readOnly: true, readBigInts: true })
@@ -394,12 +402,17 @@ function readPreservedBftState(base, opts = {}) {
         FROM bft_state WHERE id = 1
       `).get()
       if (!row) { return null }
-      let justifyQc = null
+      // C-9: Decode BOTH last_timeout_qc and commit_qc so a stale last_timeout_qc never masks a newer commit_qc!
+      let justifyTimeoutQc = null
+      let justifyCommitQc = null
       try {
         if (row.last_timeout_qc !== null && row.last_timeout_qc !== undefined) {
-          justifyQc = wire.decodePayload(Buffer.from(util.asBuffer(row.last_timeout_qc)))
-        } else if (row.commit_qc !== null && row.commit_qc !== undefined) {
-          justifyQc = wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
+          justifyTimeoutQc = wire.decodePayload(Buffer.from(util.asBuffer(row.last_timeout_qc)))
+        }
+      } catch {}
+      try {
+        if (row.commit_qc !== null && row.commit_qc !== undefined) {
+          justifyCommitQc = wire.decodePayload(Buffer.from(util.asBuffer(row.commit_qc)))
         }
       } catch {}
       const candidate = {
@@ -408,7 +421,8 @@ function readPreservedBftState(base, opts = {}) {
         votedSeq: row.voted_seq,
         votedHash: row.voted_hash === null ? null : Buffer.from(util.asBuffer(row.voted_hash)),
         timeoutView: row.timeout_view,
-        justifyQc,
+        justifyTimeoutQc,
+        justifyCommitQc,
       }
       return isValidPreservedState(candidate, opts) ? candidate : null
     } finally { db.close() }
@@ -485,7 +499,7 @@ function openDb1LogWriter(base, options = {}) {
 // verifies installed DB2 against >= f+1 certified group hashes & boundary receipt,
 // and atomically writes certified monsterft_meta & safe bft_state into DB1.
 async function finalizeRepair(base, {
-  db2, boundary, boundarySyncQc, scrubMeta, preservedState = null,
+  db2, boundary, boundarySyncQc, scrubMeta, preservedState = null, pubKeys = null, quorum = null,
 }, options = {}) {
   const paths = databasePaths(base)
   active(options)
@@ -598,7 +612,11 @@ async function finalizeRepair(base, {
       ).changes
       if (metaChanges !== 1n) { repairFailed('DB1 monsterft_meta row is missing') }
 
-      const safePreserved = isValidPreservedState(preservedState) ? preservedState : null
+      const safePreserved = isValidPreservedState(preservedState, {
+        pubKeys,
+        quorum,
+        boundaryView: boundarySyncQc.view,
+      }) ? preservedState : null
       const view = safePreserved && safePreserved.currentView > boundarySyncQc.view
         ? safePreserved.currentView
         : boundarySyncQc.view

@@ -164,6 +164,7 @@ function readDb2Range(db, { start, count, cycleEnd }, schema = 'main') {
   dimensions.writeUInt32BE(cycleEnd, 16)
   hasher.update(dimensions)
   const zero = Buffer.alloc(pageSize)
+  const lockPage = 0x40000000 / pageSize + 1
   const identity = Buffer.alloc(5)
   for (let pgno = start; pgno < start + count; pgno++) {
     let type = ORDINARY
@@ -179,7 +180,7 @@ function readDb2Range(db, { start, count, cycleEnd }, schema = 'main') {
     } else if (pgno === generationPage.root) {
       type = GENERATION
       canonical = template
-    } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
+    } else if (pgno === lockPage || (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7)))) {
       readPage(pgno)
       type = FREE_LEAF
       canonical = zero

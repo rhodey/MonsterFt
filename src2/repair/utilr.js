@@ -74,7 +74,7 @@ function isValidRepairBegin(entry, nodes, entryView, pubKeys = null, localRepair
   }
   if (pubKeys !== null) {
     const pk = pubKeys.get(s.target)
-    if (!pk || !C.verifyRepairRequest(s.view, s.attempt, entry.repairPages, entry.requestSig, pk)) {
+    if (!pk || !C.verifyRepairRequest(s.view, s.attempt, entry.repairPages, entry.requestSig, pk, C.clusterId(pubKeys))) {
       return false
     }
   }

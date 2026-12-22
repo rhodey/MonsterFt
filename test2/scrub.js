@@ -5,6 +5,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
+import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
 import { databasePaths } from '../src2/storage.js'
 
@@ -138,6 +139,31 @@ test('scrub: command cadence runs DB2 scrubs and detects silent cold-page bit-fl
     t.equal(err?.code, Err.REPAIR_OUTSIDE, 'silent cold-page bit-flip caught by scrub -> REPAIR_OUTSIDE')
     t.equal(n3.repairNeeded, true, 'n3 marked repairNeeded')
     t.equal(leader.isOpen, true, 'healthy quorum remains online')
+
+    // C-8: Byzantine leader proposing absurd scrub.cycleEnd = 0xfffffffe on a new scrub cycle MUST be rejected with RPC_ILLEGAL!
+    const n1 = cluster.nodes.get('n1')
+    const n1Warns = []
+    n1.on('warn', (e) => n1Warns.push(e))
+    n1.engine.scrubCycleEnd = 0
+    n1.engine.scrubNextPage = 1
+    const cid = C.clusterId(C.normalizePeers(cluster.peers).pubKeys)
+    const nextSeq = leader.commitSeq + 1n
+    const prevHash = leader.store.log.get(leader.commitSeq).entryHash
+    const prevDigest = leader.engine.commitQc.localDigest
+    const evilScrub = wire.encodePayload({
+      type: 'cmd',
+      items: [],
+      scrub: { start: 1, count: 2, cycleEnd: 0xfffffffe },
+    })
+    const evilHash = C.entryHash(nextSeq, leader.view, prevHash, prevDigest, evilScrub)
+    n1.onReceive(C.encodeSignedFrame({
+      type: 'propose', from: leader.id, view: leader.view, seq: nextSeq, entryView: leader.view,
+      prevHash, prevDigest, entry: evilScrub, entryHash: evilHash,
+      parentQc: leader.engine.commitQc, newView: null,
+    }, cluster.keys.get(leader.id).secretKey, cid))
+    await sleep(50)
+    t.equal(n1Warns.some((w) => w.code === Err.RPC_ILLEGAL), true, 'C-8: rejected scrub with unbounded cycleEnd=0xfffffffe on cycle start')
+    t.equal(n1.isOpen, true, 'C-8: honest replica stayed open after rejecting illegal scrub cycleEnd')
   } finally {
     await cluster.closeAll()
   }

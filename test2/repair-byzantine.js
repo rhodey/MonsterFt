@@ -43,6 +43,8 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
     peers[id] = kp.publicKey
     keys.set(id, kp)
   }
+  const { pubKeys } = C.normalizePeers(peers)
+  const cid = C.clusterId(pubKeys)
   const nodes = new Map()
   let intercept = null
 
@@ -50,11 +52,16 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
     const target = nodes.get(to)
     if (!target) { return }
     if (intercept) {
-      const msg = wire.decodeFrame(frame)
+      const msg = C.decodeSignedFrame(frame, pubKeys)
       const res = intercept(from, to, msg)
       if (res === false) { return }
+      if (Buffer.isBuffer(res)) {
+        setImmediate(() => target.onReceive(res))
+        return
+      }
       if (res && typeof res === 'object') {
-        setImmediate(() => target.onReceive(wire.encodeFrame(res)))
+        const signer = res.from ?? from
+        setImmediate(() => target.onReceive(C.encodeSignedFrame(res, keys.get(signer).secretKey, cid)))
         return
       }
     }
@@ -96,6 +103,8 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
   return {
     dir,
     peers,
+    pubKeys,
+    cid,
     keys,
     nodes,
     createNode,
@@ -136,7 +145,7 @@ test('repair-byzantine: rejects forged RepairManifestQC (< f+1 sigs) and fails o
         poisonedHashes[0] ^= 0xff
         const forgedSig = C.signRepairReport(
           msg.session, m.receipt, m.scrubMeta, m.db2Info, poisonedHashes,
-          cluster.keys.get('n0').secretKey,
+          cluster.keys.get('n0').secretKey, cluster.cid,
         )
         return {
           ...msg,
@@ -257,12 +266,11 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
     const sendBadRepairBegin = (payload) => {
       const raw = wire.encodePayload(payload)
       const h = C.entryHash(4n, 0n, prevHash, prevDigest, raw)
-      n1.onReceive(wire.encodeFrame({
+      n1.onReceive(C.encodeSignedFrame({
         type: 'propose', from: 'n0', view: 0n, seq: 4n, entryView: 0n,
         prevHash, prevDigest, entry: raw, entryHash: h,
         parentQc: leader.engine.commitQc, newView: null,
-        sig: C.signPropose(0n, 4n, 0n, prevHash, prevDigest, h, cluster.keys.get('n0').secretKey),
-      }))
+      }, cluster.keys.get('n0').secretKey, cluster.cid))
     }
     // Missing requestSig
     sendBadRepairBegin({
@@ -275,7 +283,7 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
       type: 'repair_begin',
       session: { attempt, leader: 'n0', target: 'n4', view: 0n, seq: 4n },
       repairPages: 1,
-      requestSig: C.signRepairRequest(0n, attempt, 1, cluster.keys.get('n4').secretKey),
+      requestSig: C.signRepairRequest(0n, attempt, 1, cluster.keys.get('n4').secretKey, cluster.cid),
     })
     await sleep(50)
     t.ok(n1Warns.filter((w) => w.code === Err.RPC_ILLEGAL).length >= 2, 'C12: rejected forged and mismatched-repairPages repair_begin before voting')
@@ -301,7 +309,7 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
             sharedHashes: poisonedHashes,
             signers: ['n0', 'n1'].map((id) => ({
               from: id,
-              sig: C.signRepairReport(msg.session, m.receipt, m.scrubMeta, m.db2Info, poisonedHashes, cluster.keys.get(id).secretKey),
+              sig: C.signRepairReport(msg.session, m.receipt, m.scrubMeta, m.db2Info, poisonedHashes, cluster.keys.get(id).secretKey, cluster.cid),
               diffs: [],
             })),
           },
@@ -330,17 +338,17 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
     let injectedSpoofAck = false
     let earlyDoneCount = 0
     cluster.setIntercept((from, to, msg) => {
-      // C8: Once n1 sends a real repair_report, spoof an unsigned repair_report_ack(stale: true) to n1!
+      // P-4: Once n1 sends a real repair_report, spoof a forged-signature repair_report_ack(stale: true) to n1!
       if (!injectedSpoofAck && from === 'n1' && msg.type === 'repair_report') {
         injectedSpoofAck = true
         setImmediate(() => {
-          n1.onReceive(wire.encodeFrame({
+          n1.onReceive(C.encodeSignedFrame({
             type: 'repair_report_ack',
             from: 'n0',
             cid: msg.cid,
             session: msg.session,
             stale: true,
-          }))
+          }, cluster.keys.get('n2').secretKey, cluster.cid))
         })
       }
       // P2/C4: Both Byzantine n0 and n1 lie with early done:true (returning only the head row) on repair_read_db1_log!

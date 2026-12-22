@@ -7,11 +7,14 @@ import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
 import * as Err from '../src2/error.js'
 import { ProtocolStore, openApplyDatabase, writeReceipt, databasePaths, randomGeneration } from '../src2/storage.js'
+import { RepairDb1 } from '../src2/repair/repair-db1.js'
 import { RepairDb2 } from '../src2/repair/repair-db2.js'
 import {
   pinRepairImage,
   openRepairWriter,
   openDb1LogWriter,
+  writeRepairMarker,
+  removeRepairMarker,
   readPreservedBftState,
   finalizeRepair,
 } from '../src2/repair/repair-pages.js'
@@ -44,15 +47,18 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
     const kp0 = C.generateKeyPair(Buffer.alloc(32, 1))
     const kp1 = C.generateKeyPair(Buffer.alloc(32, 2))
     const kp2 = C.generateKeyPair(Buffer.alloc(32, 3))
+    const kp3 = C.generateKeyPair(Buffer.alloc(32, 4))
+    const { pubKeys } = C.normalizePeers({ n0: kp0.publicKey, n1: kp1.publicKey, n2: kp2.publicKey, n3: kp3.publicKey })
+    const cid = C.clusterId(pubKeys)
 
     const h0 = C.entryHash(0n, 0n, util.ZERO_HASH, util.ZERO_HASH, Buffer.alloc(0))
     const h1 = C.entryHash(1n, 0n, h0, util.ZERO_HASH, Buffer.from('payload-1'))
     const d1 = util.hash(Buffer.from('local-digest-1'))
 
     const sqcA = C.buildSyncQc(0n, 1n, h1, d1, new Map([
-      ['n0', C.signSyncVote(0n, 1n, h1, d1, kp0.secretKey)],
-      ['n1', C.signSyncVote(0n, 1n, h1, d1, kp1.secretKey)],
-      ['n2', C.signSyncVote(0n, 1n, h1, d1, kp2.secretKey)],
+      ['n0', C.signSyncVote(0n, 1n, h1, d1, kp0.secretKey, cid)],
+      ['n1', C.signSyncVote(0n, 1n, h1, d1, kp1.secretKey, cid)],
+      ['n2', C.signSyncVote(0n, 1n, h1, d1, kp2.secretKey, cid)],
     ]))
 
     // Two independent DB2 files with different random monsterft_generation blobs.
@@ -155,9 +161,9 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       bw2.write(imgA2.pages(1, imgA2.pageCount))
       bw2.finish(imgA2.pageCount)
       const sqcV4 = C.buildSyncQc(4n, 1n, h1, d1, new Map([
-        ['n0', C.signSyncVote(4n, 1n, h1, d1, kp0.secretKey)],
-        ['n1', C.signSyncVote(4n, 1n, h1, d1, kp1.secretKey)],
-        ['n2', C.signSyncVote(4n, 1n, h1, d1, kp2.secretKey)],
+        ['n0', C.signSyncVote(4n, 1n, h1, d1, kp0.secretKey, cid)],
+        ['n1', C.signSyncVote(4n, 1n, h1, d1, kp1.secretKey, cid)],
+        ['n2', C.signSyncVote(4n, 1n, h1, d1, kp2.secretKey, cid)],
       ]))
       const blankLog = openDb1LogWriter(baseBlank)
       blankLog.writeBatch([db1Rows[1], db1Rows[0]])
@@ -168,18 +174,39 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
         boundarySyncQc: sqcV4,
         scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
         preservedState: null,
+        pubKeys,
+        quorum: 3,
       })
       const blankStore = new ProtocolStore(baseBlank)
       blankStore.open()
       t.equal(blankStore.log.state.currentView, 4n, 'P5/C7: blank-disk currentView = boundarySyncQc.view')
       t.equal(blankStore.log.state.timeoutView, 4n, 'P5/C7: blank-disk timeoutView = boundarySyncQc.view (prevents view-v equivocation!)')
       t.equal(blankStore.loadMeta().scrub_page_count, imgA2.pageCount, 'C9: scrub_page_count derived canonically from db2.pageCount')
+
+      // C-12 #7: RepairDb1.readLog verifies entryHash and throws LOG_CORRUPT on tampered log row!
+      const genBlank = blankStore.generation
       blankStore.close()
+      const corruptLogDb = new DatabaseSync(blankPaths.db1, { readBigInts: true })
+      corruptLogDb.prepare('UPDATE bft_log SET entry = ? WHERE seq = 1').run(Buffer.from('CORRUPT-ROW'))
+      corruptLogDb.close()
+      const rdb1Bad = new RepairDb1(blankPaths.db1)
+      let logCorruptErr = null
+      const badSession = { attempt: Buffer.alloc(32, 3), leader: 'n0', target: 'n3', view: 4n, seq: 1n, hash: h1 }
+      try {
+        rdb1Bad.pin(badSession, genBlank)
+        rdb1Bad.readLog(badSession, 1n, 10, 1024 * 1024)
+      } catch (err) {
+        logCorruptErr = err
+      } finally {
+        rdb1Bad.close()
+      }
+      t.equal(logCorruptErr?.code, Err.LOG_CORRUPT, 'C-12: RepairDb1.readLog detects corrupted bft_log row with LOG_CORRUPT')
+      // Restore valid row 1 for subsequent tests.
+      const fixLogDb = new DatabaseSync(blankPaths.db1, { readBigInts: true })
+      fixLogDb.prepare('UPDATE bft_log SET entry = ? WHERE seq = 1').run(Buffer.from('payload-1'))
+      fixLogDb.close()
 
       // --- P5/C7: readPreservedBftState rejects corrupted current_view / illegal timeout_view without QC justification! ---
-      const kp3 = C.generateKeyPair(Buffer.alloc(32, 4))
-      const { pubKeys } = C.normalizePeers({ n0: kp0.publicKey, n1: kp1.publicKey, n2: kp2.publicKey, n3: kp3.publicKey })
-
       // 1) Corrupted current_view = 9e15 with no justifying QC -> discarded (returns null)
       const rawDb1 = new DatabaseSync(blankPaths.db1, { readBigInts: true })
       rawDb1.prepare('UPDATE bft_state SET current_view = ? WHERE id = 1').run(9_000_000_000_000_000n)
@@ -202,9 +229,9 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
 
       // 3) Legitimate higher view (current_view = 5n) backed by verified TimeoutQC(4n) -> preserved!
       const tqc4 = C.buildTimeoutQc(4n, [
-        ['n0', null, C.signTimeoutVote(4n, null, kp0.secretKey)],
-        ['n1', null, C.signTimeoutVote(4n, null, kp1.secretKey)],
-        ['n2', null, C.signTimeoutVote(4n, null, kp2.secretKey)],
+        ['n0', null, C.signTimeoutVote(4n, null, kp0.secretKey, cid)],
+        ['n1', null, C.signTimeoutVote(4n, null, kp1.secretKey, cid)],
+        ['n2', null, C.signTimeoutVote(4n, null, kp2.secretKey, cid)],
       ], null)
       const validStore = new ProtocolStore(baseBlank)
       const rawDb1c = new DatabaseSync(blankPaths.db1, { readBigInts: true })
@@ -215,6 +242,47 @@ test('repair-pages: canonical DB2 group hashes normalize generation, and streami
       validStore.close()
       const preserved = readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n })
       t.equal(preserved?.currentView, 5n, 'P5/C7: legitimate higher view backed by verified TimeoutQC(4) preserved')
+
+      // 4) C-9: Stale last_timeout_qc(4) + newer commit_qc(10) -> currentView=10n verified via commit_qc!
+      const sqcV10 = C.buildSyncQc(10n, 1n, h1, d1, new Map([
+        ['n0', C.signSyncVote(10n, 1n, h1, d1, kp0.secretKey, cid)],
+        ['n1', C.signSyncVote(10n, 1n, h1, d1, kp1.secretKey, cid)],
+        ['n2', C.signSyncVote(10n, 1n, h1, d1, kp2.secretKey, cid)],
+      ]))
+      const storeC9 = new ProtocolStore(baseBlank)
+      storeC9.open()
+      storeC9.inTransaction(() => storeC9.log.saveState({ currentView: 10n, timeoutView: 9n, lastTimeoutQc: tqc4, commitQc: sqcV10 }))
+      storeC9.close()
+      const preservedC9 = readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n })
+      t.equal(preservedC9?.currentView, 10n, 'C-9: readPreservedBftState accepts currentView=10 justified by commit_qc(10) despite stale last_timeout_qc(4)')
+
+      // 5) C-2a: When a .repair marker exists with preservedState: null, NEVER fall through to DB1 on disk!
+      writeRepairMarker(baseBlank, { session: 'test', preservedState: null })
+      t.equal(
+        readPreservedBftState(baseBlank, { pubKeys, quorum: 3, boundaryView: 4n }),
+        null,
+        'C-2a: .repair marker with preservedState=null never falls through to half-written DB1',
+      )
+      removeRepairMarker(baseBlank)
+
+      // 6) C-12 #3: finalizeRepair rejects invalid/unjustified preservedState when { pubKeys, quorum } provided!
+      const badPresLog = openDb1LogWriter(baseBlank)
+      badPresLog.writeBatch([db1Rows[1], db1Rows[0]])
+      badPresLog.finish()
+      await finalizeRepair(baseBlank, {
+        db2: { pageSize: imgA2.pageSize, pageCount: imgA2.pageCount, autoVacuum: imgA2.autoVacuum, repairPages: 4, hashes: invA2.hashes },
+        boundary: { seq: 1n, hash: h1, receipt: { seq: 1n, entryHash: h1, localDigest: d1 } },
+        boundarySyncQc: sqcV4,
+        scrubMeta: { nextPage: 2, cycleEnd: 8, cmdCount: 1n },
+        preservedState: { currentView: 999_999n, votedView: -1n, votedSeq: -1n, votedHash: null, timeoutView: -1n },
+        pubKeys,
+        quorum: 3,
+      })
+      const checkedStore = new ProtocolStore(baseBlank)
+      checkedStore.open()
+      t.equal(checkedStore.log.state.currentView, 4n, 'C-12 #3: finalizeRepair discarded unjustified preservedState(999999) and fell back to boundaryView=4')
+      t.equal(checkedStore.log.state.timeoutView, 4n, 'C-12 #3: finalizeRepair safely set timeoutView=4 after discarding invalid preservedState')
+      checkedStore.close()
     } finally {
       imgA2.close()
       imgB2.close()

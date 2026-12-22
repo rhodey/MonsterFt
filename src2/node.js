@@ -116,6 +116,7 @@ class MonsterNode extends EventEmitter {
     this.id = id
     this.nodes = nodes
     this.pubKeys = pubKeys
+    this.clusterId = C.clusterId(this.pubKeys)
     this.secretKey = Buffer.from(skBuf)
     this.quorum = quorum
     this.f = util.crashTolerance(nodes.length, quorum)
@@ -197,9 +198,13 @@ class MonsterNode extends EventEmitter {
     }
   }
 
-  _sendFrame(to, msg) {
+  _sendFrame(to, msg, frameCache = null) {
     try {
-      const frame = wire.encodeFrame(msg)
+      let frame = frameCache ? frameCache.get(msg) : undefined
+      if (!frame) {
+        frame = C.encodeSignedFrame(msg, this.secretKey, this.clusterId)
+        if (frameCache) { frameCache.set(msg, frame) }
+      }
       const sent = this._send(to, frame)
       Promise.resolve(sent).catch((err) => {
         if (this.isOpen) {
@@ -255,6 +260,22 @@ class MonsterNode extends EventEmitter {
           ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
           : wrapped
         this._fatal(finalErr)
+        // C-12: Release any partially opened SQLite handles on startup failure.
+        if (this._db1Checkpointer) {
+          const cp = this._db1Checkpointer
+          this._db1Checkpointer = null
+          cp.close().catch(noop)
+        }
+        if (this.applyRunner) {
+          const ar = this.applyRunner
+          this.applyRunner = null
+          ar.close().catch(noop)
+        }
+        if (this.store) {
+          const st = this.store
+          this.store = null
+          try { st.close() } catch {}
+        }
         throw finalErr
       }
     })
@@ -286,9 +307,10 @@ class MonsterNode extends EventEmitter {
       )
     }
 
+    const requireExisting = !this._firstEver
     this._generation = randomGeneration()
     this.store = new ProtocolStore(this.databasePath)
-    this.store.open(this._generation)
+    this.store.open(this._generation, { requireExisting })
     if (this._useWalCheckpointer) {
       configureManagedWal(this.store.db)
       this._db1Checkpointer = new WalCheckpointer(this.store.paths.db1, {
@@ -302,7 +324,7 @@ class MonsterNode extends EventEmitter {
       onWarn: (err) => this._emitSafe('warn', err),
       onError: (err) => this._fatal(err),
     })
-    this.applyRunner.open(this._generation)
+    this.applyRunner.open(this._generation, { requireExisting })
     this.store.checkGeneration()
 
     // Reconcile DB1 and DB2 receipts before starting protocol engine.
@@ -348,6 +370,7 @@ class MonsterNode extends EventEmitter {
       rollbackApply: () => {
         this.applyRunner.rollbackStaged()
       },
+      applyPageCount: () => (this.applyRunner ? this.applyRunner.pageCount() : 0),
       runAsync: (fn) => {
         if (this._activeTurn) { this._activeTurn.asyncTasks.push(fn) }
         else { this._launchAsync(fn) }
@@ -525,22 +548,29 @@ class MonsterNode extends EventEmitter {
     this._syncPublicStatus()
 
     // Flush side effects strictly AFTER DB1 COMMIT succeeded.
+    const frameCache = new Map()
     for (const [to, msg] of turn.frames) {
       if (this._stopped) { break }
-      this._sendFrame(to, msg)
+      this._sendFrame(to, msg, frameCache)
     }
     for (const warnErr of turn.warns) {
       this._emitSafe('warn', warnErr)
-    }
-    for (const [type, payload] of turn.events) {
-      this._dispatchEvent(type, payload)
     }
     for (const [clientId, err, payload] of turn.clientReplies) {
       this._settleClient(clientId, err, payload)
     }
     if (turn.fatalError) {
-      this._fatal(turn.fatalError)
+      // C-11: Transition stopped/repairNeeded state BEFORE dispatching final sync events
+      // so listeners never observe stale isOpen=true / repairNeeded=false on a fatal node.
+      const fatalErr = this._stopFatal(turn.fatalError)
+      for (const [type, payload] of turn.events) {
+        this._dispatchEvent(type, payload)
+      }
+      if (fatalErr) { this._emitSafe('error', fatalErr) }
       return
+    }
+    for (const [type, payload] of turn.events) {
+      this._dispatchEvent(type, payload)
     }
     for (const task of turn.applyTasks) {
       if (this._stopped) { break }
@@ -614,7 +644,7 @@ class MonsterNode extends EventEmitter {
     if (this._stopped || !this._open) { return }
     let msg
     try {
-      msg = wire.decodeFrame(frame)
+      msg = C.decodeSignedFrame(frame, this.pubKeys)
     } catch (err) {
       this._emitSafe('warn', Err.wrapError(err, null, 'cluster frame: '))
       return
@@ -809,7 +839,7 @@ class MonsterNode extends EventEmitter {
     if (!this._stopped) { this._stop(nodeClosed()) }
   }
 
-  _fatal(error) {
+  _stopFatal(error) {
     const wrapped = Err.wrapError(error)
     const err = Err.isCorruptionError(wrapped)
       ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
@@ -817,9 +847,14 @@ class MonsterNode extends EventEmitter {
     if (REPAIR_CODES.has(err.code) && this._repairReason === null) {
       this._repairReason = err
     }
-    if (this._stopped) { return }
+    if (this._stopped) { return null }
     this._stop(err)
-    this._emitSafe('error', err)
+    return err
+  }
+
+  _fatal(error) {
+    const err = this._stopFatal(error)
+    if (err) { this._emitSafe('error', err) }
   }
 
   close() {

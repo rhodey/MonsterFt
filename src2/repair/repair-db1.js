@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../error.js'
 import * as util from '../util.js'
+import * as C from '../crypto.js'
 import * as utilr from './utilr.js'
 import { checkGeneration } from '../storage.js'
 
@@ -58,17 +59,34 @@ class RepairDb1 {
     const rawRows = state.rangeDesc.all(toSeq, maxEntries)
     const entries = []
     let bytes = 0
-    for (const r of rawRows) {
+    for (let i = 0; i < rawRows.length; i++) {
+      const r = rawRows[i]
+      const expectedSeq = toSeq - BigInt(i)
+      if (!util.isNonNegSeq(r.seq) || !util.isView(r.entry_view) ||
+          !util.isHash(r.prev_hash) || !util.isHash(r.prev_digest) || !util.isHash(r.entry_hash)) {
+        throw new Err.ErrorWithCode('DB1 donor snapshot row is corrupt', Err.LOG_CORRUPT)
+      }
+      if (r.seq !== expectedSeq) {
+        if (i === 0) { return { entries: [], done: true } }
+        throw new Err.ErrorWithCode(`DB1 donor snapshot gap at seq ${expectedSeq}`, Err.LOG_CORRUPT)
+      }
       const entry = Buffer.from(util.asBuffer(r.entry))
+      const prevHash = Buffer.from(util.asBuffer(r.prev_hash))
+      const prevDigest = Buffer.from(util.asBuffer(r.prev_digest))
+      const entryHash = Buffer.from(util.asBuffer(r.entry_hash))
+      const computed = C.entryHash(r.seq, r.entry_view, prevHash, prevDigest, entry)
+      if (!computed.equals(entryHash)) {
+        throw new Err.ErrorWithCode(`DB1 donor snapshot hash mismatch at seq ${r.seq}`, Err.LOG_CORRUPT)
+      }
       const rowBytes = entry.length + 128
       if (entries.length > 0 && bytes + rowBytes > maxBytes) { break }
       entries.push({
         seq: r.seq,
         entryView: r.entry_view,
-        prevHash: Buffer.from(util.asBuffer(r.prev_hash)),
-        prevDigest: Buffer.from(util.asBuffer(r.prev_digest)),
+        prevHash,
+        prevDigest,
         entry,
-        entryHash: Buffer.from(util.asBuffer(r.entry_hash)),
+        entryHash,
       })
       bytes += rowBytes
     }

@@ -125,6 +125,16 @@ class RepairEngine extends MonsterEngine {
       this.warn(failed(`propose from ${msg.from} contains out-of-bounds scrub range`, Err.RPC_ILLEGAL))
       return false
     }
+    // C-8: Bound scrub.cycleEnd on cycle start against local DB2 pageCount so a faulty leader
+    // cannot set cycleEnd = 0xfffffffe and suppress cold scrubbing for ~48 days.
+    if (this.scrubCycleEnd === 0) {
+      const livePages = this.host.applyPageCount?.() ?? 0
+      const maxPages = Math.max(livePages, this.scrubPageCount)
+      if (maxPages > 0 && scrub.cycleEnd > maxPages) {
+        this.warn(failed(`propose from ${msg.from} scrub cycleEnd ${scrub.cycleEnd} exceeds DB2 pageCount ${maxPages}`, Err.RPC_ILLEGAL))
+        return false
+      }
+    }
     return true
   }
 
@@ -154,7 +164,7 @@ class RepairEngine extends MonsterEngine {
 
     if (!this.draining && this.scrub && (this.scrubDue ||
         (this.scrub.intervalCmd !== null && this.scrubCmdCount >= this.scrub.intervalCmd))) {
-      const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
+      const cycleEnd = this.scrubCycleEnd || this.host.applyPageCount?.() || this.scrubPageCount
       const start = this.scrubNextPage
       if (cycleEnd < start) {
         this.fatal(failed('scrub progress is corrupt', Err.MONSTER_CORRUPT))
@@ -366,6 +376,7 @@ class RepairEngine extends MonsterEngine {
         input.db2Info,
         input.db2GroupHashes,
         this.secretKey,
+        this.clusterId,
       )
       const signedReport = {
         from: this.id,
@@ -430,6 +441,7 @@ class RepairEngine extends MonsterEngine {
       signedReport.db2GroupHashes,
       signedReport.sig,
       pk,
+      this.clusterId,
     )) {
       this.warn(failed(`invalid RepairReport signature from ${signedReport.from}`, Err.SIG_INVALID))
       return
@@ -487,15 +499,12 @@ class RepairEngine extends MonsterEngine {
     donor.verified = verified
     donor.phase = PHASE_READY
 
-    // Notify EVERY survivor whose signed report disagreed with >= b+1 consensus using a
-    // self-verifiable RepairManifestQC proof (prevents Byzantine kill-switch and nominee masking!).
+    // C-1: Record EVERY dissenting survivor now, but defer sending repair_nominee until
+    // _endDonorSession(true) AFTER repair_installed confirms the target finished installing!
+    // Fencing a dissenter (especially the leader!) mid-repair would drop cluster quorum.
     for (const [id, r] of donor.reports) {
       if (!this._reportMatchesVerified(r, verified)) {
         donor.dissenters.add(id)
-        if (!donor.notifiedDissenters.has(id)) {
-          donor.notifiedDissenters.add(id)
-          this._notifyDissenter(donor, id)
-        }
       }
     }
   }
@@ -516,24 +525,32 @@ class RepairEngine extends MonsterEngine {
     }
   }
 
-  _endDonorSession(installed) {
+  _endDonorSession(installed, advanceView = null) {
     const donor = this.donor
     if (!donor) { return }
     this.donor = null
     this.executor.cancel(donor.timer)
-    if (installed && donor.manifestQc && donor.dissenters.size > 0) {
-      for (const peerId of donor.dissenters) {
-        this._notifyDissenter(donor, peerId)
-      }
-    }
-    const sig = C.signRepairControl('repair_release', donor.session, this.secretKey)
     this.broadcast({
       type: 'repair_release',
       cid: this.nextRpcCid(),
       session: donor.session,
-      sig,
+      ...(advanceView !== null ? { advanceView } : {}),
     })
     this._releaseLocal(donor.session)
+    if (installed && donor.manifestQc && donor.dissenters.size > 0) {
+      // Notify remote dissenters before self-fencing so repair_release & peer nominees always flush first.
+      let selfDissented = false
+      for (const peerId of donor.dissenters) {
+        if (peerId === this.id) { selfDissented = true; continue }
+        this._notifyDissenter(donor, peerId)
+      }
+      if (selfDissented) {
+        this._notifyDissenter(donor, this.id)
+      }
+    }
+    if (advanceView !== null && !this.stopped && !this.fatalError) {
+      this.triggerVoluntaryViewAdvance(advanceView)
+    }
   }
 
   // --- Repair Network RPC Dispatch ---
@@ -589,7 +606,7 @@ class RepairEngine extends MonsterEngine {
       return
     }
     const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyRepairRequest(msg.view, msg.attempt, msg.repairPages, msg.sig, pk)) {
+    if (!C.verifyRepairRequest(msg.view, msg.attempt, msg.repairPages, msg.sig, pk, this.clusterId)) {
       this._repairErr(msg.from, msg.cid, failed('invalid repair_request signature', Err.SIG_INVALID))
       return
     }
@@ -654,8 +671,7 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
-      const sig = C.signRepairReportAck(msg.cid, msg.session, true, this.secretKey)
-      this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: true, sig })
+      this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: true })
       return
     }
     if (msg.report.from !== msg.from) {
@@ -663,8 +679,7 @@ class RepairEngine extends MonsterEngine {
       return
     }
     this._recordSignedReport(msg.report)
-    const sig = C.signRepairReportAck(msg.cid, msg.session, false, this.secretKey)
-    this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: false, sig })
+    this.send(msg.from, { type: 'repair_report_ack', cid: msg.cid, session: msg.session, stale: false })
   }
 
   _onRepairReportAck(msg) {
@@ -677,11 +692,6 @@ class RepairEngine extends MonsterEngine {
       this.warn(failed(`repair_report_ack from ${msg.from} failed sender or cid check`, Err.RPC_ILLEGAL))
       return
     }
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyRepairReportAck(msg.cid, msg.session, msg.stale, msg.sig, pk)) {
-      this.warn(failed(`invalid repair_report_ack signature from ${msg.from}`, Err.SIG_INVALID))
-      return
-    }
     if (msg.stale) {
       this._releaseLocal(this.localRepair.session)
       return
@@ -692,13 +702,8 @@ class RepairEngine extends MonsterEngine {
   }
 
   _onRepairStatus(msg) {
-    if (!util.isCid(msg.cid)) {
-      this.warn(failed(`repair_status from ${msg.from} cid is illegal`, Err.RPC_ILLEGAL))
-      return
-    }
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyRepairStatus(msg.view, msg.attempt, msg.sig, pk)) {
-      this._repairErr(msg.from, msg.cid, failed('invalid repair_status signature', Err.SIG_INVALID))
+    if (!util.isCid(msg.cid) || !util.isView(msg.view) || !util.isAttempt(msg.attempt)) {
+      this.warn(failed(`repair_status from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
       return
     }
     if (this.state !== LEADER) {
@@ -729,9 +734,11 @@ class RepairEngine extends MonsterEngine {
     })
   }
 
-  // Direct Target -> Survivor logical bft_log read (signed by Target, hash-chain verified by Target!)
+  // Direct Target -> Survivor logical bft_log read (authenticated by signed raw RPC frame!)
   _onRepairReadDb1Log(msg) {
-    if (!util.isCid(msg.cid) || !msg.session) {
+    if (!util.isCid(msg.cid) || !msg.session || !util.isNonNegSeq(msg.toSeq) ||
+        !Number.isSafeInteger(msg.maxEntries) || msg.maxEntries < 1 ||
+        !Number.isSafeInteger(msg.maxBytes) || msg.maxBytes < 1) {
       this.warn(failed(`repair_read_db1_log from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
       return
     }
@@ -741,12 +748,7 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (msg.from !== local.session.target) {
-      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db1_log caller', Err.SIG_INVALID))
-      return
-    }
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyRepairReadDb1Log(msg.session, msg.toSeq, msg.maxEntries, msg.maxBytes, msg.sig, pk)) {
-      this._repairErr(msg.from, msg.cid, failed('invalid repair_read_db1_log signature', Err.SIG_INVALID))
+      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db1_log caller', Err.RPC_ILLEGAL))
       return
     }
     try {
@@ -759,9 +761,9 @@ class RepairEngine extends MonsterEngine {
     }
   }
 
-  // Direct Target -> Agreeing Donor DB2 group read (signed by Target!)
+  // Direct Target -> Agreeing Donor DB2 group read (authenticated by signed raw RPC frame!)
   _onRepairReadDb2(msg) {
-    if (!util.isCid(msg.cid) || !msg.session) {
+    if (!util.isCid(msg.cid) || !msg.session || !Number.isSafeInteger(msg.group) || msg.group < 0) {
       this.warn(failed(`repair_read_db2 from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
       return
     }
@@ -771,12 +773,7 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (msg.from !== local.session.target) {
-      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db2 caller', Err.SIG_INVALID))
-      return
-    }
-    const pk = this.pubKeys.get(msg.from)
-    if (!C.verifyRepairReadDb2(msg.session, msg.group, msg.sig, pk)) {
-      this._repairErr(msg.from, msg.cid, failed('invalid repair_read_db2 signature', Err.SIG_INVALID))
+      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db2 caller', Err.RPC_ILLEGAL))
       return
     }
     try {
@@ -794,16 +791,26 @@ class RepairEngine extends MonsterEngine {
     }
     if (this.state !== LEADER || !this.donor || !utilr.sameSession(this.donor.session, msg.session)) {
       this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
+      // P-2: If this is a retry of a blank-disk repair_installed in our current view, still advance view.
+      if (msg.blankDisk === true && this.state === LEADER && msg.from === msg.session.target &&
+          util.isView(msg.session.view) && msg.session.view === this.view) {
+        this.broadcast({
+          type: 'repair_release',
+          cid: this.nextRpcCid(),
+          session: msg.session,
+          advanceView: this.view,
+        })
+        this.triggerVoluntaryViewAdvance(this.view)
+      }
       return
     }
-    const pk = this.pubKeys.get(msg.from)
-    if (msg.from !== this.donor.session.target ||
-        !C.verifyRepairControl('repair_installed', msg.session, msg.sig, pk)) {
-      this._repairErr(msg.from, msg.cid, failed('invalid repair_installed signature', Err.SIG_INVALID))
+    if (msg.from !== this.donor.session.target) {
+      this._repairErr(msg.from, msg.cid, failed('unauthorized repair_installed caller', Err.RPC_ILLEGAL))
       return
     }
-    this._endDonorSession(true)
+    const advanceView = msg.blankDisk === true ? this.donor.session.view : null
     this.send(msg.from, { type: 'repair_ack', cid: msg.cid })
+    this._endDonorSession(true, advanceView)
   }
 
   _onRepairCancel(msg) {
@@ -814,10 +821,8 @@ class RepairEngine extends MonsterEngine {
     if (this.state !== LEADER || !this.donor || !utilr.sameAttempt(this.donor.session, msg.session)) {
       return
     }
-    const pk = this.pubKeys.get(msg.from)
-    if (msg.from !== this.donor.session.target ||
-        !C.verifyRepairControl('repair_cancel', msg.session, msg.sig, pk)) {
-      this.warn(failed(`invalid repair_cancel signature from ${msg.from}`, Err.SIG_INVALID))
+    if (msg.from !== this.donor.session.target) {
+      this.warn(failed(`unauthorized repair_cancel from ${msg.from}`, Err.RPC_ILLEGAL))
       return
     }
     this._endDonorSession(false)
@@ -828,13 +833,16 @@ class RepairEngine extends MonsterEngine {
       this.warn(failed(`repair_release from ${msg.from} missing session`, Err.RPC_ILLEGAL))
       return
     }
-    const pk = this.pubKeys.get(msg.from)
-    if (msg.from !== msg.session.leader ||
-        !C.verifyRepairControl('repair_release', msg.session, msg.sig, pk)) {
-      this.warn(failed(`invalid repair_release signature from ${msg.from}`, Err.SIG_INVALID))
+    if (msg.from !== msg.session.leader) {
+      this.warn(failed(`unauthorized repair_release from ${msg.from}`, Err.RPC_ILLEGAL))
       return
     }
     this._releaseLocal(msg.session)
+    // P-2 Option A: Coordinated voluntary view rotation v -> v + 1 after a blank-disk repair!
+    if (util.isView(msg.advanceView) && msg.advanceView === this.view &&
+        msg.from === util.leaderOf(this.nodes, this.view)) {
+      this.triggerVoluntaryViewAdvance(msg.advanceView)
+    }
   }
 
   _onRepairNominee(msg) {

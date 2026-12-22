@@ -107,7 +107,8 @@ class MonsterEngine extends BftEngine {
     this.pendingApply = null
     this.commands = [] // leader queue: { to, clientId?, cid?, items, scrub?, replied }
     this.leaderRequest = null // { view, seq, request }
-    this.forwarded = new Map() // cid -> { clientId, items, submittedCommitSeq, timer }
+    this.forwarded = new Map() // cid -> { clientId, items, leader, view, submittedCommitSeq, timer }
+    this._consumedForwardSeqs = new Set() // cmdSeqs already settled via forward_ack (prevents C-5 replay)
     this._commitMeta = new Map() // seq -> { syncQc, disagree }
     this.draining = false
     this.drainRequests = []
@@ -215,6 +216,9 @@ class MonsterEngine extends BftEngine {
     }
     this.appliedSeq = seq
     this.appliedEntryHash = Buffer.from(entryHash)
+    for (const consumed of this._consumedForwardSeqs) {
+      if (consumed <= seq) { this._consumedForwardSeqs.delete(consumed) }
+    }
   }
 
   // --- Overridable Layer 3 (RepairEngine) Hooks ---
@@ -449,7 +453,14 @@ class MonsterEngine extends BftEngine {
 
   onNoQuorum(proof) {
     if (this.stopped || this.fatalError) { return }
-    this._persistRepairState(Err.REPAIR_NO_QUORUM)
+    this._rollbackStagedIfAny()
+    // P-7: Only permanently persist REPAIR_NO_QUORUM on disk when conflicts >= b+1 (2Q-N).
+    // On asymmetric UpRight tiers (b > c, e.g. N=5 Q=4), c+1 <= conflicts < b+1 halts
+    // transiently without permanently bricking all honest disks so replacing 1 host recovers.
+    const conflicts = C.noQuorumConflictCount(proof, this.pubKeys, this.quorum)
+    if (conflicts >= 2 * this.quorum - this.nodes.length) {
+      this._persistRepairState(Err.REPAIR_NO_QUORUM)
+    }
     const disagree = proof.votes.map(([id]) => id).sort()
     this.host.emitEvent('sync', {
       cmdSeq: proof.seq,
@@ -795,13 +806,11 @@ class MonsterEngine extends BftEngine {
       this.host.clientReply(request.clientId, err, payload)
     } else if (err) {
       const wireErr = wire.errorToWire(err, false)
-      const sig = C.signForwardErr(request.cid, this.view, wireErr.code, this.secretKey)
       this.send(request.to, {
         type: 'forward_err',
         cid: request.cid,
         view: this.view,
         error: wireErr,
-        sig,
       })
     } else {
       this.send(request.to, {
@@ -857,6 +866,8 @@ class MonsterEngine extends BftEngine {
     this.forwarded.set(cid, {
       clientId,
       items: items.map((b) => Buffer.from(util.asBuffer(b))),
+      leader: this.leader,
+      view: this.view,
       submittedCommitSeq: this.commitSeq,
       timer,
     })
@@ -916,8 +927,9 @@ class MonsterEngine extends BftEngine {
     const pending = this.forwarded.get(msg.cid)
     if (!pending) { return }
 
-    // Cryptographically verify SyncQC + freshness (> submittedCommitSeq) + exact items + outcomes!
+    // Cryptographically verify SyncQC + freshness (> submittedCommitSeq, not reused) + exact items + outcomes!
     if (!util.isNonNegSeq(msg.cmdSeq) || msg.cmdSeq <= pending.submittedCommitSeq ||
+        this._consumedForwardSeqs.has(msg.cmdSeq) ||
         !util.isView(msg.entryView) ||
         !util.isHash(msg.prevHash) || !util.isHash(msg.prevDigest) ||
         !util.isHash(msg.patchsetHash) ||
@@ -952,6 +964,7 @@ class MonsterEngine extends BftEngine {
     }
 
     this.forwarded.delete(msg.cid)
+    this._consumedForwardSeqs.add(msg.cmdSeq)
     this.executor.cancel(pending.timer)
     const clientSyncQc = {
       ...msg.syncQc,
@@ -965,6 +978,9 @@ class MonsterEngine extends BftEngine {
       results: msg.results,
       syncQc: clientSyncQc,
     })
+    if (msg.syncQc.seq > this.commitSeq) {
+      this._tryApplyCommitQc(msg.syncQc, msg.from)
+    }
   }
 
   _onForwardErr(msg) {
@@ -978,12 +994,9 @@ class MonsterEngine extends BftEngine {
       this.warn(failure(`forward_err from ${msg.from} view is illegal`, Err.RPC_ILLEGAL))
       return
     }
-    // Only accept signed forward_err from the view leader (prevents spoofed abort errors!).
-    const pk = this.pubKeys.get(msg.from)
-    const errCode = msg.error?.code ?? null
-    if ((msg.from !== this.leader && msg.from !== util.leaderOf(this.nodes, msg.view)) ||
-        !C.verifyForwardErr(msg.cid, msg.view, errCode, msg.sig, pk)) {
-      this.warn(failure(`invalid forward_err signature from ${msg.from}`, Err.SIG_INVALID))
+    // C-4: Only accept forward_err from the exact leader and view we forwarded this request to!
+    if (msg.from !== pending.leader || msg.view !== pending.view) {
+      this.warn(failure(`forward_err from non-target peer ${msg.from} for view ${msg.view}`, Err.RPC_ILLEGAL))
       return
     }
     this.forwarded.delete(msg.cid)

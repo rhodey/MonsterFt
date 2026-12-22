@@ -4,7 +4,6 @@ import os from 'node:os'
 import path from 'node:path'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
-import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
 import { MonsterEngine } from '../src2/monster.js'
 
@@ -18,6 +17,8 @@ function makeCluster(n, applyFn, opts = {}) {
     peers[id] = kp.publicKey
     keys.set(id, kp)
   }
+  const { pubKeys } = C.normalizePeers(peers)
+  const cid = C.clusterId(pubKeys)
   const nodes = new Map()
   let intercept = null
 
@@ -25,11 +26,16 @@ function makeCluster(n, applyFn, opts = {}) {
     const target = nodes.get(to)
     if (!target) { return }
     if (intercept) {
-      const msg = wire.decodeFrame(frame)
+      const msg = C.decodeSignedFrame(frame, pubKeys)
       const res = intercept(from, to, msg)
       if (res === false) { return }
+      if (Buffer.isBuffer(res)) {
+        setImmediate(() => target.onReceive(res))
+        return
+      }
       if (res && typeof res === 'object') {
-        setImmediate(() => target.onReceive(wire.encodeFrame(res)))
+        const signer = res.from ?? from
+        setImmediate(() => target.onReceive(C.encodeSignedFrame(res, keys.get(signer).secretKey, cid)))
         return
       }
     }
@@ -55,6 +61,9 @@ function makeCluster(n, applyFn, opts = {}) {
 
   return {
     peers,
+    pubKeys,
+    cid,
+    keys,
     nodes,
     setIntercept(fn) { intercept = fn },
     async openAll() {
@@ -175,7 +184,7 @@ test('client-proof: replica rejects Byzantine leader tampered forward_ack SyncQC
   }
 })
 
-test('client-proof: rejects stale SyncQC replay on _onForwardAck (C10) and unsigned/spoofed forward_err (C8)', async (t) => {
+test('client-proof: rejects stale SyncQC replay (C10), spoofed/non-leader forward_err (C-4/P-4), and duplicate cmdSeq settlement (C-5)', async (t) => {
   const cluster = makeCluster(4, batchApply, { appendTimeout: 400 })
   try {
     await cluster.openAll()
@@ -205,23 +214,44 @@ test('client-proof: rejects stale SyncQC replay on _onForwardAck (C10) and unsig
     }
     t.equal(n1.commitSeq >= 1n, true, 'n1 observed commitSeq >= 1')
 
-    // Attack 1 (C10): On the next forwarded append, Byzantine leader replays seq 1's valid SyncQC with the new cid!
-    // Attack 2 (C8): Also inject an unsigned/spoofed forward_err for the new cid!
+    // Attack 1 (P-4): Tampered raw-frame forward_err -> rejected with SIG_INVALID!
+    // Attack 2 (C-4): Validly signed forward_err from NON-LEADER n3 (and wrong-view from n0) -> rejected with RPC_ILLEGAL!
+    // Attack 3 (C10): Leader replays seq 1's valid SyncQC with the new cid -> rejected with QC_INVALID!
     cluster.setIntercept((from, to, msg) => {
       if (from === 'n1' && to === 'n0' && msg.type === 'forward') {
         setImmediate(() => {
-          n1.onReceive(wire.encodeFrame({
+          const badSigFrame = C.encodeSignedFrame({
             type: 'forward_err',
             from: 'n0',
             cid: msg.cid,
             view: 0n,
-            code: Err.NOT_LEADER,
-            message: 'spoofed unsigned error',
-          }))
-          n1.onReceive(wire.encodeFrame({
+            error: { code: Err.NOT_LEADER, message: 'spoofed' },
+          }, cluster.keys.get('n3').secretKey, cluster.cid)
+          n1.onReceive(badSigFrame)
+
+          // C-4: Validly signed by non-leader n3
+          n1.onReceive(C.encodeSignedFrame({
+            type: 'forward_err',
+            from: 'n3',
+            cid: msg.cid,
+            view: 0n,
+            error: { code: Err.NOT_LEADER, message: 'non-leader error' },
+          }, cluster.keys.get('n3').secretKey, cluster.cid))
+
+          // C-4: Validly signed by leader n0 with wrong view
+          n1.onReceive(C.encodeSignedFrame({
+            type: 'forward_err',
+            from: 'n0',
+            cid: msg.cid,
+            view: 5n,
+            error: { code: Err.NOT_LEADER, message: 'wrong-view error' },
+          }, cluster.keys.get('n0').secretKey, cluster.cid))
+
+          // C10: Stale SyncQC replay (cmdSeq <= submittedCommitSeq)
+          n1.onReceive(C.encodeSignedFrame({
             ...savedAck,
             cid: msg.cid,
-          }))
+          }, cluster.keys.get('n0').secretKey, cluster.cid))
         })
         return false
       }
@@ -234,9 +264,52 @@ test('client-proof: rejects stale SyncQC replay on _onForwardAck (C10) and unsig
     } catch (err) {
       replayErr = err
     }
-    t.equal(replayErr?.code, Err.APPEND_TIMEOUT, 'replica rejected BOTH unsigned forward_err AND replayed stale SyncQC')
-    t.equal(warns.some((w) => w.code === Err.SIG_INVALID), true, 'unsigned forward_err emitted SIG_INVALID (C8)')
+    t.equal(replayErr?.code, Err.APPEND_TIMEOUT, 'replica rejected spoofed/non-leader forward_err AND replayed stale SyncQC')
+    t.equal(warns.some((w) => w.code === Err.SIG_INVALID), true, 'P-4: tampered-frame forward_err emitted SIG_INVALID')
+    t.equal(warns.filter((w) => w.code === Err.RPC_ILLEGAL).length >= 2, true, 'C-4: non-leader and wrong-view forward_err emitted RPC_ILLEGAL')
     t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'stale cmdSeq <= submittedCommitSeq emitted QC_INVALID (C10)')
+  } finally {
+    await cluster.closeAll()
+  }
+})
+
+test('client-proof: C-5 concurrent identical forwarded appends cannot reuse the same cmdSeq SyncQC', async (t) => {
+  const cluster = makeCluster(4, batchApply, { appendTimeout: 400 })
+  try {
+    await cluster.openAll()
+    await cluster.nodes.get('n0').awaitLeader(true)
+    const n1 = cluster.nodes.get('n1')
+    await n1.awaitLeader(true)
+    const warns = []
+    n1.on('warn', (err) => warns.push(err))
+
+    const dupItem = Buffer.from(JSON.stringify({ id: 60, name: 'dup' }))
+    const fwdCids = []
+    let firstAck = null
+    cluster.setIntercept((from, to, msg) => {
+      if (from === 'n1' && to === 'n0' && msg.type === 'forward') {
+        fwdCids.push(msg.cid)
+        if (fwdCids.length === 2) { return false } // drop 2nd forward so leader only runs 1st!
+      }
+      if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !firstAck) {
+        firstAck = msg
+        // Replay the exact same cmdSeq SyncQC onto the 2nd pending forward cid AFTER cid1 delivers!
+        setTimeout(() => {
+          if (fwdCids.length >= 2) {
+            n1.onReceive(C.encodeSignedFrame({ ...firstAck, cid: fwdCids[1] }, cluster.keys.get('n0').secretKey, cluster.cid))
+          }
+        }, 15)
+      }
+      return true
+    })
+
+    const pA = n1.append(dupItem)
+    const pB = n1.append(dupItem)
+    const [resA, resB] = await Promise.allSettled([pA, pB])
+    t.equal(resA.status, 'fulfilled', 'C-5: first concurrent append succeeded legitimately')
+    t.equal(resB.status, 'rejected', 'C-5: second concurrent append rejected (did NOT reuse same cmdSeq SyncQC!)')
+    t.equal(resB.reason?.code, Err.APPEND_TIMEOUT, 'C-5: second append timed out safely instead of double-settling')
+    t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'C-5: reused cmdSeq emitted QC_INVALID')
   } finally {
     await cluster.closeAll()
   }

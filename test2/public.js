@@ -5,7 +5,6 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'tape'
 import * as api from '../src2/index.js'
 import * as C from '../src2/crypto.js'
-import * as wire from '../src2/wire.js'
 import { ApplyRunner } from '../src2/apply.js'
 import { decodeEntry } from '../src2/monster.js'
 import { ProtocolStore, randomGeneration, databasePaths } from '../src2/storage.js'
@@ -235,15 +234,21 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
 
   try {
     await node.open()
+    const cid = C.clusterId(C.normalizePeers(peers).pubKeys)
 
-    // 1. Valid XXH3-128 checksum wrapping truncated/invalid MessagePack payload -> warn(FRAME_CORRUPT), NO crash!
+    // 1. Corrupt MessagePack payload after 64-byte signature slot -> warn(FRAME_CORRUPT), NO crash!
     const badPayload = Buffer.from([0xc4, 0x05, 0x01]) // bin8 declaring 5 bytes, only 1 present
-    const badFrame = Buffer.concat([wire.checksum(badPayload), badPayload])
+    const badFrame = Buffer.concat([Buffer.alloc(64, 0xaa), badPayload])
     node.onReceive(badFrame)
 
-    // 2. Valid framed MessagePack with unknown RPC type and malformed propose -> warn(RPC_ILLEGAL), NO crash!
-    node.onReceive(wire.encodeFrame({ from: 'n1', type: 'not_a_real_rpc' }))
-    node.onReceive(wire.encodeFrame({ from: 'n1', type: 'propose', view: 'bad' }))
+    // 2. P-4: Valid MessagePack frame with tampered Ed25519 signature -> warn(SIG_INVALID), NO crash!
+    const tamperedFrame = C.encodeSignedFrame({ from: 'n1', type: 'heartbeat', view: 0n, commitSeq: 0n }, kps[1].secretKey, cid)
+    tamperedFrame[0] ^= 0xff
+    node.onReceive(tamperedFrame)
+
+    // 3. Valid signed raw frames with unknown RPC type and malformed propose -> warn(RPC_ILLEGAL), NO crash!
+    node.onReceive(C.encodeSignedFrame({ from: 'n1', type: 'not_a_real_rpc' }, kps[1].secretKey, cid))
+    node.onReceive(C.encodeSignedFrame({ from: 'n1', type: 'propose', view: 'bad' }, kps[1].secretKey, cid))
 
     // Flush queued turns.
     await new Promise((r) => setTimeout(r, 30))
@@ -251,6 +256,7 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
     t.equal(errors.length, 0, 'bad network frames never cause fatal error')
     t.equal(node.isOpen, true, 'node stays open after bad network frames')
     t.equal(warnings.some((w) => w.code === api.ErrorCodes.FRAME_CORRUPT), true, 'invalid msgpack frame emitted warn(FRAME_CORRUPT)')
+    t.equal(warnings.some((w) => w.code === api.ErrorCodes.SIG_INVALID), true, 'P-4: tampered frame signature emitted warn(SIG_INVALID)')
     t.equal(
       warnings.filter((w) => w.code === api.ErrorCodes.RPC_ILLEGAL).length >= 2,
       true,
@@ -320,6 +326,21 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
       t.equal(metaErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'invalid stored repair_state classifies as startup REPAIR_CORRUPT')
       t.equal(reopened2.repairNeeded, true, 'invalid stored repair_state sets repairNeeded = true')
       await reopened2.close().catch(() => {})
+
+      // 7. C-2b: Opening with firstEver=false over 0-byte DB1/DB2 files fails closed with REPAIR_CORRUPT!
+      const zeroPath = path.join(dir2, 'zero.db')
+      fs.writeFileSync(databasePaths(zeroPath).db1, Buffer.alloc(0))
+      fs.writeFileSync(databasePaths(zeroPath).db2, Buffer.alloc(0))
+      const zeroNode = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, zeroPath, () => {}, {
+        firstEver: false,
+        walCheckpoint: false,
+      })
+      zeroNode.on('error', () => {})
+      let zeroErr = null
+      try { await zeroNode.open() } catch (err) { zeroErr = err }
+      t.equal(zeroErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'C-2b: 0-byte DB1/DB2 with firstEver=false fails closed with REPAIR_CORRUPT')
+      t.equal(zeroNode.repairNeeded, true, 'C-2b: 0-byte DB1/DB2 sets repairNeeded = true')
+      await zeroNode.close().catch(() => {})
     } finally {
       await node2.close().catch(() => {})
       fs.rmSync(dir2, { recursive: true, force: true })

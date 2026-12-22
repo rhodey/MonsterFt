@@ -6,7 +6,6 @@ import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
-import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
 import { databasePaths } from '../src2/storage.js'
 
@@ -43,15 +42,34 @@ function makeRepairCluster(n, opts = {}) {
     peers[id] = kp.publicKey
     keys.set(id, kp)
   }
+  const { pubKeys } = C.normalizePeers(peers)
+  const cid = C.clusterId(pubKeys)
   const nodes = new Map()
   const dropped = new Set()
   let onMessage = null
+  let intercept = null
 
   const send = (from) => (to, frame) => {
     if (dropped.has(from) || dropped.has(to)) { return }
     const target = nodes.get(to)
     if (!target) { return }
-    if (onMessage) { onMessage(from, to, wire.decodeFrame(frame)) }
+    if (onMessage || intercept) {
+      const msg = C.decodeSignedFrame(frame, pubKeys)
+      if (onMessage) { onMessage(from, to, msg) }
+      if (intercept) {
+        const res = intercept(from, to, msg, frame)
+        if (res === false) { return }
+        if (typeof res === 'number') {
+          setTimeout(() => target.onReceive(frame), res)
+          return
+        }
+        if (res && typeof res === 'object') {
+          const signer = res.from ?? from
+          setImmediate(() => target.onReceive(C.encodeSignedFrame(res, keys.get(signer).secretKey, cid)))
+          return
+        }
+      }
+    }
     setImmediate(() => target.onReceive(frame))
   }
 
@@ -92,10 +110,13 @@ function makeRepairCluster(n, opts = {}) {
   return {
     dir,
     peers,
+    pubKeys,
+    cid,
     keys,
     nodes,
     dropped,
     setOnMessage(fn) { onMessage = fn },
+    setIntercept(fn) { intercept = fn },
     createNode,
     async openAll() { await Promise.all([...nodes.values()].map((n) => n.open())) },
     async closeAll() {
@@ -181,16 +202,27 @@ test('repair-engine: blank-disk recovery succeeds via logical DB1 reconstruction
     t.ok(seenManifest.signers.length >= 2, 'manifestQc carries >= f+1 compact signers')
     t.equal(seenManifest.signers.every((s) => Array.isArray(s.diffs) && s.diffs.length === 0), true, 'agreeing signers carry empty diffs[]')
 
-    // Reopen repaired n3 and commit another write to verify seamless catch-up + rejoin!
+    // P-2: Reopen repaired blank-disk n3 on the healthy cluster -> voluntary view bump (0 -> 1)
+    // rotates cluster to view 1 so n3 (timeout_view=0) immediately becomes an active voting REPLICA!
     await repairedN3.open()
-    await leader.append(Buffer.from(JSON.stringify({ k: 6, v: 'post-repair' })))
+    await repairedN3.awaitLeader(true)
+    t.ok(repairedN3.view >= 1n, `P-2: blank-disk repair triggered voluntary view advance to view ${repairedN3.view}`)
+    t.ok(repairedN3.state === 'replica' || repairedN3.state === 'leader', `P-2: repaired n3 is active ${repairedN3.state} (not wedged in view_change!)`)
 
-    const synced = await waitUntil(() => repairedN3.engine.appliedSeq === leader.engine.appliedSeq)
+    await repairedN3.append(Buffer.from(JSON.stringify({ k: 6, v: 'post-repair' })))
+    const activeLeader = [...cluster.nodes.values()].find((n) => n.state === 'leader') ?? leader
+    const synced = await waitUntil(() => repairedN3.engine.appliedSeq === activeLeader.engine.appliedSeq)
     t.equal(synced, true, 'repaired n3 rejoined and caught up to post-repair writes')
 
-    const rowsN0 = leader.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    // Prove repaired n3 is actively voting in quorum Q=3: isolate one peer (n2) and commit k=7!
+    cluster.dropped.add('n2')
+    const [seq7, val7] = await repairedN3.append(Buffer.from(JSON.stringify({ k: 7, v: 'n3-voted' })))
+    t.equal(val7, '7:n3-voted', `P-2: repaired n3 actively voted in Q=3 commit (seq ${seq7}) with n2 offline!`)
+    cluster.dropped.delete('n2')
+
+    const rowsLdr = activeLeader.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     const rowsN3 = repairedN3.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
-    t.deepEqual(rowsN3, rowsN0, 'repaired n3 DB2 matches leader bit-for-bit across all 6 rows')
+    t.deepEqual(rowsN3, rowsLdr, 'repaired n3 DB2 matches leader bit-for-bit across all 7 rows')
 
     // Verify repaired n3's rebuilt DB1 is pristine (not bloated like n2)!
     const pc3 = Number(repairedN3.store.db.prepare('PRAGMA page_count').get().page_count)
@@ -337,19 +369,152 @@ test('repair-engine: self-verifiable repair_nominee fences dissenting survivor w
       rpcTimeout: 250,
       deadline: Date.now() + 10_000,
     })
+    t.equal(n2.isOpen, true, 'C-1: dissenting survivor n2 stays online until n3 opens and sends repair_installed')
+    await repairedN3.open()
 
     const n2Err = await Promise.race([n2ErrPromise, sleep(2_000).then(() => null)])
-    t.ok(capturedNominee !== null, 'C3/C17: leader sent self-verifiable repair_nominee to dissenting survivor n2')
+    t.ok(capturedNominee !== null, 'C3/C17: leader sent self-verifiable repair_nominee to dissenting survivor n2 after repair_installed')
     t.equal(n2Err?.code, Err.REPAIR_OUTSIDE, 'C3/C17: dissenting survivor n2 verified repair_nominee and self-fenced with REPAIR_OUTSIDE')
     t.equal(n2.repairNeeded, true, 'dissenting survivor n2 marked repairNeeded')
 
     // Now spoof/replay that exact valid repair_nominee to honest matching survivor n1 -> MUST be ignored!
     const n1 = cluster.nodes.get('n1')
-    n1.onReceive(wire.encodeFrame(capturedNominee))
+    n1.onReceive(C.encodeSignedFrame(capturedNominee, cluster.keys.get('n0').secretKey, cluster.cid))
     await sleep(60)
     t.equal(n1.isOpen, true, 'C3: honest matching survivor n1 ignored spoofed repair_nominee and stayed open!')
     t.equal(n1.repairNeeded, false, 'honest n1 was NOT falsely fenced')
   } finally {
     await cluster.closeAll()
+  }
+})
+
+test('repair-engine: C-1 dissenting leader finishes target repair before self-fencing; C-6 RepairTarget breaks out of stale ex-leader trap', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+  // 1. C-1: Corrupt a cold DB2 byte on the LEADER n0 (not a follower!) during n3's blank-disk repair!
+  const c1 = makeRepairCluster(4, { repairPages: 4 })
+  try {
+    await c1.openAll()
+    const leader = c1.nodes.get('n0')
+    await leader.awaitLeader(true)
+    for (let i = 1; i <= 4; i++) {
+      await leader.append(Buffer.from(JSON.stringify({ k: i, v: `ldr-${i}-${'Y'.repeat(500)}` })))
+    }
+    t.equal(await waitUntil(() => [...c1.nodes.values()].every((n) => n.engine.appliedSeq === 4n)), true, 'C-1: all 4 synced to seq 4')
+
+    // Silently flip a cold DB2 byte on LEADER n0!
+    leader.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    const n0Db2 = databasePaths(leader.databasePath).db2
+    const raw0 = fs.readFileSync(n0Db2)
+    const off0 = raw0.indexOf(Buffer.from('ldr-1-YYYY'))
+    t.ok(off0 !== -1, 'C-1: found cold payload on leader n0 DB2')
+    const fd0 = fs.openSync(n0Db2, 'r+')
+    try {
+      fs.writeSync(fd0, Buffer.from([raw0[off0 + 8] ^ 0xff]), 0, 1, off0 + 8)
+      fs.fsyncSync(fd0)
+    } finally {
+      fs.closeSync(fd0)
+    }
+    leader.applyRunner.db.exec('PRAGMA shrink_memory')
+
+    let leaderFencedBeforeInstalled = false
+    let installedSent = false
+    c1.setOnMessage((from, _to, msg) => {
+      if (from === 'n3' && msg.type === 'repair_installed') { installedSent = true }
+    })
+    const n0ErrPromise = new Promise((resolve) => leader.once('error', (err) => {
+      if (!installedSent) { leaderFencedBeforeInstalled = true }
+      resolve(err)
+    }))
+
+    // Wipe n3 and repair n3 while leader n0 has the cold bit-flip!
+    const oldN3 = c1.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    const repairedN3 = c1.createNode('n3', { firstEver: false })
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    t.equal(leader.isOpen, true, 'C-1: dissenting leader n0 stayed open throughout entire repair()!')
+    t.equal(leaderFencedBeforeInstalled, false, 'C-1: dissenting leader n0 did NOT self-fence before n3 sent repair_installed!')
+
+    // Reopen repaired n3 -> sends repair_installed -> dissenting leader n0 NOW self-fences and cluster elects n1!
+    await repairedN3.open()
+    const n0Err = await Promise.race([n0ErrPromise, sleep(2_000).then(() => null)])
+    t.equal(n0Err?.code, Err.REPAIR_OUTSIDE, 'C-1: dissenting leader n0 self-fenced with REPAIR_OUTSIDE after repair_installed')
+    t.equal(leader.repairNeeded, true, 'C-1: dissenting leader n0 marked repairNeeded')
+
+    await repairedN3.awaitLeader(true)
+    const [, vOk] = await repairedN3.append(Buffer.from(JSON.stringify({ k: 5, v: 'healthy-after-c1' })))
+    t.equal(vOk, '5:healthy-after-c1', 'C-1: cluster {n1, n2, n3} stayed healthy and served writes after dissenting leader fenced!')
+  } finally {
+    await c1.closeAll()
+  }
+
+  // 2. C-6: RepairTarget discovers higher view despite instant stale ex-leader n0 replying with genuine view-0 commitQc
+  //         while honest view-1 peers {n1, n2} have 60ms latency!
+  const c6 = makeRepairCluster(4, { repairPages: 4, viewTimeout: 300 })
+  try {
+    await c6.openAll()
+    await c6.nodes.get('n0').awaitLeader(true)
+    await c6.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'v0' })))
+    t.equal(await waitUntil(() => [...c6.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'C-6: all 4 synced seq 1')
+    const staleView0Qc = c6.nodes.get('n0').engine.commitQc
+
+    // Briefly isolate n0 so {n1, n2, n3} rotate cleanly to view 1 (leader n1), then reconnect n0 so Q=3 survivors exist!
+    c6.dropped.add('n0')
+    t.equal(await waitUntil(() => c6.nodes.get('n1').state === 'leader' && c6.nodes.get('n1').commitView >= 1n), true, 'C-6: n1 became view 1 leader')
+    await c6.nodes.get('n1').append(Buffer.from(JSON.stringify({ k: 2, v: 'v1' })))
+    c6.dropped.delete('n0')
+    t.equal(await waitUntil(() => [...c6.nodes.values()].every((n) => n.engine.appliedSeq === 3n)), true, 'C-6: all 4 synced view 1 seq 3')
+
+    // Wipe n3; have n0 reply INSTANTLY to repair_discover with stale view=0 + genuine staleView0Qc,
+    // while honest {n1, n2} reply after 60ms delay -> C-6 waits for >= b+1 replies, picks real view 1 leader n1!
+    const oldN3 = c6.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    let staleReplies = 0
+    c6.setIntercept((from, to, msg) => {
+      if (from === 'n0' && to === 'n3' && msg.type === 'repair_ack' && msg.view !== undefined && msg.accepted === undefined) {
+        staleReplies++
+        return { type: 'repair_ack', from: 'n0', cid: msg.cid, view: 0n, commitQc: staleView0Qc, timeoutQc: null }
+      }
+      if ((from === 'n1' || from === 'n2') && to === 'n3' && msg.type === 'repair_ack' && msg.view !== undefined && msg.accepted === undefined) {
+        return 60
+      }
+      return true
+    })
+
+    const repairedN3 = c6.createNode('n3', { firstEver: false })
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 250,
+      deadline: Date.now() + 10_000,
+    })
+    c6.setIntercept(null)
+    t.ok(staleReplies >= 1, 'C-6: stale ex-leader n0 delivered instant view-0 discover reply')
+    await repairedN3.open()
+    const rows = repairedN3.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 'v0' }, { k: 2, v: 'v1' }], 'C-6: RepairTarget bypassed instant stale ex-leader n0 and repaired cleanly from view 1 leader n1!')
+  } finally {
+    await c6.closeAll()
   }
 })

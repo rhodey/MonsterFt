@@ -65,15 +65,14 @@ test('bft view-change: uncommitted PrepareQC (locked highQC) is preserved and co
     const h1 = C.entryHash(1n, 0n, prevHash, prevDigest, payload)
 
     // Craft valid Propose + PrepareQC in view 0 and deliver to n1, n2, n3 while isolating n0 before commit.
-    const propSig = C.signPropose(0n, 1n, 0n, prevHash, prevDigest, h1, c.secrets.get('n0'))
     const propMsg = {
       type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
       prevHash, prevDigest, entry: payload, entryHash: h1,
-      parentQc: n0.engine.commitQc, newView: null, sig: propSig,
+      parentQc: n0.engine.commitQc, newView: null,
     }
     const sigMap = new Map()
     for (const id of ['n0', 'n1', 'n2']) {
-      sigMap.set(id, C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c.secrets.get(id)))
+      sigMap.set(id, C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c.secrets.get(id), c.cid))
     }
     const pqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h1, sigMap)
 
@@ -153,12 +152,11 @@ test('bft view-change: leader self-lock, restart persistence of lastTimeoutQc, s
       type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
       prevHash, prevDigest, entry: payload, entryHash: h1,
       parentQc: n0.engine.commitQc, newView: null,
-      sig: C.signPropose(0n, 1n, 0n, prevHash, prevDigest, h1, c1.secrets.get('n0')),
     }
     const pqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h1, new Map([
-      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n0'))],
-      ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n1'))],
-      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n2'))],
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n0'), c1.cid)],
+      ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n1'), c1.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n2'), c1.cid)],
     ]))
 
     // Deliver PrepareQC(0, 1, payload) ONLY to n1 (next leader), while n0, n2, n3 still have highQc at seq 0.
@@ -172,9 +170,9 @@ test('bft view-change: leader self-lock, restart persistence of lastTimeoutQc, s
     // Deliver TimeoutQC(0) signed by n0, n2, n3 (carrying highQc at seq 0, NOT seq 1) to n1!
     const lowQc = n0.engine.lockedQc
     const tqc = C.buildTimeoutQc(0n, [
-      ['n0', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n0'))],
-      ['n2', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n2'))],
-      ['n3', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n3'))],
+      ['n0', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n0'), c1.cid)],
+      ['n2', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n2'), c1.cid)],
+      ['n3', C.highQcRef(lowQc), C.signTimeoutVote(0n, lowQc, c1.secrets.get('n3'), c1.cid)],
     ], lowQc)
 
     c1.isolated.add('n0')
@@ -197,7 +195,6 @@ test('bft view-change: leader self-lock, restart persistence of lastTimeoutQc, s
       prevHash: n1.engine.log.get(1n).entryHash, prevDigest: Buffer.alloc(16),
       entry: Buffer.from('stale'), entryHash: C.entryHash(2n, 1n, n1.engine.log.get(1n).entryHash, Buffer.alloc(16), Buffer.from('stale')),
       parentQc: n1.engine.commitQc, newView: null,
-      sig: C.signPropose(1n, 2n, 1n, n1.engine.log.get(1n).entryHash, Buffer.alloc(16), C.entryHash(2n, 1n, n1.engine.log.get(1n).entryHash, Buffer.alloc(16), Buffer.from('stale')), c1.secrets.get('n1')),
     }
     n3.store.inTransaction(() => n3.executor.run(c1.now, () => n3.engine.onMessage(staleProp)))
     t.equal(n3.engine.state, 'view_change', 'C13: stale propose did NOT flip VIEW_CHANGE back to REPLICA')
@@ -254,7 +251,6 @@ test('bft view-change: leader self-lock, restart persistence of lastTimeoutQc, s
       type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 5n,
       prevHash, prevDigest, entry, entryHash: hBad,
       parentQc: n0.engine.commitQc, newView: null,
-      sig: C.signPropose(0n, 1n, 5n, prevHash, prevDigest, hBad, c3.secrets.get('n0')),
     }
     const beforeWarn = n1.events.filter((e) => e.type === 'warn').length
     n1.store.inTransaction(() => n1.executor.run(c3.now, () => n1.engine.onMessage(badEvProp)))
@@ -346,6 +342,119 @@ test('bft view-change: delayed Commit during active catchup defers cleanly (C14)
     t.equal(startErr?.code, 10002 /* LOG_CORRUPT */, 'C18: BftEngine rejects forged stored commit_qc with LOG_CORRUPT')
   } finally {
     c.close()
+  }
+  t.end()
+})
+
+test('bft view-change: P-3 timed-out replica ignores Prepare(v) & never signs SyncVote(v); C-3 lockQc unlocks replicas cleanly', (t) => {
+  // 1. P-3: Replica in VIEW_CHANGE (timeoutView === 0n) ignores Prepare(0, 1) so lockedQc and TimeoutVote(0) stay immutable!
+  const c1 = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c1.start()
+    const n0 = c1.instances.get('n0')
+    const n1 = c1.instances.get('n1')
+    const prevHash = n0.engine.log.get(0n).entryHash
+    const prevDigest = Buffer.alloc(16)
+    const entry = Buffer.from('late-prepare')
+    const h1 = C.entryHash(1n, 0n, prevHash, prevDigest, entry)
+    const pqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h1, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n0'), c1.cid)],
+      ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n1'), c1.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c1.secrets.get('n2'), c1.cid)],
+    ]))
+
+    let preparedCalls = 0
+    n1.engine.onPrepared = () => { preparedCalls += 1 }
+    n1.store.inTransaction(() => n1.executor.run(c1.now, () => {
+      n1.engine.onMessage({
+        type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+        prevHash, prevDigest, entry, entryHash: h1, parentQc: n0.engine.commitQc, newView: null,
+      })
+      n1.engine._triggerTimeout(0n)
+    }))
+    t.equal(n1.engine.log.state.timeoutView, 0n, 'P-3: n1 timed out of view 0')
+    t.equal(n1.engine.lockedQc.seq, 0n, 'P-3: lockedQc is seq 0 before late Prepare')
+    c1.queue.length = 0
+
+    n1.store.inTransaction(() => n1.executor.run(c1.now, () => {
+      n1.engine.onMessage({ type: 'prepare', from: 'n0', prepareQc: pqc })
+      n1.engine.submitSyncVote(0n, 1n, h1, null)
+    }))
+    t.equal(n1.engine.lockedQc.seq, 0n, 'P-3: late Prepare(0, 1) did NOT mutate lockedQc after timeout(0)')
+    t.equal(preparedCalls, 0, 'P-3: late Prepare(0, 1) did NOT fire onPrepared()')
+    t.equal(c1.queue.length, 0, 'P-3: timed-out replica did NOT emit SyncVote(0, 1)')
+  } finally {
+    c1.close()
+  }
+
+  // 2. C-3: Leader n2 holds higher lockedQc = PrepareQC(1, 1, H_A) while TimeoutQC(1).highQc = PrepareQC(0, 1, H_B).
+  // Leader attaches lockQc; honest replicas locked on PrepareQC(0, 1, H_B) unlock via bestQc = max(lockQc, highQc) and commit H_A!
+  const c2 = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c2.start()
+    const n0 = c2.instances.get('n0')
+    const n1 = c2.instances.get('n1')
+    const n2 = c2.instances.get('n2')
+    const n3 = c2.instances.get('n3')
+    const prevHash = n0.engine.log.get(0n).entryHash
+    const prevDigest = Buffer.alloc(16)
+    const entryB = Buffer.from('view0-val-B')
+    const entryA = Buffer.from('view1-val-A')
+    const hB = C.entryHash(1n, 0n, prevHash, prevDigest, entryB)
+    const hA = C.entryHash(1n, 1n, prevHash, prevDigest, entryA)
+
+    const pqcB = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, hB, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c2.secrets.get('n0'), c2.cid)],
+      ['n1', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c2.secrets.get('n1'), c2.cid)],
+      ['n3', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c2.secrets.get('n3'), c2.cid)],
+    ]))
+    const pqcA = C.buildPrepareQc(1n, 1n, prevHash, prevDigest, hA, new Map([
+      ['n1', C.signPrepareVote(1n, 1n, prevHash, prevDigest, hA, c2.secrets.get('n1'), c2.cid)],
+      ['n2', C.signPrepareVote(1n, 1n, prevHash, prevDigest, hA, c2.secrets.get('n2'), c2.cid)],
+      ['n3', C.signPrepareVote(1n, 1n, prevHash, prevDigest, hA, c2.secrets.get('n3'), c2.cid)],
+    ]))
+
+    // Lock n1 and n3 on PrepareQC(0, 1, H_B).
+    for (const inst of [n1, n3]) {
+      inst.store.inTransaction(() => inst.executor.run(c2.now, () => {
+        inst.engine.onMessage({
+          type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
+          prevHash, prevDigest, entry: entryB, entryHash: hB, parentQc: n0.engine.commitQc, newView: null,
+        })
+        inst.engine.onMessage({ type: 'prepare', from: 'n0', prepareQc: pqcB })
+      }))
+    }
+    // Lock n2 (view 2 leader) on PrepareQC(1, 1, H_A) with entryA in bft_log.
+    n2.store.inTransaction(() => n2.executor.run(c2.now, () => {
+      n2.engine.log.putEntry({ seq: 1n, entryView: 1n, prevHash, prevDigest, entry: entryA, entryHash: hA })
+      n2.engine.lockedQc = pqcA
+      n2.engine.log.saveState({ lockedQc: pqcA })
+    }))
+    c2.queue.length = 0
+
+    // TimeoutQC(1) from n0, n1, n3 carries highQc = pqcB (view 0 < n2's lockedQc view 1)!
+    const tqc1 = C.buildTimeoutQc(1n, [
+      ['n0', null, C.signTimeoutVote(1n, null, c2.secrets.get('n0'), c2.cid)],
+      ['n1', C.highQcRef(pqcB), C.signTimeoutVote(1n, pqcB, c2.secrets.get('n1'), c2.cid)],
+      ['n3', C.highQcRef(pqcB), C.signTimeoutVote(1n, pqcB, c2.secrets.get('n3'), c2.cid)],
+    ], pqcB)
+
+    c2.isolated.add('n0')
+    n2.store.inTransaction(() => n2.executor.run(c2.now, () => {
+      n2.engine.onMessage({
+        type: 'new_view', from: 'n1', view: 2n, timeoutQc: tqc1,
+        highEntry: { seq: 1n, entryView: 0n, prevHash, prevDigest, entry: entryB, entryHash: hB },
+      })
+    }))
+    c2.stepAll(50)
+    t.equal(n2.engine.commitSeq, 1n, 'C-3: view 2 leader n2 committed seq 1 without livelock')
+    t.equal(n2.engine.log.get(1n).entry.equals(entryA), true, 'C-3: n2 preserved its higher-view lockedQc entryA')
+    t.equal(n1.engine.commitSeq, 1n, 'C-3: n1 unlocked from pqcB via lockQc and committed entryA')
+    t.equal(n1.engine.log.get(1n).entry.equals(entryA), true, 'C-3: n1 converged on entryA')
+    t.equal(n3.engine.commitSeq, 1n, 'C-3: n3 unlocked from pqcB via lockQc and committed entryA')
+    t.equal(n3.engine.log.get(1n).entry.equals(entryA), true, 'C-3: n3 converged on entryA')
+  } finally {
+    c2.close()
   }
   t.end()
 })

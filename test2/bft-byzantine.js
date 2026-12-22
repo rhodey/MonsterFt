@@ -25,7 +25,6 @@ test('bft byzantine: equivocating leader cannot commit conflicting entries; repl
       type: 'propose', from: 'n0', view: 0n, seq: 1n, entryView: 0n,
       prevHash, prevDigest, entry, entryHash: h,
       parentQc: n0.engine.commitQc, newView: null,
-      sig: C.signPropose(0n, 1n, 0n, prevHash, prevDigest, h, c.secrets.get('n0')),
     })
 
     // Byzantine leader n0 sends fork-A to n1, and fork-B to n2 & n3!
@@ -42,8 +41,8 @@ test('bft byzantine: equivocating leader cannot commit conflicting entries; repl
 
     // Verify forged PrepareQC with only 2 signatures is ignored by n1.
     const twoSigs = new Map([
-      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c.secrets.get('n0'))],
-      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c.secrets.get('n2'))],
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c.secrets.get('n0'), c.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, hB, c.secrets.get('n2'), c.cid)],
     ])
     const badPqc = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, hB, twoSigs)
     n1.store.inTransaction(() => n1.executor.run(c.now, () => n1.engine.onMessage({ type: 'prepare', from: 'n0', prepareQc: badPqc })))
@@ -90,26 +89,13 @@ test('bft byzantine: tampered catchup_res and single-peer fake forgot are reject
     t.ok(req1, 'n3 sent catchup_req to n1')
     const cid1 = lagging.engine.catchup.cid
 
-    // 1a. Unsigned catchup_res(forgot: true) rejected with SIG_INVALID (C8)!
-    const warnsBefore = lagging.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.SIG_INVALID).length
+    // 1. Single Byzantine peer lying with forgot: true -> MUST NOT trigger onReplicationForgotten (needs b+1=2 peers)!
     lagging.store.inTransaction(() => {
       lagging.executor.run(c.now, () => lagging.engine.onMessage({
-        type: 'catchup_res', from: 'n1', cid: cid1, toSeq: 5n, entries: [], forgot: true,
+        type: 'catchup_res', from: 'n1', cid: cid1, entries: [], forgot: true,
       }))
     })
-    t.ok(
-      lagging.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.SIG_INVALID).length > warnsBefore,
-      'C8: unsigned catchup_res(forgot: true) rejected with SIG_INVALID',
-    )
-
-    // 1b. Single signed Byzantine peer lying with forgot: true -> MUST NOT trigger onReplicationForgotten (needs b+1=2 peers)!
-    lagging.store.inTransaction(() => {
-      lagging.executor.run(c.now, () => lagging.engine.onMessage({
-        type: 'catchup_res', from: 'n1', cid: cid1, toSeq: 5n, entries: [], forgot: true,
-        sig: C.signCatchupForgot(cid1, 5n, c.secrets.get('n1')),
-      }))
-    })
-    t.equal(forgotCalled, false, 'single signed Byzantine peer forgot=true does not halt replica')
+    t.equal(forgotCalled, false, 'single Byzantine peer forgot=true does not halt replica')
 
     // 2. Next peer (n0): inject a tampered entry byte -> hash-chain check rejects and rotates!
     const req2 = c.queue.shift()
@@ -153,7 +139,7 @@ test('bft byzantine: future-view timeout spam is bounded to O(N) memory per peer
     victim.store.inTransaction(() => {
       victim.executor.run(c.now, () => {
         for (let v = 10n; v < 510n; v++) {
-          const sig = C.signTimeoutVote(v, null, byzSk)
+          const sig = C.signTimeoutVote(v, null, byzSk, c.cid)
           victim.engine.onMessage({ type: 'timeout', from: 'n3', view: v, highQc: null, highEntry: null, sig })
         }
       })
@@ -181,7 +167,7 @@ test('bft byzantine: UpRight N=5 Q=4 (b=2) enforces b+1=3 for Bracha amplificati
     victim.store.inTransaction(() => {
       victim.executor.run(c.now, () => {
         for (const byzId of ['n3', 'n4']) {
-          const sig = C.signTimeoutVote(50n, null, c.secrets.get(byzId))
+          const sig = C.signTimeoutVote(50n, null, c.secrets.get(byzId), c.cid)
           victim.engine.onMessage({ type: 'timeout', from: byzId, view: 50n, highQc: null, highEntry: null, sig })
         }
       })
@@ -193,7 +179,7 @@ test('bft byzantine: UpRight N=5 Q=4 (b=2) enforces b+1=3 for Bracha amplificati
     victim.store.inTransaction(() => {
       victim.executor.run(c.now, () => {
         for (const id of ['n2', 'n3', 'n4']) {
-          const sig = C.signTimeoutVote(util.MAX_INT, null, c.secrets.get(id))
+          const sig = C.signTimeoutVote(util.MAX_INT, null, c.secrets.get(id), c.cid)
           victim.engine.onMessage({ type: 'timeout', from: id, view: util.MAX_INT, highQc: null, highEntry: null, sig })
         }
       })
@@ -219,10 +205,8 @@ test('bft byzantine: UpRight N=5 Q=4 (b=2) enforces b+1=3 for Bracha amplificati
       victim.engine.catchup.peers = [fromId, 'n2', 'n0']
       victim.engine.catchup.peerIndex = 0
       const cid = victim.engine.catchup.cid
-      const toSeq = victim.engine.catchup.expectedSeq
       victim.store.inTransaction(() => victim.executor.run(c.now, () => victim.engine.onMessage({
-        type: 'catchup_res', from: fromId, cid, toSeq, entries: [], forgot: true,
-        sig: C.signCatchupForgot(cid, toSeq, c.secrets.get(fromId)),
+        type: 'catchup_res', from: fromId, cid, entries: [], forgot: true,
       })))
     }
     deliverForgot('n3')
@@ -265,6 +249,88 @@ test('bft byzantine: N=7 (f=2 Byzantine) and N=10 (f=3 Byzantine) survive equivo
     } finally {
       c.close()
     }
+  }
+  t.end()
+})
+
+test('bft byzantine: P-1 rejects withheld highEntry in Timeout/NewView; C-7 rejects heartbeat with commitQc.view > msg.view', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c.start()
+    const n0 = c.instances.get('n0')
+    const n1 = c.instances.get('n1')
+    const n2 = c.instances.get('n2')
+    const prevHash = n0.engine.log.get(0n).entryHash
+    const prevDigest = ZERO_HASH
+    const secretPayload = Buffer.from('withheld-payload')
+    const h1 = C.entryHash(1n, 0n, prevHash, prevDigest, secretPayload)
+    const pqc1 = C.buildPrepareQc(0n, 1n, prevHash, prevDigest, h1, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c.secrets.get('n0'), c.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c.secrets.get('n2'), c.cid)],
+      ['n3', C.signPrepareVote(0n, 1n, prevHash, prevDigest, h1, c.secrets.get('n3'), c.cid)],
+    ]))
+
+    // P-1: Byzantine n3 sends Timeout(0) advertising uncommitted PrepareQC(0, 1) with highEntry: null!
+    const warnsBefore = n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({
+        type: 'timeout', from: 'n3', view: 0n, highQc: pqc1, highEntry: null,
+        sig: C.signTimeoutVote(0n, pqc1, c.secrets.get('n3'), c.cid),
+      })
+    }))
+    t.ok(
+      n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length > warnsBefore,
+      'P-1: Timeout with uncommitted highQc and withheld highEntry rejected with RPC_ILLEGAL',
+    )
+    t.equal(n1.engine.currentViewTimeouts.has('n3'), false, 'P-1: withheld-entry Timeout NOT recorded in currentViewTimeouts')
+
+    // P-1: NewView advertising uncommitted PrepareQC(0, 1) with highEntry: null is also rejected!
+    const tqc0 = C.buildTimeoutQc(0n, [
+      ['n0', C.highQcRef(pqc1), C.signTimeoutVote(0n, pqc1, c.secrets.get('n0'), c.cid)],
+      ['n2', null, C.signTimeoutVote(0n, null, c.secrets.get('n2'), c.cid)],
+      ['n3', null, C.signTimeoutVote(0n, null, c.secrets.get('n3'), c.cid)],
+    ], pqc1)
+    const nvWarns = n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({ type: 'new_view', from: 'n3', view: 1n, timeoutQc: tqc0, highEntry: null })
+    }))
+    t.ok(
+      n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL).length > nvWarns,
+      'P-1: NewView with uncommitted highQc and withheld highEntry rejected with RPC_ILLEGAL',
+    )
+    t.equal(n1.engine.view, 0n, 'P-1: victim did NOT enter wedged view 1 without highEntry')
+
+    // P-1: If an honest node DOES have seq 1 locally in bft_log, NewView succeeds and recovers lastHighEntry!
+    n2.store.inTransaction(() => n2.executor.run(c.now, () => {
+      n2.engine.log.putEntry({ seq: 1n, entryView: 0n, prevHash, prevDigest, entry: secretPayload, entryHash: h1 })
+      n2.engine.onMessage({ type: 'new_view', from: 'n3', view: 1n, timeoutQc: tqc0, highEntry: null })
+    }))
+    t.equal(n2.engine.view, 1n, 'P-1: node with local bft_log entry accepted NewView cleanly')
+    t.ok(n2.engine.lastHighEntry?.entry.equals(secretPayload), 'P-1: _enterView recovered lastHighEntry from local bft_log')
+
+    // C-7: Heartbeat with commitQc.view > msg.view MUST be rejected with QC_INVALID!
+    const futureSyncQc = C.buildSyncQc(4n, 0n, prevHash, null, new Map([
+      ['n0', C.signSyncVote(4n, 0n, prevHash, null, c.secrets.get('n0'), c.cid)],
+      ['n1', C.signSyncVote(4n, 0n, prevHash, null, c.secrets.get('n1'), c.cid)],
+      ['n2', C.signSyncVote(4n, 0n, prevHash, null, c.secrets.get('n2'), c.cid)],
+    ]))
+    const qcWarns = n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.QC_INVALID).length
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({ type: 'heartbeat', from: 'n0', view: 0n, commitSeq: 0n, commitQc: futureSyncQc })
+    }))
+    t.ok(
+      n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.QC_INVALID).length > qcWarns,
+      'C-7: heartbeat with commitQc.view > msg.view rejected with QC_INVALID',
+    )
+    t.equal(n1.engine.view, 0n, 'C-7: invalid heartbeat did not advance view')
+
+    // C-7: Valid Commit carrying SyncQC from higher view 4 DOES advance view cleanly!
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({ type: 'commit', from: 'n0', syncQc: futureSyncQc })
+    }))
+    t.equal(n1.engine.view, 4n, 'C-7: verified Commit(view=4) advanced lagging replica view from 0 to 4')
+  } finally {
+    c.close()
   }
   t.end()
 })

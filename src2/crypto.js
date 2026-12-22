@@ -6,10 +6,9 @@ import {
   asBuffer,
   defaultQuorum,
   hash,
-  isCid,
+  hashParts,
   isHash,
   isNonNegSeq,
-  isSeq,
   isView,
 } from './util.js'
 
@@ -21,9 +20,27 @@ const SEED_BYTES = sodium.crypto_sign_SEEDBYTES // 32
 const SIGNATURE_BYTES = sodium.crypto_sign_BYTES // 64
 
 const DOMAIN_PREFIX = 'monsterft:bft:v1:'
+const CLUSTER_DOMAIN = Buffer.from('monsterft:cluster:v1\0')
 const ENTRY_DOMAIN = Buffer.from('monsterft:entry:v1\0')
 const CMD_DIGEST_DOMAIN = Buffer.from('monsterft:cmd:v1\0')
 const OUTCOMES_DOMAIN = Buffer.from('monsterft:outcomes:v1\0')
+
+const clusterIdCache = new WeakMap()
+
+function clusterId(pubKeys) {
+  if (!(pubKeys instanceof Map) || pubKeys.size === 0) {
+    throw new Err.ErrorWithCode('clusterId requires a non-empty pubKeys Map', Err.ARGUMENT_ILLEGAL)
+  }
+  let cached = clusterIdCache.get(pubKeys)
+  if (cached) { return cached }
+  const parts = [CLUSTER_DOMAIN]
+  for (const id of [...pubKeys.keys()].sort()) {
+    parts.push(Buffer.from(`${id}\0`), asBuffer(pubKeys.get(id)))
+  }
+  cached = hashParts(...parts)
+  clusterIdCache.set(pubKeys, cached)
+  return cached
+}
 
 function isSafeQuorum(pubKeys, quorum) {
   return Boolean(
@@ -148,32 +165,82 @@ function digestCmd(entryView, seq, hashOfEntry, patchsetHash, outcomesHash) {
   return hash(Buffer.concat([CMD_DIGEST_DOMAIN, body]))
 }
 
-function preimage(tag, fields) {
+function preimage(tag, fields, cid) {
+  const cidBuf = asBuffer(cid)
+  if (!isHash(cidBuf)) {
+    throw new Err.ErrorWithCode('clusterId must be a 16-byte Buffer', Err.ARGUMENT_ILLEGAL)
+  }
   return Buffer.concat([
-    Buffer.from(`${DOMAIN_PREFIX}${tag}\0`),
+    Buffer.from(DOMAIN_PREFIX),
+    cidBuf,
+    Buffer.from(`:${tag}\0`),
     wire.encodePayload(fields),
   ])
 }
 
-function signPayload(tag, fields, secretKey) {
+function signPayload(tag, fields, secretKey, cid) {
   const sk = asBuffer(secretKey)
   if (!sk || sk.length !== SECRET_KEY_BYTES) {
     throw new Err.ErrorWithCode('invalid secretKey', Err.ARGUMENT_ILLEGAL)
   }
-  return Buffer.from(sodium.crypto_sign_detached(preimage(tag, fields), sk))
+  return Buffer.from(sodium.crypto_sign_detached(preimage(tag, fields, cid), sk))
 }
 
-function verifyPayload(tag, fields, sig, publicKey) {
+function verifyPayload(tag, fields, sig, publicKey, cid) {
   const s = asBuffer(sig)
   const pk = asBuffer(publicKey)
-  if (!s || s.length !== SIGNATURE_BYTES || !pk || pk.length !== PUBLIC_KEY_BYTES) {
+  if (!s || s.length !== SIGNATURE_BYTES || !pk || pk.length !== PUBLIC_KEY_BYTES || !isHash(cid)) {
     return false
   }
   try {
-    return sodium.crypto_sign_verify_detached(s, preimage(tag, fields), pk)
+    return sodium.crypto_sign_verify_detached(s, preimage(tag, fields, cid), pk)
   } catch {
     return false
   }
+}
+
+function signFrame(from, payloadDigest, secretKey, cid) {
+  return signPayload('frame', [from, asBuffer(payloadDigest)], secretKey, cid)
+}
+
+function verifyFrame(from, payloadDigest, sig, publicKey, cid) {
+  if (typeof from !== 'string' || !isHash(payloadDigest)) { return false }
+  return verifyPayload('frame', [from, asBuffer(payloadDigest)], sig, publicKey, cid)
+}
+
+// Signed raw RPC frame envelope: [sig64 || msgpack(msg)]
+// where sig64 = Ed25519(domain(clusterId, 'frame'), [msg.from, XXH3-128(payload)]).
+function encodeSignedFrame(msg, secretKey, cid) {
+  if (!msg || typeof msg !== 'object' || typeof msg.from !== 'string' || typeof msg.type !== 'string') {
+    throw new Err.ErrorWithCode('RPC frame requires string from and type', Err.RPC_ILLEGAL)
+  }
+  const payload = wire.encodePayload(msg)
+  if (payload.length > wire.maxFrameBytes() - SIGNATURE_BYTES) {
+    throw new Err.ErrorWithCode('signed message exceeds frame limit', Err.FRAME_CORRUPT)
+  }
+  const sig = signFrame(msg.from, hash(payload), secretKey, cid)
+  return Buffer.concat([sig, payload])
+}
+
+function decodeSignedFrame(frame, pubKeys) {
+  const limit = wire.maxFrameBytes()
+  if (!Buffer.isBuffer(frame) || frame.length <= SIGNATURE_BYTES || frame.length > limit) {
+    throw new Err.ErrorWithCode('signed frame is incomplete or exceeds limit', Err.FRAME_CORRUPT)
+  }
+  const sig = frame.subarray(0, SIGNATURE_BYTES)
+  const payload = frame.subarray(SIGNATURE_BYTES)
+  const msg = wire.decodePayload(payload)
+  if (!msg || typeof msg !== 'object' || typeof msg.from !== 'string' || typeof msg.type !== 'string') {
+    throw new Err.ErrorWithCode('cluster message envelope is illegal', Err.RPC_ILLEGAL)
+  }
+  const pk = pubKeys.get(msg.from)
+  if (!pk) {
+    throw new Err.ErrorWithCode(`cluster message from unknown sender '${msg.from}'`, Err.RPC_ILLEGAL)
+  }
+  if (!verifyFrame(msg.from, hash(payload), sig, pk, clusterId(pubKeys))) {
+    throw new Err.ErrorWithCode(`invalid frame signature from '${msg.from}'`, Err.SIG_INVALID)
+  }
+  return msg
 }
 
 function sortSignatures(sigMap) {
@@ -184,7 +251,7 @@ function sortSignatures(sigMap) {
 
 function verifySignatureList(tag, fields, signatures, pubKeys, threshold) {
   if (!Array.isArray(signatures) || signatures.length < threshold) { return false }
-  const msg = preimage(tag, fields)
+  const msg = preimage(tag, fields, clusterId(pubKeys))
   const seen = new Set()
   let prevId = null
   for (const item of signatures) {
@@ -229,18 +296,18 @@ function validHighQcRef(ref) {
     isView(ref[0]) && isNonNegSeq(ref[1]) && isHash(ref[2])
 }
 
-function signPrepareVote(view, seq, prevHash, prevDigest, hashOfEntry, secretKey) {
+function signPrepareVote(view, seq, prevHash, prevDigest, hashOfEntry, secretKey, cid) {
   return signPayload('prepare', [
     view, seq, asBuffer(prevHash), asBuffer(prevDigest), asBuffer(hashOfEntry),
-  ], secretKey)
+  ], secretKey, cid)
 }
 
-function verifyPrepareVote(view, seq, prevHash, prevDigest, hashOfEntry, sig, publicKey) {
+function verifyPrepareVote(view, seq, prevHash, prevDigest, hashOfEntry, sig, publicKey, cid) {
   if (!isView(view) || !isNonNegSeq(seq) || !isHash(prevHash) ||
       !isHash(prevDigest) || !isHash(hashOfEntry)) { return false }
   return verifyPayload('prepare', [
     view, seq, asBuffer(prevHash), asBuffer(prevDigest), asBuffer(hashOfEntry),
-  ], sig, publicKey)
+  ], sig, publicKey, cid)
 }
 
 function buildPrepareQc(view, seq, prevHash, prevDigest, hashOfEntry, sigMap) {
@@ -265,18 +332,18 @@ function verifyPrepareQc(qc, pubKeys, quorum) {
   ], qc.signatures, pubKeys, quorum)
 }
 
-function signSyncVote(view, seq, hashOfEntry, localDigest, secretKey) {
+function signSyncVote(view, seq, hashOfEntry, localDigest, secretKey, cid) {
   return signPayload('sync', [
     view, seq, asBuffer(hashOfEntry), localDigest === null ? null : asBuffer(localDigest),
-  ], secretKey)
+  ], secretKey, cid)
 }
 
-function verifySyncVote(view, seq, hashOfEntry, localDigest, sig, publicKey) {
+function verifySyncVote(view, seq, hashOfEntry, localDigest, sig, publicKey, cid) {
   if (!isView(view) || !isNonNegSeq(seq) || !isHash(hashOfEntry)) { return false }
   if (localDigest !== null && !isHash(localDigest)) { return false }
   return verifyPayload('sync', [
     view, seq, asBuffer(hashOfEntry), localDigest === null ? null : asBuffer(localDigest),
-  ], sig, publicKey)
+  ], sig, publicKey, cid)
 }
 
 function buildSyncQc(view, seq, hashOfEntry, localDigest, sigMap) {
@@ -301,42 +368,50 @@ function verifySyncQc(qc, pubKeys, quorum) {
   ], qc.signatures, pubKeys, quorum)
 }
 
-function verifyNoQuorumProof(proof, pubKeys, quorum) {
-  if (!isSafeQuorum(pubKeys, quorum)) { return false }
-  if (!proof || typeof proof !== 'object' || proof.kind !== 'no_quorum') { return false }
-  if (!isView(proof.view) || !isNonNegSeq(proof.seq) || !isHash(proof.entryHash)) { return false }
-  if (!Array.isArray(proof.votes)) { return false }
+function noQuorumConflictCount(proof, pubKeys, quorum) {
+  if (!isSafeQuorum(pubKeys, quorum)) { return 0 }
+  if (!proof || typeof proof !== 'object' || proof.kind !== 'no_quorum') { return 0 }
+  if (!isView(proof.view) || !isNonNegSeq(proof.seq) || !isHash(proof.entryHash)) { return 0 }
+  if (!proof.prepareQc || !verifyPrepareQc(proof.prepareQc, pubKeys, quorum) ||
+      proof.prepareQc.view !== proof.view || proof.prepareQc.seq !== proof.seq ||
+      !asBuffer(proof.prepareQc.entryHash).equals(asBuffer(proof.entryHash))) {
+    return 0
+  }
+  if (!Array.isArray(proof.votes)) { return 0 }
   const n = pubKeys.size
   const requiredConflicts = n - quorum + 1
-  if (proof.votes.length < requiredConflicts) { return false }
+  if (proof.votes.length < requiredConflicts) { return 0 }
+  const cid = clusterId(pubKeys)
   const seen = new Set()
   const counts = new Map()
   for (const vote of proof.votes) {
-    if (!Array.isArray(vote) || vote.length !== 3) { return false }
+    if (!Array.isArray(vote) || vote.length !== 3) { return 0 }
     const [id, digest, sig] = vote
-    if (typeof id !== 'string' || seen.has(id) || !isHash(digest)) { return false }
+    if (typeof id !== 'string' || seen.has(id) || !isHash(digest)) { return 0 }
     const pk = pubKeys.get(id)
-    if (!pk) { return false }
-    if (!verifySyncVote(proof.view, proof.seq, proof.entryHash, digest, sig, pk)) { return false }
+    if (!pk) { return 0 }
+    if (!verifySyncVote(proof.view, proof.seq, proof.entryHash, digest, sig, pk, cid)) { return 0 }
     seen.add(id)
     const key = asBuffer(digest).toString('hex')
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
-  // For EVERY candidate digest d, there must be at least (N - Q + 1) valid voters
-  // who signed a digest != d, making quorum Q for d mathematically impossible even
-  // if all remaining unvoted nodes voted for d.
   const total = seen.size
   const largest = Math.max(0, ...counts.values())
-  return total - largest >= requiredConflicts
+  const conflicts = total - largest
+  return conflicts >= requiredConflicts ? conflicts : 0
 }
 
-function signTimeoutVote(view, highQc, secretKey) {
-  return signPayload('timeout', [view, highQcRef(highQc)], secretKey)
+function verifyNoQuorumProof(proof, pubKeys, quorum) {
+  return noQuorumConflictCount(proof, pubKeys, quorum) >= pubKeys.size - quorum + 1
 }
 
-function verifyTimeoutVote(view, ref, sig, publicKey) {
+function signTimeoutVote(view, highQc, secretKey, cid) {
+  return signPayload('timeout', [view, highQcRef(highQc)], secretKey, cid)
+}
+
+function verifyTimeoutVote(view, ref, sig, publicKey, cid) {
   if (!isView(view) || !validHighQcRef(ref)) { return false }
-  return verifyPayload('timeout', [view, ref], sig, publicKey)
+  return verifyPayload('timeout', [view, ref], sig, publicKey, cid)
 }
 
 function buildTimeoutQc(view, voteEntries, highestQc) {
@@ -359,6 +434,7 @@ function verifyTimeoutQc(tqc, pubKeys, quorum) {
   if (!isSafeQuorum(pubKeys, quorum)) { return false }
   if (!tqc || typeof tqc !== 'object' || tqc.kind !== 'timeout') { return false }
   if (!isView(tqc.view) || !Array.isArray(tqc.votes) || tqc.votes.length < quorum) { return false }
+  const cid = clusterId(pubKeys)
   const seen = new Set()
   let prevId = null
   let maxRef = null
@@ -370,7 +446,7 @@ function verifyTimeoutQc(tqc, pubKeys, quorum) {
     const pk = pubKeys.get(id)
     if (!pk || !validHighQcRef(ref)) { return false }
     if (ref !== null && ref[0] > tqc.view) { return false }
-    if (!verifyTimeoutVote(tqc.view, ref, sig, pk)) { return false }
+    if (!verifyTimeoutVote(tqc.view, ref, sig, pk, cid)) { return false }
     seen.add(id)
     prevId = id
     if (ref !== null) {
@@ -384,14 +460,10 @@ function verifyTimeoutQc(tqc, pubKeys, quorum) {
   }
   if (!tqc.highQc || !verifyPrepareQc(tqc.highQc, pubKeys, quorum)) { return false }
   if (tqc.highQc.view > tqc.view) { return false }
-  // Attached highQc must be >= maxRef reported by any voter in the TimeoutQC.
-  if (tqc.highQc.view < maxRef[0]) { return false }
-  if (tqc.highQc.view === maxRef[0] && tqc.highQc.seq < maxRef[1]) { return false }
-  if (tqc.highQc.view === maxRef[0] && tqc.highQc.seq === maxRef[1] &&
-      !asBuffer(tqc.highQc.entryHash).equals(asBuffer(maxRef[2]))) {
-    return false
-  }
-  return true
+  // Attached highQc must match the exact maxRef reported across the TimeoutQC votes.
+  return tqc.highQc.view === maxRef[0] &&
+    tqc.highQc.seq === maxRef[1] &&
+    asBuffer(tqc.highQc.entryHash).equals(asBuffer(maxRef[2]))
 }
 
 function outcomesToCanonicalWire(outcomes) {
@@ -476,63 +548,7 @@ function verifyClientReceipt(peers, quorum, cmdSeq, outcomes, syncQc, items = nu
   }
 }
 
-function signPropose(view, seq, entryView, prevHash, prevDigest, hashOfEntry, secretKey) {
-  return signPayload('propose', [
-    view, seq, entryView, asBuffer(prevHash), asBuffer(prevDigest), asBuffer(hashOfEntry),
-  ], secretKey)
-}
-
-function verifyPropose(view, seq, entryView, prevHash, prevDigest, hashOfEntry, sig, publicKey) {
-  if (!isView(view) || !isNonNegSeq(seq) || !isView(entryView) ||
-      !isHash(prevHash) || !isHash(prevDigest) || !isHash(hashOfEntry)) { return false }
-  return verifyPayload('propose', [
-    view, seq, entryView, asBuffer(prevHash), asBuffer(prevDigest), asBuffer(hashOfEntry),
-  ], sig, publicKey)
-}
-
-function signHeartbeat(view, commitSeq, commitHash, secretKey) {
-  return signPayload('heartbeat', [
-    view, commitSeq, commitHash === null ? null : asBuffer(commitHash),
-  ], secretKey)
-}
-
-function verifyHeartbeat(view, commitSeq, commitHash, sig, publicKey) {
-  if (!isView(view) || !isSeq(commitSeq)) { return false }
-  if (commitHash !== null && !isHash(commitHash)) { return false }
-  return verifyPayload('heartbeat', [
-    view, commitSeq, commitHash === null ? null : asBuffer(commitHash),
-  ], sig, publicKey)
-}
-
-function signHeartbeatAck(view, commitSeq, secretKey) {
-  return signPayload('heartbeat_ack', [view, commitSeq], secretKey)
-}
-
-function verifyHeartbeatAck(view, commitSeq, sig, publicKey) {
-  if (!isView(view) || !isSeq(commitSeq)) { return false }
-  return verifyPayload('heartbeat_ack', [view, commitSeq], sig, publicKey)
-}
-
-function signCatchupForgot(cid, toSeq, secretKey) {
-  return signPayload('catchup_forgot', [cid, toSeq], secretKey)
-}
-
-function verifyCatchupForgot(cid, toSeq, sig, publicKey) {
-  if (!isCid(cid) || !isNonNegSeq(toSeq)) { return false }
-  return verifyPayload('catchup_forgot', [cid, toSeq], sig, publicKey)
-}
-
-function signForwardErr(cid, view, code, secretKey) {
-  return signPayload('forward_err', [cid, view, code ?? null], secretKey)
-}
-
-function verifyForwardErr(cid, view, code, sig, publicKey) {
-  if (!isCid(cid) || !isView(view)) { return false }
-  if (code !== null && code !== undefined && !Number.isSafeInteger(code)) { return false }
-  return verifyPayload('forward_err', [cid, view, code ?? null], sig, publicKey)
-}
-
-// --- Layer 3: Repair Cryptographic Signatures & ManifestQC ---
+// --- Layer 3: Transferable Repair Signatures & ManifestQC ---
 function sessionFields(session) {
   return [
     session.target,
@@ -544,36 +560,15 @@ function sessionFields(session) {
   ]
 }
 
-function signRepairRequest(view, attempt, repairPages, secretKey) {
-  return signPayload('repair_request', [view, attempt, repairPages], secretKey)
+function signRepairRequest(view, attempt, repairPages, secretKey, cid) {
+  return signPayload('repair_request', [view, attempt, repairPages], secretKey, cid)
 }
 
-function verifyRepairRequest(view, attempt, repairPages, sig, publicKey) {
+function verifyRepairRequest(view, attempt, repairPages, sig, publicKey, cid) {
   if (!isView(view) || typeof attempt !== 'string' || !Number.isSafeInteger(repairPages) || repairPages < 1) {
     return false
   }
-  return verifyPayload('repair_request', [view, attempt, repairPages], sig, publicKey)
-}
-
-function signRepairStatus(view, attempt, secretKey) {
-  return signPayload('repair_status', [view, attempt], secretKey)
-}
-
-function verifyRepairStatus(view, attempt, sig, publicKey) {
-  if (!isView(view) || typeof attempt !== 'string') { return false }
-  return verifyPayload('repair_status', [view, attempt], sig, publicKey)
-}
-
-function signRepairReportAck(cid, session, stale, secretKey) {
-  return signPayload('repair_report_ack', [cid, sessionFields(session), Boolean(stale)], secretKey)
-}
-
-function verifyRepairReportAck(cid, session, stale, sig, publicKey) {
-  if (!isCid(cid) || !session || typeof session.target !== 'string' || typeof session.attempt !== 'string' ||
-      typeof session.leader !== 'string' || !isView(session.view) || typeof stale !== 'boolean') {
-    return false
-  }
-  return verifyPayload('repair_report_ack', [cid, sessionFields(session), stale], sig, publicKey)
+  return verifyPayload('repair_request', [view, attempt, repairPages], sig, publicKey, cid)
 }
 
 function repairReportFields(session, receipt, scrubMeta, db2Info, db2GroupHashes) {
@@ -595,25 +590,35 @@ function isValidScrubMeta(m) {
   )
 }
 
-function signRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes, secretKey) {
+function isValidDb2Info(info) {
+  return Boolean(
+    info && typeof info === 'object' &&
+    Number.isSafeInteger(info.pageSize) && info.pageSize >= 512 && info.pageSize <= 65536 &&
+    (info.pageSize & (info.pageSize - 1)) === 0 &&
+    Number.isSafeInteger(info.pageCount) && info.pageCount >= 1 && info.pageCount <= 0xfffffffe &&
+    Number.isSafeInteger(info.autoVacuum) && [0, 1, 2].includes(info.autoVacuum) &&
+    Number.isSafeInteger(info.repairPages) && info.repairPages >= 1,
+  )
+}
+
+function signRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes, secretKey, cid) {
   return signPayload(
     'repair_report',
     repairReportFields(session, receipt, scrubMeta, db2Info, db2GroupHashes),
     secretKey,
+    cid,
   )
 }
 
-function verifyRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes, sig, publicKey) {
+function verifyRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes, sig, publicKey, cid) {
   if (!session || typeof session.target !== 'string' || typeof session.attempt !== 'string' ||
       typeof session.leader !== 'string' || !isView(session.view) ||
       !isNonNegSeq(session.seq) || !isHash(session.hash)) { return false }
-  if (!receipt || !isNonNegSeq(receipt.seq) || !isHash(receipt.entryHash) || !isHash(receipt.localDigest)) {
+  if (!receipt || !isNonNegSeq(receipt.seq) || receipt.seq >= session.seq ||
+      !isHash(receipt.entryHash) || !isHash(receipt.localDigest)) {
     return false
   }
-  if (!isValidScrubMeta(scrubMeta)) { return false }
-  if (!db2Info || !Number.isSafeInteger(db2Info.pageSize) || !Number.isSafeInteger(db2Info.pageCount) ||
-      !Number.isSafeInteger(db2Info.autoVacuum) || !Number.isSafeInteger(db2Info.repairPages) ||
-      db2Info.repairPages < 1) { return false }
+  if (!isValidScrubMeta(scrubMeta) || !isValidDb2Info(db2Info)) { return false }
   const hashes = asBuffer(db2GroupHashes)
   const expectedGroups = Math.ceil(db2Info.pageCount / db2Info.repairPages)
   if (!hashes || hashes.length !== expectedGroups * HASH_BYTES) { return false }
@@ -622,42 +627,15 @@ function verifyRepairReport(session, receipt, scrubMeta, db2Info, db2GroupHashes
     repairReportFields(session, receipt, scrubMeta, db2Info, hashes),
     sig,
     publicKey,
+    cid,
   )
-}
-
-function signRepairReadDb1Log(session, toSeq, maxEntries, maxBytes, secretKey) {
-  return signPayload('repair_read_db1_log', [sessionFields(session), toSeq, maxEntries, maxBytes], secretKey)
-}
-
-function verifyRepairReadDb1Log(session, toSeq, maxEntries, maxBytes, sig, publicKey) {
-  if (!isNonNegSeq(toSeq) || !Number.isSafeInteger(maxEntries) || maxEntries < 1 ||
-      !Number.isSafeInteger(maxBytes) || maxBytes < 1) { return false }
-  return verifyPayload('repair_read_db1_log', [sessionFields(session), toSeq, maxEntries, maxBytes], sig, publicKey)
-}
-
-function signRepairReadDb2(session, group, secretKey) {
-  return signPayload('repair_read_db2', [sessionFields(session), group], secretKey)
-}
-
-function verifyRepairReadDb2(session, group, sig, publicKey) {
-  if (!Number.isSafeInteger(group) || group < 0) { return false }
-  return verifyPayload('repair_read_db2', [sessionFields(session), group], sig, publicKey)
-}
-
-function signRepairControl(tag, session, secretKey) {
-  return signPayload(tag, sessionFields(session), secretKey)
-}
-
-function verifyRepairControl(tag, session, sig, publicKey) {
-  if (!session || typeof session.target !== 'string' || typeof session.attempt !== 'string' ||
-      typeof session.leader !== 'string' || !isView(session.view)) { return false }
-  return verifyPayload(tag, sessionFields(session), sig, publicKey)
 }
 
 // Build a deduplicated RepairManifestQC (ONE shared db2GroupHashes buffer + per-signer
 // compact { from, sig, diffs } tuples) once >= b+1 (2Q - N) signed reports agree on context and every group.
 function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
   if (!isSafeQuorum(pubKeys, quorum)) { return null }
+  const cid = clusterId(pubKeys)
   const required = 2 * quorum - pubKeys.size
   const valid = []
   const seen = new Set()
@@ -665,7 +643,7 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
     if (!r || typeof r.from !== 'string' || r.from === session.target || seen.has(r.from)) { continue }
     const pk = pubKeys.get(r.from)
     if (!pk) { continue }
-    if (!verifyRepairReport(session, r.receipt, r.scrubMeta, r.db2Info, r.db2GroupHashes, r.sig, pk)) {
+    if (!verifyRepairReport(session, r.receipt, r.scrubMeta, r.db2Info, r.db2GroupHashes, r.sig, pk, cid)) {
       continue
     }
     seen.add(r.from)
@@ -759,23 +737,23 @@ function buildRepairManifestQc(signedReports, session, pubKeys, quorum) {
 function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, quorum) {
   if (!isSafeQuorum(pubKeys, quorum)) { return null }
   if (!manifestQc || typeof manifestQc !== 'object') { return null }
-  if (!verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
+  if (!boundarySyncQc || boundarySyncQc.localDigest === null ||
+      !verifySyncQc(boundarySyncQc, pubKeys, quorum)) { return null }
   if (boundarySyncQc.seq !== session.seq || !asBuffer(boundarySyncQc.entryHash).equals(asBuffer(session.hash))) {
     return null
   }
   const { receipt, scrubMeta, db2Info, sharedHashes, signers } = manifestQc
-  if (!receipt || !isNonNegSeq(receipt.seq) || !isHash(receipt.entryHash) || !isHash(receipt.localDigest)) {
+  if (!receipt || !isNonNegSeq(receipt.seq) || receipt.seq >= session.seq ||
+      !isHash(receipt.entryHash) || !isHash(receipt.localDigest)) {
     return null
   }
-  if (!isValidScrubMeta(scrubMeta)) { return null }
-  if (!db2Info || !Number.isSafeInteger(db2Info.pageSize) || !Number.isSafeInteger(db2Info.pageCount) ||
-      !Number.isSafeInteger(db2Info.autoVacuum) || !Number.isSafeInteger(db2Info.repairPages) ||
-      db2Info.repairPages < 1) { return null }
+  if (!isValidScrubMeta(scrubMeta) || !isValidDb2Info(db2Info)) { return null }
   const sharedBuf = asBuffer(sharedHashes)
   const groupCount = Math.ceil(db2Info.pageCount / db2Info.repairPages)
   if (!sharedBuf || sharedBuf.length !== groupCount * HASH_BYTES) { return null }
   if (!Array.isArray(signers)) { return null }
 
+  const cid = clusterId(pubKeys)
   const required = 2 * quorum - pubKeys.size
   if (signers.length < required) { return null }
 
@@ -806,7 +784,7 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
       if (badDiff) { continue }
     }
 
-    if (!verifyRepairReport(session, receipt, scrubMeta, db2Info, reconstructed, s.sig, pk)) {
+    if (!verifyRepairReport(session, receipt, scrubMeta, db2Info, reconstructed, s.sig, pk, cid)) {
       continue
     }
     seen.add(s.from)
@@ -850,6 +828,7 @@ export {
   SEED_BYTES,
   SIGNATURE_BYTES,
   HASH_BYTES,
+  clusterId,
   generateKeyPair,
   publicKeyFromSecret,
   normalizePeers,
@@ -859,6 +838,10 @@ export {
   preimage,
   signPayload,
   verifyPayload,
+  signFrame,
+  verifyFrame,
+  encodeSignedFrame,
+  decodeSignedFrame,
   sortSignatures,
   verifySignatureList,
   qcRankCompare,
@@ -871,6 +854,7 @@ export {
   verifySyncVote,
   buildSyncQc,
   verifySyncQc,
+  noQuorumConflictCount,
   verifyNoQuorumProof,
   signTimeoutVote,
   verifyTimeoutVote,
@@ -879,30 +863,10 @@ export {
   outcomesToCanonicalWire,
   verifyClientSyncQc,
   verifyClientReceipt,
-  signPropose,
-  verifyPropose,
-  signHeartbeat,
-  verifyHeartbeat,
-  signHeartbeatAck,
-  verifyHeartbeatAck,
-  signCatchupForgot,
-  verifyCatchupForgot,
-  signForwardErr,
-  verifyForwardErr,
   signRepairRequest,
   verifyRepairRequest,
-  signRepairStatus,
-  verifyRepairStatus,
-  signRepairReportAck,
-  verifyRepairReportAck,
   signRepairReport,
   verifyRepairReport,
-  signRepairReadDb1Log,
-  verifyRepairReadDb1Log,
-  signRepairReadDb2,
-  verifyRepairReadDb2,
-  signRepairControl,
-  verifyRepairControl,
   buildRepairManifestQc,
   verifyRepairManifestQc,
 }
