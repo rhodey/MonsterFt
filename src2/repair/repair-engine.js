@@ -7,7 +7,6 @@ import { MonsterEngine, encodeCmdEntry } from '../monster.js'
 import { databasePaths } from '../storage.js'
 import * as utilr from './utilr.js'
 import { RepairDb1 } from './repair-db1.js'
-import { RepairDb2 } from './repair-db2.js'
 import { Db1Scrubber } from './scrub-db1.js'
 
 const PHASE_DRAINING = 'draining'
@@ -35,7 +34,6 @@ class RepairEngine extends MonsterEngine {
     this.repair = utilr.normalizeRepairOptions(this.opts)
     const paths = databasePaths(host.databasePath)
     this.repairDb1 = new RepairDb1(paths.db1)
-    this.repairDb2 = new RepairDb2(paths.db2)
     this.db1Scrubber = this.scrub
       ? new Db1Scrubber(paths.db1, {
         id: this.id,
@@ -82,7 +80,7 @@ class RepairEngine extends MonsterEngine {
     if (this.localRepair?.timer) { this.executor.cancel(this.localRepair.timer) }
     this.db1Scrubber?.close()
     this.repairDb1.close()
-    this.repairDb2.close()
+    if (this.localRepair) { this.host.releaseRepairDb2?.(this.localRepair.session) }
     this.donor = null
     this.localRepair = null
     this.pendingPin = null
@@ -396,7 +394,7 @@ class RepairEngine extends MonsterEngine {
       this.fatal(failed('repair boundary precedes genesis setup', Err.MONSTER_CORRUPT))
       return true
     }
-    if (this.pendingCommand !== null) {
+    if (this.pendingCommand !== null || this.pendingCommit !== null) {
       this.fatal(failed('repair boundary while CMD is pending', Err.MONSTER_CORRUPT))
       return true
     }
@@ -461,20 +459,19 @@ class RepairEngine extends MonsterEngine {
   }
 
   // Runs synchronously in MonsterNode right after DB1 COMMIT of RepairBegin (zero race window!).
+  // Pins DB1 locally and dispatches ordered repair_pin_db2 to MonsterApply BEFORE unblocking seq + 1!
   afterCommit() {
     const local = this.pendingPin
     if (!local) { return }
     this.pendingPin = null
     if (this.localRepair !== local || this.stopped || this.fatalError) { return }
 
+    const gen = this.host.store.generation
     try {
-      const gen = this.host.store.generation
       this.repairDb1.pin(local.session, gen)
-      this.repairDb2.pin(local.session, local.receipt, local.pages, gen)
     } catch (err) {
       const wrapped = Err.wrapError(err)
       this.repairDb1.close()
-      this.repairDb2.close()
       local.blocked = false
       if (wrapped.code === Err.GENERATION_DIFF) {
         this.host.onFatal(wrapped)
@@ -489,35 +486,11 @@ class RepairEngine extends MonsterEngine {
       return
     }
 
-    // Both snapshots are pinned cleanly at exact boundary! Unblock Apply immediately
-    // and compute canonical DB2 group inventory asynchronously in background.
+    // Dispatch ordered repair_pin_db2 to MonsterApply (pins synchronously in FIFO queue BEFORE any
+    // subsequent apply_exec(boundary.seq + 1), then hashes DB2 asynchronously in background!).
+    this.host.pinRepairDb2(local.session, local.receipt, local.pages, gen, local.scrubMeta)
     local.blocked = false
     this.host.enqueueInternal({ type: 'repair_pinned_local', session: local.session })
-
-    const session = local.session
-    this.host.runAsync(async () => {
-      try {
-        const db2Res = await this.repairDb2.prepareInventory(session)
-        this.host.enqueueInternal({
-          type: 'repair_inventory_ready',
-          session,
-          receipt: db2Res.receipt,
-          scrubMeta: local.scrubMeta,
-          db2Info: db2Res.info,
-          db2GroupHashes: db2Res.hashes,
-        })
-      } catch (err) {
-        const wrapped = Err.wrapError(err)
-        if (this.localRepair === local && !this.stopped) {
-          this.host.enqueueInternal({
-            type: 'repair_pin_failed',
-            session,
-            error: wrapped,
-            corrupt: Err.isCorruptionError(wrapped),
-          })
-        }
-      }
-    })
   }
 
   onInternalInput(input) {
@@ -593,6 +566,23 @@ class RepairEngine extends MonsterEngine {
       } else {
         this._sendSignedReportToLeader(local)
       }
+      return
+    }
+    if (input.type === 'repair_read_db2_done') {
+      if (input.error) {
+        const wrapped = Err.wrapError(input.error)
+        this._repairErr(input.from, input.cid, wrapped)
+        if (input.corrupt || Err.isCorruptionError(wrapped)) {
+          try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
+          this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
+        } else if (wrapped.code === Err.GENERATION_DIFF) {
+          this.fatal(wrapped)
+        }
+        return
+      }
+      this.send(input.from, {
+        type: 'repair_ack', cid: input.cid, session: input.session, pages: input.pages,
+      })
     }
   }
 
@@ -719,7 +709,7 @@ class RepairEngine extends MonsterEngine {
   _releaseLocal(session) {
     this.retiredAttempts.add(utilr.attemptKey(session))
     this.repairDb1.release(session)
-    this.repairDb2.release(session)
+    this.host.releaseRepairDb2?.(session)
     if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) {
       if (this.localRepair.report) {
         this.lastLocalReport = { session: this.localRepair.session, report: this.localRepair.report }
@@ -1082,7 +1072,7 @@ class RepairEngine extends MonsterEngine {
     }
   }
 
-  // Direct Target -> Agreeing Donor DB2 group read (authenticated by signed raw RPC frame!)
+  // Direct Target -> Agreeing Donor DB2 group read (delegated over localSend to MonsterApply!)
   _onRepairReadDb2(msg) {
     if (!util.isCid(msg.cid) || !msg.session || !Number.isSafeInteger(msg.group) || msg.group < 0) {
       this.warn(failed(`repair_read_db2 from ${msg.from} has illegal fields`, Err.RPC_ILLEGAL))
@@ -1097,18 +1087,7 @@ class RepairEngine extends MonsterEngine {
       this._repairErr(msg.from, msg.cid, failed('unauthorized repair_read_db2 caller', Err.RPC_ILLEGAL))
       return
     }
-    try {
-      const { pages } = this.repairDb2.read(msg.session, msg.group)
-      this.send(msg.from, { type: 'repair_ack', cid: msg.cid, session: msg.session, pages })
-    } catch (err) {
-      const wrapped = Err.wrapError(err)
-      this._repairErr(msg.from, msg.cid, wrapped)
-      // M-6 + S-9: Fence corrupted donor immediately when its own DB2 page read hits corruption!
-      if (Err.isCorruptionError(wrapped)) {
-        try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
-        this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
-      }
-    }
+    this.host.readRepairDb2(msg.session, msg.group, msg.from, msg.cid)
   }
 
   _onRepairInstalled(msg) {

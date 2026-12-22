@@ -13,12 +13,36 @@ import { ProtocolStore, randomGeneration, databasePaths, fileExists } from '../s
 import { countDatabaseFiles } from '../src2/node.js'
 import { RepairDb1 } from '../src2/repair/repair-db1.js'
 
+function makeLocalPair(id, peers, secretKey, send, dbPath, applyFn, opts = {}) {
+  const local = new Map()
+  const node = new api.MonsterNode(id, peers, secretKey, send, (to, frame) => {
+    local.get(to)?.onReceive(frame, 'node')
+  }, dbPath, opts)
+  const applyProc = new api.MonsterApply(id, (to, frame) => {
+    local.get(to)?.onReceive(frame, 'apply')
+  }, dbPath, applyFn, { walCheckpoint: opts.walCheckpoint })
+  applyProc.on('error', () => {})
+  local.set('node', node)
+  local.set('apply', applyProc)
+  return {
+    node,
+    applyProc,
+    async close() {
+      await Promise.allSettled([node.close(), applyProc.close()])
+    },
+  }
+}
+
 test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) => {
   t.equal(typeof api.MonsterNode, 'function', 'MonsterNode exported')
+  t.equal(typeof api.MonsterApply, 'function', 'MonsterApply exported')
   t.equal(typeof api.Supervisor, 'function', 'Supervisor exported')
   t.equal(typeof api.TcpCluster, 'function', 'TcpCluster exported')
   t.equal(typeof api.tcpServer, 'function', 'tcpServer exported')
   t.equal(typeof api.tcpClient, 'function', 'tcpClient exported')
+  t.equal(typeof api.UdxRouter, 'function', 'UdxRouter exported')
+  t.equal(typeof api.udxServer, 'function', 'udxServer exported')
+  t.equal(typeof api.udxClient, 'function', 'udxClient exported')
   t.equal(typeof api.generateKeyPair, 'function', 'generateKeyPair exported')
   t.equal(typeof api.publicKeyFromSecret, 'function', 'publicKeyFromSecret exported')
   t.equal(typeof api.verifySyncQc, 'function', 'verifySyncQc exported')
@@ -60,7 +84,7 @@ test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) =
   // Wrong secretKey for id must throw ARGUMENT_ILLEGAL.
   let mismatchErr = null
   try {
-    new api.MonsterNode('n0', peers, kps[1].secretKey, () => {}, '/tmp/unused', () => {})
+    new api.MonsterNode('n0', peers, kps[1].secretKey, () => {}, () => {}, '/tmp/unused')
   } catch (err) {
     mismatchErr = err
   }
@@ -69,28 +93,31 @@ test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) =
   // Unsafe quorum option rejected in MonsterNode constructor.
   let qErr = null
   try {
-    new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, '/tmp/unused', () => {}, { quorum: 2 })
+    new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, () => {}, '/tmp/unused', { quorum: 2 })
   } catch (err) {
     qErr = err
   }
   t.equal(qErr?.code, api.ErrorCodes.ARGUMENT_ILLEGAL, 'unsafe quorum rejected in MonsterNode')
 
   // v1 option parity: applyTimeout defaults to 2 * appendTimeout; repairPages=0/repairTimeout=0 disables repair;
-  // viewChangeTimeout is strictly derived (floor(viewTimeout / 3)).
-  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, '/tmp/unused', () => {}, {
+  // viewChangeTimeout is strictly derived (floor(viewTimeout / 3)); supervisorHeartbeatTimeout = 3 * supervisorHeartbeatInterval.
+  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, () => {}, '/tmp/unused', {
     viewTimeout: 900,
     viewChangeTimeout: 99_999, // ignored: strictly derived
     appendTimeout: 4_000,
     repairPages: 0,
     repairTimeout: 0,
+    supervisorHeartbeatInterval: 500,
   })
   t.equal(node.applyTimeout, 8_000, 'applyTimeout defaults to 2 * appendTimeout')
   t.equal(node.opts.viewChangeTimeout, 300, 'viewChangeTimeout is strictly derived as floor(viewTimeout / 3)')
   t.equal(node.opts.repairPages, 0, 'repairPages=0 with repairTimeout=0 accepted to disable repair')
   t.equal(node.opts.repairTimeout, 0, 'repairTimeout=0 accepted when repairPages=0')
+  t.equal(node._supHbInterval, 500, 'supervisorHeartbeatInterval respected')
+  t.equal(node._supHbTimeout, 1_500, 'supervisorHeartbeatTimeout strictly derived as 3 * supervisorHeartbeatInterval')
 
   t.throws(
-    () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, '/tmp/unused', () => {}, { repairPages: 0, repairTimeout: 100 }),
+    () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, () => {}, '/tmp/unused', { repairPages: 0, repairTimeout: 100 }),
     /repairPages and repairTimeout/,
     'mismatched repairPages=0 / repairTimeout>0 rejected',
   )
@@ -109,16 +136,18 @@ test('generation fencing: duplicate process open fences stale node with GENERATI
     kps.push(kp)
   }
 
-  const nodeA = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+  const pairA = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
     firstEver: true,
     walCheckpoint: false,
     tickInterval: 10,
   })
-  const nodeB = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+  const pairB = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
     firstEver: false,
     walCheckpoint: false,
     tickInterval: 10,
   })
+  const nodeA = pairA.node
+  const nodeB = pairB.node
 
   try {
     let errA = null
@@ -153,8 +182,8 @@ test('generation fencing: duplicate process open fences stale node with GENERATI
     }
     t.equal(pinErr?.code, api.ErrorCodes.GENERATION_DIFF, 'RepairDb1.pin rejects stale generation with GENERATION_DIFF')
   } finally {
-    await nodeA.close().catch(() => {})
-    await nodeB.close().catch(() => {})
+    await pairA.close()
+    await pairB.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
   t.end()
@@ -225,11 +254,12 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
     kps.push(kp)
   }
 
-  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+  const pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
     firstEver: true,
     walCheckpoint: false,
     tickInterval: 20,
   })
+  const node = pair.node
   const warnings = []
   const errors = []
   node.on('warn', (err) => warnings.push(err))
@@ -265,7 +295,7 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
       true,
       'unknown type and malformed propose emitted warn(RPC_ILLEGAL)',
     )
-    await node.close()
+    await pair.close()
 
     // 3. Stored bft_log.entry invalid MessagePack -> MONSTER_CORRUPT (not FRAME_CORRUPT).
     let entryErr = null
@@ -285,24 +315,26 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
     try { store.open() } catch (err) { logErr = err }
     t.equal(logErr?.code, api.ErrorCodes.LOG_CORRUPT, 'corrupt stored bft_state QC BLOB throws LOG_CORRUPT')
 
-    const reopened = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
+    const reopenedPair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, dbPath, () => {}, {
       firstEver: false,
       walCheckpoint: false,
     })
+    const reopened = reopenedPair.node
     reopened.on('error', () => {})
     let openErr = null
     try { await reopened.open() } catch (err) { openErr = err }
     t.equal(openErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'corrupt bft_state QC BLOB classifies as startup REPAIR_CORRUPT')
     t.equal(reopened.repairNeeded, true, 'node marks repairNeeded for auto-repair on corrupt bft_state QC BLOB')
-    await reopened.close().catch(() => {})
+    await reopenedPair.close()
 
     // 5. Runtime engine.fatal(MONSTER_CORRUPT) maps through _fatal() -> REPAIR_CORRUPT (repairNeeded = true).
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-fatal-'))
     const dbPath2 = path.join(dir2, 'node.db')
-    const node2 = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
+    const pair2 = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
       firstEver: true,
       walCheckpoint: false,
     })
+    const node2 = pair2.node
     try {
       let fatalErr = null
       node2.on('error', (err) => { fatalErr = err })
@@ -310,7 +342,7 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
       node2.engine.fatal(new api.ErrorWithCode('simulated metadata corruption', api.ErrorCodes.MONSTER_CORRUPT))
       t.equal(fatalErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'runtime engine.fatal(MONSTER_CORRUPT) maps to REPAIR_CORRUPT')
       t.equal(node2.repairNeeded, true, 'runtime engine.fatal(MONSTER_CORRUPT) sets repairNeeded = true')
-      await node2.close()
+      await pair2.close()
 
       // 6. Invalid integer repair_state (999) AND persisted REPAIR_CORRUPT both fail closed with startup REPAIR_CORRUPT.
       for (const badState of [999, api.ErrorCodes.REPAIR_CORRUPT]) {
@@ -320,24 +352,26 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
         } finally {
           ext2.close()
         }
-        const reopened2 = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
+        const reopened2Pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, dbPath2, () => {}, {
           firstEver: false,
           walCheckpoint: false,
         })
+        const reopened2 = reopened2Pair.node
         reopened2.on('error', () => {})
         let metaErr = null
         try { await reopened2.open() } catch (err) { metaErr = err }
         t.equal(metaErr?.code, api.ErrorCodes.REPAIR_CORRUPT, `stored repair_state=${badState} classifies as startup REPAIR_CORRUPT`)
         t.equal(reopened2.repairNeeded, true, `stored repair_state=${badState} sets repairNeeded = true`)
-        await reopened2.close().catch(() => {})
+        await reopened2Pair.close()
       }
 
       // 6b. S-9: Corrupt DB2 monsterft_meta_apply.local_digest (wrong hash & invalid length) fails open() with REPAIR_CORRUPT!
       const s9Path = path.join(dir2, 's9.db')
-      const s9Node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, s9Path, () => {}, {
+      const s9Pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, s9Path, () => {}, {
         firstEver: true,
         walCheckpoint: false,
       })
+      const s9Node = s9Pair.node
       s9Node.on('error', () => {})
       await s9Node.open()
       // Write a committed receipt at seq 0 in both DB1 and DB2, then close cleanly.
@@ -352,10 +386,10 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
           applied_local_digest: zeroHash,
         })
       })
-      s9Node.applyRunner.db.prepare(
+      s9Pair.applyProc.db.prepare(
         'UPDATE monsterft_meta_apply SET seq = 0, entry_hash = ?, local_digest = ? WHERE id = 1',
       ).run(h0, zeroHash)
-      await s9Node.close()
+      await s9Pair.close()
 
       for (const [label, badDigest] of [['wrong-hash', Buffer.alloc(16, 0xee)], ['bad-len', Buffer.from([1, 2, 3])]]) {
         const db2Ext = new DatabaseSync(databasePaths(s9Path).db2, { readBigInts: true })
@@ -364,38 +398,40 @@ test('FRAME_CORRUPT vs RPC_ILLEGAL: bad msgpack frame warns without crashing; st
         } finally {
           db2Ext.close()
         }
-        const s9Reopen = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, s9Path, () => {}, {
+        const s9ReopenPair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, s9Path, () => {}, {
           firstEver: false,
           walCheckpoint: false,
         })
+        const s9Reopen = s9ReopenPair.node
         s9Reopen.on('error', () => {})
         let s9Err = null
         try { await s9Reopen.open() } catch (err) { s9Err = err }
         t.equal(s9Err?.code, api.ErrorCodes.REPAIR_CORRUPT, `S-9 (${label}): corrupt DB2 local_digest fails open() with REPAIR_CORRUPT`)
         t.equal(s9Reopen.repairNeeded, true, `S-9 (${label}): marks repairNeeded = true`)
-        await s9Reopen.close().catch(() => {})
+        await s9ReopenPair.close()
       }
 
       // 7. C-2b: Opening with firstEver=false over 0-byte DB1/DB2 files fails closed with REPAIR_CORRUPT!
       const zeroPath = path.join(dir2, 'zero.db')
       fs.writeFileSync(databasePaths(zeroPath).db1, Buffer.alloc(0))
       fs.writeFileSync(databasePaths(zeroPath).db2, Buffer.alloc(0))
-      const zeroNode = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, zeroPath, () => {}, {
+      const zeroPair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, zeroPath, () => {}, {
         firstEver: false,
         walCheckpoint: false,
       })
+      const zeroNode = zeroPair.node
       zeroNode.on('error', () => {})
       let zeroErr = null
       try { await zeroNode.open() } catch (err) { zeroErr = err }
       t.equal(zeroErr?.code, api.ErrorCodes.REPAIR_CORRUPT, 'C-2b: 0-byte DB1/DB2 with firstEver=false fails closed with REPAIR_CORRUPT')
       t.equal(zeroNode.repairNeeded, true, 'C-2b: 0-byte DB1/DB2 sets repairNeeded = true')
-      await zeroNode.close().catch(() => {})
+      await zeroPair.close()
     } finally {
-      await node2.close().catch(() => {})
+      await pair2.close()
       fs.rmSync(dir2, { recursive: true, force: true })
     }
   } finally {
-    await node.close().catch(() => {})
+    await pair.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
   t.end()
@@ -432,9 +468,10 @@ test('C-2 & M-1: malformed-type RPC fuzzing across all handlers never crashes no
   }
   const { pubKeys } = C.normalizePeers(peers)
   const cid = C.clusterId(pubKeys)
-  const node = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'n0'), () => {}, {
+  const pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'n0'), () => {}, {
     firstEver: true, walCheckpoint: false, tickInterval: 10,
   })
+  const node = pair.node
   const errors = []
   node.on('error', (err) => errors.push(err))
   node.on('warn', () => {})
@@ -468,7 +505,7 @@ test('C-2 & M-1: malformed-type RPC fuzzing across all handlers never crashes no
     t.equal(errors.length, 0, 'C-2: ZERO fatal crashes across all 19 malformed-type RPC fuzz packets')
     t.equal(node.isOpen, true, 'C-2: node stayed completely healthy and open after malformed-type fuzzing')
   } finally {
-    await node.close().catch(() => {})
+    await pair.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
   t.end()
@@ -536,7 +573,7 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
       kps.push(kp)
     }
     t.throws(
-      () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'badscrub'), () => {}, { scrubPages: -1 }),
+      () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, () => {}, path.join(dir, 'badscrub'), { scrubPages: -1 }),
       (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL,
       'S-14: MonsterNode constructor validates scrub options immediately',
     )
@@ -559,7 +596,7 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
 
     // 5. F-08: repairPages * pageSize bounded against FT_MAX_FRAME_BYTES in constructor & open()!
     t.throws(
-      () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'f08-huge'), () => {}, {
+      () => new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, () => {}, path.join(dir, 'f08-huge'), {
         repairPages: 200_000,
       }),
       (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL,
@@ -569,36 +606,38 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
     const prevMaxF08 = process.env.FT_MAX_FRAME_BYTES
     process.env.FT_MAX_FRAME_BYTES = String(512 * 1024) // 512 KiB max frame -> 128 * 4 KiB > 512 KiB - overhead!
     try {
-      const f08Small = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, f08Path, () => {}, {
+      const f08SmallPair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, f08Path, () => {}, {
         firstEver: true,
         walCheckpoint: false,
         repairPages: 128, // fits at 512 B min pageSize (74 KiB), but 128 * (4096 + 64) + 4096 = 536_576 > 524_224!
       })
+      const f08Small = f08SmallPair.node
       f08Small.on('error', () => {})
       let f08Err = null
       try { await f08Small.open() } catch (err) { f08Err = err }
       t.equal(f08Err?.code, api.ErrorCodes.ARGUMENT_ILLEGAL, 'F-08: open() rejects repairPages * actual pageSize exceeding FT_MAX_FRAME_BYTES with ARGUMENT_ILLEGAL')
-      await f08Small.close().catch(() => {})
+      await f08SmallPair.close()
       for (const p of [databasePaths(f08Path).db1, databasePaths(f08Path).db2]) {
         for (const s of ['', '-wal', '-shm']) { fs.rmSync(p + s, { force: true }) }
       }
 
-      const f08Ok = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, f08Path, () => {}, {
+      const f08OkPair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, f08Path, () => {}, {
         firstEver: true,
         walCheckpoint: false,
         repairPages: 64, // 64 * (4096 + 64) + 4096 = 270_336 <= 524_224!
       })
+      const f08Ok = f08OkPair.node
       f08Ok.on('error', () => {})
       await f08Ok.open()
       t.equal(f08Ok.isOpen, true, 'F-08: open() accepts repairPages fitting safely inside FT_MAX_FRAME_BYTES')
-      await f08Ok.close()
+      await f08OkPair.close()
     } finally {
       if (prevMaxF08 === undefined) { delete process.env.FT_MAX_FRAME_BYTES }
       else { process.env.FT_MAX_FRAME_BYTES = prevMaxF08 }
     }
 
     // 6. S-14.5: MonsterNode.repair() validates context.databasePath, repairPages, and deadline!
-    const ctxNode = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 's145'), () => {}, {
+    const ctxNode = new api.MonsterNode('n0', peers, kps[0].secretKey, () => {}, () => {}, path.join(dir, 's145'), {
       firstEver: false, walCheckpoint: false,
     })
     for (const [label, badCtx] of [

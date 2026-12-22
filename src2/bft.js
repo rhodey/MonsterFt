@@ -138,7 +138,8 @@ class BftEngine {
     this._peerExileBackoff = new Map() // P-2: cluster-wide per-peer backoff { count, nextAllowedMs }
     this._pendingExileAdvance = false
     this._pendingExilePeer = null
-    this.heartbeatAcks = new Map() // S-10: peerId -> timems of last heartbeat_ack in current view
+    this.heartbeatAcks = new Map() // S-10: peerId -> { ts, applying } of last heartbeat_ack in current view
+    this._lockedPrepareAt = 0
     this.peerSeen = new Map() // peerId -> timems of last valid signed message
     this.catchup = null // backward hash-chain catch-up state
     this.nextCid = randomCid()
@@ -220,6 +221,7 @@ class BftEngine {
   isValidProposedEntry(_msg, _entryBuf, _isLockedReproposal) { return true }
   canAcceptPreparePull() { return true }
   hasStalledClientWork() { return false }
+  isApplyingPrepared() { return false }
   canVoluntaryViewAdvance() { return true }
 
   // --- Lifecycle ---
@@ -825,6 +827,7 @@ class BftEngine {
     if (p.prepareSigs.size < this.quorum) { return }
 
     p.prepareQc = C.buildPrepareQc(p.view, p.seq, p.prevHash, p.prevDigest, p.entryHash, p.prepareSigs)
+    p.prepareQcAt = this.now
     this.broadcast({ type: 'prepare', prepareQc: p.prepareQc })
     this._applyPrepareQc(p.prepareQc)
   }
@@ -897,6 +900,7 @@ class BftEngine {
     const isNewLock = C.qcRankCompare(prepareQc, this.lockedQc) > 0
     if (isNewLock) {
       this.lockedQc = prepareQc
+      this._lockedPrepareAt = this.now
       this.log.saveState({ lockedQc: prepareQc })
       // C-1: Only reset viewTimer on genuine NEW PrepareQC lock, never on duplicate Prepare retries!
       this._armViewTimer(this.opts.viewTimeout)
@@ -1728,7 +1732,12 @@ class BftEngine {
     }
     // Reply with heartbeat_ack so an idle honest leader stays sticky and tracks live replicas.
     if (this.state === REPLICA && this.view === msg.view) {
-      this.send(msg.from, { type: 'heartbeat_ack', view: msg.view, commitSeq: this.commitSeq })
+      this.send(msg.from, {
+        type: 'heartbeat_ack',
+        view: msg.view,
+        commitSeq: this.commitSeq,
+        applying: this.isApplyingPrepared(),
+      })
       // Only reset viewTimer if leader has actually committed in this view AND no client work is stalled!
       if (this.commitView >= this.view && !this.hasStalledClientWork()) {
         this._armViewTimer(this.opts.viewTimeout)
@@ -1737,7 +1746,8 @@ class BftEngine {
   }
 
   _onHeartbeatAck(msg) {
-    if (!util.isView(msg.view) || !util.isSeq(msg.commitSeq)) {
+    if (!util.isView(msg.view) || !util.isSeq(msg.commitSeq) ||
+        (msg.applying !== undefined && typeof msg.applying !== 'boolean')) {
       this._warnRpc(`heartbeat_ack from ${msg.from} has illegal fields`)
       return
     }
@@ -1745,14 +1755,40 @@ class BftEngine {
     this._markSeen(msg.from)
     // S-10: Track per-peer heartbeat_ack timestamps over the full viewTimeout window (not cleared
     // every heartbeatInterval) so WAN RTTs straddling heartbeatInterval never cause spurious step-downs.
-    this.heartbeatAcks.set(msg.from, this.now)
+    this.heartbeatAcks.set(msg.from, { ts: this.now, applying: Boolean(msg.applying) })
     let recentAcks = 0
-    for (const ts of this.heartbeatAcks.values()) {
-      if (this.now - ts < this.opts.viewTimeout) { recentAcks++ }
+    for (const entry of this.heartbeatAcks.values()) {
+      if (this.now - entry.ts < this.opts.viewTimeout) { recentAcks++ }
     }
-    // Keep healthy idle leader sticky once a quorum of peers confirms liveness; never mask stalled proposals.
+    // Keep healthy idle leader (or leader awaiting Apply on a PrepareQC-locked CMD within applyTimeout)
+    // sticky once a quorum of peers confirms liveness; never mask stalled Round-1 proposals or post-applyTimeout hangs!
+    let applyingPrepared = false
+    const p = this.activeProposal
+    if (p !== null && p.prepareQc !== null) {
+      const grace = this.opts.applyTimeout ?? (this.opts.viewTimeout * 2)
+      const withinGrace = grace === null || (this.now - (p.prepareQcAt ?? this.now)) < grace
+      if (withinGrace) {
+        if (this.isApplyingPrepared()) {
+          applyingPrepared = true
+        } else {
+          let activeOrVoted = p.syncVotes.has(this.id) ? 1 : 0
+          for (const id of this.nodes) {
+            if (id === this.id) { continue }
+            if (p.syncVotes.has(id)) {
+              activeOrVoted++
+            } else {
+              const hb = this.heartbeatAcks.get(id)
+              if (hb && this.now - hb.ts < this.opts.viewTimeout && hb.applying) {
+                activeOrVoted++
+              }
+            }
+          }
+          if (activeOrVoted >= this.quorum) { applyingPrepared = true }
+        }
+      }
+    }
     if (recentAcks >= this.quorum - 1 &&
-        this.commitView >= this.view && this.activeProposal === null) {
+        this.commitView >= this.view && (p === null || applyingPrepared)) {
       this._armViewTimer(this.opts.viewTimeout)
     }
     this.emitChange()

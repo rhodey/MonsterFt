@@ -342,8 +342,16 @@ async function runLayer2Simulation({ n, byzantineIds, seed, steps = 160, dropRat
           store.inTransaction(() => executor.run(now, () => eng.onApplyDone(task.cid, err, null)))
         })
       },
-      commitApply(seq, entryHash) {
-        runner.commitStaged(seq, entryHash)
+      commitApply(task) {
+        Promise.resolve().then(() => {
+          if (offline.has(id) || engines.get(id) !== eng || eng.stopped) { return }
+          try {
+            runner.commitStaged(task.seq, task.entryHash)
+            store.inTransaction(() => executor.run(now, () => eng.onCommitDone(task.cid, null)))
+          } catch (err) {
+            store.inTransaction(() => executor.run(now, () => eng.onCommitDone(task.cid, err)))
+          }
+        })
       },
       rollbackApply() {
         runner.rollbackStaged()

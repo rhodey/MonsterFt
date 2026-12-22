@@ -7,6 +7,7 @@ import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
+import { MonsterApply } from '../src2/apply.js'
 import { databasePaths, computeMetaHash } from '../src2/storage.js'
 import { computeBftStateHash } from '../src2/log.js'
 
@@ -44,6 +45,7 @@ function makeScrubCluster(n, opts = {}) {
     keys.set(id, kp)
   }
   const nodes = new Map()
+  const applies = new Map()
   const send = (from) => (to, frame) => {
     const target = nodes.get(to)
     if (target) { setImmediate(() => target.onReceive(frame)) }
@@ -57,9 +59,14 @@ function makeScrubCluster(n, opts = {}) {
     db.prepare('INSERT OR REPLACE INTO blobs (id, payload) VALUES (?, ?)').run(op.id, Buffer.alloc(op.size ?? 100, op.fill ?? 65))
     return op.id
   }
+  const { scrubReader, ...nodeOpts } = opts
   for (let i = 0; i < n; i++) {
     const id = `n${i}`
-    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), path.join(dir, id), apply, {
+    const dbPath = path.join(dir, id)
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: 400,
@@ -68,19 +75,33 @@ function makeScrubCluster(n, opts = {}) {
       rpcTimeout: 100,
       appendTimeout: 3_000,
       tickInterval: 10,
-      ...opts,
+      ...nodeOpts,
+    })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, apply, {
+      walCheckpoint: false,
+      ...(scrubReader ? { scrubReader } : {}),
     })
     node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
     nodes.set(id, node)
+    applies.set(id, applyProc)
   }
   return {
     dir,
     peers,
     keys,
     nodes,
+    applies,
     async openAll() { await Promise.all([...nodes.values()].map((n) => n.open())) },
     async closeAll() {
-      await Promise.allSettled([...nodes.values()].map((n) => n.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((n) => n.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     },
   }
@@ -112,7 +133,7 @@ test('scrub: command cadence runs DB2 scrubs and detects silent cold-page bit-fl
     // Checkpoint n3's DB2 to main file and flip a silent data byte on a user data page!
     const n3 = cluster.nodes.get('n3')
     const n3Db2 = databasePaths(n3.databasePath).db2
-    n3.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    cluster.applies.get('n3').db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
 
     const raw = fs.readFileSync(n3Db2)
     const offset = raw.indexOf(Buffer.alloc(32, 0x41))
@@ -178,7 +199,7 @@ test('scrub: command cadence runs DB2 scrubs and detects silent cold-page bit-fl
       }, cluster.keys.get(leader.id).secretKey, cid))
     }
     sendScrub({ start: 1, count: 1, cycleEnd: 1 }) // cycleEnd suppression
-    sendScrub({ start: 1, count: 1, cycleEnd: n1.applyRunner.pageCount() }) // count=1 crawl when scrubPages=2
+    sendScrub({ start: 1, count: 1, cycleEnd: cluster.applies.get('n1')._runner.pageCount() }) // count=1 crawl when scrubPages=2
     await sleep(50)
     t.ok(
       n1Warns.filter((w) => w.code === Err.RPC_ILLEGAL).length >= warnsBeforeH3 + 2,

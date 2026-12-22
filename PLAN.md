@@ -139,7 +139,7 @@ sequenceDiagram
 ## 5. Public API: What Stays, What Changes, What Goes Away
 
 ### A. What Stays (Core MonsterFt Ergonomics)
-- **Transport-agnostic networking:** `send(to, frame)` (ordered, lossy allowed, `Buffer` frames), `node.onReceive(frame)`, and existing TCP helpers (`TcpCluster`, `tcpServer`, `tcpClient`).
+- **Transport-agnostic networking (`send` + `localSend`):** `send(toPeer, frame)` (ordered, lossy allowed, `Buffer` frames) with built-in TCP helpers (`TcpCluster`, `tcpServer`, `tcpClient`), plus `localSend(toRole, frame)` (ordered, reliable, `toRole` in `'super' | 'node' | 'apply'`) with built-in Unix Domain Socket helpers (`UdxRouter`, `udxServer`, `udxClient`). Both `MonsterNode.onReceive(frame, from?)` and `MonsterApply.onReceive(frame, from)` work identically over UDS across child processes or over a 3-line in-process `Map` for concise single-process examples.
 - **Command methods & semantics:**
   - `await node.append(buffer)` → `[cmdSeq, value]` (throws application error on item rejection).
   - `await node.appendBatch(buffers)` → `[cmdSeq, outcomes]` (`Promise.allSettled`-style outcomes, per-item savepoint rollback).
@@ -151,10 +151,13 @@ sequenceDiagram
 - **`ErrorWithCode` & `ErrorCodes`:** Structured error codes preserved (with `TERM_DIFF` → `VIEW_DIFF`, `RAFT_ILLEGAL` → `BFT_ILLEGAL`, `HEARTBEAT_TIMEOUT` and `REPL_FORGOT` dropped, and `SIG_INVALID` / `QC_INVALID` added).
 
 ### B. What Changes
-- **Single public node class (`MonsterNode`):** Replaces wiring 5 separate objects (`Gate` + 3 `MonsterProc` + `MonsterApply`) with one entry point:
+- **Two clean local actors (`MonsterNode` + `MonsterApply`, zero `Gate` / zero 3-Proc TMR):** Replaces wiring 5 objects (`Gate` + 3 `MonsterProc` + `MonsterApply`) with 2 transport-agnostic actors communicating directly via `localSend`:
   ```js
-  const node = new MonsterNode(id, peers, secretKey, send, databasePath, apply, opts)
+  const node = new MonsterNode(id, peers, secretKey, send, localSendNode, databasePath, opts)
+  const applyProc = new MonsterApply(id, localSendApply, databasePath, apply, opts)
   ```
+  - `MonsterNode` owns `DB1`, BFT consensus, cluster transport, `RepairTarget`, and exposes `append()`/`appendBatch()`/`appendWithProof()` directly to the user's app inside the `'node'` process (no separate `Gate` or `supervisor.append` proxy).
+  - `MonsterApply` owns `DB2`, SQLite Session `apply()` execution, `DB2` scrubbing, and `RepairDb2` snapshot donation in an isolated child process so slow sync/async `apply()` calls (e.g., `10 s`) never block BFT timers/heartbeats (while `BftEngine` keeps a `PrepareQC`-locked `CMD` alive via heartbeats up to `applyTimeout`), and `MonsterNode` detects `APPLY_TIMEOUT` cleanly.
   - `peers`: `Record<string, Uint8Array>` (or `Map<string, Buffer>`) mapping each cluster node ID (`N >= 4`) to its 32-byte Ed25519 public key.
   - `secretKey`: this node's 64-byte `libsodium` Ed25519 secret key (plus exported `generateKeyPair()` helper).
   - `quorum` option defaults to `N - Math.floor((N - 1) / 3)` (`3` for `N=4`, `5` for `N=7`, `7` for `N=10`) and rejects any value where `2 * quorum - N < 2` (`b < 1`).
@@ -170,11 +173,10 @@ sequenceDiagram
   - `await node.appendWithProof(buffer)` / `await node.appendBatchWithProof(buffers)` → `[cmdSeq, valueOrOutcomes, syncQc]`, plus standalone **`verifySyncQc(peers, quorum, cmdSeq, outcomes, syncQc, items?)`** (for single-item `appendWithProof`, pass `outcomes = [{ status: 'fulfilled', value }]`; to prove application rejections off-host, use `appendBatchWithProof([buffer])` since `appendWithProof` throws `outcome.reason` without `syncQc`) so remote clients can cryptographically verify replies (and optionally bind the submitted `items` payload via `prevHash`/`prevDigest`) off-host using only the cluster's $N$ public keys. *(BFT-verified reads use `appendWithProof` with a unique per-request client nonce — or app-level quorum reads across `>= b + 1` replicas; a dedicated read-only quorum RPC is out of v2.0 scope.)*
 - **Database file layout:**
   - Single **`<base>1`** (`DB1`) + single **`<base>2`** (`DB2`) + `<base>.repair` / `<base>.installed` markers (replacing `1a` / `1b` / `1c` / `2`).
-- **`Supervisor`:** Simplified to supervise a single node process (handling crash restarts and `prepareAutoRepair()` → `repair()`), rather than 4 child processes (`procA/B/C` + `apply`).
+- **`Supervisor` (`'super'` role):** Supervises 2 child processes (`'node'` and `'apply'`) via `localSend` (UDS or custom transport) with bidirectional heartbeats (`heartbeatInterval` default `1_000 ms`, derived `heartbeatTimeout = heartbeatInterval * 3`, extended to `applyTimeout + heartbeatTimeout` for `'apply'` while `sup_busy: true`) so both sides detect stalls and fail closed with `SUPERVISOR_ERROR`. On repairable faults, `Supervisor` kills both children, spawns `'node'` only, sends `sup_repair` over `localSend`, and restarts the pair cleanly with `firstEver: false` once repair completes.
 
 ### C. What Goes Away
-- `Gate`, `MonsterProc`, `MonsterApply` (as separate public multi-process actors), `ProcRole`, `LocalComponent`, and `localSend`.
-- `UdxRouter`, `udxServer`, `udxClient` (and in the future Rust port: `shmem-ipc` / `iceoryx2` local IPC).
+- `Gate`, `MonsterProc`, `ProcRole`, and 3-Proc `procA`/`procB`/`procC` roles.
 - Local 3-Proc split-checksum verification, local 2-of-3 `DB1` reconciliation, `LOCAL_DISAGREE`, `LOCAL_TIMEOUT`, and 3-Proc `Hello`/`Open`/`Ready` startup handshakes.
 - 4-physical-core CPU pinning and 3-distinct-binary-inode deployment requirements.
 
@@ -212,7 +214,7 @@ Layer 3 (Repair):    RepairEngine   (src2/repair/repair-engine.js)
 
 ```text
 src2/
-  index.js              # Public exports (MonsterNode, TcpCluster, Supervisor, crypto helpers, ErrorCodes)
+  index.js              # Public exports (MonsterNode, MonsterApply, Supervisor, TcpCluster, UdxRouter, udx*, crypto helpers, ErrorCodes)
   index.d.ts            # Public TypeScript definitions
   crypto.js             # libsodium-wrappers Ed25519 sign/verify, XXH3-128 hash, clusterId, signed RPC frames, QC verification
   error.js              # ErrorCodes, ErrorWithCode, corruption classifiers
@@ -223,18 +225,20 @@ src2/
   storage.js            # Single DB1 (bft_log, bft_state w/ generation + locked_qc + commit_qc, monsterft_meta) + DB2 (monsterft_generation, monsterft_meta_apply); generation fencing -> GENERATION_DIFF
   bft.js                # Layer 1: BftEngine (log replication, locking, view change, catch-up)
   monster.js            # Layer 2: MonsterEngine extends BftEngine (CMD/Apply/SyncQC, retention, drain, forward)
-  apply.js              # Internal DB2 runner (SQLite transactions, Session patchsets, scrub range + shrink_memory)
+  apply.js              # Public MonsterApply (DB2 owner, SQLite Session patchsets, scrub, RepairDb2, localSend IPC + 'super' heartbeats)
   dbpage.js             # Canonical sqlite_dbpage normalization for DB2 (generation/freelist/header) & scrubbing
-  node.js               # Public MonsterNode wrapper (tick clock, message ingress, RepairEngine + Apply + RepairTarget)
-  supervisor.js         # Single-process restart & auto-repair supervisor
+  node.js               # Public MonsterNode wrapper (DB1 owner, tick clock, send + localSend ingress, RepairEngine + RepairTarget + supervise())
+  supervisor.js         # 2-child ('node' + 'apply') process supervisor with bidirectional 'super' heartbeats & localSend repair orchestration
   wal/
     checkpoint.js       # Background PASSIVE WAL checkpointer
     worker.js           # Worker-thread SQLite WAL checkpoint runner
   net/
-    stream.js           # Framed TCP stream (reused)
+    stream.js           # Framed stream (reused)
     transport.js        # Base transport (reused)
     tcp.js              # tcpServer / tcpClient (reused)
     tcpcluster.js       # TcpCluster (reused)
+    udx.js              # udxServer / udxClient Unix Domain Socket helpers (ported from v1)
+    udxrouter.js        # UdxRouter local UDS router for Supervisor ('node' + 'apply')
   repair/
     repair-engine.js    # Layer 3: RepairEngine extends MonsterEngine (deduplicated RepairManifestQC)
     scrub-db1.js        # Local non-consensus DB1 scrubber (cycle-coupled to DB2 scrub options)

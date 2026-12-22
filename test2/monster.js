@@ -2,12 +2,14 @@ import test from 'tape'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
+import { MonsterApply } from '../src2/apply.js'
 import { MonsterEngine, commandBytes } from '../src2/monster.js'
-import { ProtocolStore } from '../src2/storage.js'
+import { ProtocolStore, databasePaths } from '../src2/storage.js'
 import * as util from '../src2/util.js'
 
 function makeTestCluster(n, applyFactory, opts = {}) {
@@ -23,6 +25,7 @@ function makeTestCluster(n, applyFactory, opts = {}) {
   const { pubKeys } = C.normalizePeers(peers)
   const cid = C.clusterId(pubKeys)
   const nodes = new Map()
+  const applies = new Map()
   const dropped = new Set()
   let intercept = null
 
@@ -47,10 +50,12 @@ function makeTestCluster(n, applyFactory, opts = {}) {
     setImmediate(() => target.onReceive(frame))
   }
 
-  for (let i = 0; i < n; i++) {
-    const id = `n${i}`
+  const createNode = (id, nodeOpts = {}, customApply = null, customSend = null) => {
     const dbPath = path.join(dir, id)
-    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), dbPath, applyFactory(id), {
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, customSend ?? send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: 300,
@@ -61,9 +66,22 @@ function makeTestCluster(n, applyFactory, opts = {}) {
       tickInterval: 10,
       engineClass: MonsterEngine,
       ...opts,
+      ...nodeOpts,
     })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, customApply ?? applyFactory(id), { walCheckpoint: false })
     node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
     nodes.set(id, node)
+    applies.set(id, applyProc)
+    return node
+  }
+
+  for (let i = 0; i < n; i++) {
+    createNode(`n${i}`, { firstEver: true })
   }
 
   return {
@@ -73,13 +91,21 @@ function makeTestCluster(n, applyFactory, opts = {}) {
     cid,
     keys,
     nodes,
+    applies,
     dropped,
+    createNode,
+    async closeNode(id) {
+      await Promise.allSettled([nodes.get(id)?.close(), applies.get(id)?.close()])
+    },
     setIntercept(fn) { intercept = fn },
     async openAll() {
       await Promise.all([...nodes.values()].map((node) => node.open()))
     },
     async closeAll() {
-      await Promise.allSettled([...nodes.values()].map((node) => node.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((node) => node.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     },
   }
@@ -135,8 +161,8 @@ test('monster: genesis seq=0, CMD -> Apply -> SyncQC, and catch-up replay', asyn
     const caught = await waitUntil(() => cluster.nodes.get('n3').engine.appliedSeq === 2n)
     t.equal(caught, true, 'n3 caught up and replayed Apply to seq 2')
 
-    for (const [id, node] of cluster.nodes) {
-      const rows = node.applyRunner.db.prepare('SELECT k, v FROM kv ORDER BY k').all()
+    for (const [id, applyProc] of cluster.applies) {
+      const rows = applyProc.db.prepare('SELECT k, v FROM kv ORDER BY k').all()
         .map((r) => ({ k: r.k, v: r.v }))
       t.deepEqual(rows, [{ k: 'a', v: '1' }, { k: 'b', v: '2' }], `${id} DB2 state matches`)
     }
@@ -195,7 +221,7 @@ test('monster: view change mid-CMD executes apply() EXACTLY ONCE per replica', a
     t.equal(execCounts.get('n3'), 1, 'n3 executed apply() exactly once in view 1!')
 
     for (const id of ['n1', 'n2', 'n3']) {
-      const rows = cluster.nodes.get(id).applyRunner.db.prepare('SELECT k, v FROM kv').all()
+      const rows = cluster.applies.get(id).db.prepare('SELECT k, v FROM kv').all()
         .map((r) => ({ k: r.k, v: r.v }))
       t.deepEqual(rows, [{ k: 'once', v: 'yes' }], `${id} has committed locked row`)
     }
@@ -327,7 +353,7 @@ test('monster: deferred DB2 COMMIT rolls back aborted PrepareQC cleanly on view 
     // Wait until n0 has staged CMD1 on DB2 via PrepareQC(0, 1)!
     const staged = await waitUntil(() =>
       cluster.nodes.get('n0').engine.pendingCommand?.seq === 1n &&
-      cluster.nodes.get('n0').applyRunner._staged !== null,
+      cluster.applies.get('n0')._runner._staged !== null,
     )
     t.equal(staged, true, 'n0 staged CMD1 uncommitted in DB2 on PrepareQC(0, 1)')
     t.equal(cluster.nodes.get('n1').engine.lockedQc.seq, 0n, 'n1 did not lock seq 1')
@@ -348,7 +374,7 @@ test('monster: deferred DB2 COMMIT rolls back aborted PrepareQC cleanly on view 
     const n0CaughtUp = await waitUntil(() =>
       cluster.nodes.get('n0').commitSeq === 1n &&
       cluster.nodes.get('n0').engine.appliedSeq === 1n &&
-      cluster.nodes.get('n0').applyRunner._staged === null,
+      cluster.applies.get('n0')._runner._staged === null,
     )
     t.equal(n0CaughtUp, true, 'n0 caught up to seq 1 empty no-op and rolled back staged CMD1!')
 
@@ -358,25 +384,15 @@ test('monster: deferred DB2 COMMIT rolls back aborted PrepareQC cleanly on view 
     t.equal(await waitUntil(() => cluster.nodes.get('n0').engine.appliedSeq === 2n), true, 'n0 applied CMD2 cleanly')
 
     // Restart n0 from disk (firstEver=false) and verify ZERO phantom rows in DB2!
-    const n0DbPath = cluster.nodes.get('n0').databasePath
-    await cluster.nodes.get('n0').close()
-    const sendN0 = (to, frame) => {
-      const target = cluster.nodes.get(to)
-      if (target) { setImmediate(() => target.onReceive(frame)) }
-    }
-    const reopenedN0 = new MonsterNode('n0', cluster.peers, cluster.keys.get('n0').secretKey, sendN0, n0DbPath, kvApply()('n0'), {
-      firstEver: false, walCheckpoint: false, viewTimeout: 250, heartbeatInterval: 50,
-      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
-    })
-    reopenedN0.on('error', () => {})
-    cluster.nodes.set('n0', reopenedN0)
+    await cluster.closeNode('n0')
+    const reopenedN0 = cluster.createNode('n0', { firstEver: false }, kvApply()('n0'))
     await reopenedN0.open()
 
     // Also verify applied_patchset_hash persisted across restart (C21)!
     t.ok(reopenedN0.store.loadMeta().applied_patchset_hash !== null, 'C21: applied_patchset_hash persisted across restart')
 
-    for (const [id, node] of cluster.nodes) {
-      const rows = node.applyRunner.db.prepare('SELECT k, v FROM kv ORDER BY k').all().map((r) => ({ k: r.k, v: r.v }))
+    for (const [id, applyProc] of cluster.applies) {
+      const rows = applyProc.db.prepare('SELECT k, v FROM kv ORDER BY k').all().map((r) => ({ k: r.k, v: r.v }))
       t.deepEqual(rows, [{ k: 'real', v: 'committed' }], `P1/C1: ${id} DB2 has ZERO phantom CMD1 rows!`)
     }
   } finally {
@@ -515,8 +531,14 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
       const meta = node.store.loadMeta()
       t.equal(meta.repair_state, 0, `P-7: ${id} DB1 repair_state stayed 0 (NOT permanently bricked by b=2 conflicts)`)
       t.equal(node.repairNeeded, false, `F-03: ${id} kept node.repairNeeded = false on transient N=5 Q=4 NoQuorumProof!`)
-      const rows = node.applyRunner.db.prepare('SELECT COUNT(*) AS n FROM kv').get()
-      t.equal(rows.n, 0n, `P-7: ${id} rolled back staged DB2 cleanly`)
+      await c5.applies.get(id).close()
+      const checkDb = new DatabaseSync(databasePaths(node.databasePath).db2, { readBigInts: true })
+      try {
+        const rows = checkDb.prepare('SELECT COUNT(*) AS n FROM kv').get()
+        t.equal(rows.n, 0n, `P-7: ${id} rolled back staged DB2 cleanly`)
+      } finally {
+        checkDb.close()
+      }
     }
   } finally {
     await c5.closeAll()
@@ -549,7 +571,7 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
     const oldN2 = cAsync.nodes.get('n2')
     const n2Path = oldN2.databasePath
     const row1 = oldN2.store.log.get(1n)
-    await oldN2.close()
+    await cAsync.closeNode('n2')
 
     const crashBStore = new ProtocolStore(n2Path)
     crashBStore.open()
@@ -567,18 +589,9 @@ test('monster: P-7 asymmetric N=5 Q=4 transient NoQuorumProof (< b+1 conflicts) 
       crashBStore.close()
     }
 
-    const sendN2 = (to, frame) => {
-      const target = cAsync.nodes.get(to)
-      if (target) { setImmediate(() => target.onReceive(frame)) }
-    }
-    const reopenedN2 = new MonsterNode('n2', cAsync.peers, cAsync.keys.get('n2').secretKey, sendN2, n2Path, asyncApply(), {
-      firstEver: false, walCheckpoint: false, viewTimeout: 300, heartbeatInterval: 60,
-      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
-    })
-    reopenedN2.on('error', () => {})
+    const reopenedN2 = cAsync.createNode('n2', { firstEver: false }, asyncApply())
     const crashBSyncs = []
     reopenedN2.on('sync', (ev) => crashBSyncs.push(ev))
-    cAsync.nodes.set('n2', reopenedN2)
     await reopenedN2.open()
     t.equal(await waitUntil(() => reopenedN2.engine.appliedSeq === 2n), true, 'Crash B: reopened n2 reconciled DB2 ahead of DB1 cleanly to seq 2')
     const sync2 = crashBSyncs.find((ev) => ev.cmdSeq === 2n)
@@ -604,7 +617,7 @@ test('monster: H-1 fast-restarted leader with persisted votedSeq > commitSeq rot
     // Simulate n0 crashing right after persisting votedView=0, votedSeq=1, votedHash=H(A) before PrepareQC formed!
     const oldN0 = c.nodes.get('n0')
     const n0Path = oldN0.databasePath
-    await oldN0.close()
+    await c.closeNode('n0')
 
     const h1Store = new ProtocolStore(n0Path)
     h1Store.open()
@@ -617,17 +630,7 @@ test('monster: H-1 fast-restarted leader with persisted votedSeq > commitSeq rot
     }
 
     // Reopen n0 quickly in view 0 (before followers time out view 0).
-    const sendN0 = (to, frame) => {
-      if (c.dropped.has('n0') || c.dropped.has(to)) { return }
-      const target = c.nodes.get(to)
-      if (target) { setImmediate(() => target.onReceive(frame)) }
-    }
-    const restartedN0 = new MonsterNode('n0', c.peers, c.keys.get('n0').secretKey, sendN0, n0Path, kvApply()('n0'), {
-      firstEver: false, walCheckpoint: false, viewTimeout: 300, heartbeatInterval: 60,
-      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
-    })
-    restartedN0.on('error', () => {})
-    c.nodes.set('n0', restartedN0)
+    const restartedN0 = c.createNode('n0', { firstEver: false }, kvApply()('n0'))
     await restartedN0.open()
 
     // H-1 Option A: n0 immediately detects its persisted votedSeq=1 > commitSeq=0 in view 0 and triggers
@@ -664,15 +667,12 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     await c7.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'corrupt-db2', v: 'boom' })))
     t.equal(await waitUntil(() => n3Err !== null), true, 'C-7: n3 halted on ApplyRunner SQLITE_CORRUPT')
     t.equal(n3Err?.code, Err.REPAIR_CORRUPT, 'C-7: n3 classified SQLITE_CORRUPT as REPAIR_CORRUPT')
-    await n3.close()
+    await c7.closeNode('n3')
 
     // Reopen n3 with firstEver=false -> MUST fail closed with REPAIR_CORRUPT (NOT reopen cleanly!)
-    const reopenedN3 = new MonsterNode('n3', c7.peers, c7.keys.get('n3').secretKey, () => {}, n3Path, kvApply()('n3'), {
-      firstEver: false, walCheckpoint: false, engineClass: MonsterEngine,
-    })
-    reopenedN3.on('error', () => {})
+    const reopenedN3 = c7.createNode('n3', { firstEver: false }, kvApply()('n3'), () => {})
     let reopenErr = null
-    try { await reopenedN3.open() } catch (err) { reopenErr = err } finally { await reopenedN3.close().catch(() => {}) }
+    try { await reopenedN3.open() } catch (err) { reopenErr = err } finally { await c7.closeNode('n3') }
     t.equal(reopenErr?.code, Err.REPAIR_CORRUPT, 'C-7: persisted REPAIR_CORRUPT fence forced repair across restart!')
   } finally {
     await c7.closeAll()
@@ -929,7 +929,7 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     t.equal(await waitUntil(() => n0.engine.appliedSeq >= 1n && n0.engine.pendingCommand === null), true, 'F-13.5: slot 1 settled')
     const [nextSeq] = await n0.append(Buffer.from(JSON.stringify({ k: 'after_cancel', v: 'ok' })))
     t.equal(nextSeq, 2n, 'F-13.5: cancelled unproposed command was dequeued (next command took seq 2, not seq 3!)')
-    const ghost = n0.applyRunner.db.prepare('SELECT v FROM kv WHERE k = ?').get('cancelled_cmd')
+    const ghost = cCancel.applies.get('n0').db.prepare('SELECT v FROM kv WHERE k = ?').get('cancelled_cmd')
     t.equal(ghost, undefined, 'F-13.5: timed-out unproposed local append was NEVER executed!')
 
     // S-09: Timed-out forwarded append on replica cancels engine.forwarded entry and retryTimer via cancel_append!
@@ -972,7 +972,7 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     const n2Path = oldN2.databasePath
     const row0 = oldN2.store.log.get(0n)
     const row1 = oldN2.store.log.get(1n)
-    await oldN2.close()
+    await cNoopCrashB.closeNode('n2')
     // Simulate Crash B right after no-op: DB1 meta rolled back to (applied_seq=1, receipt_seq=0) while DB2 committed seq 2!
     const st = new ProtocolStore(n2Path)
     st.open()
@@ -989,16 +989,7 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     } finally {
       st.close()
     }
-    const sendN2 = (to, frame) => {
-      const target = cNoopCrashB.nodes.get(to)
-      if (target) { setImmediate(() => target.onReceive(frame)) }
-    }
-    const reopenedN2 = new MonsterNode('n2', cNoopCrashB.peers, cNoopCrashB.keys.get('n2').secretKey, sendN2, n2Path, kvApply()('n2'), {
-      firstEver: false, walCheckpoint: false, viewTimeout: 300, heartbeatInterval: 60,
-      retryMs: 30, rpcTimeout: 100, appendTimeout: 3_000, tickInterval: 10, engineClass: MonsterEngine,
-    })
-    reopenedN2.on('error', () => {})
-    cNoopCrashB.nodes.set('n2', reopenedN2)
+    const reopenedN2 = cNoopCrashB.createNode('n2', { firstEver: false }, kvApply()('n2'))
     await reopenedN2.open()
     t.equal(reopenedN2.engine.appliedSeq, 2n, 'Noop-CrashB: reconciled DB2(seq 2) ahead of DB1(applied=1, receipt=0) cleanly!')
     t.equal(reopenedN2.engine.receiptSeq, 2n, 'Noop-CrashB: updated receiptSeq to 2n')

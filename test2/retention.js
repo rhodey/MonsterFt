@@ -5,6 +5,7 @@ import path from 'node:path'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import { MonsterNode } from '../src2/node.js'
+import { MonsterApply } from '../src2/apply.js'
 import { MonsterEngine } from '../src2/monster.js'
 
 function makeRetentionCluster(n, opts = {}) {
@@ -18,6 +19,7 @@ function makeRetentionCluster(n, opts = {}) {
     keys.set(id, kp)
   }
   const nodes = new Map()
+  const applies = new Map()
   const dropped = new Set()
 
   const send = (from) => (to, frame) => {
@@ -38,7 +40,11 @@ function makeRetentionCluster(n, opts = {}) {
 
   for (let i = 0; i < n; i++) {
     const id = `n${i}`
-    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), path.join(dir, id), apply, {
+    const dbPath = path.join(dir, id)
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: 400,
@@ -51,18 +57,29 @@ function makeRetentionCluster(n, opts = {}) {
       keepTrigger: opts.keepTrigger ?? 6,
       engineClass: MonsterEngine,
     })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, apply, { walCheckpoint: false })
     node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
     nodes.set(id, node)
+    applies.set(id, applyProc)
   }
 
   return {
     nodes,
+    applies,
     dropped,
     async openAll() {
       await Promise.all([...nodes.values()].map((node) => node.open()))
     },
     async closeAll() {
-      await Promise.allSettled([...nodes.values()].map((node) => node.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((node) => node.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     },
   }
@@ -183,6 +200,7 @@ test('retention: S-8 drainCmd resolves on leader step-down, awaits replica forwa
     const peers = {}
     const keys = new Map()
     const nodes = new Map()
+    const applies = new Map()
     const replies = []
     for (let i = 0; i < 4; i++) {
       const id = `n${i}`
@@ -195,18 +213,29 @@ test('retention: S-8 drainCmd resolves on leader step-down, awaits replica forwa
     try {
       for (let i = 0; i < 4; i++) {
         const id = `n${i}`
+        const dbPath = path.join(dir, id)
+        const local = new Map()
         const send = (to, frame) => {
           const msg = C.decodeSignedFrame(frame, pubKeys)
           if (to === 'n3' && msg.type === 'repair_err') { replies.push(msg) }
           const dst = nodes.get(to)
           if (dst && dst.isOpen) { setImmediate(() => dst.onReceive(frame)) }
         }
-        const node = new MonsterNode(id, peers, keys.get(id).secretKey, send, path.join(dir, id), (_db, data, _v, seq) => {
+        const node = new MonsterNode(id, peers, keys.get(id).secretKey, send, (to, frame) => {
+          local.get(to)?.onReceive(frame, 'node')
+        }, dbPath, { firstEver: true, walCheckpoint: false, engineClass: RepairEngine, repairPages: 4, scrubPages: 0 })
+        const applyProc = new MonsterApply(id, (to, frame) => {
+          local.get(to)?.onReceive(frame, 'apply')
+        }, dbPath, (_db, data, _v, seq) => {
           if (seq === 0n) { return null }
           return data.toString('utf8')
-        }, { firstEver: true, walCheckpoint: false, engineClass: RepairEngine, repairPages: 4, scrubPages: 0 })
+        }, { walCheckpoint: false })
         node.on('error', () => {})
+        applyProc.on('error', () => {})
+        local.set('node', node)
+        local.set('apply', applyProc)
         nodes.set(id, node)
+        applies.set(id, applyProc)
       }
       await Promise.all([...nodes.values()].map((n) => n.open()))
       const n0 = nodes.get('n0')
@@ -226,7 +255,10 @@ test('retention: S-8 drainCmd resolves on leader step-down, awaits replica forwa
       t.equal(n0.engine.donor, null, 'S-8c: draining leader ignored repair_forward and did not open donor session')
       t.equal(n0.commitSeq, seqBefore, 'S-8c: draining leader did not commit RepairBegin')
     } finally {
-      await Promise.allSettled([...nodes.values()].map((n) => n.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((n) => n.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     }
   } finally {

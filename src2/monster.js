@@ -109,6 +109,7 @@ class MonsterEngine extends BftEngine {
     }
 
     this.pendingApply = null
+    this.pendingCommit = null // Async DB2 COMMIT awaiting apply_commit_ack from MonsterApply
     this.commands = [] // leader queue: { to, clientId?, cid?, items, scrub?, replied }
     this.leaderRequest = null // { view, seq, request }
     this.forwarded = new Map() // cid -> { clientId, items, leader, view, submittedCommitSeq, timer, retryTimer }
@@ -167,6 +168,10 @@ class MonsterEngine extends BftEngine {
   }
 
   _rejectAllPending(err) {
+    if (this.pendingCommit?.leaderRequest) {
+      this._replyRequest(this.pendingCommit.leaderRequest.request, err)
+      this.pendingCommit.leaderRequest = null
+    }
     if (this.leaderRequest) {
       this._replyRequest(this.leaderRequest.request, err)
       this.leaderRequest = null
@@ -261,7 +266,21 @@ class MonsterEngine extends BftEngine {
     this.warn(failure(`unknown message type '${msg.type}' from ${msg.from}`, Err.RPC_ILLEGAL))
   }
 
+  isApplyingPrepared() {
+    return this.pendingApply !== null || this.pendingCommit !== null
+  }
+
   hasStalledClientWork() {
+    // Do not treat an actively executing PrepareQC-locked apply() (or peer apply skew bounded by applyTimeout)
+    // as a stalled leader while valid leader heartbeats keep arriving!
+    if (this.isApplyingPrepared()) { return false }
+    if (this.lockedQc !== null && this.lockedQc.view === this.view &&
+        this.lockedQc.seq === this.commitSeq + 1n) {
+      const grace = this.opts.applyTimeout ?? this.opts.viewTimeout
+      if (grace === null || (this.now - this._lockedPrepareAt) < grace) {
+        return false
+      }
+    }
     return this.forwarded.size > 0
   }
 
@@ -308,12 +327,13 @@ class MonsterEngine extends BftEngine {
       this.fatalError === null &&
       this.repairState === Err.REPAIR_NONE &&
       this.pendingApply === null &&
+      this.pendingCommit === null &&
       this.appliedSeq === this.commitSeq &&
       !this.applyBlocked()
   }
 
   canAcceptPreparePull() {
-    return this.appliedSeq === this.commitSeq && !this.applyBlocked()
+    return this.appliedSeq === this.commitSeq && this.pendingCommit === null && !this.applyBlocked()
   }
 
   nextEntryToPropose() {
@@ -372,7 +392,7 @@ class MonsterEngine extends BftEngine {
   // to cover repair + post-repair catch-up).
   prune() {
     if (this.keep === null || this.log.begin < 0n ||
-        this.pendingCommand !== null || this.pendingApply !== null) {
+        this.pendingCommand !== null || this.pendingApply !== null || this.pendingCommit !== null) {
       return
     }
     if (this.appliedSeq - this.log.begin + 1n < this.keep.trigger) { return }
@@ -386,7 +406,8 @@ class MonsterEngine extends BftEngine {
   }
 
   finishDrain() {
-    if (!this.draining || this.pendingApply !== null || this.pendingCommand !== null ||
+    if (!this.draining || this.pendingApply !== null || this.pendingCommit !== null ||
+        this.pendingCommand !== null ||
         this.appliedSeq < this.commitSeq || this.activeProposal !== null ||
         this.forwarded.size > 0) {
       return false
@@ -503,7 +524,7 @@ class MonsterEngine extends BftEngine {
         this.pendingApply.entryHash.equals(row.entryHash)) {
       return
     }
-    if (this.pendingApply !== null) { return }
+    if (this.pendingApply !== null || this.pendingCommit !== null) { return }
 
     this._startApply(row, entry, false)
   }
@@ -696,12 +717,14 @@ class MonsterEngine extends BftEngine {
   }
 
   applyNextReady() {
-    if (this.stopped || this.fatalError || this.pendingApply !== null || this.applyBlocked()) {
+    if (this.stopped || this.fatalError || this.pendingApply !== null ||
+        this.pendingCommit !== null || this.applyBlocked()) {
       return
     }
 
     while (this.appliedSeq < this.commitSeq) {
-      if (this.stopped || this.fatalError || this.pendingApply !== null || this.applyBlocked()) {
+      if (this.stopped || this.fatalError || this.pendingApply !== null ||
+          this.pendingCommit !== null || this.applyBlocked()) {
         return
       }
       const seq = this.appliedSeq + 1n
@@ -802,53 +825,31 @@ class MonsterEngine extends BftEngine {
         }
 
         // SyncQC verified agreement: NOW permanently COMMIT the staged DB2 transaction!
-        if (cmd.staged) {
-          this.host.commitApply?.(seq, row.entryHash)
-        }
-        this._advanceApplied(seq, row.entryHash, {
-          localDigest: cmd.localDigest,
-          patchsetHash: cmd.patchsetHash,
-        })
+        const matchedLeaderReq = (this.leaderRequest && this.leaderRequest.seq === seq)
+          ? this.leaderRequest
+          : null
+        if (matchedLeaderReq) { this.leaderRequest = null }
         this.pendingCommand = null
 
-        const clientSyncQc = (syncQc && cmd.patchsetHash) ? {
-          ...syncQc,
-          entryView: row.entryView,
-          prevHash: Buffer.from(row.prevHash),
-          prevDigest: Buffer.from(row.prevDigest),
-          patchsetHash: cmd.patchsetHash,
-        } : null
-
-        if (seq > 0n) {
-          const isInternal = cmd.scrub !== null
-          this.host.emitEvent('cmd', {
-            cmdSeq: seq,
-            cmdCount: isInternal ? 0 : (entry ? entry.items.length : 0),
-          })
-          this.host.emitEvent('sync', {
-            cmdSeq: seq,
-            syncSeq: seq,
-            quorum: true,
+        if (cmd.staged) {
+          const commitCid = this._nextApplyCid++
+          this.pendingCommit = {
+            cid: commitCid,
+            row,
+            entry,
+            cmd,
+            syncQc,
             agree,
             disagree,
-            outcomes: isInternal ? null : cmd.outcomes,
-            syncQc: clientSyncQc,
-          })
-          this.onCommandSynced(row, cmd, clientSyncQc)
-          if (this.leaderRequest && this.leaderRequest.seq === seq) {
-            this._replyRequest(this.leaderRequest.request, null, {
-              cmdSeq: seq,
-              entryView: row.entryView,
-              prevHash: row.prevHash,
-              prevDigest: row.prevDigest,
-              patchsetHash: cmd.patchsetHash,
-              results: cmd.outcomes,
-              syncQc: clientSyncQc,
-            })
-            this.leaderRequest = null
+            leaderRequest: matchedLeaderReq,
           }
+          this.host.commitApply({ cid: commitCid, seq, entryHash: Buffer.from(row.entryHash) })
+          return
         }
-        this.prune()
+
+        this._finishAppliedCmd({
+          row, entry, cmd, syncQc, agree, disagree, leaderRequest: matchedLeaderReq,
+        })
         continue
       }
 
@@ -866,7 +867,7 @@ class MonsterEngine extends BftEngine {
       const nextRow = this.log.get(this.lockedQc.seq)
       if (nextRow && nextRow.entryHash.equals(util.asBuffer(this.lockedQc.entryHash))) {
         this.onPrepared(nextRow, this.lockedQc)
-        if (this.pendingApply !== null || this.stopped || this.fatalError) { return }
+        if (this.pendingApply !== null || this.pendingCommit !== null || this.stopped || this.fatalError) { return }
       }
     }
 
@@ -874,12 +875,85 @@ class MonsterEngine extends BftEngine {
     if (this._pendingPrepareQc && this._pendingPrepareQc.view === this.view &&
         this._pendingPrepareQc.seq === this.commitSeq + 1n && !this.stopped && !this.fatalError) {
       this._applyPrepareQc(this._pendingPrepareQc)
-      if (this.pendingApply !== null || this.stopped || this.fatalError) { return }
+      if (this.pendingApply !== null || this.pendingCommit !== null || this.stopped || this.fatalError) { return }
     }
 
     if (this.state === LEADER && !this.stopped && !this.fatalError) {
       this.pumpLeader()
     }
+  }
+
+  onCommitDone(cid, err = null) {
+    if (this.stopped || this.fatalError) { return }
+    const pc = this.pendingCommit
+    if (!pc || pc.cid !== cid) {
+      this.fatal(failure('Apply commit reply has no matching request', Err.MONSTER_ILLEGAL))
+      return
+    }
+    this.pendingCommit = null
+    if (err) {
+      const wrapped = Err.wrapError(err)
+      if (pc.leaderRequest) {
+        this._replyRequest(pc.leaderRequest.request, wrapped)
+      }
+      if (wrapped.code === Err.REPAIR_CORRUPT || Err.isCorruptionError(wrapped)) {
+        try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
+        this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
+        return
+      }
+      this.fatal(wrapped)
+      return
+    }
+    this._finishAppliedCmd(pc)
+    if (!this.stopped && !this.fatalError) {
+      this.applyNextReady()
+    }
+  }
+
+  _finishAppliedCmd({ row, entry, cmd, syncQc, agree, disagree, leaderRequest }) {
+    const seq = row.seq
+    this._advanceApplied(seq, row.entryHash, {
+      localDigest: cmd.localDigest,
+      patchsetHash: cmd.patchsetHash,
+    })
+
+    const clientSyncQc = (syncQc && cmd.patchsetHash) ? {
+      ...syncQc,
+      entryView: row.entryView,
+      prevHash: Buffer.from(row.prevHash),
+      prevDigest: Buffer.from(row.prevDigest),
+      patchsetHash: cmd.patchsetHash,
+    } : null
+
+    if (seq > 0n) {
+      const isInternal = cmd.scrub !== null
+      this.host.emitEvent('cmd', {
+        cmdSeq: seq,
+        cmdCount: isInternal ? 0 : (entry ? entry.items.length : 0),
+      })
+      this.host.emitEvent('sync', {
+        cmdSeq: seq,
+        syncSeq: seq,
+        quorum: true,
+        agree,
+        disagree,
+        outcomes: isInternal ? null : cmd.outcomes,
+        syncQc: clientSyncQc,
+      })
+      this.onCommandSynced(row, cmd, clientSyncQc)
+      if (leaderRequest) {
+        this._replyRequest(leaderRequest.request, null, {
+          cmdSeq: seq,
+          entryView: row.entryView,
+          prevHash: row.prevHash,
+          prevDigest: row.prevDigest,
+          patchsetHash: cmd.patchsetHash,
+          results: cmd.outcomes,
+          syncQc: clientSyncQc,
+        })
+      }
+    }
+    this.prune()
   }
 
   // --- Client Submission & Forwarding ---

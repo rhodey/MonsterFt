@@ -1,10 +1,15 @@
+import { EventEmitter } from 'node:events'
 import * as Err from './error.js'
 import * as util from './util.js'
 import * as wire from './wire.js'
 import * as C from './crypto.js'
 import { databasePaths, openApplyDatabase, readApply, writeReceipt, checkGeneration } from './storage.js'
 import { WalCheckpointer, configureManagedWal } from './wal/checkpoint.js'
+import { readDb2Range } from './dbpage.js'
+import { RepairDb2 } from './repair/repair-db2.js'
 
+const noop = () => {}
+const DEFAULT_SUPERVISOR_HB_INTERVAL = 1_000
 const EMPTY_PATCHSET_HASH = util.hash(Buffer.alloc(0))
 const MAX_RESULT_DEPTH = wire.MAX_DEPTH - 16
 
@@ -454,6 +459,384 @@ class ApplyRunner {
   }
 }
 
+class MonsterApply extends EventEmitter {
+  constructor(id, localSend, databasePath, apply, opts = {}) {
+    super()
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new Err.ErrorWithCode('id must be non-empty string', Err.ARGUMENT_ILLEGAL)
+    }
+    if (typeof localSend !== 'function') {
+      throw new Err.ErrorWithCode('localSend must be a function', Err.ARGUMENT_ILLEGAL)
+    }
+    if (typeof databasePath !== 'string' || databasePath.length === 0 || databasePath === ':memory:') {
+      throw new Err.ErrorWithCode('MonsterApply requires a non-empty database file path', Err.ARGUMENT_ILLEGAL)
+    }
+    if (typeof apply !== 'function') {
+      throw new Err.ErrorWithCode('apply must be a function', Err.ARGUMENT_ILLEGAL)
+    }
+    if (!opts || typeof opts !== 'object') {
+      throw new Err.ErrorWithCode('MonsterApply options must be an object', Err.ARGUMENT_ILLEGAL)
+    }
+    const supHbInterval = opts.supervisorHeartbeatInterval ?? DEFAULT_SUPERVISOR_HB_INTERVAL
+    if (!Number.isSafeInteger(supHbInterval) || supHbInterval < 1) {
+      throw new Err.ErrorWithCode('supervisorHeartbeatInterval must be a positive integer', Err.ARGUMENT_ILLEGAL)
+    }
+
+    this.id = id
+    this.databasePath = databasePath
+    this._localSend = localSend
+    this._apply = apply
+    this._supervised = Boolean(opts.supervised)
+    this._supHbInterval = supHbInterval
+    this._supHbTimeout = Math.round(supHbInterval * 3)
+    this._hbTimer = null
+    this._hbSeq = 0
+    this._supLastHb = 0
+    this._supStarted = false
+    this._stopped = false
+    this._closed = false
+    this._closeWork = null
+    this._fatalError = null
+    this._queue = []
+    this._draining = false
+    this._busy = false
+    this._bgPromises = new Set()
+
+    this._runner = new ApplyRunner(id, databasePath, apply, {
+      scrubReader: opts.scrubReader ?? readDb2Range,
+      walCheckpoint: opts.walCheckpoint !== false,
+      onWarn: (warnErr) => {
+        this._emitSafe('warn', warnErr)
+        this._sendBestEffort('node', { type: 'apply_warn', error: wire.errorToWire(warnErr) })
+      },
+      onError: (err) => this._fatal(err),
+    })
+    this._repairDb2 = new RepairDb2(databasePaths(databasePath).db2)
+  }
+
+  get isOpen() { return this._runner.isOpen && !this._stopped }
+  get isStopped() { return this._stopped }
+  get db() { return this._runner.db }
+  get pageSize() { return this._runner.pageSize }
+  get generation() { return this._runner.generation }
+
+  _emitSafe(type, value) {
+    for (const listener of this.rawListeners(type)) {
+      try { listener.call(this, value) }
+      catch (err) {
+        if (type !== 'error') {
+          if (this._stopped) { this._emitSafe('error', Err.wrapError(err)) }
+          else { this._fatal(err) }
+        }
+      }
+    }
+  }
+
+  _send(to, msg) {
+    if (this._stopped) { return }
+    try {
+      const work = this._localSend(to, wire.encodeFrame(msg))
+      Promise.resolve(work).catch((err) => {
+        if (!this._stopped) { this._fatal(Err.wrapError(err, Err.SEND_ERROR, `Apply send(${to}) `)) }
+      })
+    } catch (err) {
+      if (!this._stopped) { this._fatal(Err.wrapError(err, Err.SEND_ERROR, `Apply send(${to}) `)) }
+    }
+  }
+
+  _sendBestEffort(to, msg) {
+    try {
+      const work = this._localSend(to, wire.encodeFrame(msg))
+      Promise.resolve(work).catch(noop)
+    } catch {}
+  }
+
+  _trackBg(promise) {
+    const wrapped = promise.catch(noop)
+    this._bgPromises.add(wrapped)
+    wrapped.finally(() => this._bgPromises.delete(wrapped))
+    return wrapped
+  }
+
+  start() {
+    if (this._stopped || this._supStarted) { return }
+    this._supStarted = true
+    if (!this._supervised) { return }
+    this._supLastHb = Date.now()
+    this._send('super', { type: 'sup_hello', role: 'apply', id: this.id, pid: process.pid })
+    this._hbTimer = setInterval(() => {
+      if (this._stopped) { return }
+      if (!this._busy && Date.now() - this._supLastHb >= this._supHbTimeout) {
+        this._fatal(new Err.ErrorWithCode('supervisor heartbeat timeout', Err.SUPERVISOR_ERROR))
+        return
+      }
+      this._hbSeq++
+      this._send('super', { type: 'sup_hb', seq: this._hbSeq })
+    }, this._supHbInterval)
+    this._hbTimer.unref?.()
+  }
+
+  onReceive(frame, from) {
+    if (from !== 'node' && from !== 'super') {
+      if (this._stopped) { return }
+      this._emitSafe('warn', new Err.ErrorWithCode(`MonsterApply illegal sender '${from}'`, Err.RPC_ILLEGAL))
+      return
+    }
+    let msg
+    try {
+      msg = wire.decodeFrame(frame)
+    } catch (err) {
+      if (!this._stopped) { this._fatal(Err.wrapError(err, Err.FRAME_CORRUPT, 'Apply decode ')) }
+      return
+    }
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
+      if (!this._stopped) { this._fatal(new Err.ErrorWithCode('Apply received illegal message', Err.RPC_ILLEGAL)) }
+      return
+    }
+
+    if (from === 'super') {
+      if (msg.type === 'sup_hb') {
+        this._supLastHb = Date.now()
+        return
+      }
+      if (msg.type === 'sup_stop') {
+        const cid = msg.cid
+        this.close().then(
+          () => { if (cid !== undefined) { this._sendBestEffort('super', { type: 'sup_stop_ack', cid }) } },
+          () => { if (cid !== undefined) { this._sendBestEffort('super', { type: 'sup_stop_ack', cid }) } },
+        )
+        return
+      }
+      if (!this._stopped) {
+        this._emitSafe('warn', new Err.ErrorWithCode(`Apply unknown super message '${msg.type}'`, Err.RPC_ILLEGAL))
+      }
+      return
+    }
+
+    // Immediate non-mutating / shutdown messages from 'node':
+    if (msg.type === 'apply_close') {
+      const cid = msg.cid
+      this.close().then(
+        () => { if (cid !== undefined) { this._sendBestEffort('node', { type: 'apply_close_ack', cid }) } },
+        (err) => {
+          if (cid !== undefined) {
+            this._sendBestEffort('node', { type: 'apply_err', cid, error: wire.errorToWire(err), fatal: true })
+          }
+        },
+      )
+      return
+    }
+    if (this._stopped) { return }
+
+    if (msg.type === 'repair_release_db2') {
+      if (msg.session) { this._repairDb2.release(msg.session) }
+      return
+    }
+    if (msg.type === 'repair_read_db2') {
+      try {
+        const { pages } = this._repairDb2.read(msg.session, msg.group)
+        this._send('node', { type: 'repair_read_db2_res', cid: msg.cid, pages })
+      } catch (err) {
+        const wrapped = Err.wrapError(err)
+        const isCorrupt = Err.isCorruptionError(wrapped)
+        const finalErr = isCorrupt ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT) : wrapped
+        const fatal = isCorrupt || finalErr.code === Err.GENERATION_DIFF
+        this._sendBestEffort('node', {
+          type: 'apply_err', cid: msg.cid, error: wire.errorToWire(finalErr), fatal,
+        })
+        if (fatal) { this._fatal(finalErr) }
+      }
+      return
+    }
+
+    // Strict FIFO queue for all DB2 state-mutating operations (open, exec, commit, rollback, pin).
+    this._queue.push(msg)
+    if (!this._draining) {
+      this._draining = true
+      this._trackBg(this._drainQueue())
+    }
+  }
+
+  async _drainQueue() {
+    try {
+      while (!this._stopped && this._queue.length > 0) {
+        const msg = this._queue.shift()
+        await this._handleNodeMsg(msg)
+      }
+    } finally {
+      this._draining = false
+      if (!this._stopped && this._queue.length > 0) {
+        this._draining = true
+        this._trackBg(this._drainQueue())
+      }
+    }
+  }
+
+  async _handleNodeMsg(msg) {
+    if (this._stopped) { return }
+    const cid = msg.cid
+    try {
+      if (msg.type === 'apply_open') {
+        const gen = msg.generation === null || msg.generation === undefined
+          ? null
+          : Buffer.from(util.asBuffer(msg.generation))
+        if (msg.walCheckpoint !== undefined) {
+          this._runner._useWalCheckpointer = Boolean(msg.walCheckpoint)
+        }
+        this._runner.open(gen, { requireExisting: Boolean(msg.requireExisting) })
+        const receipt = this._runner.readReceipt()
+        const pageCount = this._runner.pageCount()
+        this._send('node', {
+          type: 'apply_open_ack',
+          cid,
+          receipt,
+          pageSize: this._runner.pageSize,
+          pageCount,
+        })
+        return
+      }
+      if (msg.type === 'apply_exec') {
+        this._busy = true
+        if (this._supervised && this._supStarted) {
+          this._sendBestEffort('super', { type: 'sup_busy', busy: true })
+        }
+        let result
+        try {
+          result = await this._runner.execute({
+            entryView: msg.entryView,
+            seq: msg.seq,
+            entryHash: msg.entryHash,
+            items: msg.items,
+            scrub: msg.scrub ?? null,
+            deferCommit: Boolean(msg.deferCommit),
+          })
+        } finally {
+          this._busy = false
+          this._supLastHb = Date.now()
+          if (this._supervised && this._supStarted && !this._stopped) {
+            this._sendBestEffort('super', { type: 'sup_busy', busy: false })
+          }
+        }
+        if (this._stopped) { return }
+        const pageCount = this._runner.isOpen ? this._runner.pageCount() : 0
+        this._send('node', {
+          type: 'apply_exec_res',
+          cid,
+          result,
+          pageCount,
+        })
+        return
+      }
+      if (msg.type === 'apply_commit') {
+        this._runner.commitStaged(msg.seq, msg.entryHash)
+        const pageCount = this._runner.isOpen ? this._runner.pageCount() : 0
+        this._send('node', { type: 'apply_commit_ack', cid, pageCount })
+        return
+      }
+      if (msg.type === 'apply_rollback') {
+        this._runner.rollbackStaged()
+        if (cid !== undefined) {
+          this._send('node', { type: 'apply_rollback_ack', cid })
+        }
+        return
+      }
+      if (msg.type === 'repair_pin_db2') {
+        const gen = msg.generation === null || msg.generation === undefined
+          ? null
+          : Buffer.from(util.asBuffer(msg.generation))
+        // Pin synchronously in FIFO queue order BEFORE any subsequent apply_exec(boundary.seq + 1)!
+        const pinned = this._repairDb2.pin(msg.session, msg.receipt, msg.repairPages, gen)
+        if (!pinned) {
+          this._send('node', { type: 'repair_pin_db2_res', cid, retired: true })
+          return
+        }
+        // Compute DB2 group hashes asynchronously off the FIFO queue so live applies proceed immediately!
+        const session = msg.session
+        this._trackBg(this._repairDb2.prepareInventory(session).then(
+          (inv) => {
+            if (this._stopped) { return }
+            this._send('node', {
+              type: 'repair_pin_db2_res',
+              cid,
+              retired: false,
+              info: inv.info,
+              hashes: inv.hashes,
+            })
+          },
+          (err) => {
+            if (this._stopped) { return }
+            const wrapped = Err.wrapError(err)
+            const isCorrupt = Err.isCorruptionError(wrapped)
+            const finalErr = isCorrupt ? Err.wrapError(wrapped, Err.REPAIR_CORRUPT) : wrapped
+            const fatal = isCorrupt || finalErr.code === Err.GENERATION_DIFF
+            this._sendBestEffort('node', {
+              type: 'apply_err', cid, error: wire.errorToWire(finalErr), fatal,
+            })
+            if (fatal) { this._fatal(finalErr) }
+          },
+        ))
+        return
+      }
+      throw new Err.ErrorWithCode(`Apply unknown node message '${msg.type}'`, Err.RPC_ILLEGAL)
+    } catch (err) {
+      if (this._stopped) { return }
+      let wrapped = Err.wrapError(err)
+      const isOpen = msg.type === 'apply_open'
+      const isCorrupt = isOpen ? Err.isStartupCorruptionError(wrapped) : Err.isCorruptionError(wrapped)
+      if (isCorrupt) {
+        wrapped = Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
+      }
+      const isScrubOutside = msg.type === 'apply_exec' && Boolean(msg.scrub) && wrapped.code === Err.REPAIR_OUTSIDE
+      const isRepairPinErr = msg.type === 'repair_pin_db2' && !isCorrupt && wrapped.code !== Err.GENERATION_DIFF
+      const fatal = !isScrubOutside && !isRepairPinErr
+      if (cid !== undefined) {
+        this._sendBestEffort('node', {
+          type: 'apply_err', cid, error: wire.errorToWire(wrapped), fatal,
+        })
+      }
+      if (fatal) {
+        this._fatal(wrapped)
+      }
+    }
+  }
+
+  _fatal(err) {
+    if (this._stopped) { return }
+    const wrapped = Err.wrapError(err)
+    this._fatalError = wrapped
+    this.stop()
+    if (this._supervised && this._supStarted) {
+      this._sendBestEffort('super', { type: 'sup_fatal', role: 'apply', error: wire.errorToWire(wrapped) })
+    }
+    this._emitSafe('error', wrapped)
+    this.close().catch(noop)
+  }
+
+  stop() {
+    if (this._stopped) { return }
+    this._stopped = true
+    clearInterval(this._hbTimer)
+    this._hbTimer = null
+    this._queue.length = 0
+    this._repairDb2.close()
+    this._runner.stop()
+  }
+
+  close() {
+    if (this._closeWork !== null) { return this._closeWork }
+    this.stop()
+    this._closeWork = Promise.resolve().then(async () => {
+      await Promise.allSettled([...this._bgPromises])
+      this._repairDb2.close()
+      await this._runner.close()
+      this._closed = true
+      this._emitSafe('close')
+    })
+    this._closeWork.catch(noop)
+    return this._closeWork
+  }
+}
+
 export {
   EMPTY_PATCHSET_HASH,
   assertEncodable,
@@ -462,4 +845,5 @@ export {
   stripOutcomeStacks,
   isValidWireOutcomes,
   ApplyRunner,
+  MonsterApply,
 }

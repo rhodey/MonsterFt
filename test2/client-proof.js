@@ -5,6 +5,7 @@ import path from 'node:path'
 import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import { MonsterNode } from '../src2/node.js'
+import { MonsterApply } from '../src2/apply.js'
 import { MonsterEngine } from '../src2/monster.js'
 
 function makeCluster(n, applyFn, opts = {}) {
@@ -20,6 +21,7 @@ function makeCluster(n, applyFn, opts = {}) {
   const { pubKeys } = C.normalizePeers(peers)
   const cid = C.clusterId(pubKeys)
   const nodes = new Map()
+  const applies = new Map()
   let intercept = null
 
   const send = (from) => (to, frame) => {
@@ -44,7 +46,11 @@ function makeCluster(n, applyFn, opts = {}) {
 
   for (let i = 0; i < n; i++) {
     const id = `n${i}`
-    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), path.join(dir, id), applyFn, {
+    const dbPath = path.join(dir, id)
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
       firstEver: true,
       walCheckpoint: false,
       viewTimeout: opts.viewTimeout ?? 400,
@@ -55,8 +61,15 @@ function makeCluster(n, applyFn, opts = {}) {
       tickInterval: 10,
       engineClass: MonsterEngine,
     })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, applyFn, { walCheckpoint: false })
     node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
     nodes.set(id, node)
+    applies.set(id, applyProc)
   }
 
   return {
@@ -65,12 +78,16 @@ function makeCluster(n, applyFn, opts = {}) {
     cid,
     keys,
     nodes,
+    applies,
     setIntercept(fn) { intercept = fn },
     async openAll() {
       await Promise.all([...nodes.values()].map((node) => node.open()))
     },
     async closeAll() {
-      await Promise.allSettled([...nodes.values()].map((node) => node.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((node) => node.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     },
   }
@@ -128,8 +145,12 @@ test('client-proof: appendBatch savepoint isolation, appendWithProof, and off-ho
     t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, tamperedOutcomes, qc1), false, 'tampered outcome rejected')
 
     // Verify SQLite SAVEPOINT rolled back item 2 across all 4 replicas!
-    for (const [id, node] of cluster.nodes) {
-      const rows = node.applyRunner.db.prepare('SELECT id, name FROM items ORDER BY id').all()
+    const deadlineAll = Date.now() + 3_000
+    while (![...cluster.nodes.values()].every((n) => n.engine.appliedSeq >= 1n) && Date.now() < deadlineAll) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    for (const [id, applyProc] of cluster.applies) {
+      const rows = applyProc.db.prepare('SELECT id, name FROM items ORDER BY id').all()
         .map((r) => ({ id: Number(r.id), name: r.name }))
       t.deepEqual(rows, [{ id: 1, name: 'ok1' }, { id: 3, name: 'ok3' }], `${id} rolled back item 2 via SAVEPOINT`)
     }

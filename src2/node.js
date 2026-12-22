@@ -5,11 +5,10 @@ import * as util from './util.js'
 import * as wire from './wire.js'
 import * as C from './crypto.js'
 import { Executor } from './executor.js'
-import { ProtocolStore, databasePaths, fileExists, randomGeneration } from './storage.js'
-import { ApplyRunner, wireToPublicOutcomes } from './apply.js'
-import { MonsterEngine, commandBytes } from './monster.js'
+import { ProtocolStore, databasePaths, randomGeneration } from './storage.js'
+import { wireToPublicOutcomes } from './apply.js'
+import { commandBytes } from './monster.js'
 import { LEADER, REPLICA } from './bft.js'
-import { readDb2Range } from './dbpage.js'
 import { RepairEngine } from './repair/repair-engine.js'
 import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
 import { readInstalledMarker } from './repair/repair-pages.js'
@@ -18,6 +17,7 @@ import { WalCheckpointer, configureManagedWal } from './wal/checkpoint.js'
 
 const noop = () => {}
 const DEFAULT_MAX_INBOX = 1_024
+const DEFAULT_SUPERVISOR_HB_INTERVAL = 1_000
 const REPAIR_CODES = new Set([
   Err.REPAIR_OUTSIDE,
   Err.REPAIR_NO_QUORUM,
@@ -30,12 +30,10 @@ const illegal = (message) => new Err.ErrorWithCode(message, Err.ARGUMENT_ILLEGAL
 
 let defaultEngineClass = RepairEngine
 let defaultRepairTargetClass = RepairTarget
-let defaultScrubReader = readDb2Range
 
-function registerRepairLayer({ EngineClass, RepairTargetClass, scrubReader }) {
+function registerRepairLayer({ EngineClass, RepairTargetClass }) {
   if (EngineClass) { defaultEngineClass = EngineClass }
   if (RepairTargetClass) { defaultRepairTargetClass = RepairTargetClass }
-  if (scrubReader) { defaultScrubReader = scrubReader }
 }
 
 function countDatabaseFiles(databasePath) {
@@ -67,7 +65,7 @@ function hasRepairMarker(databasePath) {
 }
 
 class MonsterNode extends EventEmitter {
-  constructor(id, peers, secretKey, send, databasePath, apply, opts = {}) {
+  constructor(id, peers, secretKey, send, localSend, databasePath, opts = {}) {
     super()
     if (!opts || typeof opts !== 'object') {
       throw illegal('options must be an object')
@@ -90,8 +88,8 @@ class MonsterNode extends EventEmitter {
     if (typeof send !== 'function') {
       throw illegal('send must be a function')
     }
-    if (typeof apply !== 'function') {
-      throw illegal('apply must be a function')
+    if (typeof localSend !== 'function') {
+      throw illegal('localSend must be a function')
     }
     databasePaths(databasePath)
 
@@ -113,6 +111,10 @@ class MonsterNode extends EventEmitter {
     if (applyTimeout !== null && (!Number.isSafeInteger(applyTimeout) || applyTimeout < 1)) {
       throw illegal('applyTimeout must be a positive safe integer')
     }
+    const supHbInterval = opts.supervisorHeartbeatInterval ?? DEFAULT_SUPERVISOR_HB_INTERVAL
+    if (!Number.isSafeInteger(supHbInterval) || supHbInterval < 1) {
+      throw illegal('supervisorHeartbeatInterval must be a positive safe integer')
+    }
     const { repairPages, repairTimeout } = utilr.normalizeRepairOptions(opts)
     utilr.normalizeScrubOptions(opts)
 
@@ -125,20 +127,29 @@ class MonsterNode extends EventEmitter {
     this.f = util.crashTolerance(nodes.length, quorum)
     this.b = util.byzantineTolerance(nodes.length, quorum)
     this.databasePath = databasePath
-    this.opts = { ...bftOpts, quorum, repairPages, repairTimeout }
+    this.opts = { ...bftOpts, quorum, repairPages, repairTimeout, applyTimeout }
     this.tickInterval = tickInterval
     this.applyTimeout = applyTimeout
     this.maxInbox = util.envPositiveInt('FT_MAX_INBOX', DEFAULT_MAX_INBOX)
     this.maxWaiters = util.envPositiveInt('FT_MAX_WAITERS', 1_024)
 
     this._send = send
-    this._apply = apply
+    this._localSend = localSend
     this._beforeRepair = opts.beforeRepair
     this._firstEver = opts.firstEver ?? util.envFlag('FT_FIRST_EVER', false)
     this._useWalCheckpointer = opts.walCheckpoint !== false
     this._engineClass = opts.engineClass ?? defaultEngineClass
     this._repairTargetClass = opts.repairTargetClass ?? defaultRepairTargetClass
-    this._scrubReader = opts.scrubReader ?? defaultScrubReader
+
+    // Bidirectional 'super' heartbeat state (enabled when opts.supervised === true / supervise() called).
+    this._supervised = Boolean(opts.supervised)
+    this._supHbInterval = supHbInterval
+    this._supHbTimeout = Math.round(supHbInterval * 3)
+    this._supHbTimer = null
+    this._supHbSeq = 0
+    this._supLastHb = 0
+    this._supStarted = false
+    this._supCmdWait = null
 
     // Public consensus state mirrored from engine.
     this.state = REPLICA
@@ -150,11 +161,13 @@ class MonsterNode extends EventEmitter {
     this.replicas = []
 
     this.store = null
-    this.applyRunner = null
     this._generation = null
     this.executor = null
     this.engine = null
     this._db1Checkpointer = null
+    this._applyPageSize = 4096
+    this._applyPageCount = 1
+    this._applyOpened = false
 
     this._open = false
     this._opening = false
@@ -183,7 +196,8 @@ class MonsterNode extends EventEmitter {
     this._clients = new Map()
     this._eventWaiters = new Set()
     this._closeWaiters = new Set()
-    this._applyTimers = new Map()
+    this._localNextCid = 1n
+    this._localPending = new Map() // cid -> { kind, timer, resolve?, reject?, meta? }
     this._bgPromises = new Set()
   }
 
@@ -222,6 +236,34 @@ class MonsterNode extends EventEmitter {
     }
   }
 
+  _sendLocal(to, msg) {
+    try {
+      const sent = this._localSend(to, wire.encodeFrame(msg))
+      Promise.resolve(sent).catch((err) => {
+        if (!this._stopped) {
+          this._fatal(Err.wrapError(err, Err.SEND_ERROR, `Node localSend(${to}) `))
+        }
+      })
+    } catch (err) {
+      if (!this._stopped) {
+        this._fatal(Err.wrapError(err, Err.SEND_ERROR, `Node localSend(${to}) `))
+      }
+    }
+  }
+
+  _sendLocalBestEffort(to, msg) {
+    try {
+      const sent = this._localSend(to, wire.encodeFrame(msg))
+      Promise.resolve(sent).catch(noop)
+    } catch {}
+  }
+
+  _nextLocalCid() {
+    const cid = this._localNextCid
+    this._localNextCid = cid === util.MAX_UINT64 ? 1n : cid + 1n
+    return cid
+  }
+
   _nextTimems() {
     const nowNs = process.hrtime.bigint()
     if (this._clockStart === null) {
@@ -246,6 +288,63 @@ class MonsterNode extends EventEmitter {
     this.replicas = st.replicas
   }
 
+  // --- Supervision Lifecycle ('super' bidirectional heartbeats & repair/start dispatch) ---
+  _startSuperHeartbeat() {
+    if (this._supStarted || this._stopped) { return }
+    this._supStarted = true
+    this._supLastHb = Date.now()
+    this._supHbTimer = setInterval(() => {
+      if (this._stopped) { return }
+      if (Date.now() - this._supLastHb >= this._supHbTimeout) {
+        this._fatal(new Err.ErrorWithCode('supervisor heartbeat timeout', Err.SUPERVISOR_ERROR))
+        return
+      }
+      this._supHbSeq++
+      this._sendLocal('super', { type: 'sup_hb', seq: this._supHbSeq })
+    }, this._supHbInterval)
+    this._supHbTimer.unref?.()
+  }
+
+  _stopSuperHeartbeat() {
+    clearInterval(this._supHbTimer)
+    this._supHbTimer = null
+  }
+
+  async supervise() {
+    if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
+    this._supervised = true
+    this._supCmdWait = util.oneShot()
+    this._startSuperHeartbeat()
+    this._sendLocal('super', { type: 'sup_hello', role: 'node', id: this.id, pid: process.pid })
+
+    const cmd = await this._supCmdWait.promise
+    this._supCmdWait = null
+    if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
+
+    if (cmd.mode === 'repair') {
+      this._repairReason = cmd.reason ?? new Err.ErrorWithCode('repair requested by supervisor', Err.REPAIR_OUTSIDE)
+      const ctx = await this.prepareAutoRepair()
+      if (ctx === null) {
+        const err = new Err.ErrorWithCode('auto-repair declined by beforeRepair or disabled', Err.REPAIR_FAILED)
+        this._sendLocalBestEffort('super', {
+          type: 'sup_repair_aborted',
+          error: wire.errorToWire(err),
+        })
+        this._stop(err)
+        throw err
+      }
+      await this.repair(ctx)
+      this._sendLocalBestEffort('super', { type: 'sup_repair_done' })
+      this._stopSuperHeartbeat()
+      return { mode: 'repair' }
+    }
+
+    this._firstEver = Boolean(cmd.firstEver)
+    await this.open()
+    this._sendLocal('super', { type: 'sup_open' })
+    return { mode: 'start' }
+  }
+
   // --- Opening & DB1/DB2 Reconciliation ---
   open() {
     if (this._repairTarget !== null) {
@@ -257,7 +356,7 @@ class MonsterNode extends EventEmitter {
 
     this._openWork = Promise.resolve().then(async () => {
       try {
-        this._openSync()
+        await this._openAsync()
       } catch (err) {
         const wrapped = Err.wrapError(err)
         const finalErr = Err.isStartupCorruptionError(wrapped)
@@ -270,11 +369,6 @@ class MonsterNode extends EventEmitter {
           const cp = this._db1Checkpointer
           this._db1Checkpointer = null
           closes.push(cp.close().catch(noop))
-        }
-        if (this.applyRunner) {
-          const ar = this.applyRunner
-          this.applyRunner = null
-          closes.push(ar.close().catch(noop))
         }
         if (this.store) {
           const st = this.store
@@ -290,7 +384,28 @@ class MonsterNode extends EventEmitter {
     return this._openWork
   }
 
-  _openSync() {
+  _openApplyRemote(generation, requireExisting) {
+    return new Promise((resolve, reject) => {
+      const cid = this._nextLocalCid()
+      const timeoutMs = this.applyTimeout ?? 30_000
+      const timer = setTimeout(() => {
+        const pending = this._localPending.get(cid)
+        if (!pending) { return }
+        this._localPending.delete(cid)
+        reject(new Err.ErrorWithCode('apply open timeout', Err.APPLY_TIMEOUT))
+      }, timeoutMs)
+      this._localPending.set(cid, { kind: 'apply_open', timer, resolve, reject })
+      this._sendLocal('apply', {
+        type: 'apply_open',
+        cid,
+        generation,
+        requireExisting,
+        walCheckpoint: this._useWalCheckpointer,
+      })
+    })
+  }
+
+  async _openAsync() {
     if (hasRepairMarker(this.databasePath)) {
       const err = new Err.ErrorWithCode('incomplete repair requires retry', Err.REPAIR_OUTSIDE)
       this._repairReason = err
@@ -326,19 +441,18 @@ class MonsterNode extends EventEmitter {
       })
     }
 
-    this.applyRunner = new ApplyRunner(this.id, this.databasePath, this._apply, {
-      scrubReader: this._scrubReader,
-      walCheckpoint: this._useWalCheckpointer,
-      onWarn: (err) => this._emitSafe('warn', err),
-      onError: (err) => this._fatal(err),
-    })
-    this.applyRunner.open(this._generation, { requireExisting })
+    const applyInfo = await this._openApplyRemote(this._generation, requireExisting)
+    if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
+    this._applyOpened = true
+    this._applyPageSize = Number(applyInfo.pageSize) || 4096
+    this._applyPageCount = Number(applyInfo.pageCount) || 1
+
     // F-08: Verify repairPages * pageSize fits inside FT_MAX_FRAME_BYTES before opening consensus!
     if (this.opts.repairPages > 0) {
       const maxPayload = wire.maxFrameBytes() - 64
-      if (this.opts.repairPages * (this.applyRunner.pageSize + 64) + 4_096 > maxPayload) {
+      if (this.opts.repairPages * (this._applyPageSize + 64) + 4_096 > maxPayload) {
         throw new Err.ErrorWithCode(
-          `repairPages (${this.opts.repairPages}) * pageSize (${this.applyRunner.pageSize}) exceeds FT_MAX_FRAME_BYTES`,
+          `repairPages (${this.opts.repairPages}) * pageSize (${this._applyPageSize}) exceeds FT_MAX_FRAME_BYTES`,
           Err.ARGUMENT_ILLEGAL,
         )
       }
@@ -346,11 +460,16 @@ class MonsterNode extends EventEmitter {
     this.store.checkGeneration()
 
     // Reconcile DB1 and DB2 receipts before starting protocol engine.
-    this._reconcileReceipts()
+    this._reconcileReceipts(applyInfo.receipt)
 
-    const initialPageCount = this.applyRunner.pageCount()
+    const initialPageCount = this._applyPageCount
     this.executor = new Executor()
     this._activeTurn = null
+
+    const queueLocal = (op) => {
+      if (this._activeTurn) { this._activeTurn.localOps.push(op) }
+      else { this._execLocalOp(op) }
+    }
 
     const host = {
       id: this.id,
@@ -378,18 +497,16 @@ class MonsterNode extends EventEmitter {
         if (this._activeTurn) { this._activeTurn.clientReplies.push([clientId, err, payload]) }
         else { this._settleClient(clientId, err, payload) }
       },
-      runApply: (task) => {
-        if (this._activeTurn) { this._activeTurn.applyTasks.push(task) }
-        else { this._launchApply(task) }
-      },
-      commitApply: (seq, entryHash) => {
-        this.applyRunner.commitStaged(seq, entryHash)
-      },
-      rollbackApply: () => {
-        this.applyRunner.rollbackStaged()
-      },
-      applyPageCount: () => (this.applyRunner ? this.applyRunner.pageCount() : 0),
-      applyPageSize: () => (this.applyRunner ? this.applyRunner.pageSize : 4096),
+      runApply: (task) => queueLocal({ kind: 'apply_exec', task }),
+      commitApply: (task) => queueLocal({ kind: 'apply_commit', task }),
+      rollbackApply: () => queueLocal({ kind: 'apply_rollback' }),
+      pinRepairDb2: (session, receipt, repairPages, generation, scrubMeta) =>
+        queueLocal({ kind: 'repair_pin_db2', session, receipt, repairPages, generation, scrubMeta }),
+      readRepairDb2: (session, group, from, rpcCid) =>
+        queueLocal({ kind: 'repair_read_db2', session, group, from, rpcCid }),
+      releaseRepairDb2: (session) => queueLocal({ kind: 'repair_release_db2', session }),
+      applyPageCount: () => this._applyPageCount,
+      applyPageSize: () => this._applyPageSize,
       runAsync: (fn) => {
         if (this._activeTurn) { this._activeTurn.asyncTasks.push(fn) }
         else { this._launchAsync(fn) }
@@ -428,8 +545,10 @@ class MonsterNode extends EventEmitter {
     this._startTickLoop()
   }
 
-  _reconcileReceipts() {
-    const db2Receipt = this.applyRunner.readReceipt()
+  _reconcileReceipts(db2Receipt) {
+    if (!db2Receipt || !util.isSeq(db2Receipt.seq)) {
+      throw new Err.ErrorWithCode('DB2 open receipt is illegal', Err.REPAIR_CORRUPT)
+    }
     const meta = this.store.loadMeta()
 
     const sameHash = (a, b) => (a === null && b === null) ||
@@ -446,16 +565,16 @@ class MonsterNode extends EventEmitter {
     // Power-loss recovery: DB2 committed a prepared CMD just before DB1 recorded pending_cmd_seq.
     if (db2Receipt.seq > meta.receipt_seq) {
       const row = this.store.log.get(db2Receipt.seq)
-      if (!row || !db2Receipt.entryHash || !row.entryHash.equals(db2Receipt.entryHash) ||
+      if (!row || !db2Receipt.entryHash || !row.entryHash.equals(util.asBuffer(db2Receipt.entryHash)) ||
           !util.isHash(db2Receipt.localDigest) || meta.pending_cmd_seq !== null) {
         throw new Err.ErrorWithCode('DB2 receipt ahead of DB1 without matching log entry', Err.REPAIR_CORRUPT)
       }
       this.store.inTransaction(() => {
         this.store.updateMeta({
           receipt_seq: db2Receipt.seq,
-          receipt_entry_hash: db2Receipt.entryHash,
+          receipt_entry_hash: util.asBuffer(db2Receipt.entryHash),
           pending_cmd_seq: db2Receipt.seq,
-          applied_local_digest: db2Receipt.localDigest,
+          applied_local_digest: util.asBuffer(db2Receipt.localDigest),
           applied_patchset_hash: null,
         })
       })
@@ -538,7 +657,7 @@ class MonsterNode extends EventEmitter {
       events: [],
       warns: [],
       clientReplies: [],
-      applyTasks: [],
+      localOps: [],
       asyncTasks: [],
       fatalError: null,
     }
@@ -568,6 +687,9 @@ class MonsterNode extends EventEmitter {
               break
             case 'apply_done':
               this.engine.onApplyDone(input.cid, input.err, input.result)
+              break
+            case 'apply_commit_done':
+              this.engine.onCommitDone(input.cid, input.err)
               break
             default:
               if (typeof this.engine.onInternalInput === 'function') {
@@ -618,9 +740,9 @@ class MonsterNode extends EventEmitter {
     for (const [type, payload] of turn.events) {
       this._dispatchEvent(type, payload)
     }
-    for (const task of turn.applyTasks) {
+    for (const op of turn.localOps) {
       if (this._stopped) { break }
-      this._launchApply(task)
+      this._execLocalOp(op)
     }
     for (const fn of turn.asyncTasks) {
       if (this._stopped) { break }
@@ -642,28 +764,120 @@ class MonsterNode extends EventEmitter {
     }
   }
 
-  _launchApply(task) {
-    let settled = false
-    let timer = null
-    const finish = (err, result) => {
-      if (settled) { return }
-      settled = true
-      if (timer !== null) { clearTimeout(timer); timer = null }
-      this._applyTimers.delete(task.cid)
-      if (this._stopped) { return }
-      this._enqueue({ type: 'apply_done', cid: task.cid, err, result })
+  // --- Local IPC Dispatch ('node' -> 'apply') ---
+  _execLocalOp(op) {
+    if (this._stopped) { return }
+    if (op.kind === 'apply_rollback') {
+      this._sendLocal('apply', { type: 'apply_rollback' })
+      return
     }
-    if (this.applyTimeout !== null) {
-      timer = setTimeout(() => {
-        finish(new Err.ErrorWithCode('apply execution timeout', Err.APPLY_TIMEOUT), null)
-      }, this.applyTimeout)
-      this._applyTimers.set(task.cid, timer)
+    if (op.kind === 'repair_release_db2') {
+      this._sendLocalBestEffort('apply', { type: 'repair_release_db2', session: op.session })
+      return
     }
-    const work = this.applyRunner.execute(task).then(
-      (result) => finish(null, result),
-      (err) => finish(err, null),
-    )
-    this._trackBg(work)
+    if (op.kind === 'apply_exec') {
+      const task = op.task
+      const cid = this._nextLocalCid()
+      let timer = null
+      if (this.applyTimeout !== null) {
+        timer = setTimeout(() => {
+          const pending = this._localPending.get(cid)
+          if (!pending) { return }
+          this._localPending.delete(cid)
+          if (this._stopped) { return }
+          this._enqueue({
+            type: 'apply_done',
+            cid: task.cid,
+            err: new Err.ErrorWithCode('apply execution timeout', Err.APPLY_TIMEOUT),
+            result: null,
+          })
+        }, this.applyTimeout)
+      }
+      this._localPending.set(cid, { kind: 'apply_exec', timer, meta: { engineCid: task.cid } })
+      this._sendLocal('apply', {
+        type: 'apply_exec',
+        cid,
+        entryView: task.entryView,
+        seq: task.seq,
+        entryHash: task.entryHash,
+        items: task.items,
+        scrub: task.scrub ?? null,
+        deferCommit: Boolean(task.deferCommit),
+      })
+      return
+    }
+    if (op.kind === 'apply_commit') {
+      const task = op.task
+      const cid = this._nextLocalCid()
+      let timer = null
+      if (this.applyTimeout !== null) {
+        timer = setTimeout(() => {
+          const pending = this._localPending.get(cid)
+          if (!pending) { return }
+          this._localPending.delete(cid)
+          if (this._stopped) { return }
+          this._enqueue({
+            type: 'apply_commit_done',
+            cid: task.cid,
+            err: new Err.ErrorWithCode('apply commit timeout', Err.APPLY_TIMEOUT),
+          })
+        }, this.applyTimeout)
+      }
+      this._localPending.set(cid, { kind: 'apply_commit', timer, meta: { engineCid: task.cid } })
+      this._sendLocal('apply', {
+        type: 'apply_commit',
+        cid,
+        seq: task.seq,
+        entryHash: task.entryHash,
+      })
+      return
+    }
+    if (op.kind === 'repair_pin_db2') {
+      const cid = this._nextLocalCid()
+      this._localPending.set(cid, {
+        kind: 'repair_pin_db2',
+        timer: null,
+        meta: { session: op.session, receipt: op.receipt, scrubMeta: op.scrubMeta },
+      })
+      this._sendLocal('apply', {
+        type: 'repair_pin_db2',
+        cid,
+        session: op.session,
+        receipt: op.receipt,
+        repairPages: op.repairPages,
+        generation: op.generation,
+      })
+      return
+    }
+    if (op.kind === 'repair_read_db2') {
+      const cid = this._nextLocalCid()
+      const timer = setTimeout(() => {
+        const pending = this._localPending.get(cid)
+        if (!pending) { return }
+        this._localPending.delete(cid)
+        if (this._stopped) { return }
+        this._enqueue({
+          type: 'repair_read_db2_done',
+          from: op.from,
+          cid: op.rpcCid,
+          session: op.session,
+          pages: null,
+          error: new Err.ErrorWithCode('DB2 repair read timeout', Err.REPAIR_FAILED),
+          corrupt: false,
+        })
+      }, Math.max(this.opts.rpcTimeout * 20, 10_000))
+      this._localPending.set(cid, {
+        kind: 'repair_read_db2',
+        timer,
+        meta: { from: op.from, rpcCid: op.rpcCid, session: op.session },
+      })
+      this._sendLocal('apply', {
+        type: 'repair_read_db2',
+        cid,
+        session: op.session,
+        group: op.group,
+      })
+    }
   }
 
   _launchAsync(fn) {
@@ -678,8 +892,22 @@ class MonsterNode extends EventEmitter {
     promise.finally(() => this._bgPromises.delete(promise))
   }
 
-  // --- Network Ingress ---
-  onReceive(frame) {
+  // --- Network & Local IPC Ingress ---
+  onReceive(frame, from = undefined) {
+    if (from === 'apply') {
+      this._onApplyMessage(frame)
+      return
+    }
+    if (from === 'super') {
+      this._onSuperMessage(frame)
+      return
+    }
+    if (from !== undefined) {
+      if (!this._stopped) {
+        this._emitSafe('warn', new Err.ErrorWithCode(`MonsterNode illegal local sender '${from}'`, Err.RPC_ILLEGAL))
+      }
+      return
+    }
     if (this._repairTarget !== null) {
       this._repairTarget.receive(frame)
       return
@@ -697,6 +925,146 @@ class MonsterNode extends EventEmitter {
       return
     }
     this._enqueue({ type: 'cluster_message', msg })
+  }
+
+  _onApplyMessage(frame) {
+    if (this._stopped) { return }
+    let msg
+    try {
+      msg = wire.decodeFrame(frame)
+    } catch (err) {
+      this._fatal(Err.wrapError(err, Err.FRAME_CORRUPT, 'Node decode(apply) '))
+      return
+    }
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
+      this._fatal(new Err.ErrorWithCode('Node received illegal apply message', Err.RPC_ILLEGAL))
+      return
+    }
+    if (msg.type === 'apply_warn') {
+      this._emitSafe('warn', wire.errorFromWire(msg.error))
+      return
+    }
+    if (msg.type === 'apply_rollback_ack' || msg.type === 'apply_close_ack') {
+      return
+    }
+    const pending = this._localPending.get(msg.cid)
+    if (!pending) { return }
+    this._localPending.delete(msg.cid)
+    if (pending.timer !== null) { clearTimeout(pending.timer) }
+
+    if (msg.type === 'apply_err') {
+      const err = wire.errorFromWire(msg.error)
+      if (pending.kind === 'apply_open') {
+        pending.reject(err)
+      } else if (pending.kind === 'apply_exec') {
+        this._enqueue({ type: 'apply_done', cid: pending.meta.engineCid, err, result: null })
+      } else if (pending.kind === 'apply_commit') {
+        this._enqueue({ type: 'apply_commit_done', cid: pending.meta.engineCid, err })
+      } else if (pending.kind === 'repair_pin_db2') {
+        this._enqueue({
+          type: 'repair_pin_failed',
+          session: pending.meta.session,
+          error: err,
+          corrupt: err.code === Err.REPAIR_CORRUPT || Err.isCorruptionError(err),
+        })
+      } else if (pending.kind === 'repair_read_db2') {
+        this._enqueue({
+          type: 'repair_read_db2_done',
+          from: pending.meta.from,
+          cid: pending.meta.rpcCid,
+          session: pending.meta.session,
+          pages: null,
+          error: err,
+          corrupt: err.code === Err.REPAIR_CORRUPT || Err.isCorruptionError(err),
+        })
+      }
+      return
+    }
+
+    if (msg.type === 'apply_open_ack' && pending.kind === 'apply_open') {
+      pending.resolve(msg)
+      return
+    }
+    if (msg.type === 'apply_exec_res' && pending.kind === 'apply_exec') {
+      if (Number.isInteger(msg.pageCount) && msg.pageCount >= 1) { this._applyPageCount = msg.pageCount }
+      this._enqueue({ type: 'apply_done', cid: pending.meta.engineCid, err: null, result: msg.result })
+      return
+    }
+    if (msg.type === 'apply_commit_ack' && pending.kind === 'apply_commit') {
+      if (Number.isInteger(msg.pageCount) && msg.pageCount >= 1) { this._applyPageCount = msg.pageCount }
+      this._enqueue({ type: 'apply_commit_done', cid: pending.meta.engineCid, err: null })
+      return
+    }
+    if (msg.type === 'repair_pin_db2_res' && pending.kind === 'repair_pin_db2') {
+      if (msg.retired) { return }
+      this._enqueue({
+        type: 'repair_inventory_ready',
+        session: pending.meta.session,
+        receipt: pending.meta.receipt,
+        scrubMeta: pending.meta.scrubMeta,
+        db2Info: msg.info,
+        db2GroupHashes: msg.hashes,
+      })
+      return
+    }
+    if (msg.type === 'repair_read_db2_res' && pending.kind === 'repair_read_db2') {
+      this._enqueue({
+        type: 'repair_read_db2_done',
+        from: pending.meta.from,
+        cid: pending.meta.rpcCid,
+        session: pending.meta.session,
+        pages: msg.pages,
+        error: null,
+        corrupt: false,
+      })
+      return
+    }
+    this._fatal(new Err.ErrorWithCode(`Node unexpected apply message '${msg.type}'`, Err.RPC_ILLEGAL))
+  }
+
+  _onSuperMessage(frame) {
+    if (this._stopped) { return }
+    let msg
+    try {
+      msg = wire.decodeFrame(frame)
+    } catch (err) {
+      this._fatal(Err.wrapError(err, Err.FRAME_CORRUPT, 'Node decode(super) '))
+      return
+    }
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
+      this._fatal(new Err.ErrorWithCode('Node received illegal super message', Err.RPC_ILLEGAL))
+      return
+    }
+    if (msg.type === 'sup_hb') {
+      this._supLastHb = Date.now()
+      return
+    }
+    if (msg.type === 'sup_start') {
+      this._supCmdWait?.resolve({ mode: 'start', firstEver: Boolean(msg.firstEver) })
+      return
+    }
+    if (msg.type === 'sup_repair') {
+      const reason = msg.reason ? wire.errorFromWire(msg.reason) : null
+      this._supCmdWait?.resolve({ mode: 'repair', reason })
+      return
+    }
+    if (msg.type === 'sup_drain') {
+      const cid = msg.cid
+      this.drainCmd().then(
+        () => this._sendLocalBestEffort('super', { type: 'sup_drain_ack', cid, error: null }),
+        (err) => this._sendLocalBestEffort('super', { type: 'sup_drain_ack', cid, error: wire.errorToWire(err) }),
+      )
+      return
+    }
+    if (msg.type === 'sup_stop') {
+      const cid = msg.cid
+      this.close().then(
+        () => this._sendLocalBestEffort('super', { type: 'sup_stop_ack', cid }),
+        () => this._sendLocalBestEffort('super', { type: 'sup_stop_ack', cid }),
+      )
+      return
+    }
+    this._emitSafe('warn', new Err.ErrorWithCode(`Node unknown super message '${msg.type}'`, Err.RPC_ILLEGAL))
   }
 
   // --- Client APIs ---
@@ -721,7 +1089,7 @@ class MonsterNode extends EventEmitter {
       if (type === 'append') {
         timer = setTimeout(() => {
           this._settleClient(clientId, new Err.ErrorWithCode('append timeout', Err.APPEND_TIMEOUT), null)
-          // F-13: Drop unproposed queued command on leader so timed-out calls don't execute later.
+          // F-13: Drop unproposed queued command on leader / forwarded entry on replica so timed-out calls don't linger.
           if (this.isOpen) { this._enqueue({ type: 'cancel_append', clientId }) }
         }, this.opts.appendTimeout)
       }
@@ -874,19 +1242,28 @@ class MonsterNode extends EventEmitter {
     this._open = false
     this._opening = false
     this._shutdownError = err
+    this._stopSuperHeartbeat()
+    this._supCmdWait?.reject(err)
+    this._supCmdWait = null
     clearTimeout(this._tickTimer)
     this._tickTimer = null
     this._tickQueued = false
-    for (const timer of this._applyTimers.values()) { clearTimeout(timer) }
-    this._applyTimers.clear()
+    for (const pending of this._localPending.values()) {
+      if (pending.timer !== null) { clearTimeout(pending.timer) }
+      pending.reject?.(err)
+    }
+    this._localPending.clear()
     this._internalQueue.length = 0
     this._queue.length = 0
     this._repairTarget?.close(err)
     this._repairInstalled?.close()
     this._repairInstalled = null
     this.engine?.stop()
-    this.applyRunner?.stop()
     this._db1Checkpointer?.stop()
+    if (this._applyOpened) {
+      this._applyOpened = false
+      this._sendLocalBestEffort('apply', { type: 'apply_close' })
+    }
     for (const clientId of [...this._clients.keys()]) {
       this._settleClient(clientId, err, null)
     }
@@ -919,7 +1296,19 @@ class MonsterNode extends EventEmitter {
         })
       } catch {}
     }
+    const notifySuper = this._supervised && this._supStarted
+    const repairNeeded = this.repairNeeded
+    const repairReason = this._repairReason
     this._stop(err)
+    if (notifySuper) {
+      this._sendLocalBestEffort('super', {
+        type: 'sup_fatal',
+        role: 'node',
+        error: wire.errorToWire(err),
+        repairNeeded,
+        repairReason: repairReason ? wire.errorToWire(repairReason) : null,
+      })
+    }
     return err
   }
 
@@ -939,11 +1328,6 @@ class MonsterNode extends EventEmitter {
         const cp = this._db1Checkpointer
         this._db1Checkpointer = null
         try { await cp.close() } catch (e) { errors.push(e) }
-      }
-      if (this.applyRunner) {
-        const ar = this.applyRunner
-        this.applyRunner = null
-        try { await ar.close() } catch (e) { errors.push(e) }
       }
       if (this.store) {
         const st = this.store

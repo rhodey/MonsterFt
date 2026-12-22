@@ -7,6 +7,7 @@ import * as Err from '../src2/error.js'
 import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
 import { MonsterNode } from '../src2/node.js'
+import { MonsterApply } from '../src2/apply.js'
 import { databasePaths } from '../src2/storage.js'
 import { installedMarkerPath } from '../src2/repair/repair-pages.js'
 
@@ -46,6 +47,7 @@ function makeRepairCluster(n, opts = {}) {
   const { pubKeys } = C.normalizePeers(peers)
   const cid = C.clusterId(pubKeys)
   const nodes = new Map()
+  const applies = new Map()
   const dropped = new Set()
   let onMessage = null
   let intercept = null
@@ -85,7 +87,11 @@ function makeRepairCluster(n, opts = {}) {
   }
 
   const createNode = (id, nodeOpts = {}) => {
-    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), path.join(dir, id), apply, {
+    const dbPath = path.join(dir, id)
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
       walCheckpoint: false,
       viewTimeout: 400,
       heartbeatInterval: 60,
@@ -99,8 +105,15 @@ function makeRepairCluster(n, opts = {}) {
       ...opts,
       ...nodeOpts,
     })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, apply, { walCheckpoint: false })
     node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
     nodes.set(id, node)
+    applies.set(id, applyProc)
     return node
   }
 
@@ -115,13 +128,20 @@ function makeRepairCluster(n, opts = {}) {
     cid,
     keys,
     nodes,
+    applies,
     dropped,
     setOnMessage(fn) { onMessage = fn },
     setIntercept(fn) { intercept = fn },
     createNode,
+    async closeNode(id) {
+      await Promise.allSettled([nodes.get(id)?.close(), applies.get(id)?.close()])
+    },
     async openAll() { await Promise.all([...nodes.values()].map((n) => n.open())) },
     async closeAll() {
-      await Promise.allSettled([...nodes.values()].map((n) => n.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((n) => n.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     },
   }
@@ -170,7 +190,7 @@ test('repair-engine: blank-disk recovery succeeds via logical DB1 reconstruction
     // Stop n3 and completely wipe its DB1 & DB2 files (blank NVMe swap)!
     const oldN3 = cluster.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cluster.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -183,7 +203,7 @@ test('repair-engine: blank-disk recovery succeeds via logical DB1 reconstruction
 
     const repairCtx = await failedN3.prepareAutoRepair()
     t.ok(repairCtx !== null, 'prepareAutoRepair returned context')
-    await failedN3.close()
+    await cluster.closeNode('n3')
 
     // Capture the deduplicated RepairManifestQC from repair_status to verify compact wire format!
     let seenManifest = null
@@ -221,8 +241,8 @@ test('repair-engine: blank-disk recovery succeeds via logical DB1 reconstruction
     t.equal(val7, '7:n3-voted', `P-2: repaired n3 actively voted in Q=3 commit (seq ${seq7}) with n2 offline!`)
     cluster.dropped.delete('n2')
 
-    const rowsLdr = activeLeader.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
-    const rowsN3 = repairedN3.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rowsLdr = cluster.applies.get(activeLeader.id).db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rowsN3 = cluster.applies.get('n3').db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rowsN3, rowsLdr, 'repaired n3 DB2 matches leader bit-for-bit across all 7 rows')
 
     // Verify repaired n3's rebuilt DB1 is pristine (not bloated like n2)!
@@ -262,8 +282,8 @@ test('repair-engine: partial DB2 repair fetches only differing groups and surviv
     // Stop n3 cleanly, keep DB1 & DB2 on disk, and flip 1 single byte in one payload of n3's DB2!
     const oldN3 = cluster.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    oldN3.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-    await oldN3.close()
+    cluster.applies.get('n3').db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    await cluster.closeNode('n3')
 
     const n3Db2 = databasePaths(n3Base).db2
     const raw = fs.readFileSync(n3Db2)
@@ -302,8 +322,8 @@ test('repair-engine: partial DB2 repair fetches only differing groups and surviv
 
     t.ok(fetchedGroups.length >= 1 && fetchedGroups.length < totalGroups, `F1: partial DB2 repair fetched only ${fetchedGroups.length} of ${totalGroups} groups`)
     await repairedN3.open()
-    const rowsN0 = leader.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
-    const rowsN3 = repairedN3.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rowsN0 = cluster.applies.get('n0').db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rowsN3 = cluster.applies.get('n3').db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rowsN3, rowsN0, 'C9+F1: partially repaired n3 DB2 matches leader bit-for-bit')
   } finally {
     await cluster.closeAll()
@@ -328,7 +348,7 @@ test('repair-engine: self-verifiable repair_nominee fences dissenting survivor w
 
     // Silently corrupt a cold DB2 byte on survivor n2 (so n2 will dissent from honest {n0, n1} during n3's repair!).
     const n2 = cluster.nodes.get('n2')
-    n2.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    cluster.applies.get('n2').db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     const n2Db2 = databasePaths(n2.databasePath).db2
     const raw2 = fs.readFileSync(n2Db2)
     const off2 = raw2.indexOf(Buffer.from('data-1-XXXX'))
@@ -341,7 +361,7 @@ test('repair-engine: self-verifiable repair_nominee fences dissenting survivor w
       fs.closeSync(fd2)
     }
     // Flush SQLite's page cache on n2 so its pinned RepairDb2 snapshot reads the corrupted byte from disk.
-    n2.applyRunner.db.exec('PRAGMA shrink_memory')
+    cluster.applies.get('n2').db.exec('PRAGMA shrink_memory')
 
     // Capture the repair_nominee sent to n2 so we can also replay it at honest n1!
     let capturedNominee = null
@@ -356,7 +376,7 @@ test('repair-engine: self-verifiable repair_nominee fences dissenting survivor w
     // Wipe n3 and repair n3 from the cluster!
     const oldN3 = cluster.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cluster.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -406,7 +426,7 @@ test('repair-engine: C-1 dissenting leader finishes target repair before self-fe
     t.equal(await waitUntil(() => [...c1.nodes.values()].every((n) => n.engine.appliedSeq === 4n)), true, 'C-1: all 4 synced to seq 4')
 
     // Silently flip a cold DB2 byte on LEADER n0!
-    leader.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    c1.applies.get('n0').db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     const n0Db2 = databasePaths(leader.databasePath).db2
     const raw0 = fs.readFileSync(n0Db2)
     const off0 = raw0.indexOf(Buffer.from('ldr-1-YYYY'))
@@ -418,7 +438,7 @@ test('repair-engine: C-1 dissenting leader finishes target repair before self-fe
     } finally {
       fs.closeSync(fd0)
     }
-    leader.applyRunner.db.exec('PRAGMA shrink_memory')
+    c1.applies.get('n0').db.exec('PRAGMA shrink_memory')
 
     let leaderFencedBeforeInstalled = false
     let installedSent = false
@@ -433,7 +453,7 @@ test('repair-engine: C-1 dissenting leader finishes target repair before self-fe
     // Wipe n3 and repair n3 while leader n0 has the cold bit-flip!
     const oldN3 = c1.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await c1.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -484,7 +504,7 @@ test('repair-engine: C-1 dissenting leader finishes target repair before self-fe
     // while honest {n1, n2} reply after 60ms delay -> C-6 waits for >= b+1 replies, picks real view 1 leader n1!
     const oldN3 = c6.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await c6.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -513,7 +533,7 @@ test('repair-engine: C-1 dissenting leader finishes target repair before self-fe
     c6.setIntercept(null)
     t.ok(staleReplies >= 1, 'C-6: stale ex-leader n0 delivered instant view-0 discover reply')
     await repairedN3.open()
-    const rows = repairedN3.applyRunner.db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = c6.applies.get('n3').db.prepare('SELECT k, v FROM items ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'v0' }, { k: 2, v: 'v1' }], 'C-6: RepairTarget bypassed instant stale ex-leader n0 and repaired cleanly from view 1 leader n1!')
   } finally {
     await c6.closeAll()
@@ -537,7 +557,7 @@ test('repair-engine: M-4 REPAIR_CORRUPT forces blank-disk safety AND .installed 
     // Close n3 leaving intact DB1 on disk (non-blank disk), then repair with reason=REPAIR_CORRUPT!
     const oldN3 = c.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await c.closeNode('n3')
 
     const repairingN3 = c.createNode('n3', { firstEver: false })
     await repairingN3.repair({
@@ -564,7 +584,7 @@ test('repair-engine: M-4 REPAIR_CORRUPT forces blank-disk safety AND .installed 
 
     // Simulate process crash right between repair() and open(): discard repairingN3 WITHOUT calling open()
     // and open a BRAND-NEW MonsterNode instance that has no in-memory _repairSession!
-    await repairingN3.close()
+    await c.closeNode('n3')
     const freshN3 = c.createNode('n3', { firstEver: false })
     await freshN3.open()
 
@@ -609,7 +629,7 @@ test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 dis
     n1.on('error', (e) => n1Errs.push(e))
 
     const flipDb2Marker = (node, marker) => {
-      node.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      c1.applies.get(node.id).db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
       const db2Path = databasePaths(node.databasePath).db2
       const bytes = fs.readFileSync(db2Path)
       const off = bytes.indexOf(Buffer.from(marker, 'utf8'))
@@ -623,7 +643,7 @@ test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 dis
       } finally {
         fs.closeSync(fd)
       }
-      node.applyRunner.db.exec('PRAGMA shrink_memory')
+      c1.applies.get(node.id).db.exec('PRAGMA shrink_memory')
       return pgno
     }
     const pgN0 = flipDb2Marker(n0, 'COLD-ALPHA-')
@@ -633,7 +653,7 @@ test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 dis
     // Wipe n3 and repair it — per-group voting succeeds because 2/3 survivors agree on every group!
     const oldN3 = c1.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await c1.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -661,7 +681,7 @@ test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 dis
     t.equal(v26, '26:quorum-survived', 'P-1/S-1: cluster kept quorum {n0, n2, n3} and committed writes after single-nominee fencing!')
 
     // Now chain: await n1's close, then repair n1 -> once n1 installs, n0 is now the SOLE dissenter and self-fences safely while {n1, n2, n3} stay online!
-    await n1.close()
+    await c1.closeNode('n1')
     const n1Base = n1.databasePath
     const repairedN1 = c1.createNode('n1', { firstEver: false })
     await repairedN1.repair({
@@ -695,7 +715,7 @@ test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 dis
     t.equal(await waitUntil(() => c2.nodes.get('n3').state === 'view_change' && c2.nodes.get('n3').store.log.state.timeoutView === 0n), true, 'S-7: n3 persisted timeout_view=0n')
     const oldN3 = c2.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await c2.closeNode('n3')
     c2.dropped.delete('n3')
 
     // Perform NON-BLANK repair (DB1 intact, reason=REPAIR_OUTSIDE) while cluster is still in view 0!
@@ -741,18 +761,18 @@ test('repair-engine: C-2 stale aliveSurvivors does not fence below quorum; P-1 a
     const n1 = c2.nodes.get('n1')
     const n1Errs = []
     n1.on('error', (e) => n1Errs.push(e))
-    n1.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    c2.applies.get('n1').db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     const n1Db2 = databasePaths(n1.databasePath).db2
     const bytes = fs.readFileSync(n1Db2)
     const off = bytes.indexOf(Buffer.from('C2MARK-1-', 'utf8'))
     const fd = fs.openSync(n1Db2, 'r+')
     try { fs.writeSync(fd, Buffer.from([bytes[off] ^ 0x01]), 0, 1, off); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-    n1.applyRunner.db.exec('PRAGMA shrink_memory')
+    c2.applies.get('n1').db.exec('PRAGMA shrink_memory')
 
     // Wipe n3 and run repair() (which finishes install before open()).
     const oldN3 = c2.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await c2.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -768,7 +788,7 @@ test('repair-engine: C-2 stale aliveSurvivors does not fence below quorum; P-1 a
     })
 
     // Mid-repair host death BEFORE repair_installed arrives: kill n2 and wait until n2 expires from n0.replicas!
-    await c2.nodes.get('n2').close()
+    await c2.closeNode('n2')
     t.equal(await waitUntil(() => !c2.nodes.get('n0').replicas.includes('n2')), true, 'C-2: dead n2 expired from n0.replicas')
 
     // Now open repairedN3 -> sends repair_installed -> n0 sees ONLY {n0, n1} live survivors (2 < Q=3) -> MUST NOT fence n1!
@@ -807,7 +827,7 @@ test('repair-engine: C-2 stale aliveSurvivors does not fence below quorum; P-1 a
     // Close n3 with intact DB1 (timeout_view = -1!) and run non-blank REPAIR_OUTSIDE!
     const oldN3 = cp1.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cp1.closeNode('n3')
     const preDb = new DatabaseSync(databasePaths(n3Base).db1, { readBigInts: true })
     t.equal(preDb.prepare('SELECT timeout_view FROM bft_state WHERE id = 1').get().timeout_view, -1n, 'P-1: pre-repair timeout_view was -1n')
     preDb.close()
@@ -851,8 +871,9 @@ test('repair-engine: C-2 stale aliveSurvivors does not fence below quorum; P-1 a
     await n0.append(Buffer.from(JSON.stringify({ k: 1, v: 'r6-ok' })))
     t.equal(await waitUntil(() => [...cr6.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'R6: all 4 synced seq 1')
 
-    // S-10b: ApplyRunner exposes actual PRAGMA page_size via host.applyPageSize().
-    t.equal(n0.applyRunner.pageSize, 4096, 'S-10: ApplyRunner exposes real PRAGMA page_size')
+    // S-10b: MonsterApply & MonsterNode expose actual PRAGMA page_size via host.applyPageSize().
+    t.equal(cr6.applies.get('n0').pageSize, 4096, 'S-10: MonsterApply exposes real PRAGMA page_size')
+    t.equal(n0._applyPageSize, 4096, 'S-10: MonsterNode caches real PRAGMA page_size from apply_open_ack')
 
     // S-9: RepairDb2.pin() throws REPAIR_CORRUPT when expectedReceipt.localDigest differs from DB2!
     const rdb2 = new RepairDb2(databasePaths(n0.databasePath).db2)

@@ -8,6 +8,7 @@ import * as C from '../src2/crypto.js'
 import * as util from '../src2/util.js'
 import * as wire from '../src2/wire.js'
 import { MonsterNode } from '../src2/node.js'
+import { MonsterApply } from '../src2/apply.js'
 import { databasePaths } from '../src2/storage.js'
 
 function hasDbpage() {
@@ -46,6 +47,7 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
   const { pubKeys } = C.normalizePeers(peers)
   const cid = C.clusterId(pubKeys)
   const nodes = new Map()
+  const applies = new Map()
   let intercept = null
 
   const send = (from) => (to, frame) => {
@@ -79,7 +81,11 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
   }
 
   const createNode = (id, firstEver) => {
-    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), path.join(dir, id), apply, {
+    const dbPath = path.join(dir, id)
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
       firstEver,
       walCheckpoint: false,
       viewTimeout: 400,
@@ -93,8 +99,15 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
       repairTimeout: 10_000,
       ...extraOpts,
     })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, apply, { walCheckpoint: false })
     node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
     nodes.set(id, node)
+    applies.set(id, applyProc)
     return node
   }
 
@@ -107,11 +120,18 @@ function makeByzantineRepairCluster(n, extraOpts = {}) {
     cid,
     keys,
     nodes,
+    applies,
     createNode,
+    async closeNode(id) {
+      await Promise.allSettled([nodes.get(id)?.close(), applies.get(id)?.close()])
+    },
     setIntercept(fn) { intercept = fn },
     async openAll() { await Promise.all([...nodes.values()].map((n) => n.open())) },
     async closeAll() {
-      await Promise.allSettled([...nodes.values()].map((n) => n.close()))
+      await Promise.allSettled([
+        ...[...nodes.values()].map((n) => n.close()),
+        ...[...applies.values()].map((a) => a.close()),
+      ])
       fs.rmSync(dir, { recursive: true, force: true })
     },
   }
@@ -133,7 +153,7 @@ test('repair-byzantine: rejects forged RepairManifestQC (< f+1 sigs) and fails o
 
     const oldN3 = cluster.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cluster.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -176,7 +196,7 @@ test('repair-byzantine: rejects forged RepairManifestQC (< f+1 sigs) and fails o
     t.equal(cluster.nodes.get('n1').commitView >= 1n, true, 'P-5/S-6: target escalated forged manifestQc and rotated Byzantine n0 out to view >= 1!')
     await probeN3.open()
     await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine?.donor === null))
-    await probeN3.close()
+    await cluster.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -234,7 +254,7 @@ test('repair-byzantine: rejects forged RepairManifestQC (< f+1 sigs) and fails o
 
     cluster.setIntercept(null)
     await targetN3.open()
-    const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cluster.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'alpha' }, { k: 2, v: 'beta' }], 'repaired target recovered 100% authentic DB1 + DB2 despite Byzantine donor')
   } finally {
     await cluster.closeAll()
@@ -292,7 +312,7 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
     // Close and wipe n4 (blank disk).
     const oldN4 = cluster.nodes.get('n4')
     const n4Base = oldN4.databasePath
-    await oldN4.close()
+    await cluster.closeNode('n4')
     util.deleteSQLiteFiles(databasePaths(n4Base).db1)
     util.deleteSQLiteFiles(databasePaths(n4Base).db2)
 
@@ -334,7 +354,7 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
     t.equal(cluster.nodes.get('n1').commitView >= 1n, true, 'P-5/S-6: N=5 Q=4 target rotated Byzantine n0 out and recovered on view >= 1')
     await probeN4.open()
     await waitUntil(() => [...cluster.nodes.values()].every((n) => n.engine?.donor === null))
-    await probeN4.close()
+    await cluster.closeNode('n4')
     util.deleteSQLiteFiles(databasePaths(n4Base).db1)
     util.deleteSQLiteFiles(databasePaths(n4Base).db2)
 
@@ -391,7 +411,7 @@ test('repair-byzantine: N=5 Q=4 enforces b+1=3 for RepairManifestQC & DB1 done (
 
     await targetN4.open()
     t.equal(targetN4.store.log.begin, 0n, 'P2/C4: target resisted b=2 early done:true and recovered full DB1 from seq 0!')
-    const rows = targetN4.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cluster.applies.get('n4').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'one' }, { k: 2, v: 'two' }, { k: 3, v: 'three' }], 'N=5 Q=4 target recovered authentic DB1 + DB2')
   } finally {
     await cluster.closeAll()
@@ -447,7 +467,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cp3.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cp3.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -481,7 +501,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.ok(escalationsSeen >= 1, 'P-3: RepairTarget escalated signed repair_request(escalate: true) to replicas')
     t.ok(cp3.nodes.get('n1').commitView >= 1n, 'P-3: honest replicas rotated sticky leader n0 out to view >= 1!')
     await targetN3.open()
-    const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cp3.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'p3-one' }, { k: 2, v: 'p3-two' }], 'P-3: n3 completed online repair cleanly on rotated view!')
   } finally {
     await cp3.closeAll()
@@ -510,7 +530,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cm6.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cm6.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -543,12 +563,13 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.equal(n1.isOpen, false, 'M-6: corrupted donor n1 closed cleanly')
     // S-9 Option A: Persisted REPAIR_CORRUPT (10022) is a valid stored repair state across readMeta(), repairError(), and restart!
     t.equal(n1.engine.repairError().code, Err.REPAIR_CORRUPT, 'S-9: n1.engine.repairError() returns REPAIR_CORRUPT (not MONSTER_ILLEGAL)')
+    await cm6.closeNode('n1')
     const reopenedBadN1 = cm6.createNode('n1', false)
     let reopenErr = null
-    try { await reopenedBadN1.open() } catch (err) { reopenErr = err } finally { await reopenedBadN1.close().catch(() => {}) }
+    try { await reopenedBadN1.open() } catch (err) { reopenErr = err } finally { await cm6.closeNode('n1') }
     t.equal(reopenErr?.code, Err.REPAIR_CORRUPT, 'S-9: restarting fenced donor cleanly reports stored REPAIR_CORRUPT fence!')
     await targetN3.open()
-    const rows = targetN3.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cm6.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'm6-one' }, { k: 2, v: 'm6-two' }], 'M-6: target n3 failed over to honest donors and repaired cleanly')
   } finally {
     await cm6.closeAll()
@@ -564,7 +585,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cs6.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cs6.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -601,7 +622,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     // S-6b: Now current leader (n1 or n2) accepts repair_request and commits RepairBegin, then DROPS every repair_status!
     const badLeaderId = cs6.nodes.get('n3').leader
     const badLeaderView = cs6.nodes.get('n3').view
-    await n3a.close()
+    await cs6.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -627,7 +648,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.ok(droppedStatus >= 1, 'S-6b: faulty leader dropped repair_status')
     await n3b.open()
     t.ok(n3b.view > badLeaderView, 'S-6b: awaitManifest watchdog escalated & rotated past leader dropping repair_status!')
-    const rows = n3b.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cs6.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 's6-ok' }], 'S-6b: repaired cleanly after rotating off dropped-repair_status leader')
   } finally {
     await cs6.closeAll()
@@ -644,7 +665,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cc56.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cc56.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -680,7 +701,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     // C-6: Now wipe n3 again; current sticky leader lies with REPAIR_BUSY to every repair_request while no repair is active!
     const lyingLeader = n3c5.leader
     const lyingView = n3c5.view
-    await n3c5.close()
+    await cc56.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -714,7 +735,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.ok(busySent >= 1, 'C-6: lying sticky leader replied REPAIR_BUSY to repair_request')
     await n3c6.open()
     t.ok(n3c6.view > lyingView, 'C-6: RepairTarget.admit() escalated REPAIR_BUSY and rotated lying leader out!')
-    const rows = n3c6.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cc56.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 'c56-ok' }], 'C-6: repaired cleanly on rotated view!')
   } finally {
     await cc56.closeAll()
@@ -766,7 +787,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cs2.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cs2.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -818,7 +839,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.ok(escalations >= 1, 'S-2: RepairTarget escalated on repeated REPAIR_FAILED despite attempt rotation!')
     await n3s2.open()
     t.ok(n3s2.view >= 1n, 'S-2: cluster rotated past sticky REPAIR_FAILED leader n0 (did not deadlock until repairTimeout!)')
-    const rows = n3s2.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rows = cs2.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rows, [{ k: 1, v: 's2-ok' }], 'S-2: repaired cleanly on view >= 1!')
   } finally {
     await cs2.closeAll()
@@ -834,7 +855,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cr7.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cr7.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -899,7 +920,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.equal(statusErrorsAfterPending, 0, 'F-06a: clean pending:true cleared hadStatusError (0 statusError:true escalations after pending:true!)')
     await n3r7.open()
     t.ok(n3r7.view <= 2n, `F-01 + F-06a: repaired cleanly in low view=${n3r7.view} (ignored fake view=999_996n!)`)
-    const rowsR7 = n3r7.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rowsR7 = cr7.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rowsR7, [{ k: 1, v: 'r7-ok' }], 'F-01 + F-06a: restored authentic DB2 state')
 
     // F-06b: Per-target exponential backoff on RepairEngine prevents 1 faulty target from thrashing honest leaders!
@@ -968,7 +989,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
 
     const oldN3 = cs01.nodes.get('n3')
     const n3Base = oldN3.databasePath
-    await oldN3.close()
+    await cs01.closeNode('n3')
     util.deleteSQLiteFiles(databasePaths(n3Base).db1)
     util.deleteSQLiteFiles(databasePaths(n3Base).db2)
 
@@ -989,7 +1010,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
       deadline: Date.now() + 10_000,
     }).then(() => { repairSettled = true }, () => { repairSettled = true })
     await sleep(40)
-    await n3CloseRace.close()
+    await cs01.closeNode('n3')
     t.equal(repairSettled, true, 'S-03: MonsterNode.close() awaited active _repairWork settlement before resolving!')
     await repP
 
@@ -1049,7 +1070,7 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     t.ok(failedStatusSent >= 1, 'S-01: faulty sticky leader n0 returned REPAIR_FAILED AFTER replicas pinned localRepair + reportAcked!')
     await n3s01.open()
     t.ok(n3s01.view >= 1n, `S-01: cluster rotated past pinned-session sticky leader n0 (view=${n3s01.view}, busyOnRotated=${busyOnRotated}) instead of 1hr deadlock!`)
-    const rowsS01 = n3s01.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    const rowsS01 = cs01.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
     t.deepEqual(rowsS01, [{ k: 1, v: 's01-ok' }], 'S-01: completed repair cleanly after rotating off faulty sticky leader!')
   } finally {
     await cs01.closeAll()

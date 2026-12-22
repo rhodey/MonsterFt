@@ -8,8 +8,10 @@ export const REPLICA: 'replica'
 export const VIEW_CHANGE: 'view_change'
 
 export type NodeState = 'replica' | 'view_change' | 'leader'
+export type LocalRole = 'super' | 'node' | 'apply'
 export type PeersMap = Record<string, Uint8Array> | Map<string, Uint8Array>
 export type SendFn = (to: string, frame: Buffer) => void | Promise<void>
+export type LocalSendFn = (to: LocalRole, frame: Buffer) => void | Promise<void>
 export type ApplyFn<T = unknown> = (
   db: DatabaseSync,
   data: Buffer | null,
@@ -128,6 +130,15 @@ export interface MonsterNodeOptions {
   beforeRepair?: (context: { id: string; reason: ErrorWithCode }) => boolean | Promise<boolean>
   firstEver?: boolean
   walCheckpoint?: boolean
+  supervised?: boolean
+  supervisorHeartbeatInterval?: number
+}
+
+export interface MonsterApplyOptions {
+  walCheckpoint?: boolean
+  supervised?: boolean
+  supervisorHeartbeatInterval?: number
+  scrubReader?: (db: DatabaseSync, range: { start: number; count: number; cycleEnd: number }) => unknown
 }
 
 export declare class ErrorWithCode extends Error {
@@ -196,15 +207,16 @@ export declare class MonsterNode extends EventEmitter {
     peers: PeersMap,
     secretKey: Uint8Array,
     send: SendFn,
+    localSend: LocalSendFn,
     databasePath: string,
-    apply: ApplyFn,
     opts?: MonsterNodeOptions,
   )
 
   open(): Promise<void>
+  supervise(): Promise<{ mode: 'start' | 'repair' }>
   close(): Promise<void>
   stop(): void
-  onReceive(frame: Buffer): void
+  onReceive(frame: Buffer, from?: 'apply' | 'super'): void
   append<T = unknown>(data: Buffer): Promise<[bigint, T]>
   appendBatch<T = unknown>(items: Buffer[]): Promise<[bigint, Array<PromiseSettledResult<T>>]>
   appendWithProof<T = unknown>(data: Buffer): Promise<[bigint, T, SyncQC]>
@@ -216,10 +228,41 @@ export declare class MonsterNode extends EventEmitter {
   repair(context: RepairContext): Promise<void>
 }
 
+export declare class MonsterApply extends EventEmitter {
+  readonly id: string
+  readonly databasePath: string
+  readonly isOpen: boolean
+  readonly isStopped: boolean
+  readonly db: DatabaseSync | null
+  readonly pageSize: number
+  readonly generation: Buffer | null
+  constructor(
+    id: string,
+    localSend: LocalSendFn,
+    databasePath: string,
+    apply: ApplyFn,
+    opts?: MonsterApplyOptions,
+  )
+  start(): void
+  onReceive(frame: Buffer, from: 'node' | 'super'): void
+  stop(): void
+  close(): Promise<void>
+}
+
+export interface SupervisorChildSpec {
+  file: string | URL
+  args?: string[]
+  env?: Record<string, string | undefined>
+}
+
 export interface SupervisorRunConfig {
-  node: MonsterNode
-  ready?: (node: MonsterNode) => void | Promise<void>
-  stop?: () => void | Promise<void>
+  localSend: (to: 'node' | 'apply', frame: Buffer) => void | Promise<void>
+  children: {
+    node: SupervisorChildSpec
+    apply: SupervisorChildSpec
+  }
+  ready?: (roles: Array<'node' | 'apply'>, children: Map<string, unknown>) => void | Promise<void>
+  stop?: () => void
   cleanup?: () => void | Promise<void>
   failed?: Promise<unknown>
 }
@@ -227,19 +270,61 @@ export interface SupervisorRunConfig {
 export interface SupervisorOptions {
   restartDelay?: number
   startupTimeout?: number
+  heartbeatInterval?: number
+  applyTimeout?: number
+  firstEver?: boolean
 }
 
 export declare class Supervisor extends EventEmitter {
-  readonly node: MonsterNode | null
   readonly isStopped: boolean
+  readonly isClosed: boolean
+  readonly heartbeatInterval: number
+  readonly heartbeatTimeout: number
   constructor(
-    setup: (attempt: number, info: { repairing: boolean }) => SupervisorRunConfig | Promise<SupervisorRunConfig>,
+    setup: (attempt: number) => SupervisorRunConfig | Promise<SupervisorRunConfig>,
     opts?: SupervisorOptions,
   )
-  open(): Promise<MonsterNode>
+  open(): Promise<void>
+  onReceive(frame: Buffer, from: 'node' | 'apply'): void
   drainCmd(): Promise<void>
+  close(graceful?: boolean): Promise<void>
+}
+
+export declare class UdxRouter extends EventEmitter {
+  readonly names: string[]
+  readonly paths: Record<string, string>
+  readonly directory: string | null
+  readonly isOpen: boolean
+  readonly isStopped: boolean
+  readonly failed: Promise<void>
+  constructor(
+    names: string[],
+    opts?: {
+      directory?: string
+      maxFrameBytes?: number
+      maxQueuedBytes?: number
+      maxQueuedMessages?: number
+      bodyTimeout?: number
+      maxConnections?: number
+    },
+  )
+  open(): Promise<void>
+  ready(names?: string[]): Promise<void>
+  send(to: string, frame: Buffer): boolean
+  stop(): void
   close(): Promise<void>
 }
+
+export declare function udxClient(
+  path: string,
+  opts?: Record<string, unknown>,
+): Promise<Duplex>
+export declare function udxServer(
+  path: string,
+  onConnection: (socket: Duplex) => void,
+  errCb?: (err: Error) => void,
+  opts?: Record<string, unknown>,
+): Promise<Server>
 
 export declare class TcpCluster extends EventEmitter {
   readonly id: string
