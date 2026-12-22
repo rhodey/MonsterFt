@@ -1231,4 +1231,83 @@ test('repair-byzantine: B3 (mid-install VIEW_DIFF retry + transient bulk timeout
   } finally {
     await cb3.closeAll()
   }
+
+  // --- 4. I-02: Byzantine sticky leader retires RepairBegin on replicas while answering pending:true
+  //        (including repeat whack-a-mole retirements) AND 1 Byzantine replica's fake retired:true is ignored! ---
+  const ci02 = makeByzantineRepairCluster(4, { viewTimeout: 250, rpcTimeout: 60 })
+  try {
+    await ci02.openAll()
+    await ci02.nodes.get('n0').awaitLeader(true)
+    await ci02.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'i02-ok' })))
+    t.equal(await waitUntil(() => [...ci02.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'I-02: all 4 synced seq 1')
+
+    const oldN3 = ci02.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await ci02.closeNode('n3')
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    const retiredSessions = new Set()
+    let pendingBlackholeReplies = 0
+    let retiredAcksSeen = 0
+    let injectedSingleSpoof = false
+
+    ci02.setIntercept((from, to, msg) => {
+      // Faulty view-0 leader n0 immediately retires each committed attempt on replicas via stale:true
+      // AND drops its own donor state (whack-a-mole!) so it re-admits & retires A1, A2, ...
+      // while answering target n3's repair_status with pending:true forever!
+      if (from !== 'n0' && to === 'n0' && msg.type === 'repair_report' && msg.session?.view === 0n) {
+        const key = `${msg.session.attempt}`
+        retiredSessions.add(key)
+        const n0Eng = ci02.nodes.get('n0')?.engine
+        if (n0Eng?.donor && n0Eng.donor.session.attempt === msg.session.attempt) {
+          n0Eng.executor.cancel(n0Eng.donor.timer)
+          n0Eng.donor = null
+        }
+        const staleAck = { type: 'repair_report_ack', from: 'n0', cid: msg.cid, session: msg.session, stale: true }
+        setImmediate(() => ci02.nodes.get(from)?.onReceive(C.encodeSignedFrame(staleAck, ci02.keys.get('n0').secretKey, ci02.cid)))
+        return false
+      }
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_status' && msg.view === 0n) {
+        pendingBlackholeReplies++
+        const pend = { type: 'repair_ack', from: 'n0', cid: msg.cid, pending: true }
+        setImmediate(() => ci02.nodes.get('n3')?.onReceive(C.encodeSignedFrame(pend, ci02.keys.get('n0').secretKey, ci02.cid)))
+        return false
+      }
+      if (to === 'n3' && msg.type === 'repair_ack' && msg.retired === true) {
+        retiredAcksSeen++
+      }
+      // Once rotated to honest view >= 1, inject 1 fake retired:true from a single Byzantine peer n0 (< b+1 = 2)
+      // to verify 1 faulty replica CANNOT abort an honest leader's repair!
+      if (!injectedSingleSpoof && from === 'n3' && msg.type === 'repair_status' && msg.view >= 1n) {
+        injectedSingleSpoof = true
+        const spoof = { type: 'repair_ack', from: 'n0', cid: 999_999n, retired: true, view: msg.view, attempt: msg.attempt }
+        setImmediate(() => ci02.nodes.get('n3')?.onReceive(C.encodeSignedFrame(spoof, ci02.keys.get('n0').secretKey, ci02.cid)))
+      }
+      return true
+    })
+
+    const n3i02 = ci02.createNode('n3', false)
+    await n3i02.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 60,
+      deadline: Date.now() + 10_000,
+    })
+    ci02.setIntercept(null)
+
+    t.ok(retiredSessions.size >= 2, `I-02: faulty leader n0 retired ${retiredSessions.size} attempts on replicas in view 0`)
+    t.ok(pendingBlackholeReplies >= 2, `I-02: faulty leader n0 served ${pendingBlackholeReplies} pending:true blackhole replies`)
+    t.ok(retiredAcksSeen >= 2, `I-02: honest replicas replied with ${retiredAcksSeen} retired:true acks`)
+    t.equal(injectedSingleSpoof, true, 'I-02: injected 1 Byzantine retired:true spoof in honest view >= 1 without aborting')
+    await n3i02.open()
+    t.ok(n3i02.view >= 1n, `I-02: cluster rotated past retiredAttempts+pending:true blackhole leader to view ${n3i02.view}!`)
+    const rows = ci02.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 'i02-ok' }], 'I-02: repaired cleanly on view >= 1!')
+  } finally {
+    await ci02.closeAll()
+  }
 })

@@ -21,6 +21,7 @@ const SEED_BYTES = sodium.crypto_sign_SEEDBYTES // 32
 const SIGNATURE_BYTES = sodium.crypto_sign_BYTES // 64
 
 const DOMAIN_PREFIX = 'monsterft:bft:v1:'
+const VALIDATED_PUBKEYS = new WeakSet()
 const CLUSTER_DOMAIN = Buffer.from('monsterft:cluster:v1\0')
 const ENTRY_DOMAIN = Buffer.from('monsterft:entry:v1\0')
 const CMD_DIGEST_DOMAIN = Buffer.from('monsterft:cmd:v1\0')
@@ -123,6 +124,7 @@ function normalizePeers(peers) {
   if (nodes.length < 4) {
     throw new Err.ErrorWithCode('BFT cluster requires at least 4 peers', Err.ARGUMENT_ILLEGAL)
   }
+  VALIDATED_PUBKEYS.add(pubKeys)
   return { nodes, pubKeys }
 }
 
@@ -310,7 +312,7 @@ function buildPrepareQc(view, seq, prevHash, prevDigest, hashOfEntry, sigMap) {
 }
 
 function toPubKeys(peers) {
-  if (peers instanceof Map) { return peers }
+  if (peers instanceof Map && VALIDATED_PUBKEYS.has(peers)) { return peers }
   try { return normalizePeers(peers).pubKeys } catch { return null }
 }
 

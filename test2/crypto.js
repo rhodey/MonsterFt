@@ -364,5 +364,30 @@ test('crypto: UpRight b+1 RepairManifestQC, signed raw frames (P-4), clusterId (
   t.ok(builtObj !== null, 'S-14.4: buildRepairManifestQc accepts plain-object PeersMap')
   t.ok(C.verifyRepairManifestQc(builtObj, session, boundarySyncQc, c5.peers, q5) !== null, 'S-14.4: verifyRepairManifestQc accepts plain-object PeersMap')
 
+  // 8. I-09: Caller-constructed malformed Map passed directly to QC verifiers returns false (never throws!).
+  const badKeyLenMap = new Map([
+    ['n0', Buffer.alloc(16)],
+    ['n1', c4.keys.get('n1').publicKey],
+    ['n2', c4.keys.get('n2').publicKey],
+    ['n3', c4.keys.get('n3').publicKey],
+  ])
+  const badNullIdMap = new Map([
+    ['n0\0evil', c4.keys.get('n0').publicKey],
+    ['n1', c4.keys.get('n1').publicKey],
+    ['n2', c4.keys.get('n2').publicKey],
+    ['n3', c4.keys.get('n3').publicKey],
+  ])
+  t.equal(C.verifyPrepareQc(pqc4, badKeyLenMap, 3), false, 'I-09: verifyPrepareQc returns false on Map with wrong key length')
+  t.equal(C.verifySyncQc(sqcGood, badKeyLenMap, 3), false, 'I-09: verifySyncQc returns false on Map with wrong key length')
+  t.equal(C.verifyTimeoutQc(tqc4, badNullIdMap, 3), false, 'I-09: verifyTimeoutQc returns false on Map with NUL in nodeId')
+  t.equal(C.verifyNoQuorumProof(validNqProof, badKeyLenMap, 3), false, 'I-09: verifyNoQuorumProof returns false on malformed Map')
+  t.equal(
+    C.verifyClientReceipt(badKeyLenMap, 3, 1n, [{ status: 'fulfilled', value: 'ok' }], {
+      ...sqcGood, entryView: 0n, prevHash: Buffer.alloc(16), prevDigest: Buffer.alloc(16), patchsetHash: hash(Buffer.from('ps')),
+    }, [Buffer.from('item')]),
+    false,
+    'I-09: verifyClientReceipt returns false on malformed Map',
+  )
+
   t.end()
 })

@@ -274,16 +274,9 @@ class MonsterEngine extends BftEngine {
   }
 
   hasStalledClientWork() {
-    // Do not treat an actively executing PrepareQC-locked apply() (or peer apply skew bounded by applyTimeout)
+    // Do not treat an actively executing PrepareQC-locked apply() (or bounded peer apply skew)
     // as a stalled leader while valid leader heartbeats keep arriving!
-    if (this.isApplyingPrepared()) { return false }
-    if (this.lockedQc !== null && this.lockedQc.view === this.view &&
-        this.lockedQc.seq === this.commitSeq + 1n) {
-      const grace = this.opts.applyTimeout === undefined ? this.opts.viewTimeout : this.opts.applyTimeout
-      if (grace === null || (this.now - this._lockedPrepareAt) < grace) {
-        return false
-      }
-    }
+    if (this.isApplyingPrepared() || this._withinLockedApplyGrace()) { return false }
     return this.forwarded.size > 0
   }
 

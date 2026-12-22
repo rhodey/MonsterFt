@@ -729,6 +729,7 @@ test('supervisor: B3a (supervise repair throw -> sup_fatal), B5c (applyTimeout: 
     await adoptSup.open()
     seenRunApplyTimeout = adoptSup._run?.applyTimeout
     t.equal(seenRunApplyTimeout, 12_345, 'B5c: Supervisor adopted MonsterNode applyTimeout (12_345) from sup_hello!')
+    t.equal(adoptSup.applyTimeout, 12_345, 'I-06: public supervisor.applyTimeout getter reflects adopted applyTimeout (12_345)!')
   } finally {
     await adoptSup.close()
   }
@@ -826,6 +827,131 @@ test('supervisor: B3a (supervise repair throw -> sup_fatal), B5c (applyTimeout: 
     t.equal(accepted, true, 'B14: udxServer accepted connection with omitted errCb without TypeError')
     cli.destroy()
     await new Promise((r) => srv.close(() => r()))
+
+    // 5. I-05a: MonsterApply detects dead Supervisor during hung async apply() (no longer masked by !this._busy)
+    //    AND does NOT false-fire after a sync CPU burst > supHbTimeout followed by await!
+    const dbHung = path.join(dir, 'i05-hung')
+    let hungErr = null
+    let openAck1 = false
+    let releaseHang = null
+    const hungApply = new MonsterApply('n0', (to, frame) => {
+      if (to === 'node' && wire.decodeFrame(frame).type === 'apply_open_ack') { openAck1 = true }
+    }, dbHung, async (_db, _data, _v, seq) => {
+      if (seq === 0n) { return null }
+      await new Promise((r) => { releaseHang = r })
+    }, {
+      walCheckpoint: false,
+      supervised: true,
+      supervisorHeartbeatInterval: 50, // timeout = 150ms
+    })
+    const hungErrP = new Promise((r) => hungApply.once('error', (e) => { hungErr = e; r(e) }))
+    hungApply.start()
+    hungApply.onReceive(wire.encodeFrame({ type: 'sup_hb', seq: 1 }), 'super')
+    hungApply.onReceive(wire.encodeFrame({ type: 'apply_open', cid: 1n, generation: Buffer.alloc(16, 1) }), 'node')
+    await waitUntil(() => openAck1, 2_000)
+    // Start hung async apply_exec (seq 0 completes, then seq 1 awaits forever while super stops sending sup_hb!).
+    hungApply.onReceive(wire.encodeFrame({
+      type: 'apply_exec', cid: 2n, entryView: 0n, seq: 0n, entryHash: Buffer.alloc(16, 1), items: null, deferCommit: false,
+    }), 'node')
+    hungApply.onReceive(wire.encodeFrame({
+      type: 'apply_exec', cid: 3n, entryView: 0n, seq: 1n, entryHash: Buffer.alloc(16, 2), items: [Buffer.from('x')], deferCommit: true,
+    }), 'node')
+    await Promise.race([hungErrP, sleep(1_500)])
+    t.equal(hungErr?.code, ErrorCodes.SUPERVISOR_ERROR, 'I-05a: MonsterApply detected dead Supervisor during hung async apply()!')
+    releaseHang?.()
+    await hungApply.close()
+
+    const dbBurst = path.join(dir, 'i05-burst')
+    let burstErr = null
+    let burstDone = false
+    const burstApply = new MonsterApply('n0', (to, frame) => {
+      if (to === 'node' && wire.decodeFrame(frame).type === 'apply_exec_res' && wire.decodeFrame(frame).cid === 3n) {
+        burstDone = true
+      }
+    }, dbBurst, async (_db, _data, _v, seq) => {
+      if (seq === 0n) { return null }
+      // Synchronous CPU burst (220ms > 150ms supHbTimeout) followed by await!
+      const end = Date.now() + 220
+      while (Date.now() < end) {}
+      await sleep(120)
+      return 'burst-ok'
+    }, {
+      walCheckpoint: false,
+      supervised: true,
+      supervisorHeartbeatInterval: 50, // timeout = 150ms
+    })
+    burstApply.on('error', (e) => { burstErr = e })
+    burstApply.start()
+    const supHbTick = setInterval(() => {
+      burstApply.onReceive(wire.encodeFrame({ type: 'sup_hb', seq: 1 }), 'super')
+    }, 45)
+    try {
+      burstApply.onReceive(wire.encodeFrame({ type: 'apply_open', cid: 1n, generation: Buffer.alloc(16, 2) }), 'node')
+      burstApply.onReceive(wire.encodeFrame({
+        type: 'apply_exec', cid: 2n, entryView: 0n, seq: 0n, entryHash: Buffer.alloc(16, 1), items: null, deferCommit: false,
+      }), 'node')
+      burstApply.onReceive(wire.encodeFrame({
+        type: 'apply_exec', cid: 3n, entryView: 0n, seq: 1n, entryHash: Buffer.alloc(16, 2), items: [Buffer.from('y')], deferCommit: true,
+      }), 'node')
+      await waitUntil(() => burstDone, 3_000)
+      t.equal(burstDone, true, 'I-05a: sync-burst + await async apply() completed cleanly')
+      t.equal(burstErr, null, 'I-05a: ZERO false SUPERVISOR_ERROR after sync CPU burst > supHbTimeout before await!')
+    } finally {
+      clearInterval(supHbTick)
+      await burstApply.close()
+    }
+
+    // 6. I-05b: Supervisor enforces hb.busySince on an async-hung Apply that keeps sending sup_hb!
+    let busySup = null
+    const busySupErrors = []
+    let busyAttempt = 0
+    busySup = new Supervisor(async (attempt) => {
+      busyAttempt = attempt
+      const local = new UdxRouter(['node', 'apply'])
+      local.on('error', () => {})
+      local.on('message', (from, frame) => {
+        busySup.onReceive(frame, from)
+        if (attempt === 1 && from === 'apply' && wire.decodeFrame(frame).type === 'sup_hello') {
+          // Immediately mark apply as busy forever while mock child keeps sending sup_hb!
+          setImmediate(() => busySup.onReceive(wire.encodeFrame({ type: 'sup_busy', busy: true }), 'apply'))
+        }
+      })
+      await local.open()
+      const cfgPath = path.join(local.directory, `busy-${attempt}.json`)
+      fs.writeFileSync(cfgPath, JSON.stringify({
+        superNodePath: local.paths.node,
+        superApplyPath: local.paths.apply,
+        heartbeatInterval: 40,
+        mode: 'ok',
+      }))
+      return {
+        localSend: (to, frame) => local.send(to, frame),
+        children: {
+          node: { file: MOCK_CHILD_FILE, args: [cfgPath] },
+          apply: { file: MOCK_CHILD_FILE, args: [cfgPath] },
+        },
+        ready: (roles) => local.ready(roles),
+        failed: local.failed,
+        stop: () => local.stop(),
+        cleanup: () => local.close(),
+      }
+    }, {
+      restartDelay: 30,
+      startupTimeout: 5_000,
+      heartbeatInterval: 50, // heartbeatTimeout = 150ms
+      applyTimeout: 180, // busy limit = 330ms
+    })
+    busySup.on('error', (e) => busySupErrors.push(e))
+    try {
+      await busySup.open()
+      const timedOutBusy = await waitUntil(
+        () => busyAttempt >= 2 && busySupErrors.some((e) => e.code === ErrorCodes.SUPERVISOR_ERROR && /apply busy timeout/.test(e.message)),
+        4_000,
+      )
+      t.equal(timedOutBusy, true, 'I-05b: Supervisor enforced hb.busySince and restarted hung async Apply despite fresh sup_hb!')
+    } finally {
+      await busySup.close()
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -52,24 +52,43 @@ function checkResultDepth(value, depth = 0) {
   }
 }
 
-function assertEncodable(value) {
-  checkResultDepth(value)
+function encodeOutcomeItem(outcome, includeStack = true) {
+  if (outcome.status === 'fulfilled') { return [0, outcome.result] }
+  const { message, code, sqlCode, stack } = outcome.error
+  const item = [1, message, code, sqlCode]
+  if (includeStack && typeof stack === 'string') { item.push(stack) }
+  return item
+}
+
+function encodedOutcomeBytes(outcome, includeStack = true) {
   try {
-    wire.encodePayload(value)
+    return wire.encodePayload(encodeOutcomeItem(outcome, includeStack)).length
   } catch (err) {
     if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
-    throw new Err.ErrorWithCode('apply result is not MessagePack-encodable', Err.APPLY_ERROR)
+    return null
   }
 }
 
+function assertEncodable(value, maxBytes = null) {
+  checkResultDepth(value)
+  let packed
+  try {
+    packed = wire.encodePayload([0, value])
+  } catch (err) {
+    if (err?.code === Err.ARGUMENT_ILLEGAL) { throw err }
+    const msg = err?.message === 'message exceeds frame limit'
+      ? 'apply result exceeds frame limit'
+      : 'apply result is not MessagePack-encodable'
+    throw new Err.ErrorWithCode(msg, Err.APPLY_ERROR)
+  }
+  if (maxBytes !== null && packed.length > maxBytes) {
+    throw new Err.ErrorWithCode('apply result exceeds frame limit', Err.APPLY_ERROR)
+  }
+  return packed.length
+}
+
 function outcomesToWire(outcomes, includeStack = true) {
-  return outcomes.map((outcome) => {
-    if (outcome.status === 'fulfilled') { return [0, outcome.result] }
-    const { message, code, sqlCode, stack } = outcome.error
-    const item = [1, message, code, sqlCode]
-    if (includeStack && typeof stack === 'string') { item.push(stack) }
-    return item
-  })
+  return outcomes.map((outcome) => encodeOutcomeItem(outcome, includeStack))
 }
 
 function wireToPublicOutcomes(outcomes) {
@@ -281,6 +300,15 @@ class ApplyRunner {
       } else {
         const session = db.createSession({ db: 'main' })
         let patchset = null
+        // I-03: Enforce cumulative outcome byte budget inside SAVEPOINT so oversize fulfilled results
+        // or huge error messages never crash-loop apply_exec_res / forward_ack (never truncating errors or stacks).
+        const maxFrame = wire.maxFrameBytes()
+        const envelopeReserve = Math.min(Math.floor(maxFrame / 2), 65_536)
+        const hardReserve = Math.min(Math.floor(maxFrame / 4), 16_384)
+        const maxFulfilledBytes = Math.max(0, maxFrame - envelopeReserve)
+        const maxRejectedBytes = Math.max(0, maxFrame - hardReserve)
+        let canonicalBytes = 5
+        let wireBytes = 5
         try {
           if (scrub) {
             if (typeof this._scrubReader !== 'function') {
@@ -296,7 +324,11 @@ class ApplyRunner {
               }
               throw err
             }
-            outcomes.push({ status: 'fulfilled', result })
+            const scrubOutcome = { status: 'fulfilled', result }
+            const scrubBytes = encodedOutcomeBytes(scrubOutcome, false) ?? 0
+            canonicalBytes += scrubBytes
+            wireBytes += scrubBytes
+            outcomes.push(scrubOutcome)
           }
 
           const list = items ?? []
@@ -304,9 +336,11 @@ class ApplyRunner {
             this._throwIfStopped()
             db.exec('SAVEPOINT monsterft_item')
             let value = null
+            let itemBytes = 0
             try {
               value = await this._apply(db, list[index], entryView, seq, index)
-              assertEncodable(value)
+              const remaining = Math.min(maxFulfilledBytes - canonicalBytes, maxRejectedBytes - wireBytes)
+              itemBytes = assertEncodable(value, remaining)
             } catch (err) {
               this._throwIfStopped()
               err = Err.wrapError(err)
@@ -325,11 +359,35 @@ class ApplyRunner {
               } catch (rollbackErr) {
                 throw Err.wrapError(rollbackErr, Err.SQLITE_ERROR, 'DB2 item rollback ')
               }
-              outcomes.push({ status: 'rejected', error: err })
+              const rejOutcome = { status: 'rejected', error: err }
+              const rejCanBytes = encodedOutcomeBytes(rejOutcome, false)
+              const rejWireBytes = encodedOutcomeBytes(rejOutcome, true)
+              if (rejCanBytes === null || rejWireBytes === null ||
+                  canonicalBytes + rejCanBytes > maxRejectedBytes ||
+                  wireBytes + rejWireBytes > maxRejectedBytes) {
+                const oversizeErr = new Err.ErrorWithCode('apply error exceeds frame limit', Err.APPLY_ERROR)
+                const fbOutcome = { status: 'rejected', error: oversizeErr }
+                const fbCanBytes = encodedOutcomeBytes(fbOutcome, false)
+                const fbWireBytes = encodedOutcomeBytes(fbOutcome, true)
+                if (fbCanBytes === null || fbWireBytes === null ||
+                    canonicalBytes + fbCanBytes > maxRejectedBytes ||
+                    wireBytes + fbWireBytes > maxRejectedBytes) {
+                  throw oversizeErr
+                }
+                canonicalBytes += fbCanBytes
+                wireBytes += fbWireBytes
+                outcomes.push(fbOutcome)
+              } else {
+                canonicalBytes += rejCanBytes
+                wireBytes += rejWireBytes
+                outcomes.push(rejOutcome)
+              }
               continue
             }
             this._throwIfStopped()
             db.exec('RELEASE monsterft_item')
+            canonicalBytes += itemBytes
+            wireBytes += itemBytes
             outcomes.push({ status: 'fulfilled', result: value })
           }
           patchset = util.asBuffer(session.patchset())
@@ -563,10 +621,18 @@ class MonsterApply extends EventEmitter {
     this._supStarted = true
     if (!this._supervised) { return }
     this._supLastHb = Date.now()
+    this._hbLastTick = this._supLastHb
     this._send('super', { type: 'sup_hello', role: 'apply', id: this.id, pid: process.pid })
     this._hbTimer = setInterval(() => {
       if (this._stopped) { return }
-      if (!this._busy && Date.now() - this._supLastHb >= this._supHbTimeout) {
+      const now = Date.now()
+      // I-05: Detect dead supervisor during async apply() without false-firing right after a long
+      // synchronous CPU/SQLite burst before Node's poll phase drains queued sup_hb frames.
+      if (this._busy && now - this._hbLastTick >= this._supHbTimeout) {
+        this._supLastHb = now
+      }
+      this._hbLastTick = now
+      if (now - this._supLastHb >= this._supHbTimeout) {
         this._fatal(new Err.ErrorWithCode('supervisor heartbeat timeout', Err.SUPERVISOR_ERROR))
         return
       }
@@ -713,6 +779,7 @@ class MonsterApply extends EventEmitter {
         } finally {
           this._busy = false
           this._supLastHb = Date.now()
+          this._hbLastTick = this._supLastHb
           if (this._supervised && this._supStarted && !this._stopped) {
             this._sendBestEffort('super', { type: 'sup_busy', busy: false })
           }
@@ -804,10 +871,10 @@ class MonsterApply extends EventEmitter {
     const wrapped = Err.wrapError(err)
     this._fatalError = wrapped
     this.stop()
+    this._emitSafe('error', wrapped)
     if (this._supervised && this._supStarted) {
       this._sendBestEffort('super', { type: 'sup_fatal', role: 'apply', error: wire.errorToWire(wrapped) })
     }
-    this._emitSafe('error', wrapped)
     this.close().catch(noop)
   }
 

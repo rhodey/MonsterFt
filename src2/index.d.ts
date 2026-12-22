@@ -440,6 +440,6 @@ export declare function tcpClient(
 export declare function tcpServer(
   port: number,
   msgCb: (connection: Duplex, frame: Buffer) => void,
-  errCb: (error: Error, connection: Duplex | null) => void,
+  errCb?: (error: Error, connection: Duplex | null) => void,
   opts?: TcpServerOptions,
 ): Promise<Server>

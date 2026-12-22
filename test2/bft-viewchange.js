@@ -1548,3 +1548,130 @@ test('bft view change: B1 unlocking lockedQc via higher-view bestQc advances & p
   }
   t.end()
 })
+
+test('bft view-change: I-01/T-01 mid-slot heartbeat stalls (Round-1, Round-2, applyTimeout:null), I-07 commitQc QC_INVALID, I-08 lastHighEntry=null gossip guard', (t) => {
+  // 1. I-01/T-01a: Round-1 stall WITHOUT monkey-patching hasStalledClientWork — leader proposes seq 1, drops prepare_vote, keeps heartbeating!
+  const c1 = createBftCluster(4, { viewTimeout: 200, heartbeatInterval: 40, retryMs: 30 })
+  try {
+    c1.start()
+    const n0 = c1.instances.get('n0')
+    const n1 = c1.instances.get('n1')
+    t.equal(n0.engine.commitSeq, 0n, 'I-01a: genesis committed in view 0')
+
+    // Leader proposes seq 1; drop prepare_vote while still allowing n0 heartbeats!
+    const origOut = n0.host.output
+    for (const id of ['n1', 'n2', 'n3']) {
+      const inst = c1.instances.get(id)
+      const prev = inst.host.output
+      inst.host.output = (to, msg) => {
+        if (msg.type === 'prepare_vote' && msg.view === 0n && msg.seq === 1n) { return }
+        prev(to, msg)
+      }
+    }
+    n0.store.inTransaction(() => n0.executor.run(c1.now, () => n0.engine.proposeEntry(Buffer.from('r1-stall'))))
+    c1.stepAll(20)
+    t.equal(n1.store.log.state.votedSeq, 1n, 'I-01a: replica n1 voted in Round 1 for seq 1')
+    t.equal(n1.engine.hasStalledClientWork(), false, 'I-01a: hasStalledClientWork is NOT monkey-patched (false)')
+
+    // Advance past viewTimeout while n0 continues sending valid heartbeats -> replicas MUST rotate to view >= 1!
+    for (let i = 0; i < 12; i++) { c1.stepAll(40) }
+    n0.host.output = origOut
+    t.ok(n1.engine.view >= 1n, `I-01a: Round-1 stall rotated cleanly to view ${n1.engine.view} despite leader heartbeats!`)
+  } finally {
+    c1.close()
+  }
+
+  // 2. I-01/T-01b: Round-2 PrepareQC stall under applyTimeout: null WITHOUT monkey-patching hasStalledClientWork!
+  const c2 = createBftCluster(4, { viewTimeout: 200, heartbeatInterval: 40, retryMs: 30, applyTimeout: null })
+  try {
+    c2.start()
+    const n0 = c2.instances.get('n0')
+    const n1 = c2.instances.get('n1')
+    const n2 = c2.instances.get('n2')
+    const n3 = c2.instances.get('n3')
+
+    // Drop sync_vote & commit for (view 0, seq 1) so PrepareQC locks on all replicas, local apply finishes,
+    // and leader n0 keeps sending valid heartbeats without ever delivering SyncQC!
+    for (const inst of [n0, n1, n2, n3]) {
+      const prev = inst.host.output
+      inst.host.output = (to, msg) => {
+        if (msg.type === 'sync_vote' && msg.view === 0n && msg.seq === 1n) { return }
+        if (msg.type === 'commit' && msg.syncQc?.view === 0n && msg.syncQc?.seq === 1n) { return }
+        prev(to, msg)
+      }
+    }
+    n0.store.inTransaction(() => n0.executor.run(c2.now, () => n0.engine.proposeEntry(Buffer.from('r2-null-timeout'))))
+    c2.stepAll(20)
+    c2.stepAll(20)
+    t.equal(n1.engine.lockedQc?.seq, 1n, 'I-01b: replica n1 locked PrepareQC(0, 1)')
+    t.equal(n1.engine.hasStalledClientWork(), false, 'I-01b: hasStalledClientWork is NOT monkey-patched (false)')
+
+    // Advance past finite proportional post-apply skew grace (2 * viewTimeout = 400ms) + viewTimeout (200ms).
+    for (let i = 0; i < 25; i++) { c2.stepAll(40) }
+    t.ok(n1.engine.view >= 1n, `I-01b: applyTimeout: null post-apply stall rotated cleanly to view ${n1.engine.view}!`)
+    t.equal(n1.engine.commitSeq >= 1n, true, 'I-01b: new leader committed locked slot 1 cleanly!')
+  } finally {
+    c2.close()
+  }
+
+  // 3. I-07 + I-08: Invalid commitQc in timeout/new_view emits QC_INVALID; lastTimeoutQc with null highEntry does NOT gossip broken new_view!
+  const c3 = createBftCluster(4, { viewTimeout: 300, retryMs: 30 })
+  try {
+    c3.start()
+    const n0 = c3.instances.get('n0')
+    const n1 = c3.instances.get('n1')
+    const n3 = c3.instances.get('n3')
+    const badCommitQc = {
+      ...n0.engine.commitQc,
+      signatures: n0.engine.commitQc.signatures.map(([id, sig]) => {
+        const corrupted = Buffer.from(sig)
+        corrupted[0] ^= 0xff
+        return [id, corrupted]
+      }),
+    }
+    n1.events.length = 0
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => {
+      n1.engine.onMessage({
+        type: 'timeout', from: 'n3', view: 0n, highQc: null, highEntry: null, commitQc: badCommitQc,
+        sig: C.signTimeoutVote(0n, null, c3.secrets.get('n3'), c3.cid),
+      })
+      n1.engine.onMessage({
+        type: 'new_view', from: 'n2', view: 1n, timeoutQc: null, highEntry: null, commitQc: badCommitQc,
+      })
+    }))
+    const qcWarns = n1.events.filter((e) => e.type === 'warn' && e.payload?.code === Err.QC_INVALID)
+    t.equal(qcWarns.length, 2, 'I-07: both timeout and new_view with invalid commitQc emitted QC_INVALID warn')
+
+    // I-08: Put n1 in view 2 with persisted lastTimeoutQc carrying uncommitted highQc(seq=1) and lastHighEntry=null.
+    const row0 = n0.engine.log.get(0n)
+    const missingEntry = Buffer.from('unpersisted-high-entry')
+    const missingHash = C.entryHash(1n, 1n, row0.entryHash, util.ZERO_HASH, missingEntry)
+    const pqc1 = C.buildPrepareQc(1n, 1n, row0.entryHash, util.ZERO_HASH, missingHash, new Map(
+      ['n0', 'n1', 'n2'].map((id) => [id, C.signPrepareVote(1n, 1n, row0.entryHash, util.ZERO_HASH, missingHash, c3.secrets.get(id), c3.cid)]),
+    ))
+    const tqc1 = C.buildTimeoutQc(1n, ['n0', 'n1', 'n2'].map((id) => [
+      id, C.highQcRef(pqc1), C.signTimeoutVote(1n, pqc1, c3.secrets.get(id), c3.cid),
+    ]), pqc1)
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => {
+      n1.engine._enterView(2n, tqc1, null, { skipGossip: true })
+    }))
+    const sentToN3 = []
+    const origOut = n1.host.output
+    n1.host.output = (to, msg) => {
+      if (to === 'n3') { sentToN3.push(msg) }
+      origOut(to, msg)
+    }
+    n3.events.length = 0
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => {
+      n1.engine.onMessage({
+        type: 'timeout', from: 'n3', view: 0n, highQc: null, highEntry: null, commitQc: null,
+        sig: C.signTimeoutVote(0n, null, c3.secrets.get('n3'), c3.cid),
+      })
+    }))
+    t.equal(sentToN3.some((m) => m.type === 'new_view'), false, 'I-08: did NOT gossip new_view with uncommitted highQc and missing highEntry')
+    t.equal(n3.events.some((e) => e.type === 'warn' && e.payload?.code === Err.RPC_ILLEGAL), false, 'I-08: zero spurious RPC_ILLEGAL warnings on lagging peer')
+  } finally {
+    c3.close()
+  }
+  t.end()
+})

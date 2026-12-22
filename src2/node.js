@@ -731,8 +731,9 @@ class MonsterNode extends EventEmitter {
     }
     if (turn.fatalError) {
       // C-11 + M-3: Transition stopped/repairNeeded state BEFORE dispatching warns, clientReplies,
-      // and final sync events so listeners never observe stale isOpen=true / repairNeeded=false.
-      const fatalErr = this._stopFatal(turn.fatalError)
+      // and final sync events so listeners never observe stale isOpen=true / repairNeeded=false,
+      // and send sup_fatal AFTER local 'error' listeners run so Supervisor cannot SIGKILL before logs flush!
+      const stopInfo = this._stopFatal(turn.fatalError)
       for (const warnErr of turn.warns) {
         this._emitSafe('warn', warnErr)
       }
@@ -742,7 +743,10 @@ class MonsterNode extends EventEmitter {
       for (const [type, payload] of turn.events) {
         this._dispatchEvent(type, payload)
       }
-      if (fatalErr) { this._emitSafe('error', fatalErr) }
+      if (stopInfo) {
+        this._emitSafe('error', stopInfo.err)
+        stopInfo.notifySuper()
+      }
       return
     }
     for (const warnErr of turn.warns) {
@@ -1324,21 +1328,27 @@ class MonsterNode extends EventEmitter {
     const repairNeeded = this.repairNeeded
     const repairReason = this._repairReason
     this._stop(err)
-    if (notifySuper) {
-      this._sendLocalBestEffort('super', {
-        type: 'sup_fatal',
-        role: 'node',
-        error: wire.errorToWire(err),
-        repairNeeded,
-        repairReason: repairReason ? wire.errorToWire(repairReason) : null,
-      })
+    return {
+      err,
+      notifySuper: () => {
+        if (!notifySuper) { return }
+        this._sendLocalBestEffort('super', {
+          type: 'sup_fatal',
+          role: 'node',
+          error: wire.errorToWire(err),
+          repairNeeded,
+          repairReason: repairReason ? wire.errorToWire(repairReason) : null,
+        })
+      },
     }
-    return err
   }
 
   _fatal(error) {
-    const err = this._stopFatal(error)
-    if (err) { this._emitSafe('error', err) }
+    const stopInfo = this._stopFatal(error)
+    if (stopInfo) {
+      this._emitSafe('error', stopInfo.err)
+      stopInfo.notifySuper()
+    }
   }
 
   close() {

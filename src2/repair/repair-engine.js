@@ -56,6 +56,7 @@ class RepairEngine extends MonsterEngine {
     this.completedBlankRepairs = new Set() // C-3: Verified blank-disk repairs completed in current view
     this._completedBlankView = this.view
     this.pendingRepairStalls = new Map() // P-3: target -> { attempt, view, since } escalated repair requests
+    this._retiredEscalationsInView = new Map() // I-02: target -> { attempts: Set<string>, stalledSince }
     this._repairEscalateBackoff = new Map() // F-06: per-target exponential backoff against repair escalation thrashing
     this.reportRetryTimer = null
   }
@@ -86,6 +87,7 @@ class RepairEngine extends MonsterEngine {
     this.pendingPin = null
     this.completedBlankRepairs.clear()
     this.pendingRepairStalls.clear()
+    this._retiredEscalationsInView.clear()
     this._repairEscalateBackoff.clear()
     super.stop()
   }
@@ -154,7 +156,7 @@ class RepairEngine extends MonsterEngine {
     const db1RowCount = (this.commitSeq >= 0n && this.log.begin >= 0n && this.commitSeq >= this.log.begin)
       ? Number(this.commitSeq - this.log.begin + 1n)
       : 0
-    const maxRows = Math.max(1, Math.min(this.opts.rpcMax, 128, Math.ceil(db1RowCount / db2Steps)))
+    const maxRows = Math.max(1, Math.min(this.opts.rpcMax, Math.ceil(db1RowCount / db2Steps)))
     const pageSize = this.host.applyPageSize?.() ?? 4096
     const maxBytes = Math.min(this.opts.rpcMaxBytes, Math.max(256 * 1024, this.scrub.pages * pageSize))
 
@@ -200,6 +202,12 @@ class RepairEngine extends MonsterEngine {
     // ignores a survivor's RepairReport, or stalls repair_status past viewTimeout — gated by per-target
     // exponential backoff so 1 faulty host cannot thrash honest sticky leaders every 3 s!
     const timeout = this.opts.viewTimeout
+    for (const [target, info] of this._retiredEscalationsInView.entries()) {
+      if (info.stalledSince !== null && this.now - info.stalledSince >= timeout &&
+          !this._isRepairEscalateBackedOff(target)) {
+        return true
+      }
+    }
     if (this.localRepair === null) {
       for (const [target, req] of this.pendingRepairStalls.entries()) {
         if (req.view === this.view && this.now - req.since >= timeout &&
@@ -230,6 +238,12 @@ class RepairEngine extends MonsterEngine {
         this._recordRepairEscalateBackoff(target, req.view)
       }
     }
+    for (const [target, info] of this._retiredEscalationsInView.entries()) {
+      if (info.stalledSince !== null && this.now - info.stalledSince >= timeout &&
+          !this._isRepairEscalateBackedOff(target)) {
+        this._recordRepairEscalateBackoff(target, info.view)
+      }
+    }
     if (this.localRepair?.statusStalled && !this._isRepairEscalateBackedOff(this.localRepair.session.target)) {
       this._recordRepairEscalateBackoff(this.localRepair.session.target, this.localRepair.session.view)
     }
@@ -245,6 +259,7 @@ class RepairEngine extends MonsterEngine {
       this._completedBlankView = this.view
     }
     this.pendingRepairStalls.clear()
+    this._retiredEscalationsInView.clear()
     // H-3: Arm scrub timer cleanly instead of forcing immediate scrub on every boot/view change.
     this._restartScrubTimer()
     super.onLeaderChanged()
@@ -707,11 +722,20 @@ class RepairEngine extends MonsterEngine {
     }
   }
 
-  _releaseLocal(session) {
+  _releaseLocal(session, advanceView = null) {
     this.retiredAttempts.add(utilr.attemptKey(session))
     this.repairDb1.release(session)
     this.host.releaseRepairDb2?.(session)
     if (this.localRepair && utilr.sameAttempt(this.localRepair.session, session)) {
+      if (advanceView === null && session.view === this.view &&
+          typeof session.target === 'string' && typeof session.attempt === 'string') {
+        let info = this._retiredEscalationsInView.get(session.target)
+        if (!info || info.view !== this.view) {
+          info = { view: this.view, attempts: new Set(), stalledSince: null }
+          this._retiredEscalationsInView.set(session.target, info)
+        }
+        info.attempts.add(session.attempt)
+      }
       if (this.localRepair.report) {
         this.lastLocalReport = { session: this.localRepair.session, report: this.localRepair.report }
       }
@@ -743,7 +767,7 @@ class RepairEngine extends MonsterEngine {
       session: donor.session,
       ...(advanceView !== null ? { advanceView } : {}),
     })
-    this._releaseLocal(donor.session)
+    this._releaseLocal(donor.session, advanceView)
     // P-1 / S-1 + C-2 Option A: Single-nominee chaining — nominate at most ONE dissenting survivor
     // per completed repair (preferring a non-leader dissenter first), and ONLY when >= quorum CURRENTLY
     // live survivors exist (never counting stale donor.reports.keys() that may have crashed mid-repair).
@@ -840,6 +864,22 @@ class RepairEngine extends MonsterEngine {
           this.leader !== null && msg.from !== this.leader) {
         const candidate = { target: msg.from, attempt: msg.attempt, leader: this.leader, view: this.view }
         const key = utilr.attemptKey(candidate)
+        if (this.retiredAttempts.has(key)) {
+          // I-02 Option A: Notify target that this attempt was already retired in this.view so target
+          // can rotate attempt after >= b+1 confirmations, and detect repeat retirements by a sticky leader!
+          this.send(msg.from, {
+            type: 'repair_ack',
+            cid: msg.cid,
+            retired: true,
+            view: this.view,
+            attempt: msg.attempt,
+          })
+          const info = this._retiredEscalationsInView.get(msg.from)
+          if (info && info.view === this.view && info.attempts.size >= 2 && info.stalledSince === null) {
+            info.stalledSince = this.now
+          }
+          return
+        }
         if (!this.retiredAttempts.has(key)) {
           const samePinnedAttempt = Boolean(this.localRepair && utilr.sameAttempt(this.localRepair.session, candidate))
           // S-01: Also match any escalated repair_request from the SAME pinned target in this view
@@ -1165,7 +1205,8 @@ class RepairEngine extends MonsterEngine {
       this.warn(failed(`unauthorized repair_release from ${msg.from}`, Err.RPC_ILLEGAL))
       return
     }
-    this._releaseLocal(msg.session)
+    const advView = util.isView(msg.advanceView) ? msg.advanceView : null
+    this._releaseLocal(msg.session, advView)
     // P-2 Option A: Coordinated voluntary view rotation v -> v + 1 after a blank-disk repair!
     if (util.isView(msg.advanceView) && msg.advanceView === this.view &&
         msg.from === util.leaderOf(this.nodes, this.view)) {

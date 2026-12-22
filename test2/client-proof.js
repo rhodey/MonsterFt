@@ -59,6 +59,7 @@ function makeCluster(n, applyFn, opts = {}) {
       rpcTimeout: 100,
       appendTimeout: opts.appendTimeout ?? 2_000,
       tickInterval: 10,
+      ...(opts.repairPages !== undefined ? { repairPages: opts.repairPages } : {}),
       engineClass: MonsterEngine,
     })
     const applyProc = new MonsterApply(id, (to, frame) => {
@@ -482,5 +483,85 @@ test('client-proof: S-3 dropped forward & forward_ack recover via retry + leader
     t.equal(warns.some((w) => w.code === Err.QC_INVALID), true, 'S-5: sequential replay emitted QC_INVALID')
   } finally {
     await c2.closeAll()
+  }
+})
+
+test('client-proof: I-03 oversize apply() single/batch results and oversize thrown Errors fail with APPLY_ERROR without crash-looping or truncating normal errors', async (t) => {
+  const prevMaxFrame = process.env.FT_MAX_FRAME_BYTES
+  let c = null
+  try {
+    process.env.FT_MAX_FRAME_BYTES = '65536' // 64 KiB frame limit -> maxFulfilledBytes = 32 KiB, maxRejectedBytes = 48 KiB
+    const oversizeApply = (db, data, _view, seq) => {
+      if (seq === 0n) {
+        db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT NOT NULL) STRICT')
+        return null
+      }
+      const op = JSON.parse(data.toString('utf8'))
+      db.prepare('INSERT INTO items (id, tag) VALUES (?, ?)').run(op.id, op.tag)
+      if (op.mode === 'return_bytes') {
+        return Buffer.alloc(op.size, 0x41)
+      }
+      if (op.mode === 'throw_huge') {
+        throw new Error('X'.repeat(op.size))
+      }
+      if (op.mode === 'throw_normal') {
+        throw new Error('keep-full-message-and-stack')
+      }
+      return { ok: op.id }
+    }
+
+    c = makeCluster(4, oversizeApply, { viewTimeout: 2_000, appendTimeout: 4_000, repairPages: 4 })
+    await c.openAll()
+    await c.nodes.get('n0').awaitLeader(true)
+    const n1 = c.nodes.get('n1')
+    await n1.awaitLeader(true)
+
+    // 1. Single item returning 65,000 B (< maxFrameBytes - 16, previously passed assertEncodable & crash-looped apply_exec_res!).
+    let errSingle = null
+    try {
+      await n1.append(Buffer.from(JSON.stringify({ id: 1, tag: 'single-big', mode: 'return_bytes', size: 65_000 })))
+    } catch (err) { errSingle = err }
+    t.equal(errSingle?.code, Err.APPLY_ERROR, 'I-03: single oversize return value rejected cleanly with APPLY_ERROR')
+    t.match(errSingle?.message, /exceeds frame limit/, 'I-03: clear frame-limit APPLY_ERROR message')
+
+    // 2. Cumulative 2-item appendBatch: each item returns 24 KiB (< 32 KiB individually, 48 KiB > 32 KiB combined!).
+    const batchItems = [
+      Buffer.from(JSON.stringify({ id: 2, tag: 'batch-ok', mode: 'return_bytes', size: 24_000 })),
+      Buffer.from(JSON.stringify({ id: 3, tag: 'batch-overflow', mode: 'return_bytes', size: 24_000 })),
+    ]
+    const [batchSeq, outcomes, batchQc] = await n1.appendBatchWithProof(batchItems)
+    t.equal(outcomes.length, 2, 'I-03: batch returned 2 outcomes via forward_ack without crashing')
+    t.equal(outcomes[0].status, 'fulfilled', 'I-03: batch item 0 fulfilled cleanly')
+    t.equal(outcomes[0].value.length, 24_000, 'I-03: batch item 0 preserved full 24 KiB payload')
+    t.equal(outcomes[1].status, 'rejected', 'I-03: batch item 1 rejected on cumulative budget overflow')
+    t.equal(outcomes[1].reason?.code, Err.APPLY_ERROR, 'I-03: batch item 1 rejected with APPLY_ERROR')
+    t.equal(C.verifyClientReceipt(c.peers, 3, batchSeq, outcomes, batchQc, batchItems), true, 'I-03: off-host verifySyncQc passed on cumulative batch')
+
+    // 3. Oversize thrown Error fails with APPLY_ERROR; normal Error keeps full message and stack untouched!
+    const errBatch = [
+      Buffer.from(JSON.stringify({ id: 4, tag: 'huge-err', mode: 'throw_huge', size: 70_000 })),
+      Buffer.from(JSON.stringify({ id: 5, tag: 'normal-err', mode: 'throw_normal' })),
+    ]
+    const [, errOutcomes] = await n1.appendBatch(errBatch)
+    t.equal(errOutcomes[0].status, 'rejected', 'I-03: huge thrown Error rejected cleanly')
+    t.equal(errOutcomes[0].reason?.code, Err.APPLY_ERROR, 'I-03: huge thrown Error converted to APPLY_ERROR without crash')
+    t.equal(errOutcomes[1].status, 'rejected', 'I-03: normal Error rejected cleanly')
+    t.equal(errOutcomes[1].reason?.message, 'keep-full-message-and-stack', 'I-03: normal Error message preserved verbatim')
+    t.equal(typeof errOutcomes[1].reason?.stack === 'string' && errOutcomes[1].reason.stack.length > 0, true, 'I-03: normal Error stack preserved untouched')
+
+    // 4. Verify savepoints rolled back rejected items and cluster remains 100% healthy!
+    const [okSeq, okVal] = await n1.append(Buffer.from(JSON.stringify({ id: 6, tag: 'after-ok', mode: 'ok' })))
+    t.deepEqual(okVal, { ok: 6 }, 'I-03: cluster stayed healthy and committed subsequent commands')
+    const deadline = Date.now() + 4_000
+    while (Date.now() < deadline && ![...c.nodes.values()].every((n) => n.engine.appliedSeq >= okSeq)) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    t.equal([...c.nodes.values()].every((n) => n.engine.appliedSeq >= okSeq), true, 'I-03: all 4 nodes converged')
+    const ids = c.applies.get('n0').db.prepare('SELECT id FROM items ORDER BY id').all().map((r) => Number(r.id))
+    t.deepEqual(ids, [2, 6], 'I-03: SQLite SAVEPOINT rolled back rejected oversize items (only ids 2 and 6 persisted)')
+  } finally {
+    if (prevMaxFrame === undefined) { delete process.env.FT_MAX_FRAME_BYTES }
+    else { process.env.FT_MAX_FRAME_BYTES = prevMaxFrame }
+    if (c) { await c.closeAll() }
   }
 })

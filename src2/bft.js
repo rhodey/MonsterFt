@@ -140,6 +140,7 @@ class BftEngine {
     this._pendingExilePeer = null
     this.heartbeatAcks = new Map() // S-10: peerId -> { ts, applying } of last heartbeat_ack in current view
     this._lockedPrepareAt = 0
+    this._lockedApplyDoneAt = null
     this.peerSeen = new Map() // peerId -> timems of last valid signed message
     this.catchup = null // backward hash-chain catch-up state
     this.nextCid = randomCid()
@@ -920,6 +921,7 @@ class BftEngine {
     if (isNewLock) {
       this.lockedQc = prepareQc
       this._lockedPrepareAt = this.now
+      this._lockedApplyDoneAt = null
       this.log.saveState({ lockedQc: prepareQc })
       // C-1: Only reset viewTimer on genuine NEW PrepareQC lock, never on duplicate Prepare retries!
       this._armViewTimer(this.opts.viewTimeout)
@@ -939,8 +941,30 @@ class BftEngine {
   }
 
   // --- Round 2: SyncVote & Commit (SyncQC) ---
+  _withinLockedApplyGrace() {
+    if (this.lockedQc === null || this.lockedQc.view !== this.view ||
+        this.lockedQc.seq !== this.commitSeq + 1n) {
+      return false
+    }
+    if (this.isApplyingPrepared()) { return true }
+    const grace = this.opts.applyTimeout === undefined ? this.opts.viewTimeout : this.opts.applyTimeout
+    if (grace === null) {
+      // I-01 Option A: Under applyTimeout: null, wait indefinitely only while local apply() runs;
+      // once finished, bound post-apply peer skew to a finite proportional window so a faulty leader cannot deadlock.
+      const doneAt = this._lockedApplyDoneAt ?? this._lockedPrepareAt
+      const applyElapsed = Math.max(0, doneAt - this._lockedPrepareAt)
+      const skewGrace = Math.max(this.opts.viewTimeout * 2, applyElapsed)
+      return (this.now - doneAt) < skewGrace
+    }
+    return (this.now - this._lockedPrepareAt) < grace
+  }
+
   submitSyncVote(view, seq, hashOfEntry, localDigest) {
     if (this.stopped || view !== this.view || this.log.state.timeoutView >= view || seq <= this.commitSeq) { return }
+    if (this.lockedQc && this.lockedQc.view === view && this.lockedQc.seq === seq &&
+        this._lockedApplyDoneAt === null) {
+      this._lockedApplyDoneAt = this.now
+    }
     const digestBuf = localDigest === null ? null : Buffer.from(util.asBuffer(localDigest))
     const entryHashBuf = Buffer.from(util.asBuffer(hashOfEntry))
     const sig = C.signSyncVote(view, seq, entryHashBuf, digestBuf, this.secretKey, this.clusterId)
@@ -1278,26 +1302,35 @@ class BftEngine {
       this._warnRpc(`timeout from ${msg.from} has illegal view`)
       return
     }
-    if (msg.commitQc && C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum) &&
-        (this.allowNullDigest || msg.commitQc.localDigest !== null)) {
+    if (msg.commitQc !== null && msg.commitQc !== undefined) {
+      if (!C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum) ||
+          (!this.allowNullDigest && msg.commitQc.localDigest === null)) {
+        this._warnRpc(`invalid commitQc in timeout from ${msg.from}`, Err.QC_INVALID)
+        return
+      }
       this._tryApplyCommitQc(msg.commitQc, msg.from)
     }
     if (msg.view < this.view) {
-      // Help lagging peer catch up to our view!
+      // Help lagging peer catch up to our view without gossiping uncommitted highQc lacking highEntry (I-08).
+      const bestQc = this._bestCommitQc()
+      let sentNewView = false
       if (this.lastTimeoutQc && this.lastTimeoutQc.view + 1n === this.view) {
-        const gossipEntry = this.lastHighEntry ?? this._resolveVerifiedEntry(this.lastTimeoutQc.highQc, null)
-        this.send(msg.from, {
-          type: 'new_view',
-          view: this.view,
-          timeoutQc: this.lastTimeoutQc,
-          highEntry: gossipEntry,
-          commitQc: this._bestCommitQc(),
-        })
-      } else {
-        const bestQc = this._bestCommitQc()
-        if (bestQc && bestQc.view >= this.view) {
-          this.send(msg.from, { type: 'commit', syncQc: bestQc })
+        const hqc = this.lastTimeoutQc.highQc
+        const gossipEntry = hqc ? (this.lastHighEntry ?? this._resolveVerifiedEntry(hqc, null)) : null
+        const entryAvailable = !hqc || gossipEntry !== null || (bestQc !== null && bestQc.seq >= hqc.seq)
+        if (entryAvailable) {
+          this.send(msg.from, {
+            type: 'new_view',
+            view: this.view,
+            timeoutQc: this.lastTimeoutQc,
+            highEntry: gossipEntry,
+            commitQc: bestQc,
+          })
+          sentNewView = true
         }
+      }
+      if (!sentNewView && bestQc && bestQc.view >= this.view) {
+        this.send(msg.from, { type: 'commit', syncQc: bestQc })
       }
       return
     }
@@ -1600,8 +1633,12 @@ class BftEngine {
       this._warnRpc(`new_view from ${msg.from} has illegal view`)
       return
     }
-    if (msg.commitQc && C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum) &&
-        (this.allowNullDigest || msg.commitQc.localDigest !== null)) {
+    if (msg.commitQc !== null && msg.commitQc !== undefined) {
+      if (!C.verifySyncQc(msg.commitQc, this.pubKeys, this.quorum) ||
+          (!this.allowNullDigest && msg.commitQc.localDigest === null)) {
+        this._warnRpc(`invalid commitQc in new_view from ${msg.from}`, Err.QC_INVALID)
+        return
+      }
       this._tryApplyCommitQc(msg.commitQc, msg.from)
     }
     if (msg.view < this.view) { return }
@@ -1779,13 +1816,15 @@ class BftEngine {
         commitSeq: this.commitSeq,
         applying: this.isApplyingPrepared(),
       })
-      // B5: Reset viewTimer if leader has committed in this view OR is actively applying a verified
-      // PrepareQC for this.view (e.g., slow seq === 0 or post-view-change locked CMD) within applyTimeout!
-      const replicaGrace = this.opts.applyTimeout === undefined ? this.opts.viewTimeout : this.opts.applyTimeout
-      const applyingInView = this.lockedQc !== null && this.lockedQc.view === this.view &&
-        this.lockedQc.seq === this.commitSeq + 1n &&
-        (this.isApplyingPrepared() || replicaGrace === null || (this.now - this._lockedPrepareAt) < replicaGrace)
-      if ((this.commitView >= this.view || applyingInView) && !this.hasStalledClientWork()) {
+      // B5 + I-01 Option A: Reset viewTimer only when idle in this.view (no unresolved Round-1 vote,
+      // locked PrepareQC, or pending PrepareQC pull ahead of commitSeq) OR within bounded locked-apply grace!
+      const st = this.log.state
+      const unresolvedInView =
+        (st.votedView === this.view && st.votedSeq > this.commitSeq) ||
+        (this.lockedQc !== null && this.lockedQc.view === this.view && this.lockedQc.seq > this.commitSeq) ||
+        (this._pendingPrepareQc !== null && this._pendingPrepareQc.view === this.view && this._pendingPrepareQc.seq > this.commitSeq)
+      const applyingInView = this._withinLockedApplyGrace()
+      if (((this.commitView >= this.view && !unresolvedInView) || applyingInView) && !this.hasStalledClientWork()) {
         this._armViewTimer(this.opts.viewTimeout)
       }
     }
@@ -1818,19 +1857,21 @@ class BftEngine {
         if (this.isApplyingPrepared()) {
           applyingPrepared = true
         } else {
-          let activeOrVoted = p.syncVotes.has(this.id) ? 1 : 0
+          let maxAgreeBucket = 0
+          for (const bucket of p.syncByDigest.values()) {
+            if (bucket.size > maxAgreeBucket) { maxAgreeBucket = bucket.size }
+          }
+          let activeApplying = 0
           for (const id of this.nodes) {
-            if (id === this.id) { continue }
-            if (p.syncVotes.has(id)) {
-              activeOrVoted++
-            } else {
-              const hb = this.heartbeatAcks.get(id)
-              if (hb && this.now - hb.ts < this.opts.viewTimeout && hb.applying) {
-                activeOrVoted++
-              }
+            if (id === this.id || p.syncVotes.has(id)) { continue }
+            const hb = this.heartbeatAcks.get(id)
+            if (hb && this.now - hb.ts < this.opts.viewTimeout && hb.applying) {
+              activeApplying++
             }
           }
-          if (activeOrVoted >= this.quorum) { applyingPrepared = true }
+          if (activeApplying > 0 && maxAgreeBucket + activeApplying >= this.quorum) {
+            applyingPrepared = true
+          }
         }
       }
     }

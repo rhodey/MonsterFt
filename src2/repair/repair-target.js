@@ -52,6 +52,7 @@ class RepairTarget {
     this.writers = []
     this._stalledSinceByView = new Map() // S-6 + C-5: persists across re-admission retries
     this._repairFailedCountByView = new Map() // S-2: escalates repeated REPAIR_FAILED from a faulty sticky leader
+    this._onRetiredAck = null // I-02: tracks >= b+1 replica confirmations that attempt was retired in view
     this.failure = null
     this.nextCid = randomRpcCid()
     this.rpcTimeout = settings.rpcTimeout ?? 500
@@ -135,6 +136,12 @@ class RepairTarget {
       const viewErr = fail('repair view changed', Err.VIEW_DIFF)
       for (const req of [...this.requests.values()]) { req.finish(viewErr) }
       for (const finish of [...this.waiters]) { finish(viewErr) }
+      return
+    }
+    if (msg.type === 'repair_ack' && msg.retired === true && this._onRetiredAck &&
+        this.admission && msg.view === this.admission.view &&
+        msg.attempt === this.attempt && msg.from !== this.admission.leader) {
+      this._onRetiredAck(msg.from)
       return
     }
     if (!util.isCid(msg.cid)) { return }
@@ -366,6 +373,19 @@ class RepairTarget {
     let hadStatusError = false
     let probing = false
     let manifestDone = false
+    let retiredErr = null
+    const retiredPeers = new Set()
+    const minRetired = 2 * this.node.quorum - this.node.nodes.length
+    this._onRetiredAck = (from) => {
+      if (!this.active || manifestDone || retiredErr !== null) { return }
+      retiredPeers.add(from)
+      if (retiredPeers.size >= minRetired) {
+        retiredErr = fail('repair attempt retired by replicas', Err.REPAIR_FAILED)
+        this.attempt = crypto.randomUUID()
+        for (const req of [...this.requests.values()]) { req.finish(retiredErr) }
+        for (const finish of [...this.waiters]) { finish(retiredErr) }
+      }
+    }
 
     const probeAndEscalate = async (immediate = false, isError = false) => {
       if (!this.active || manifestDone || peers.length === 0 || probing) { return }
@@ -411,6 +431,7 @@ class RepairTarget {
     try {
       while (true) {
         this.checkActive()
+        if (retiredErr !== null) { throw retiredErr }
         if (this.observedView > admission.view) {
           throw fail('repair view changed', Err.VIEW_DIFF)
         }
@@ -427,16 +448,18 @@ class RepairTarget {
           // rotating this.attempt so replicas already pinned to attempt_1 immediately mark statusStalled!
           if (err?.code === Err.REPAIR_FAILED) {
             this.node._emitSafe('warn', Err.wrapError(err))
-            const now = Date.now()
-            if (!this._stalledSinceByView.has(admission.view)) {
-              this._stalledSinceByView.set(admission.view, now)
+            if (retiredErr === null) {
+              const now = Date.now()
+              if (!this._stalledSinceByView.has(admission.view)) {
+                this._stalledSinceByView.set(admission.view, now)
+              }
+              const failCount = (this._repairFailedCountByView.get(admission.view) ?? 0) + 1
+              this._repairFailedCountByView.set(admission.view, failCount)
+              if (failCount >= 1 || now - this._stalledSinceByView.get(admission.view) >= escalateDelay) {
+                this._escalateRepairRequest(admission.view, admission.leader, true, true)
+              }
+              this.attempt = crypto.randomUUID()
             }
-            const failCount = (this._repairFailedCountByView.get(admission.view) ?? 0) + 1
-            this._repairFailedCountByView.set(admission.view, failCount)
-            if (failCount >= 1 || now - this._stalledSinceByView.get(admission.view) >= escalateDelay) {
-              this._escalateRepairRequest(admission.view, admission.leader, true, true)
-            }
-            this.attempt = crypto.randomUUID()
             throw err
           }
           if ([Err.RPC_TIMEOUT, Err.SEND_ERROR].includes(err?.code)) {
@@ -510,6 +533,7 @@ class RepairTarget {
       }
     } finally {
       manifestDone = true
+      this._onRetiredAck = null
       clearInterval(watchdog)
     }
   }

@@ -553,6 +553,29 @@ test('scrub: B2 rolled-back staged DB2-growing CMD does NOT poison _applyPageCou
     const [s2] = await nodes.get('n1').append(Buffer.from(JSON.stringify({ id: 3, size: 64 })))
     t.ok(s2 > s1, 'B2: user commands and triggered scrubs committed cleanly with n3 offline!')
     t.equal(warns.length, 0, `B2: ZERO scrub RPC_ILLEGAL warnings (got ${JSON.stringify(warns)})`)
+
+    // I-04: Verify Db1Scrubber pacing uses rpcMax (not hardcoded 128 cap) when db1RowCount / db2Steps > 128.
+    const eng = nodes.get('n1').engine
+    let seenMaxRows = null
+    const origStep = eng.db1Scrubber.step.bind(eng.db1Scrubber)
+    eng.db1Scrubber.step = (opts) => {
+      seenMaxRows = opts.maxRows
+      return { done: true, checkedRows: 0 }
+    }
+    const origCommitSeq = eng.commitSeq
+    const origScrubPages = eng.scrub.pages
+    const origScrubPageCount = eng.scrubPageCount
+    eng.commitSeq = eng.log.begin + 299n // 300 DB1 rows
+    eng.scrub.pages = 4_096
+    eng.scrubPageCount = 4 // db2Steps = 1 -> ceil(300 / 1) = 300 > 128 (<= rpcMax=1000)
+    eng._db1ScrubRunning = false
+    eng._scheduleDb1ScrubStep()
+    await waitUntil(() => seenMaxRows !== null, 1_000)
+    eng.commitSeq = origCommitSeq
+    eng.scrub.pages = origScrubPages
+    eng.scrubPageCount = origScrubPageCount
+    eng.db1Scrubber.step = origStep
+    t.equal(seenMaxRows, 300, 'I-04: Db1Scrubber maxRows uses rpcMax (300) without hardcoded 128 clamp!')
   } finally {
     await Promise.allSettled([
       ...[...nodes.values()].map((n) => n.close()),

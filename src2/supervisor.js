@@ -29,11 +29,12 @@ class Supervisor extends EventEmitter {
     this.startupTimeout = opts.startupTimeout ?? 60_000
     this.heartbeatInterval = opts.heartbeatInterval ?? DEFAULT_HEARTBEAT_INTERVAL
     this._explicitApplyTimeout = opts.applyTimeout !== undefined
-    this.applyTimeout = opts.applyTimeout === undefined ? DEFAULT_APPLY_TIMEOUT : opts.applyTimeout
+    this._defaultApplyTimeout = opts.applyTimeout === undefined ? DEFAULT_APPLY_TIMEOUT : opts.applyTimeout
     if (!Number.isSafeInteger(this.restartDelay) || this.restartDelay < 0 ||
         !Number.isSafeInteger(this.startupTimeout) || this.startupTimeout < 1 ||
         !Number.isSafeInteger(this.heartbeatInterval) || this.heartbeatInterval < 1 ||
-        (this.applyTimeout !== null && (!Number.isSafeInteger(this.applyTimeout) || this.applyTimeout < 1))) {
+        (this._defaultApplyTimeout !== null &&
+          (!Number.isSafeInteger(this._defaultApplyTimeout) || this._defaultApplyTimeout < 1))) {
       throw new Err.ErrorWithCode('Supervisor timeouts are illegal', Err.ARGUMENT_ILLEGAL)
     }
     if (opts.firstEver !== undefined && typeof opts.firstEver !== 'boolean') {
@@ -58,6 +59,7 @@ class Supervisor extends EventEmitter {
 
   get isStopped() { return this._stopped }
   get isClosed() { return this._closed }
+  get applyTimeout() { return this._run ? this._run.applyTimeout : this._defaultApplyTimeout }
 
   _emitSafe(type, value) {
     for (const listener of this.rawListeners(type)) {
@@ -266,6 +268,11 @@ class Supervisor extends EventEmitter {
           this._fail(run, supErr(`${role} heartbeat timeout`))
           return
         }
+        if (role === 'apply' && state.busy && effApplyTimeout !== null &&
+            state.busySince > 0 && now - state.busySince >= effApplyTimeout + this.heartbeatTimeout) {
+          this._fail(run, supErr('apply busy timeout'))
+          return
+        }
         this._send(run, role, { type: 'sup_hb', seq })
       }
     }, this.heartbeatInterval)
@@ -465,7 +472,7 @@ class Supervisor extends EventEmitter {
       const run = {
         attempt,
         setup,
-        applyTimeout: this.applyTimeout,
+        applyTimeout: this._defaultApplyTimeout,
         children: new Map(),
         records: new Map(),
         hb: new Map(),
