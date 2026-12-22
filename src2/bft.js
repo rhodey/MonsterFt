@@ -46,12 +46,20 @@ class BftEngine {
     if (st.lastTimeoutQc !== null && !C.verifyTimeoutQc(st.lastTimeoutQc, this.pubKeys, this.quorum)) {
       throw new Err.ErrorWithCode('stored last_timeout_qc failed verification', Err.LOG_CORRUPT)
     }
+    if (st.highestCommitQc !== null && st.highestCommitQc !== undefined &&
+        !C.verifySyncQc(st.highestCommitQc, this.pubKeys, this.quorum)) {
+      throw new Err.ErrorWithCode('stored highest_commit_qc failed verification', Err.LOG_CORRUPT)
+    }
 
     this.view = st.currentView
     this.commitSeq = st.commitSeq
     this.commitView = st.commitView
     this.commitQc = st.commitQc
-    this.highestSeenCommitQc = st.commitQc
+    this.highestSeenCommitQc = (st.highestCommitQc &&
+      (!st.commitQc || st.highestCommitQc.seq > st.commitQc.seq ||
+        (st.highestCommitQc.seq === st.commitQc.seq && st.highestCommitQc.view > st.commitQc.view)))
+      ? st.highestCommitQc
+      : st.commitQc
     this.lockedQc = st.lockedQc
     this.allowNullDigest = true
 
@@ -81,6 +89,7 @@ class BftEngine {
       ? { view: this.view, timeoutQc: this.lastTimeoutQc, highEntry: this.lastHighEntry }
       : null
     this.lastSyncVote = null // { view, seq, entryHash, localDigest, sig } for idempotent retry
+    this._sentTimeoutVote = null // C-3: immutable { view, msg } so a node never equivocates TimeoutVote(v)
     this.currentViewTimeouts = new Map() // from -> { ref, sig, highQc, highEntry } for this.view (<= N entries)
     this.futureTimeouts = new Map() // from -> { view, ref, sig, highQc, highEntry } highest future view per peer (<= N entries)
     this.timeoutRetryTimer = null
@@ -88,8 +97,9 @@ class BftEngine {
     this.heartbeatTimer = null
     this._exileAdvanceTimer = null
     this._exiledPeers = new Map() // peerId -> { firstSeenMs, lastSeenMs, count }
+    this._peerExileBackoff = new Map() // P-2: cluster-wide per-peer backoff { count, nextAllowedMs }
     this._pendingExileAdvance = false
-    this._lastExileAdvanceMs = -Infinity
+    this._pendingExilePeer = null
     this.heartbeatAcks = new Set() // peers that signed heartbeat_ack in current idle heartbeat window
     this.peerSeen = new Map() // peerId -> timems of last valid signed message
     this.catchup = null // backward hash-chain catch-up state
@@ -176,17 +186,27 @@ class BftEngine {
   // --- Lifecycle ---
   start() {
     if (this.stopped) { return }
+    // C-11: Resume backward catch-up on restart if persisted highest_commit_qc is ahead of commitSeq.
+    const pendingCatchupQc = (this.highestSeenCommitQc && this.highestSeenCommitQc.seq > this.commitSeq &&
+      (this.allowNullDigest || this.highestSeenCommitQc.localDigest !== null))
+      ? this.highestSeenCommitQc
+      : null
     if (this.log.state.timeoutView >= this.view) {
       this._triggerTimeout(this.view)
+      if (!this.stopped && pendingCatchupQc && this.commitSeq < pendingCatchupQc.seq) {
+        this._startCatchup(pendingCatchupQc, null)
+      }
       return
     }
     this._armViewTimer(this.opts.viewTimeout)
     if (this.state === LEADER) {
       this._armHeartbeatTimer()
       this.onLeaderChanged()
+      if (pendingCatchupQc) { this._startCatchup(pendingCatchupQc, null) }
       this.pumpLeader()
     } else {
       this.onLeaderChanged()
+      if (pendingCatchupQc) { this._startCatchup(pendingCatchupQc, null) }
     }
     this.emitChange()
   }
@@ -204,7 +224,10 @@ class BftEngine {
     this.timeoutRetryTimer = null
     this._exileAdvanceTimer = null
     this._exiledPeers.clear()
+    this._peerExileBackoff.clear()
     this._pendingExileAdvance = false
+    this._pendingExilePeer = null
+    this._sentTimeoutVote = null
   }
 
   _armViewTimer(delay) {
@@ -406,8 +429,8 @@ class BftEngine {
     return seq
   }
 
-  _broadcastProposal(p) {
-    this.broadcast({
+  _proposalMessage(p) {
+    return {
       type: 'propose',
       view: p.view,
       seq: p.seq,
@@ -419,7 +442,11 @@ class BftEngine {
       parentQc: p.parentQc,
       newView: p.newView,
       ...(p.lockQc ? { lockQc: p.lockQc } : {}),
-    })
+    }
+  }
+
+  _broadcastProposal(p) {
+    this.broadcast(this._proposalMessage(p))
   }
 
   _sendHeartbeat() {
@@ -445,6 +472,7 @@ class BftEngine {
     }
     switch (msg.type) {
       case 'propose': return this._onPropose(msg)
+      case 'propose_req': return this._onProposeReq(msg)
       case 'prepare_vote': return this._onPrepareVote(msg)
       case 'prepare': return this._onPrepare(msg)
       case 'sync_vote': return this._onSyncVote(msg)
@@ -588,9 +616,9 @@ class BftEngine {
       if (!applied) { return } // Catching up; wait for catchup to finish.
     }
 
-    // Already committed this slot? Ignore (still reset view timer since leader is live).
+    // C-1: Already committed this slot? Ignore WITHOUT resetting viewTimer so a faulty leader
+    // replaying old Propose messages cannot permanently freeze the cluster view.
     if (msg.seq <= this.commitSeq) {
-      this._armViewTimer(this.opts.viewTimeout)
       return
     }
 
@@ -655,10 +683,9 @@ class BftEngine {
     // Non-equivocation: never sign two distinct entryHashes for the same (view, seq).
     if (st.votedView === msg.view && st.votedSeq === msg.seq) {
       if (!st.votedHash || !st.votedHash.equals(computed)) { return }
-      // Idempotent retry of already-persisted vote.
+      // Idempotent retry of already-persisted vote (C-1: do NOT reset viewTimer on duplicate vote).
       const sig = C.signPrepareVote(msg.view, msg.seq, msg.prevHash, msg.prevDigest, computed, this.secretKey, this.clusterId)
       this.send(msg.from, { type: 'prepare_vote', view: msg.view, seq: msg.seq, entryHash: computed, sig })
-      this._armViewTimer(this.opts.viewTimeout)
       return
     }
 
@@ -694,12 +721,30 @@ class BftEngine {
       return
     }
     this._markSeen(msg.from)
+    this._peerExileBackoff.delete(msg.from)
     p.prepareSigs.set(msg.from, Buffer.from(util.asBuffer(msg.sig)))
     if (p.prepareSigs.size < this.quorum) { return }
 
     p.prepareQc = C.buildPrepareQc(p.view, p.seq, p.prevHash, p.prevDigest, p.entryHash, p.prepareSigs)
     this.broadcast({ type: 'prepare', prepareQc: p.prepareQc })
     this._applyPrepareQc(p.prepareQc)
+  }
+
+  _onProposeReq(msg) {
+    if (!util.isView(msg.view) || !util.isNonNegSeq(msg.seq) || !util.isHash(msg.entryHash)) {
+      this._warnRpc(`propose_req from ${msg.from} has illegal fields`)
+      return
+    }
+    const p = this.activeProposal
+    if (!p || this.state !== LEADER || p.view !== msg.view || p.seq !== msg.seq ||
+        !p.entryHash.equals(util.asBuffer(msg.entryHash))) {
+      return
+    }
+    this._markSeen(msg.from)
+    this.send(msg.from, this._proposalMessage(p))
+    if (p.prepareQc !== null) {
+      this.send(msg.from, { type: 'prepare', prepareQc: p.prepareQc })
+    }
   }
 
   _onPrepare(msg) {
@@ -715,14 +760,27 @@ class BftEngine {
   _applyPrepareQc(prepareQc) {
     if (prepareQc.seq <= this.commitSeq || this.log.state.timeoutView >= prepareQc.view) { return }
     const row = this.log.get(prepareQc.seq)
-    if (!row || !row.entryHash.equals(util.asBuffer(prepareQc.entryHash))) { return }
+    if (!row || !row.entryHash.equals(util.asBuffer(prepareQc.entryHash))) {
+      // P-3 Option A: Missing/mismatched local row for valid PrepareQC -> pull active Propose from leader!
+      const ldr = util.leaderOf(this.nodes, prepareQc.view)
+      if (ldr !== this.id && prepareQc.view === this.view && prepareQc.seq === this.commitSeq + 1n) {
+        this.send(ldr, {
+          type: 'propose_req',
+          view: prepareQc.view,
+          seq: prepareQc.seq,
+          entryHash: Buffer.from(util.asBuffer(prepareQc.entryHash)),
+        })
+      }
+      return
+    }
 
     const isNewLock = C.qcRankCompare(prepareQc, this.lockedQc) > 0
     if (isNewLock) {
       this.lockedQc = prepareQc
       this.log.saveState({ lockedQc: prepareQc })
+      // C-1: Only reset viewTimer on genuine NEW PrepareQC lock, never on duplicate Prepare retries!
+      this._armViewTimer(this.opts.viewTimeout)
     }
-    this._armViewTimer(this.opts.viewTimeout)
 
     // Avoid firing onPrepared twice for the exact same (view, seq, entryHash).
     if (this.lastSyncVote && this.lastSyncVote.view === prepareQc.view &&
@@ -772,6 +830,7 @@ class BftEngine {
       return
     }
     this._markSeen(msg.from)
+    this._peerExileBackoff.delete(msg.from)
     this._recordSyncVote(
       msg.from, p.view, p.seq, p.entryHash,
       msg.localDigest === null ? null : Buffer.from(util.asBuffer(msg.localDigest)),
@@ -851,6 +910,10 @@ class BftEngine {
     const cur = this.highestSeenCommitQc
     if (!cur || qc.seq > cur.seq || (qc.seq === cur.seq && qc.view > cur.view)) {
       this.highestSeenCommitQc = qc
+      // C-11: Persist highestSeenCommitQc when ahead of local commitSeq so crash-restart preserves gossip/catchup.
+      if (qc.seq > this.commitSeq) {
+        this.log.saveState({ highestCommitQc: qc })
+      }
     }
   }
 
@@ -865,30 +928,50 @@ class BftEngine {
 
   _tryApplyCommitQc(syncQc, hintPeer, disagree = []) {
     this._noteVerifiedCommitQc(syncQc)
-    if (syncQc.view > this.view) {
-      this._enterView(syncQc.view, null, null)
+    if (syncQc.seq <= this.commitSeq) {
+      if (syncQc.view > this.view) {
+        this._enterView(syncQc.view, null, null)
+      }
+      return true
     }
-    if (syncQc.seq <= this.commitSeq) { return true }
     // Never advance commitSeq inline while backward catchup is staging rows (prevents race!).
     if (this.catchup !== null) {
+      if (syncQc.view > this.view) {
+        this._enterView(syncQc.view, null, null)
+      }
       this._startCatchup(syncQc, hintPeer)
       return false
     }
     const row = this.log.get(syncQc.seq)
     if (syncQc.seq > this.commitSeq + 1n || !row || !row.entryHash.equals(util.asBuffer(syncQc.entryHash))) {
+      if (syncQc.view > this.view) {
+        this._enterView(syncQc.view, null, null)
+      }
       this._startCatchup(syncQc, hintPeer)
       return false
     }
 
-    // Commit slot `syncQc.seq`.
+    // C-4: Commit slot `syncQc.seq` and clear any superseded lockedQc BEFORE calling _enterView()
+    // so pre-buffered futureTimeouts cannot advertise a stale commitQc or aborted lockedQc!
     this.commitSeq = syncQc.seq
     this.commitView = syncQc.view
     this.commitQc = syncQc
-    this.log.saveState({
+    const statePatch = {
       commitSeq: this.commitSeq,
       commitView: this.commitView,
       commitQc: syncQc,
-    })
+    }
+    if (this.lockedQc && this.lockedQc.seq <= this.commitSeq) {
+      const committedRow = this.log.get(this.lockedQc.seq)
+      if (!committedRow || !committedRow.entryHash.equals(util.asBuffer(this.lockedQc.entryHash))) {
+        this.lockedQc = null
+        statePatch.lockedQc = null
+      }
+    }
+    if (!this.highestSeenCommitQc || this.highestSeenCommitQc.seq <= this.commitSeq) {
+      statePatch.highestCommitQc = null
+    }
+    this.log.saveState(statePatch)
 
     if (this.activeProposal && this.activeProposal.seq === syncQc.seq) {
       this._cancelActiveProposal()
@@ -897,7 +980,13 @@ class BftEngine {
       this.pendingNewView = null
     }
 
-    this._armViewTimer(this.opts.viewTimeout)
+    if (syncQc.view > this.view) {
+      this._enterView(syncQc.view, null, null)
+    }
+
+    if (this.state !== VIEW_CHANGE) {
+      this._armViewTimer(this.opts.viewTimeout)
+    }
     this.host.emitEvent('commit', syncQc.seq)
     this.onCommitted(row, syncQc, disagree)
     this.emitChange()
@@ -936,6 +1025,11 @@ class BftEngine {
 
   _triggerTimeout(view) {
     if (this.stopped || view < this.view || view >= util.MAX_INT) { return }
+    // C-3: Never sign a second conflicting TimeoutVote for the same view!
+    if (this._sentTimeoutVote && this._sentTimeoutVote.view === view) {
+      this.broadcast(this._sentTimeoutVote.msg)
+      return
+    }
     if (view > this.view) {
       this.view = view
       this.log.saveState({ currentView: view })
@@ -944,12 +1038,15 @@ class BftEngine {
     this.pendingNewView = null
     this.state = VIEW_CHANGE
     this.leader = null
+    this.executor.cancel(this.viewTimer)
+    this.viewTimer = null
     this.executor.cancel(this.heartbeatTimer)
     this.heartbeatTimer = null
     this.executor.cancel(this._exileAdvanceTimer)
     this._exileAdvanceTimer = null
     this._exiledPeers.clear()
     this._pendingExileAdvance = false
+    this._pendingExilePeer = null
 
     if (this.log.state.timeoutView < view) {
       this.log.saveState({ timeoutView: view })
@@ -960,7 +1057,8 @@ class BftEngine {
       ? this._resolveVerifiedEntry(highQc, null)
       : null
     const sig = C.signTimeoutVote(view, highQc, this.secretKey, this.clusterId)
-    const msg = { type: 'timeout', view, highQc, highEntry, commitQc: this.commitQc, sig }
+    const msg = { type: 'timeout', view, highQc, highEntry, commitQc: this._bestCommitQc(), sig }
+    this._sentTimeoutVote = { view, msg }
 
     // Always broadcast our signed timeout vote even if recording it locally
     // immediately completes a TimeoutQC and advances this.view.
@@ -972,7 +1070,8 @@ class BftEngine {
         if (this.stopped || this.state !== VIEW_CHANGE || this.view !== view) { return }
         this.broadcast(msg)
       }, this.opts.retryMs)
-      this._armViewTimer(this.opts.viewChangeTimeout)
+      // C-3: Do NOT arm viewTimer while in VIEW_CHANGE — timeoutRetryTimer handles rebroadcasting
+      // the immutable signed TimeoutVote(view) without re-signing or churning onLeaderChanged()!
       this.onLeaderChanged()
       this.emitChange()
     }
@@ -1060,13 +1159,22 @@ class BftEngine {
     this._scheduleExileCheck()
   }
 
+  _recordPeerExileBackoff(peer) {
+    if (typeof peer !== 'string' || !this.pubKeys.has(peer)) { return }
+    const prev = this._peerExileBackoff.get(peer)
+    const count = (prev?.count ?? 0) + 1
+    const base = this.opts.viewTimeout * 8
+    const maxBackoff = Math.max(base, Math.min(60_000, this.opts.viewTimeout * 40))
+    const delay = Math.min(maxBackoff, base * (2 ** Math.min(count - 1, 6)))
+    this._peerExileBackoff.set(peer, { count, nextAllowedMs: this.now + delay })
+  }
+
   _scheduleExileCheck() {
     if (this.stopped || this.state !== LEADER || this._exileAdvanceTimer !== null ||
         this.log.state.timeoutView >= this.view) {
       return
     }
     const grace = this.opts.viewTimeout * 2
-    const cooldown = this.opts.viewTimeout * 4
     const now = this.now
     let readyAt = Infinity
     for (const [peer, info] of [...this._exiledPeers.entries()]) {
@@ -1074,7 +1182,8 @@ class BftEngine {
         this._exiledPeers.delete(peer)
         continue
       }
-      const peerReadyAt = Math.max(info.firstSeenMs + grace, this._lastExileAdvanceMs + cooldown)
+      const backoff = this._peerExileBackoff.get(peer)
+      const peerReadyAt = Math.max(info.firstSeenMs + grace, backoff?.nextAllowedMs ?? -Infinity)
       if (peerReadyAt < readyAt) { readyAt = peerReadyAt }
     }
     if (!Number.isFinite(readyAt)) { return }
@@ -1088,43 +1197,43 @@ class BftEngine {
   _checkExileAdvance() {
     if (this.stopped || this.state !== LEADER || this.log.state.timeoutView >= this.view) { return }
     const grace = this.opts.viewTimeout * 2
-    const cooldown = this.opts.viewTimeout * 4
     const now = this.now
-    let hasPersistent = false
+    let readyPeer = null
     for (const [peer, info] of [...this._exiledPeers.entries()]) {
       if (now - info.lastSeenMs >= grace) {
         this._exiledPeers.delete(peer)
         continue
       }
-      if (info.count >= 2 && now - info.firstSeenMs >= grace) {
-        hasPersistent = true
+      const backoff = this._peerExileBackoff.get(peer)
+      if (info.count >= 2 && now - info.firstSeenMs >= grace &&
+          now >= (backoff?.nextAllowedMs ?? -Infinity)) {
+        readyPeer = peer
+        break
       }
     }
-    if (!hasPersistent) {
-      this._scheduleExileCheck()
-      return
-    }
-    if (now - this._lastExileAdvanceMs < cooldown) {
+    if (readyPeer === null) {
       this._scheduleExileCheck()
       return
     }
     if (this.commitView < this.view || this.activeProposal !== null || !this.canVoluntaryViewAdvance()) {
       this._pendingExileAdvance = true
+      this._pendingExilePeer = readyPeer
       this._exileAdvanceTimer = this.executor.after(this.opts.retryMs, () => {
         this._exileAdvanceTimer = null
         this._checkExileAdvance()
       })
       return
     }
-    this._executeExileAdvance()
+    this._executeExileAdvance(readyPeer)
   }
 
-  _executeExileAdvance() {
+  _executeExileAdvance(peer = this._pendingExilePeer) {
     this._pendingExileAdvance = false
-    this._lastExileAdvanceMs = this.now
+    this._pendingExilePeer = null
     this._exiledPeers.clear()
+    if (peer) { this._recordPeerExileBackoff(peer) }
     const view = this.view
-    this.broadcast({ type: 'view_advance', view })
+    this.broadcast({ type: 'view_advance', view, ...(peer ? { peer } : {}) })
     this.triggerVoluntaryViewAdvance(view)
   }
 
@@ -1136,6 +1245,10 @@ class BftEngine {
     if (msg.from !== util.leaderOf(this.nodes, msg.view)) {
       this._warnRpc(`view_advance from non-leader ${msg.from} for view ${msg.view}`)
       return
+    }
+    // P-2 Option A: Propagate cluster-wide per-peer backoff across all future leaders.
+    if (typeof msg.peer === 'string' && this.pubKeys.has(msg.peer)) {
+      this._recordPeerExileBackoff(msg.peer)
     }
     if (msg.view === this.view && this.log.state.timeoutView < this.view) {
       this.triggerVoluntaryViewAdvance(msg.view)
@@ -1274,6 +1387,8 @@ class BftEngine {
     this._exileAdvanceTimer = null
     this._exiledPeers.clear()
     this._pendingExileAdvance = false
+    this._pendingExilePeer = null
+    this._sentTimeoutVote = null
     this.heartbeatAcks.clear()
     this.currentViewTimeouts.clear()
     for (const [id, v] of [...this.futureTimeouts.entries()]) {
@@ -1369,7 +1484,12 @@ class BftEngine {
     if (msg.view > this.view) {
       // Only jump ahead on heartbeat if it carries a verified commitQc proving this exact higher view (C-1, C-7).
       if (msg.commitSeq >= 0n && msg.commitQc.view === msg.view) {
-        this._enterView(msg.view, null, null)
+        // C-4: Apply inline commit before entering higher view when commitQc advances commitSeq.
+        if (msg.commitQc.seq > this.commitSeq) {
+          this._tryApplyCommitQc(msg.commitQc, msg.from)
+        } else {
+          this._enterView(msg.view, null, null)
+        }
       } else {
         return
       }
@@ -1398,6 +1518,7 @@ class BftEngine {
     }
     if (this.state !== LEADER || msg.view !== this.view) { return }
     this._markSeen(msg.from)
+    this._peerExileBackoff.delete(msg.from)
     this.heartbeatAcks.add(msg.from)
     // Keep healthy idle leader sticky once a quorum of peers confirms liveness; never mask stalled proposals.
     if (this.heartbeatAcks.size >= this.quorum - 1 &&
@@ -1433,6 +1554,7 @@ class BftEngine {
       expectedHash: Buffer.from(util.asBuffer(targetQc.entryHash)),
       peers,
       peerIndex: 0,
+      failedInRound: 0,
       forgotPeers: new Set(),
       cid: null,
       timer: null,
@@ -1521,8 +1643,7 @@ class BftEngine {
     }
 
     if (!Array.isArray(msg.entries) || msg.entries.length === 0) {
-      cu.peerIndex++
-      this._requestNextCatchupPage()
+      this._retryNextCatchupPeer(cu, false)
       return
     }
 
@@ -1535,14 +1656,12 @@ class BftEngine {
           !util.isHash(raw.prevHash) || !util.isHash(raw.prevDigest) ||
           !(raw.entry instanceof Uint8Array) || !util.isHash(raw.entryHash)) {
         this._warnRpc(`catchup_res from ${msg.from} contains malformed entry`)
-        cu.peerIndex++
-        this._requestNextCatchupPage()
+        this._retryNextCatchupPeer(cu, true)
         return
       }
       if (raw.seq !== expSeq) {
         this._warnRpc(`catchup_res from ${msg.from} returned out-of-order seq ${raw.seq}`, Err.RPC_ILLEGAL)
-        cu.peerIndex++
-        this._requestNextCatchupPage()
+        this._retryNextCatchupPeer(cu, true)
         return
       }
       const entryBuf = Buffer.from(util.asBuffer(raw.entry))
@@ -1551,8 +1670,7 @@ class BftEngine {
       const computed = C.entryHash(raw.seq, raw.entryView, prevHash, prevDigest, entryBuf)
       if (!computed.equals(expHash)) {
         this._warnRpc(`catchup_res from ${msg.from} failed entryHash check at seq ${raw.seq}`, Err.QC_INVALID)
-        cu.peerIndex++
-        this._requestNextCatchupPage()
+        this._retryNextCatchupPeer(cu, true)
         return
       }
       accepted.push({
@@ -1571,6 +1689,7 @@ class BftEngine {
     // Stream verified backward page straight into DB1's bft_catchup_stage table
     // so catch-up RAM stays strictly bounded at O(rpcMaxBytes) regardless of gap size!
     this.log.stageCatchupRows(accepted)
+    cu.failedInRound = 0
     // S-10: Progress disproves prior forgot claims for earlier seq positions.
     cu.forgotPeers.clear()
     // S-4: Keep viewTimer alive while verified backward catch-up pages continue arriving.
@@ -1604,9 +1723,8 @@ class BftEngine {
     const nextHintPeer = cu.nextHintPeer
     this._cancelCatchup()
 
-    if (targetQc.view > this.view) {
-      this._enterView(targetQc.view, null, null)
-    }
+    // C-4: Promote staged rows, advance commitSeq/commitQc, and clear superseded lockedQc
+    // BEFORE calling _enterView() so pre-buffered futureTimeouts never advertise aborted locks!
     this.log.promoteCatchupStage(this.commitSeq)
     this.commitSeq = targetQc.seq
     this.commitView = targetQc.view
@@ -1628,8 +1746,16 @@ class BftEngine {
         statePatch.lockedQc = null
       }
     }
+    if (!this.highestSeenCommitQc || this.highestSeenCommitQc.seq <= this.commitSeq) {
+      statePatch.highestCommitQc = null
+    }
     this.log.saveState(statePatch)
-    this._armViewTimer(this.opts.viewTimeout)
+    if (targetQc.view > this.view) {
+      this._enterView(targetQc.view, null, null)
+    }
+    if (this.state !== VIEW_CHANGE) {
+      this._armViewTimer(this.opts.viewTimeout)
+    }
     this.host.emitEvent('commit', targetQc.seq)
     this.onCaughtUp(targetQc)
     this.emitChange()
@@ -1639,6 +1765,24 @@ class BftEngine {
     if (this.state === LEADER && !this.stopped) {
       this.executor.enqueue(() => this.pumpLeader())
     }
+  }
+
+  _retryNextCatchupPeer(cu, _backoffNow) {
+    cu.peerIndex++
+    cu.failedInRound++
+    // C-10: Immediately fail over to untried peers, then back off by retryMs once a full rotation
+    // across all peers yields no progress (prevents zero-delay catchup_req/catchup_res packet storms).
+    if (cu.failedInRound >= cu.peers.length) {
+      cu.failedInRound = 0
+      this.executor.cancel(cu.timer)
+      cu.timer = this.executor.after(this.opts.retryMs, () => {
+        if (this.catchup !== cu || this.stopped) { return }
+        cu.timer = null
+        this._requestNextCatchupPage()
+      })
+      return
+    }
+    this._requestNextCatchupPage()
   }
 }
 

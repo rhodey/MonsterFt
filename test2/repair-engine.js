@@ -720,3 +720,121 @@ test('repair-engine: P-1/S-1 single-nominee chaining preserves quorum with 2 dis
     await c2.closeAll()
   }
 })
+
+test('repair-engine: C-2 stale aliveSurvivors does not fence below quorum; P-1 always enforces timeout_view>=v + advanceView; P-4 large-DB2 inventory grace', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+
+  // --- 1. C-2 Option A: Survivor n2 dies mid-repair (after submitting RepairReport) -> leader MUST NOT fence dissenter n1! ---
+  const c2 = makeRepairCluster(4, { repairPages: 1, viewTimeout: 250, heartbeatInterval: 50 })
+  try {
+    await c2.openAll()
+    await c2.nodes.get('n0').awaitLeader(true)
+    for (let k = 1; k <= 10; k++) {
+      await c2.nodes.get('n0').append(Buffer.from(JSON.stringify({ k, v: `C2MARK-${k}-${'y'.repeat(200)}` })))
+    }
+    t.equal(await waitUntil(() => [...c2.nodes.values()].every((n) => n.engine.appliedSeq === 10n)), true, 'C-2: all 4 synced seq 10')
+
+    // Corrupt a cold payload byte on n1 only (so n1 is a dissenter while n0 & n2 agree).
+    const n1 = c2.nodes.get('n1')
+    const n1Errs = []
+    n1.on('error', (e) => n1Errs.push(e))
+    n1.applyRunner.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    const n1Db2 = databasePaths(n1.databasePath).db2
+    const bytes = fs.readFileSync(n1Db2)
+    const off = bytes.indexOf(Buffer.from('C2MARK-1-', 'utf8'))
+    const fd = fs.openSync(n1Db2, 'r+')
+    try { fs.writeSync(fd, Buffer.from([bytes[off] ^ 0x01]), 0, 1, off); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    n1.applyRunner.db.exec('PRAGMA shrink_memory')
+
+    // Wipe n3 and run repair() (which finishes install before open()).
+    const oldN3 = c2.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    const repairedN3 = c2.createNode('n3', { firstEver: false })
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 1,
+      repairTimeout: 10_000,
+      rpcTimeout: 200,
+      deadline: Date.now() + 10_000,
+    })
+
+    // Mid-repair host death BEFORE repair_installed arrives: kill n2 and wait until n2 expires from n0.replicas!
+    await c2.nodes.get('n2').close()
+    t.equal(await waitUntil(() => !c2.nodes.get('n0').replicas.includes('n2')), true, 'C-2: dead n2 expired from n0.replicas')
+
+    // Now open repairedN3 -> sends repair_installed -> n0 sees ONLY {n0, n1} live survivors (2 < Q=3) -> MUST NOT fence n1!
+    await repairedN3.open()
+    await sleep(200)
+    t.equal(n1.isOpen, true, 'C-2: leader n0 refused to fence dissenter n1 when live survivors < Q (prevented quorum suicide!)')
+    t.equal(n1Errs.length, 0, 'C-2: n1 had zero fatal errors while {n0, n1, n3} maintained quorum')
+    await repairedN3.awaitLeader(true)
+    const [, v11] = await repairedN3.append(Buffer.from(JSON.stringify({ k: 11, v: 'c2-quorum-alive' })))
+    t.equal(v11, '11:c2-quorum-alive', 'C-2: cluster {n0, n1, n3} kept quorum and served writes!')
+  } finally {
+    await c2.closeAll()
+  }
+
+  // --- 2. P-1 + P-4: Non-blank REPAIR_OUTSIDE with timeout_view=-1 STILL enforces timeout_view>=v + advanceView,
+  //        AND large-DB2 (100 GiB scrubPageCount) inventory skew does NOT trigger spurious statusStalled! ---
+  const cp1 = makeRepairCluster(4, { repairPages: 4, viewTimeout: 200, rpcTimeout: 100 })
+  try {
+    await cp1.openAll()
+    await cp1.nodes.get('n0').awaitLeader(true)
+    await cp1.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'p1-p4' })))
+    t.equal(await waitUntil(() => [...cp1.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'P-1/P-4: all 4 synced seq 1')
+
+    // Simulate 100 GiB DB2 page count on n1 and verify a 550ms (> 2*viewTimeout=400ms) inventory skew does NOT set statusStalled!
+    const n1 = cp1.nodes.get('n1')
+    n1.engine.scrubPageCount = 26_214_400 // 100 GiB @ 4 KiB/page -> ~400 s inventory grace!
+    let delayedN2Report = false
+    cp1.setIntercept((from, to, msg) => {
+      if (from === 'n2' && to === 'n0' && msg.type === 'repair_report' && !delayedN2Report) {
+        delayedN2Report = true
+        return 550 // 550ms skew (> 2*viewTimeout=400ms!)
+      }
+      return true
+    })
+
+    // Close n3 with intact DB1 (timeout_view = -1!) and run non-blank REPAIR_OUTSIDE!
+    const oldN3 = cp1.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    const preDb = new DatabaseSync(databasePaths(n3Base).db1, { readBigInts: true })
+    t.equal(preDb.prepare('SELECT timeout_view FROM bft_state WHERE id = 1').get().timeout_view, -1n, 'P-1: pre-repair timeout_view was -1n')
+    preDb.close()
+
+    const repairedN3 = cp1.createNode('n3', { firstEver: false })
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('outside', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 100,
+      deadline: Date.now() + 10_000,
+    })
+    cp1.setIntercept(null)
+
+    t.equal(delayedN2Report, true, 'P-4: injected 550ms inventory skew (> 2*viewTimeout)')
+    t.equal(cp1.nodes.get('n0').view, 0n, 'P-4: 100 GiB DB2 inventory skew did NOT trigger spurious statusStalled view change!')
+
+    // P-1: Even on non-blank REPAIR_OUTSIDE with pre-repair timeout_view=-1, DB1 finalized timeout_view=0n and open() advances to view 1!
+    const postDb = new DatabaseSync(databasePaths(n3Base).db1, { readBigInts: true })
+    t.equal(postDb.prepare('SELECT timeout_view FROM bft_state WHERE id = 1').get().timeout_view, 0n, 'P-1: finalizeRepair enforced timeout_view >= boundarySyncQc.view (0n) on REPAIR_OUTSIDE!')
+    postDb.close()
+
+    await repairedN3.open()
+    t.equal(await waitUntil(() => repairedN3.view >= 1n && repairedN3.state !== 'view_change'), true, 'P-1: non-blank REPAIR_OUTSIDE advanced view 0 -> 1 cleanly on open()!')
+  } finally {
+    await cp1.closeAll()
+  }
+})

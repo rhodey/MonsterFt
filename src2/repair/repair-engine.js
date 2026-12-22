@@ -412,6 +412,8 @@ class RepairEngine extends MonsterEngine {
     }
     if (input.type === 'repair_pin_failed') {
       if (input.corrupt) {
+        // C-7: Persist REPAIR_CORRUPT best-effort when DB2 pin/inventory hits corruption so restarts force repair.
+        try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
         this.fatal(Err.wrapError(input.error, Err.REPAIR_CORRUPT))
         return
       }
@@ -604,15 +606,13 @@ class RepairEngine extends MonsterEngine {
       ...(advanceView !== null ? { advanceView } : {}),
     })
     this._releaseLocal(donor.session)
-    // P-1 / S-1: Single-nominee chaining — nominate at most ONE dissenting survivor per completed
-    // repair (preferring a non-leader dissenter first), and ONLY when >= quorum online survivors
-    // exist so fencing that nominee preserves cluster quorum (target + remaining survivors >= Q).
+    // P-1 / S-1 + C-2 Option A: Single-nominee chaining — nominate at most ONE dissenting survivor
+    // per completed repair (preferring a non-leader dissenter first), and ONLY when >= quorum CURRENTLY
+    // live survivors exist (never counting stale donor.reports.keys() that may have crashed mid-repair).
     let nominee = null
     if (installed && donor.manifestQc && donor.dissenters.size > 0) {
-      const aliveSurvivors = new Set(donor.reports.keys())
-      for (const peer of this.replicas) {
-        if (peer !== donor.session.target) { aliveSurvivors.add(peer) }
-      }
+      const aliveSurvivors = new Set(this.replicas.filter((id) => id !== donor.session.target))
+      if (this.id !== donor.session.target) { aliveSurvivors.add(this.id) }
       if (aliveSurvivors.size >= this.quorum) {
         const remoteDissenters = [...donor.dissenters].filter((id) => id !== this.id).sort()
         nominee = remoteDissenters.length > 0
@@ -694,20 +694,28 @@ class RepairEngine extends MonsterEngine {
       return
     }
     if (this.state !== LEADER) {
-      // P-3 Option A: If target escalates a verified repair_request to replicas, forward it to leader(view)
-      // and track stall progress so a faulty sticky leader cannot stall online repair indefinitely.
+      // P-3 Option A + P-4: If target escalates a verified repair_request to replicas, forward it to leader(view)
+      // and track stall progress without falsely aborting multi-GiB DB2 inventory scans or exiling lagging replicas.
       if (msg.escalate === true && this.state === REPLICA && msg.view === this.view &&
           this.leader !== null && msg.from !== this.leader) {
         const candidate = { target: msg.from, attempt: msg.attempt, leader: this.leader, view: this.view }
         const key = utilr.attemptKey(candidate)
         if (!this.retiredAttempts.has(key)) {
           if (this.localRepair && utilr.sameAttempt(this.localRepair.session, candidate)) {
-            if (msg.pendingStatus === true && this.localRepair.reportAcked &&
-                this.localRepair.reportAckedAt !== null &&
-                this.now - this.localRepair.reportAckedAt >= this.opts.viewTimeout * 2) {
-              this.localRepair.statusStalled = true
+            if ((msg.pendingStatus === true || msg.statusError === true) && this.localRepair.reportAcked &&
+                this.localRepair.reportAckedAt !== null) {
+              const db2Pages = this.scrubPageCount || this.host.applyPageCount?.() || 1
+              const scaledInventoryGrace = Math.floor((db2Pages * 4096) / (256 * 1024 * 1024)) * 1_000
+              const pendingGrace = Math.min(
+                Math.floor(this.repair.repairTimeout / 4),
+                Math.max(this.opts.viewTimeout * 2, scaledInventoryGrace),
+              )
+              const threshold = msg.statusError === true ? this.opts.viewTimeout * 2 : pendingGrace
+              if (this.now - this.localRepair.reportAckedAt >= threshold) {
+                this.localRepair.statusStalled = true
+              }
             }
-          } else {
+          } else if (this.catchup === null && this.appliedSeq >= this.commitSeq) {
             const existing = this.pendingRepairStalls.get(msg.from)
             if (!existing || existing.view !== this.view || existing.attempt !== msg.attempt) {
               this.pendingRepairStalls.set(msg.from, { attempt: msg.attempt, view: this.view, since: this.now })

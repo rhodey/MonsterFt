@@ -79,7 +79,12 @@ function validateQuorum(n, quorum) {
   return quorum
 }
 
-const leaderOf = (nodes, view) => nodes[Number(view % BigInt(nodes.length))]
+function leaderOf(nodes, view) {
+  if (!Array.isArray(nodes) || nodes.length === 0 || !isView(view)) {
+    throw new Err.ErrorWithCode('leaderOf arguments are illegal', Err.ARGUMENT_ILLEGAL)
+  }
+  return nodes[Number(view % BigInt(nodes.length))]
+}
 
 const byzantineTolerance = (n, quorum) => 2 * quorum - n - 1
 const crashTolerance = (n, quorum) => n - quorum

@@ -554,6 +554,12 @@ class MonsterEngine extends BftEngine {
         this.fatal(wrapped)
         return
       }
+      // C-7: Persist REPAIR_CORRUPT best-effort when ApplyRunner hits DB2 corruption so restarts force repair.
+      if (wrapped.code === Err.REPAIR_CORRUPT || Err.isCorruptionError(wrapped)) {
+        try { this._persistRepairState(Err.REPAIR_CORRUPT) } catch {}
+        this.fatal(Err.wrapError(wrapped, Err.REPAIR_CORRUPT))
+        return
+      }
       this.fatal(wrapped)
       return
     }
@@ -1013,7 +1019,7 @@ class MonsterEngine extends BftEngine {
     const pending = this.forwarded.get(msg.cid)
     if (!pending) { return }
 
-    // Cryptographically verify SyncQC + freshness (> submittedCommitSeq, not reused) + exact items + outcomes!
+    // Cryptographically verify SyncQC + freshness (> submittedCommitSeq, not reused) + view bounds + exact items + outcomes!
     if (!util.isNonNegSeq(msg.cmdSeq) || msg.cmdSeq <= pending.submittedCommitSeq ||
         this._consumedForwardSeqs.has(msg.cmdSeq) ||
         !util.isView(msg.entryView) ||
@@ -1021,7 +1027,9 @@ class MonsterEngine extends BftEngine {
         !util.isHash(msg.patchsetHash) ||
         !isValidWireOutcomes(msg.results, pending.items.length) ||
         !C.verifySyncQc(msg.syncQc, this.pubKeys, this.quorum) ||
-        msg.syncQc.seq !== msg.cmdSeq) {
+        msg.syncQc.seq !== msg.cmdSeq ||
+        msg.syncQc.view < pending.view ||
+        msg.entryView > msg.syncQc.view) {
       this.warn(failure(`invalid or stale SyncQC in forward_ack from ${msg.from}`, Err.QC_INVALID))
       return
     }

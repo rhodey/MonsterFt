@@ -635,3 +635,138 @@ test('monster: H-1 fast-restarted leader with persisted votedSeq > commitSeq rot
     await c.closeAll()
   }
 })
+
+test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInbox append burst + internal event, C-9 TypedArray rejected, C-12 old-view forward_ack', async (t) => {
+  // --- 1. C-7: ApplyRunner SQLITE_CORRUPT persists repair_state=REPAIR_CORRUPT to DB1 so reopen fails closed! ---
+  const c7 = makeTestCluster(4, kvApply({
+    override: (id, _db, op) => {
+      if (id === 'n3' && op.k === 'corrupt-db2') {
+        throw new Err.ErrorWithCode('database disk image is malformed', Err.SQLITE_ERROR, 11)
+      }
+    },
+  }))
+  try {
+    await c7.openAll()
+    await c7.nodes.get('n0').awaitLeader(true)
+    const n3 = c7.nodes.get('n3')
+    const n3Path = n3.databasePath
+    let n3Err = null
+    n3.on('error', (err) => { if (!n3Err) { n3Err = err } })
+
+    await c7.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'corrupt-db2', v: 'boom' })))
+    t.equal(await waitUntil(() => n3Err !== null), true, 'C-7: n3 halted on ApplyRunner SQLITE_CORRUPT')
+    t.equal(n3Err?.code, Err.REPAIR_CORRUPT, 'C-7: n3 classified SQLITE_CORRUPT as REPAIR_CORRUPT')
+    await n3.close()
+
+    // Reopen n3 with firstEver=false -> MUST fail closed with REPAIR_CORRUPT (NOT reopen cleanly!)
+    const reopenedN3 = new MonsterNode('n3', c7.peers, c7.keys.get('n3').secretKey, () => {}, n3Path, kvApply()('n3'), {
+      firstEver: false, walCheckpoint: false, engineClass: MonsterEngine,
+    })
+    reopenedN3.on('error', () => {})
+    let reopenErr = null
+    try { await reopenedN3.open() } catch (err) { reopenErr = err } finally { await reopenedN3.close().catch(() => {}) }
+    t.equal(reopenErr?.code, Err.REPAIR_CORRUPT, 'C-7: persisted REPAIR_CORRUPT fence forced repair across restart!')
+  } finally {
+    await c7.closeAll()
+  }
+
+  // --- 2. C-8: Bursting maxInbox synchronous appends + internal event NEVER fatally crashes node ---
+  const prevInbox = process.env.FT_MAX_INBOX
+  process.env.FT_MAX_INBOX = '4'
+  const c8 = makeTestCluster(4, kvApply())
+  try {
+    await c8.openAll()
+    await c8.nodes.get('n0').awaitLeader(true)
+    const n0 = c8.nodes.get('n0')
+    const n0Errors = []
+    n0.on('error', (err) => n0Errors.push(err))
+    const promises = []
+    for (let i = 0; i < 6; i++) {
+      promises.push(n0.append(Buffer.from(JSON.stringify({ k: `burst-${i}`, v: `${i}` }))).catch((e) => e))
+    }
+    // Enqueue a synthetic internal event right while _queue is at maxInbox capacity!
+    n0._enqueue({ type: 'repair_pinned_local' })
+    await Promise.all(promises)
+    t.equal(n0Errors.length, 0, 'C-8: ZERO fatal crashes when maxInbox append burst coincides with internal event!')
+    t.equal(n0.isOpen, true, 'C-8: node remained completely healthy and open')
+  } finally {
+    if (prevInbox === undefined) { delete process.env.FT_MAX_INBOX }
+    else { process.env.FT_MAX_INBOX = prevInbox }
+    await c8.closeAll()
+  }
+
+  // --- 3. C-9: Non-Uint8Array TypedArray outcome rejected cleanly with APPLY_ERROR ---
+  const c9 = makeTestCluster(4, kvApply({
+    override: (_id, _db, op) => {
+      if (op.k === 'typed') { return new Int32Array([1, 2, 3]) }
+    },
+  }))
+  try {
+    await c9.openAll()
+    await c9.nodes.get('n0').awaitLeader(true)
+    let c9Err = null
+    try {
+      await c9.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 'typed', v: 'bad' })))
+    } catch (err) {
+      c9Err = err
+    }
+    t.equal(c9Err?.code, Err.APPLY_ERROR, 'C-9: non-Uint8Array TypedArray outcome rejected cleanly with APPLY_ERROR!')
+    t.equal(c9.nodes.get('n0').isOpen, true, 'C-9: cluster stayed healthy after rejecting TypedArray outcome')
+  } finally {
+    await c9.closeAll()
+  }
+
+  // --- 4. C-12: _onForwardAck rejects valid SyncQC from an older view (syncQc.view < pending.view) ---
+  const c12 = makeTestCluster(4, kvApply(), { viewTimeout: 1_500, appendTimeout: 400 })
+  try {
+    await c12.openAll()
+    await c12.nodes.get('n0').awaitLeader(true)
+    const n1 = c12.nodes.get('n1')
+    await n1.awaitLeader(true)
+    const warns = []
+    n1.on('warn', (w) => warns.push(w))
+
+    const payload = Buffer.from(JSON.stringify({ k: 'c12-oldview', v: '1' }))
+    let savedAckV0 = null
+    c12.setIntercept((from, to, msg) => {
+      if (from === 'n0' && to === 'n1' && msg.type === 'forward_ack' && !savedAckV0) {
+        savedAckV0 = msg
+      }
+      return true
+    })
+    await n1.append(payload)
+    t.ok(savedAckV0 !== null, 'C-12: captured valid view-0 forward_ack')
+
+    // Advance cluster to view 1 (leader n1) and submit on lagging n2 in view 1 while replaying savedAckV0 (view 0)!
+    c12.setIntercept(null)
+    const n0 = c12.nodes.get('n0')
+    n0.store.inTransaction(() => n0.executor.run(n0._nextTimems(), () => n0.engine._executeExileAdvance()))
+    t.equal(await waitUntil(() => c12.nodes.get('n2').view === 1n && c12.nodes.get('n2').leader === 'n1'), true, 'C-12: n2 entered view 1')
+    const n2 = c12.nodes.get('n2')
+    const n2Warns = []
+    n2.on('warn', (w) => n2Warns.push(w))
+    // Force n2's submittedCommitSeq back to 0n (simulating lagging replica) and drop its forward, then replay view-0 SyncQC!
+    let n2FwdCid = null
+    c12.setIntercept((from, to, msg) => {
+      if (from === 'n2' && to === 'n1' && msg.type === 'forward') {
+        n2FwdCid = msg.cid
+        return false
+      }
+      return true
+    })
+    n2.engine.commitSeq = 0n
+    n2.engine.highestSeenCommitQc = null
+    const p2 = n2.append(payload)
+    setTimeout(() => {
+      if (n2FwdCid !== null) {
+        n2.onReceive(C.encodeSignedFrame({ ...savedAckV0, from: 'n1', cid: n2FwdCid }, c12.keys.get('n1').secretKey, c12.cid))
+      }
+    }, 30)
+    let err2 = null
+    try { await p2 } catch (err) { err2 = err }
+    t.equal(err2?.code, Err.APPEND_TIMEOUT, 'C-12: lagging n2 in view 1 rejected valid view-0 SyncQC in forward_ack!')
+    t.equal(n2Warns.some((w) => w.code === Err.QC_INVALID), true, 'C-12: old-view forward_ack emitted QC_INVALID')
+  } finally {
+    await c12.closeAll()
+  }
+})

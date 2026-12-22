@@ -19,6 +19,7 @@ function fileExists(filePath) {
     }
     return true
   } catch (err) {
+    if (err instanceof Err.ErrorWithCode) { throw err }
     if (err.code === 'ENOENT') { return false }
     throw Err.wrapError(err, Err.FS_ERROR)
   }

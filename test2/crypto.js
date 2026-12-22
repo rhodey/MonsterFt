@@ -315,5 +315,29 @@ test('crypto: UpRight b+1 RepairManifestQC, signed raw frames (P-4), clusterId (
   t.equal(compactManifest?.signers.length, 3, 'M-2: buildRepairManifestQc excluded unnecessary full-diff dissenter n0')
   t.equal(compactManifest?.signers.every((s) => s.diffs.length === 0), true, 'M-2: selected signers have zero diffs')
 
+  // 6. C-12: verifyRepairManifestQc strictly rejects ANY invalid/duplicate signer even when >= b+1 others are valid,
+  //    and verifyClientReceipt rejects entryView > view!
+  const withBadSigner = {
+    ...compactManifest,
+    signers: [...compactManifest.signers, { from: 'n0', sig: Buffer.alloc(64, 0xaa), diffs: [] }],
+  }
+  t.equal(
+    C.verifyRepairManifestQc(withBadSigner, session, boundarySyncQc, c5.pubKeys, q5),
+    null,
+    'C-12: verifyRepairManifestQc rejects manifest containing an invalid signer instead of silently skipping',
+  )
+  const sqcGood = C.buildSyncQc(0n, 1n, h0, dA, new Map([
+    ['n0', C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n0').secretKey, c4.cid)],
+    ['n1', C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n1').secretKey, c4.cid)],
+    ['n2', C.signSyncVote(0n, 1n, h0, dA, c4.keys.get('n2').secretKey, c4.cid)],
+  ]))
+  t.equal(
+    C.verifyClientReceipt(c4.peers, 3, 1n, [{ status: 'fulfilled', value: 'ok' }], {
+      ...sqcGood, entryView: 5n, patchsetHash: hash(Buffer.from('ps')),
+    }),
+    false,
+    'C-12: verifyClientReceipt rejects entryView > view',
+  )
+
   t.end()
 })

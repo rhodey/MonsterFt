@@ -49,6 +49,7 @@ function countDatabaseFiles(databasePath) {
       }
       count++
     } catch (err) {
+      if (err instanceof Err.ErrorWithCode) { throw err }
       if (err.code !== 'ENOENT') { throw Err.wrapError(err, Err.FS_ERROR) }
     }
   }
@@ -173,6 +174,7 @@ class MonsterNode extends EventEmitter {
     this._timems = 0
     this._tickTimer = null
     this._tickQueued = false
+    this._internalQueue = [] // C-8: priority O(1)-in-flight queue for apply_done & repair_* callbacks
     this._queue = []
     this._pumping = false
     this._pumpScheduled = false
@@ -468,6 +470,13 @@ class MonsterNode extends EventEmitter {
 
   _enqueue(input) {
     if (this._stopped || !this._open) { return }
+    // C-8: Never let client append bursts starve or crash internal engine callbacks (apply_done, repair_*).
+    if (input.type !== 'cluster_message' && input.type !== 'tick' &&
+        input.type !== 'append' && input.type !== 'drain') {
+      this._internalQueue.push(input)
+      this._schedulePump()
+      return
+    }
     if (this._queue.length >= this.maxInbox) {
       if (input.type === 'cluster_message') { return }
       if (input.type === 'tick') { this._tickQueued = false; return }
@@ -497,8 +506,8 @@ class MonsterNode extends EventEmitter {
     if (this._pumping || !this.isOpen) { return }
     this._pumping = true
     try {
-      while (this.isOpen && this._queue.length > 0) {
-        const input = this._queue.shift()
+      while (this.isOpen && (this._internalQueue.length > 0 || this._queue.length > 0)) {
+        const input = this._internalQueue.length > 0 ? this._internalQueue.shift() : this._queue.shift()
         if (input.type === 'tick') { this._tickQueued = false }
         this._runTurn(input)
       }
@@ -683,7 +692,7 @@ class MonsterNode extends EventEmitter {
 
   _clientCall(type, fields = {}) {
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
-    if (this._clients.size >= this.maxInbox) {
+    if (this._clients.size >= this.maxInbox || this._queue.length >= this.maxInbox) {
       return Promise.reject(new Err.ErrorWithCode('node command capacity exhausted', Err.SEND_ERROR))
     }
     const clientId = this._nextClientId
@@ -841,6 +850,7 @@ class MonsterNode extends EventEmitter {
     this._tickQueued = false
     for (const timer of this._applyTimers.values()) { clearTimeout(timer) }
     this._applyTimers.clear()
+    this._internalQueue.length = 0
     this._queue.length = 0
     this._repairTarget?.close(err)
     this._repairInstalled?.close()
@@ -867,6 +877,15 @@ class MonsterNode extends EventEmitter {
       this._repairReason = err
     }
     if (this._stopped) { return null }
+    // C-7: Best-effort persist REPAIR_CORRUPT to DB1 when halting on corruption outside a rolled-back turn
+    // (e.g., _onCatchupReq LOG_CORRUPT) so restarting the process still forces online repair.
+    if (err.code === Err.REPAIR_CORRUPT && this.store?.isOpen && !this.store.db?.isTransaction) {
+      try {
+        this.store.inTransaction(() => {
+          this.store.db.prepare('UPDATE monsterft_meta SET repair_state = ? WHERE id = 1').run(Err.REPAIR_CORRUPT)
+        })
+      } catch {}
+    }
     this._stop(err)
     return err
   }

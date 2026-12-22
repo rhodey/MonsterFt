@@ -706,3 +706,228 @@ test('bft view-change: S-2 restarted leader with same-view lockedQc rotates clea
   }
   t.end()
 })
+
+test('bft view-change: C-1 viewTimer freeze blocked, C-3 immutable TimeoutVote, C-4 catchup ordering, P-2 backoff, P-3 propose_req, C-10/C-11', (t) => {
+  // --- 1. C-1: Faulty leader replaying committed Propose(0,0) or duplicate Propose(0,1) cannot freeze view ---
+  const c1 = createBftCluster(4, { viewTimeout: 200, retryMs: 30 })
+  try {
+    c1.start()
+    const n0 = c1.instances.get('n0')
+    const n1 = c1.instances.get('n1')
+    const n2 = c1.instances.get('n2')
+    const n3 = c1.instances.get('n3')
+    // Simulate stalled client work on honest replicas while faulty n0 spams old committed Propose(0, 0) every 50ms!
+    for (const inst of [n1, n2, n3]) {
+      inst.engine.hasStalledClientWork = () => true
+    }
+    const row0 = n0.engine.log.get(0n)
+    const oldProp0 = {
+      type: 'propose', from: 'n0', view: 0n, seq: 0n, entryView: 0n,
+      prevHash: row0.prevHash, prevDigest: row0.prevDigest, entry: row0.entry,
+      entryHash: row0.entryHash, parentQc: null, newView: null,
+    }
+    for (let i = 0; i < 12; i++) {
+      for (const inst of [n1, n2, n3]) {
+        inst.store.inTransaction(() => inst.executor.run(c1.now, () => inst.engine.onMessage(oldProp0)))
+      }
+      c1.stepAll(40)
+    }
+    t.ok(n1.engine.view >= 1n, 'C-1: replaying committed Propose(0, 0) did NOT freeze honest replicas in view 0!')
+  } finally {
+    c1.close()
+  }
+
+  // --- 2. C-3: Honest node in VIEW_CHANGE never signs a second conflicting TimeoutVote(v) after catch-up clears lockedQc ---
+  const c3 = createBftCluster(4, { viewTimeout: 300, retryMs: 30 })
+  try {
+    c3.start()
+    const n0 = c3.instances.get('n0')
+    const n1 = c3.instances.get('n1')
+    // Lock n1 on PrepareQC(0, 1) of entryA (uncommitted), put n1 in VIEW_CHANGE(0), capture all emitted Timeout(0) sigs.
+    const row0 = n0.engine.log.get(0n)
+    const entryA = Buffer.from('c3-entryA')
+    const hA = C.entryHash(1n, 0n, row0.entryHash, Buffer.alloc(16), entryA)
+    const pqcA = C.buildPrepareQc(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, c3.secrets.get('n0'), c3.cid)],
+      ['n1', C.signPrepareVote(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, c3.secrets.get('n1'), c3.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, c3.secrets.get('n2'), c3.cid)],
+    ]))
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => {
+      n1.engine.lockedQc = pqcA
+      n1.engine.log.saveState({ lockedQc: pqcA })
+    }))
+    const timeoutSigs = new Set()
+    const origOut = n1.host.output
+    n1.host.output = (to, msg) => {
+      if (msg.type === 'timeout' && msg.view === 0n) {
+        timeoutSigs.add(Buffer.from(msg.sig).toString('hex'))
+      }
+      origOut(to, msg)
+    }
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => n1.engine._triggerTimeout(0n)))
+    // Clear lockedQc while still in view 0 and re-invoke _triggerTimeout(0n) + step timers!
+    n1.store.inTransaction(() => n1.executor.run(c3.now, () => {
+      n1.engine.lockedQc = null
+      n1.engine._triggerTimeout(0n)
+    }))
+    c3.stepAll(150)
+    t.equal(timeoutSigs.size, 1, 'C-3: honest node emitted strictly ONE immutable TimeoutVote(0) signature even after lockedQc changed!')
+  } finally {
+    c3.close()
+  }
+
+  // --- 3. C-4: _onCatchupRes updates commitSeq & clears superseded lockedQc BEFORE _enterView triggers _triggerTimeout ---
+  const c4 = createBftCluster(4, { viewTimeout: 1_000 })
+  try {
+    c4.start()
+    const n0 = c4.instances.get('n0')
+    const n3 = c4.instances.get('n3')
+    const row0 = n0.engine.log.get(0n)
+    // Give n3 an aborted lockedQc(0, 1, A) and 2 pre-buffered futureTimeouts for view 1!
+    const entryA = Buffer.from('c4-aborted-A')
+    const hA = C.entryHash(1n, 0n, row0.entryHash, Buffer.alloc(16), entryA)
+    const pqcA = C.buildPrepareQc(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, new Map([
+      ['n0', C.signPrepareVote(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, c4.secrets.get('n0'), c4.cid)],
+      ['n1', C.signPrepareVote(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, c4.secrets.get('n1'), c4.cid)],
+      ['n2', C.signPrepareVote(0n, 1n, row0.entryHash, Buffer.alloc(16), hA, c4.secrets.get('n2'), c4.cid)],
+    ]))
+    const entryB = Buffer.from('c4-committed-B')
+    const hB = C.entryHash(1n, 1n, row0.entryHash, Buffer.alloc(16), entryB)
+    const sqcB = C.buildSyncQc(1n, 1n, hB, null, new Map([
+      ['n0', C.signSyncVote(1n, 1n, hB, null, c4.secrets.get('n0'), c4.cid)],
+      ['n1', C.signSyncVote(1n, 1n, hB, null, c4.secrets.get('n1'), c4.cid)],
+      ['n2', C.signSyncVote(1n, 1n, hB, null, c4.secrets.get('n2'), c4.cid)],
+    ]))
+    let emittedT1 = null
+    const origN3Out = n3.host.output
+    n3.host.output = (to, msg) => {
+      if (msg.type === 'timeout' && msg.view === 1n && !emittedT1) { emittedT1 = msg }
+      origN3Out(to, msg)
+    }
+    n3.store.inTransaction(() => n3.executor.run(c4.now, () => {
+      n3.engine.lockedQc = pqcA
+      n3.engine.log.saveState({ lockedQc: pqcA })
+      // Buffer 2 futureTimeouts for view 1 (ampThreshold = 2 on N=4).
+      for (const peer of ['n0', 'n1']) {
+        const sig = C.signTimeoutVote(1n, null, c4.secrets.get(peer), c4.cid)
+        n3.engine.futureTimeouts.set(peer, { view: 1n, ref: null, sig, highQc: null, highEntry: null })
+      }
+      // Start catchup to sqcB (view 1, seq 1) and deliver row B!
+      n3.engine._startCatchup(sqcB, 'n0')
+      const cid = n3.engine.catchup.cid
+      n3.engine.onMessage({
+        type: 'catchup_res', from: 'n0', cid, forgot: false,
+        entries: [{ seq: 1n, entryView: 1n, prevHash: row0.entryHash, prevDigest: Buffer.alloc(16), entry: entryB, entryHash: hB }],
+      })
+    }))
+    t.ok(emittedT1 !== null, 'C-4: n3 entered view 1 and triggered Timeout(1) from buffered futureTimeouts')
+    t.equal(emittedT1?.highQc, null, 'C-4: Timeout(1) cleared aborted lockedQc(A) BEFORE _enterView triggered _triggerTimeout!')
+    t.equal(emittedT1?.commitQc?.seq, 1n, 'C-4: Timeout(1) advertised updated commitQc(1) instead of stale commitQc(0)!')
+  } finally {
+    c4.close()
+  }
+
+  // --- 4. P-2 Option A: Cluster-wide per-peer backoff prevents 1 faulty peer from thrashing views on N=7 ---
+  const cp2 = createBftCluster(7, { viewTimeout: 200, retryMs: 25 })
+  try {
+    cp2.start()
+    const n6 = cp2.instances.get('n6')
+    // Faulty peer n6 repeatedly sends signed Timeout(currentView) in every view for 2_000 ms!
+    for (let step = 0; step < 80; step++) {
+      const curView = cp2.instances.get('n0').engine.view
+      const sig = C.signTimeoutVote(curView, null, cp2.secrets.get('n6'), cp2.cid)
+      for (const [id, inst] of cp2.instances) {
+        if (id === 'n6') { continue }
+        inst.store.inTransaction(() => inst.executor.run(cp2.now, () => {
+          inst.engine.onMessage({ type: 'timeout', from: 'n6', view: curView, highQc: null, highEntry: null, commitQc: null, sig })
+        }))
+      }
+      cp2.stepAll(25)
+    }
+    const finalView = cp2.instances.get('n0').engine.view
+    t.ok(finalView <= 2n, `P-2: cluster-wide per-peer backoff throttled 1 faulty peer to view=${finalView} (<= 2, zero thrashing!)`)
+    void n6
+  } finally {
+    cp2.close()
+  }
+
+  // --- 5. P-3 Option A: Dropped Propose + post-PrepareVote crash recovers in 1 RTT via propose_req! ---
+  const cp3 = createBftCluster(4, { viewTimeout: 1_000, retryMs: 30 })
+  try {
+    cp3.start()
+    const n0 = cp3.instances.get('n0')
+    const n3 = cp3.instances.get('n3')
+    let droppedFirstPropose = false
+    let proposeReqSeen = false
+    const origN0Out = n0.host.output
+    n0.host.output = (to, msg) => {
+      if (to === 'n3' && msg.type === 'propose' && msg.seq === 1n && !droppedFirstPropose) {
+        droppedFirstPropose = true
+        return // drop Propose to n3!
+      }
+      if (msg.type === 'prepare' && msg.prepareQc?.seq === 1n) {
+        // Isolate n2 right as PrepareQC(0, 1) forms (1 post-prepare crash!)
+        cp3.isolated.add('n2')
+      }
+      origN0Out(to, msg)
+    }
+    const origN3Out = n3.host.output
+    n3.host.output = (to, msg) => {
+      if (msg.type === 'propose_req') { proposeReqSeen = true }
+      origN3Out(to, msg)
+    }
+    n0.store.inTransaction(() => n0.executor.run(cp3.now, () => n0.engine.proposeEntry(Buffer.from('p3-pull'))))
+    cp3.stepAll(0)
+    t.equal(droppedFirstPropose, true, 'P-3: dropped initial Propose to n3')
+    t.equal(proposeReqSeen, true, 'P-3: n3 sent propose_req upon receiving Prepare(PrepareQC) without local row')
+    t.equal(n0.engine.commitSeq, 1n, 'P-3: {n0, n1, n3} committed seq 1 in view 0 without view timeout!')
+    t.equal(n0.engine.view, 0n, 'P-3: stayed in view 0 cleanly')
+    t.equal(n3.engine.commitSeq, 1n, 'P-3: n3 pulled entry and committed seq 1')
+  } finally {
+    cp3.close()
+  }
+
+  // --- 6. C-10 & C-11: Catch-up empty-response backoff + highestSeenCommitQc persistence across restart ---
+  const c10 = createBftCluster(4, { viewTimeout: 1_000, retryMs: 50 })
+  try {
+    c10.start()
+    c10.isolated.add('n3')
+    const n0 = c10.instances.get('n0')
+    n0.store.inTransaction(() => n0.executor.run(c10.now, () => n0.engine.proposeEntry(Buffer.from('c11-row'))))
+    c10.stepAll(10)
+    const sqc1 = n0.engine.commitQc
+    const n3 = c10.instances.get('n3')
+
+    // C-10: Start catchup on n3; reply entries=[] from all 3 peers -> verify backoff timer armed (no tight storm)!
+    let reqCount = 0
+    const origOut = n3.host.output
+    n3.host.output = (to, msg) => {
+      if (msg.type === 'catchup_req') { reqCount++ }
+      origOut(to, msg)
+    }
+    n3.store.inTransaction(() => n3.executor.run(c10.now, () => n3.engine._tryApplyCommitQc(sqc1, 'n0')))
+    for (const peer of ['n0', 'n1', 'n2']) {
+      const cid = n3.engine.catchup.cid
+      n3.store.inTransaction(() => n3.executor.run(c10.now, () => {
+        n3.engine.onMessage({ type: 'catchup_res', from: peer, cid, entries: [], forgot: false })
+      }))
+    }
+    t.equal(reqCount, 3, 'C-10: tried each peer once then backed off via timer instead of tight packet storm!')
+    t.equal(n3.engine.catchup.cid, null, 'C-10: awaiting retryMs backoff timer before next catchup round')
+
+    // C-11: Simulate crash-restart of n3 before catch-up finishes -> highest_commit_qc persisted & catchup resumes on start()!
+    n3.engine.stop()
+    n3.store.close()
+    n3.store.open()
+    n3.host.output = origOut
+    c10.isolated.delete('n3')
+    n3.engine = new n3.engine.constructor(n3.host, { viewTimeout: 1_000, retryMs: 50 })
+    t.equal(n3.engine.highestSeenCommitQc?.seq, 1n, 'C-11: restored persisted highest_commit_qc(1) from DB1 across restart!')
+    n3.store.inTransaction(() => n3.executor.run(c10.now, () => n3.engine.start()))
+    c10.stepAll(30)
+    t.equal(n3.engine.commitSeq, 1n, 'C-11: restarted n3 automatically resumed catch-up from persisted highest_commit_qc!')
+  } finally {
+    c10.close()
+  }
+  t.end()
+})

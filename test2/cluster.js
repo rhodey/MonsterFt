@@ -302,8 +302,9 @@ test('cluster: Supervisor automatically detects REPAIR_OUTSIDE and completes quo
 
     const autoRepaired = await waitUntil(() => repairedCount >= 1 && readyCount >= 2 && supervisor.node?.isOpen)
     t.equal(autoRepaired, true, 'Supervisor detected REPAIR_OUTSIDE, ran online repair over TCP, and reopened n3!')
-
-    await c.members.get('n0').node.append(Buffer.from(JSON.stringify({ k: 'after', v: '2' })))
+    // P-1: Every completed repair triggers voluntary view advance v -> v + 1; await new leader commit!
+    await supervisor.node.awaitLeader(true)
+    await supervisor.node.append(Buffer.from(JSON.stringify({ k: 'after', v: '2' })))
     const caught = await waitUntil(() => supervisor.node?.engine?.appliedSeq === c.members.get('n0').node.engine.appliedSeq)
     t.equal(caught, true, 'auto-repaired n3 caught up to post-repair writes')
 

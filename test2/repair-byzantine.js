@@ -632,4 +632,91 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
   } finally {
     await cs6.closeAll()
   }
+
+  // --- 5. C-5 & C-6: (a) Fast leader restart dropping donor session rotates attempt UUID cleanly (no 60-min hang);
+  //        (b) Faulty leader lying with REPAIR_BUSY in admit() escalates and gets rotated out! ---
+  const cc56 = makeByzantineRepairCluster(4, { viewTimeout: 300, rpcTimeout: 150 })
+  try {
+    await cc56.openAll()
+    await cc56.nodes.get('n0').awaitLeader(true)
+    await cc56.nodes.get('n0').append(Buffer.from(JSON.stringify({ k: 1, v: 'c56-ok' })))
+    t.equal(await waitUntil(() => [...cc56.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'C-5/C-6: all 4 synced seq 1')
+
+    const oldN3 = cc56.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    await oldN3.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    // C-5: On first repair_status to n0, drop n0's in-memory donor & release followers (populating retiredAttempts!).
+    let simulatedRestart = false
+    cc56.setIntercept((from, to, msg) => {
+      if (from === 'n3' && to === 'n0' && msg.type === 'repair_status' && !simulatedRestart) {
+        const n0 = cc56.nodes.get('n0')
+        if (n0.engine.donor?.session) {
+          simulatedRestart = true
+          // Simulate fast leader restart losing donor in RAM while retiring old attempt on followers!
+          n0.engine._endDonorSession(false)
+        }
+      }
+      return true
+    })
+    const n3c5 = cc56.createNode('n3', false)
+    await n3c5.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 8_000,
+      rpcTimeout: 150,
+      deadline: Date.now() + 8_000,
+    })
+    cc56.setIntercept(null)
+    t.equal(simulatedRestart, true, 'C-5: simulated fast leader restart losing donor & retiring first attempt')
+    await n3c5.open()
+    await n3c5.awaitLeader(true)
+    await waitUntil(() => [...cc56.nodes.values()].every((n) => n.engine?.donor === null))
+
+    // C-6: Now wipe n3 again; current sticky leader lies with REPAIR_BUSY to every repair_request while no repair is active!
+    const lyingLeader = n3c5.leader
+    const lyingView = n3c5.view
+    await n3c5.close()
+    util.deleteSQLiteFiles(databasePaths(n3Base).db1)
+    util.deleteSQLiteFiles(databasePaths(n3Base).db2)
+
+    let busySent = 0
+    cc56.setIntercept((from, to, msg) => {
+      if (from === 'n3' && to === lyingLeader && msg.type === 'repair_request') {
+        busySent++
+        return {
+          type: 'repair_err',
+          from: lyingLeader,
+          cid: msg.cid,
+          error: { message: 'fake busy', code: Err.REPAIR_BUSY, sqlCode: null },
+        }
+      }
+      if (to === lyingLeader && msg.type === 'repair_forward') {
+        return false
+      }
+      return true
+    })
+    const n3c6 = cc56.createNode('n3', false)
+    await n3c6.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('blank', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 4,
+      repairTimeout: 10_000,
+      rpcTimeout: 150,
+      deadline: Date.now() + 10_000,
+    })
+    cc56.setIntercept(null)
+    t.ok(busySent >= 1, 'C-6: lying sticky leader replied REPAIR_BUSY to repair_request')
+    await n3c6.open()
+    t.ok(n3c6.view > lyingView, 'C-6: RepairTarget.admit() escalated REPAIR_BUSY and rotated lying leader out!')
+    const rows = n3c6.applyRunner.db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.deepEqual(rows, [{ k: 1, v: 'c56-ok' }], 'C-6: repaired cleanly on rotated view!')
+  } finally {
+    await cc56.closeAll()
+  }
 })

@@ -657,12 +657,17 @@ async function finalizeRepair(base, {
       const view = safePreserved && safePreserved.currentView > boundarySyncQc.view
         ? safePreserved.currentView
         : boundarySyncQc.view
-      const votedView = safePreserved ? safePreserved.votedView : -1n
-      const votedSeq = safePreserved ? safePreserved.votedSeq : -1n
-      const votedHash = safePreserved?.votedHash ? util.asBuffer(safePreserved.votedHash) : null
-      // Blank-disk BFT safety: default timeout_view = boundarySyncQc.view so an amnesiac node
-      // cannot sign PrepareVote(v) after having broadcast Timeout(v) prior to disk death!
-      const timeoutView = safePreserved ? safePreserved.timeoutView : boundarySyncQc.view
+      // P-1: Never trust unauthenticated timeout_view / voted_* <= boundarySyncQc.view from a faulted DB1
+      // (PRAGMA quick_check does not checksum row contents). Always enforce timeout_view >= boundarySyncQc.view
+      // so single-host common-mode faults can never induce double-voting in boundarySyncQc.view!
+      const timeoutView = safePreserved && safePreserved.timeoutView > boundarySyncQc.view
+        ? safePreserved.timeoutView
+        : boundarySyncQc.view
+      const votedView = (safePreserved && safePreserved.votedView > boundarySyncQc.view)
+        ? safePreserved.votedView
+        : -1n
+      const votedSeq = votedView >= 0n ? safePreserved.votedSeq : -1n
+      const votedHash = (votedView >= 0n && safePreserved.votedHash) ? util.asBuffer(safePreserved.votedHash) : null
       const commitQcBytes = wire.encodePayload(boundarySyncQc)
       // M-4 + S-11: Preserve justifying last_timeout_qc ONLY when it passes verification!
       const validLastTimeoutQc = safePreserved && view > boundarySyncQc.view &&

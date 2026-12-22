@@ -67,6 +67,7 @@ class BftLog {
     let commitQc = null
     let lastTimeoutQc = null
     let lastHighEntry = null
+    let highestCommitQc = null
     try {
       if (row.locked_qc !== null) {
         lockedQc = wire.decodePayload(Buffer.from(util.asBuffer(row.locked_qc)))
@@ -79,6 +80,9 @@ class BftLog {
       }
       if (row.last_high_entry !== null && row.last_high_entry !== undefined) {
         lastHighEntry = wire.decodePayload(Buffer.from(util.asBuffer(row.last_high_entry)))
+      }
+      if (row.highest_commit_qc !== null && row.highest_commit_qc !== undefined) {
+        highestCommitQc = wire.decodePayload(Buffer.from(util.asBuffer(row.highest_commit_qc)))
       }
     } catch (err) {
       throw Err.wrapError(err, Err.LOG_CORRUPT, 'bft_state qc decode ')
@@ -107,6 +111,7 @@ class BftLog {
       commitQc,
       lastTimeoutQc,
       lastHighEntry,
+      highestCommitQc,
     }
   }
 
@@ -132,6 +137,10 @@ class BftLog {
         const existing = db.prepare('SELECT id FROM bft_state WHERE id = 1').get()
         if (!existing) {
           throw new Err.ErrorWithCode('DB1 missing bft_state row', Err.REPAIR_CORRUPT)
+        }
+        const cols = db.prepare('PRAGMA table_info(bft_state)').all()
+        if (!cols.some((c) => c.name === 'highest_commit_qc')) {
+          db.exec('ALTER TABLE bft_state ADD COLUMN highest_commit_qc BLOB')
         }
         db.exec(`
           CREATE TABLE IF NOT EXISTS bft_catchup_stage (
@@ -167,7 +176,8 @@ class BftLog {
             commit_view INTEGER NOT NULL,
             commit_qc BLOB,
             last_timeout_qc BLOB,
-            last_high_entry BLOB
+            last_high_entry BLOB,
+            highest_commit_qc BLOB
           ) STRICT;
           CREATE TABLE IF NOT EXISTS bft_catchup_stage (
             seq INTEGER PRIMARY KEY,
@@ -187,8 +197,8 @@ class BftLog {
             INSERT INTO bft_state (
               id, generation, current_view, voted_view, voted_seq, voted_hash,
               timeout_view, locked_qc, commit_seq, commit_view, commit_qc,
-              last_timeout_qc, last_high_entry
-            ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL)
+              last_timeout_qc, last_high_entry, highest_commit_qc
+            ) VALUES (1, ?, 0, -1, -1, NULL, -1, NULL, -1, -1, NULL, NULL, NULL, NULL)
           `).run(gen)
         }
       }
@@ -219,7 +229,7 @@ class BftLog {
           UPDATE bft_state SET
             current_view = ?, voted_view = ?, voted_seq = ?, voted_hash = ?,
             timeout_view = ?, locked_qc = ?, commit_seq = ?, commit_view = ?, commit_qc = ?,
-            last_timeout_qc = ?, last_high_entry = ?
+            last_timeout_qc = ?, last_high_entry = ?, highest_commit_qc = ?
           WHERE id = 1
         `),
       }
@@ -413,6 +423,7 @@ class BftLog {
       next.commitQc === null ? null : wire.encodePayload(next.commitQc),
       next.lastTimeoutQc === null || next.lastTimeoutQc === undefined ? null : wire.encodePayload(next.lastTimeoutQc),
       next.lastHighEntry === null || next.lastHighEntry === undefined ? null : wire.encodePayload(next.lastHighEntry),
+      next.highestCommitQc === null || next.highestCommitQc === undefined ? null : wire.encodePayload(next.highestCommitQc),
     )
     this.state = next
   }

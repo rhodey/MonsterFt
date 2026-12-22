@@ -526,7 +526,7 @@ function verifyClientReceipt(peers, quorum, cmdSeq, outcomes, syncQc, items = nu
     const q = quorum ?? defaultQuorum(nodes.length)
     if (!isSafeQuorum(pubKeys, q)) { return false }
     if (!verifySyncQc(syncQc, pubKeys, q)) { return false }
-    if (syncQc.seq !== cmdSeq) { return false }
+    if (syncQc.seq !== cmdSeq || syncQc.entryView > syncQc.view) { return false }
     if (items !== null && items !== undefined) {
       if (!Array.isArray(items) || items.length === 0 ||
           !items.every((item) => item instanceof Uint8Array)) {
@@ -799,30 +799,28 @@ function verifyRepairManifestQc(manifestQc, session, boundarySyncQc, pubKeys, qu
   const validDonors = []
 
   for (const s of signers) {
-    if (!s || typeof s.from !== 'string' || s.from === session.target || seen.has(s.from)) { continue }
+    // C-12: Strictly reject any malformed, duplicate, unknown, or invalid-signature signer entry.
+    if (!s || typeof s.from !== 'string' || s.from === session.target || seen.has(s.from)) { return null }
     const pk = pubKeys.get(s.from)
-    if (!pk || !Array.isArray(s.diffs)) { continue }
+    if (!pk || !Array.isArray(s.diffs)) { return null }
 
     let reconstructed = sharedBuf
     const diffGroups = new Set()
     if (s.diffs.length > 0) {
       reconstructed = Buffer.from(sharedBuf)
-      let badDiff = false
       for (const item of s.diffs) {
-        if (!Array.isArray(item) || item.length !== 2) { badDiff = true; break }
+        if (!Array.isArray(item) || item.length !== 2) { return null }
         const [g, h] = item
         if (!Number.isSafeInteger(g) || g < 0 || g >= groupCount || diffGroups.has(g) || !isHash(h)) {
-          badDiff = true
-          break
+          return null
         }
         diffGroups.add(g)
         asBuffer(h).copy(reconstructed, g * HASH_BYTES)
       }
-      if (badDiff) { continue }
     }
 
     if (!verifyRepairReport(session, receipt, scrubMeta, db2Info, reconstructed, s.sig, pk, cid)) {
-      continue
+      return null
     }
     seen.add(s.from)
     validDonors.push(s.from)

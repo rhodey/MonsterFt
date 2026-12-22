@@ -16,6 +16,11 @@ function checkResultDepth(value, depth = 0) {
       value instanceof Uint8Array || value instanceof Date || value instanceof RegExp) {
     return
   }
+  // C-9: Reject non-Uint8Array ArrayBufferViews (Int32Array, Float64Array, DataView, etc.) because
+  // msgpackr decodes them as raw Buffers, causing pre-wire vs post-wire digest mismatches.
+  if (ArrayBuffer.isView(value)) {
+    throw new Err.ErrorWithCode('apply result TypedArray/DataView must be Buffer or Uint8Array', Err.APPLY_ERROR)
+  }
   if (Array.isArray(value)) {
     for (const item of value) { checkResultDepth(item, depth + 1) }
     return

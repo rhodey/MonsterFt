@@ -9,7 +9,8 @@ import * as util from '../src2/util.js'
 import * as wire from '../src2/wire.js'
 import { ApplyRunner } from '../src2/apply.js'
 import { decodeEntry } from '../src2/monster.js'
-import { ProtocolStore, randomGeneration, databasePaths } from '../src2/storage.js'
+import { ProtocolStore, randomGeneration, databasePaths, fileExists } from '../src2/storage.js'
+import { countDatabaseFiles } from '../src2/node.js'
 import { RepairDb1 } from '../src2/repair/repair-db1.js'
 
 test('public API: exports, 3f+1 tier defaults, and quorum/key validation', (t) => {
@@ -502,6 +503,13 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
       (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL,
       'S-14: TcpCluster rejects invalid bodyTimeout',
     )
+
+    // 4. C-13: leaderOf([]) throws ARGUMENT_ILLEGAL; fileExists/countDatabaseFiles preserve MONSTER_CORRUPT!
+    t.throws(() => util.leaderOf([], 0n), (err) => err.code === api.ErrorCodes.ARGUMENT_ILLEGAL, 'C-13: leaderOf([]) throws ARGUMENT_ILLEGAL')
+    const dirDb = path.join(dir, 'dir-as-db')
+    fs.mkdirSync(`${dirDb}1`)
+    t.throws(() => fileExists(`${dirDb}1`), (err) => err.code === api.ErrorCodes.MONSTER_CORRUPT, 'C-13: fileExists preserves MONSTER_CORRUPT on directory')
+    t.throws(() => countDatabaseFiles(dirDb), (err) => err.code === api.ErrorCodes.MONSTER_CORRUPT, 'C-13: countDatabaseFiles preserves MONSTER_CORRUPT on directory')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
