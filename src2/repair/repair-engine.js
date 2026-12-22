@@ -154,7 +154,7 @@ class RepairEngine extends MonsterEngine {
     const db1RowCount = (this.commitSeq >= 0n && this.log.begin >= 0n && this.commitSeq >= this.log.begin)
       ? Number(this.commitSeq - this.log.begin + 1n)
       : 0
-    const maxRows = Math.max(1, Math.min(this.opts.rpcMax, Math.ceil(db1RowCount / db2Steps)))
+    const maxRows = Math.max(1, Math.min(this.opts.rpcMax, 128, Math.ceil(db1RowCount / db2Steps)))
     const pageSize = this.host.applyPageSize?.() ?? 4096
     const maxBytes = Math.min(this.opts.rpcMaxBytes, Math.max(256 * 1024, this.scrub.pages * pageSize))
 
@@ -401,7 +401,8 @@ class RepairEngine extends MonsterEngine {
 
     this._advanceApplied(row.seq, row.entryHash)
     const session = { ...entry.session, seq: row.seq, hash: Buffer.from(row.entryHash) }
-    this.pendingRepairStalls.delete(session.target)
+    // B6: Clear stale multi-target pendingRepairStalls whenever a RepairBegin commits.
+    this.pendingRepairStalls.clear()
 
     if (session.target === this.id || session.view !== this.view ||
         session.leader !== this.leader || this.retiredAttempts.has(utilr.attemptKey(session))) {
@@ -719,6 +720,8 @@ class RepairEngine extends MonsterEngine {
       this.reportRetryTimer = null
       this.localRepair.blocked = false
       this.localRepair = null
+      // B6: Clear stale pendingRepairStalls on release so waiting targets get a fresh window in this view.
+      this.pendingRepairStalls.clear()
     }
   }
 
@@ -854,9 +857,10 @@ class RepairEngine extends MonsterEngine {
                 this.localRepair.reportAckedAt !== null) {
               const db2Pages = this.scrubPageCount || this.host.applyPageCount?.() || 1
               const pageSize = this.host.applyPageSize?.() ?? 4096
-              const scaledInventoryGrace = Math.floor((db2Pages * pageSize) / (256 * 1024 * 1024)) * 1_000
+              // B6: Match MODEL.md active-write floor (~55 MiB/s) conservatively at 32 MiB/s, capped at repairTimeout / 2.
+              const scaledInventoryGrace = Math.floor((db2Pages * pageSize) / (32 * 1024 * 1024)) * 1_000
               const pendingGrace = Math.min(
-                Math.floor(this.repair.repairTimeout / 4),
+                Math.floor(this.repair.repairTimeout / 2),
                 Math.max(this.opts.viewTimeout * 2, scaledInventoryGrace),
               )
               const threshold = treatAsErr ? this.opts.viewTimeout * 2 : pendingGrace
@@ -866,7 +870,7 @@ class RepairEngine extends MonsterEngine {
                 this.localRepair.statusStalled = false
               }
             }
-          } else if (this.catchup === null && this.appliedSeq >= this.commitSeq) {
+          } else if (this.localRepair === null && this.catchup === null && this.appliedSeq >= this.commitSeq) {
             // S-2: Key stall start `since` on (target, view) so rotating `attempt` UUIDs cannot reset the stall timer!
             const existing = this.pendingRepairStalls.get(msg.from)
             if (!existing || existing.view !== this.view) {
@@ -925,7 +929,20 @@ class RepairEngine extends MonsterEngine {
   }
 
   _admitDonor(target, cid, attempt, repairPages, sig) {
+    if (target === this.id || !util.isAttempt(attempt)) {
+      if (cid !== null) {
+        this._repairErr(target, cid, failed('repair_request target or attempt is illegal', Err.RPC_ILLEGAL))
+      }
+      return
+    }
     const candidate = { target, attempt, leader: this.id, view: this.view }
+    if (this.retiredAttempts.has(utilr.attemptKey(candidate))) {
+      // B4: Never re-admit a retired attempt (replicas reject retired RepairBegin until viewTimeout!).
+      if (cid !== null) {
+        this._repairErr(target, cid, failed('repair attempt already retired', Err.REPAIR_FAILED))
+      }
+      return
+    }
     if (this.donor !== null) {
       if (utilr.sameAttempt(this.donor.session, candidate) && this.donor.pages === repairPages) {
         if (cid !== null) {

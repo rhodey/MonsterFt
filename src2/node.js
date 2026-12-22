@@ -202,6 +202,7 @@ class MonsterNode extends EventEmitter {
   }
 
   get isOpen() { return this._open && !this._stopped }
+  get isStopped() { return this._stopped }
   get repairNeeded() { return this._repairReason !== null }
 
   _emitSafe(type, value) {
@@ -315,28 +316,40 @@ class MonsterNode extends EventEmitter {
     this._supervised = true
     this._supCmdWait = util.oneShot()
     this._startSuperHeartbeat()
-    this._sendLocal('super', { type: 'sup_hello', role: 'node', id: this.id, pid: process.pid })
+    this._sendLocal('super', {
+      type: 'sup_hello',
+      role: 'node',
+      id: this.id,
+      pid: process.pid,
+      applyTimeout: this.applyTimeout,
+    })
 
     const cmd = await this._supCmdWait.promise
     this._supCmdWait = null
     if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
 
     if (cmd.mode === 'repair') {
-      this._repairReason = cmd.reason ?? new Err.ErrorWithCode('repair requested by supervisor', Err.REPAIR_OUTSIDE)
-      const ctx = await this.prepareAutoRepair()
-      if (ctx === null) {
-        const err = new Err.ErrorWithCode('auto-repair declined by beforeRepair or disabled', Err.REPAIR_FAILED)
-        this._sendLocalBestEffort('super', {
-          type: 'sup_repair_aborted',
-          error: wire.errorToWire(err),
-        })
-        this._stop(err)
+      try {
+        this._repairReason = cmd.reason ?? new Err.ErrorWithCode('repair requested by supervisor', Err.REPAIR_OUTSIDE)
+        const ctx = await this.prepareAutoRepair()
+        if (ctx === null) {
+          const err = new Err.ErrorWithCode('auto-repair declined by beforeRepair or disabled', Err.REPAIR_FAILED)
+          this._sendLocalBestEffort('super', {
+            type: 'sup_repair_aborted',
+            error: wire.errorToWire(err),
+          })
+          this._stop(err)
+          throw err
+        }
+        await this.repair(ctx)
+        this._sendLocalBestEffort('super', { type: 'sup_repair_done' })
+        this._stopSuperHeartbeat()
+        return { mode: 'repair' }
+      } catch (err) {
+        // B3: Ensure repair failures always send sup_fatal and stop _supHbTimer so Supervisor never hangs.
+        if (!this._stopped) { this._fatal(err) }
         throw err
       }
-      await this.repair(ctx)
-      this._sendLocalBestEffort('super', { type: 'sup_repair_done' })
-      this._stopSuperHeartbeat()
-      return { mode: 'repair' }
     }
 
     this._firstEver = Boolean(cmd.firstEver)
@@ -566,7 +579,8 @@ class MonsterNode extends EventEmitter {
     if (db2Receipt.seq > meta.receipt_seq) {
       const row = this.store.log.get(db2Receipt.seq)
       if (!row || !db2Receipt.entryHash || !row.entryHash.equals(util.asBuffer(db2Receipt.entryHash)) ||
-          !util.isHash(db2Receipt.localDigest) || meta.pending_cmd_seq !== null) {
+          !util.isHash(db2Receipt.localDigest) || meta.pending_cmd_seq !== null ||
+          db2Receipt.seq !== meta.applied_seq + 1n || db2Receipt.seq > this.store.log.state.commitSeq) {
         throw new Err.ErrorWithCode('DB2 receipt ahead of DB1 without matching log entry', Err.REPAIR_CORRUPT)
       }
       this.store.inTransaction(() => {
@@ -944,7 +958,11 @@ class MonsterNode extends EventEmitter {
       this._emitSafe('warn', wire.errorFromWire(msg.error))
       return
     }
-    if (msg.type === 'apply_rollback_ack' || msg.type === 'apply_close_ack') {
+    if (msg.type === 'apply_rollback_ack') {
+      if (Number.isInteger(msg.pageCount) && msg.pageCount >= 1) { this._applyPageCount = msg.pageCount }
+      return
+    }
+    if (msg.type === 'apply_close_ack') {
       return
     }
     const pending = this._localPending.get(msg.cid)
@@ -986,7 +1004,10 @@ class MonsterNode extends EventEmitter {
       return
     }
     if (msg.type === 'apply_exec_res' && pending.kind === 'apply_exec') {
-      if (Number.isInteger(msg.pageCount) && msg.pageCount >= 1) { this._applyPageCount = msg.pageCount }
+      // B2: Never cache uncommitted staged DB2 pageCount (rollback shrinks DB2 back, poisoning scrub cycleEnd!).
+      if (!msg.result?.staged && Number.isInteger(msg.pageCount) && msg.pageCount >= 1) {
+        this._applyPageCount = msg.pageCount
+      }
       this._enqueue({ type: 'apply_done', cid: pending.meta.engineCid, err: null, result: msg.result })
       return
     }
@@ -1079,7 +1100,10 @@ class MonsterNode extends EventEmitter {
 
   _clientCall(type, fields = {}) {
     if (!this.isOpen) { return Promise.reject(this._shutdownError ?? nodeClosed()) }
-    if (this._clients.size >= this.maxInbox || this._queue.length >= this.maxInbox) {
+    // B10: Allow _enqueue to evict lossy cluster_message/tick entries before rejecting local client calls.
+    const queueFullNonEvictable = this._queue.length >= this.maxInbox &&
+      !this._queue.some((x) => x.type === 'cluster_message' || x.type === 'tick')
+    if (this._clients.size >= this.maxInbox || queueFullNonEvictable) {
       return Promise.reject(new Err.ErrorWithCode('node command capacity exhausted', Err.SEND_ERROR))
     }
     const clientId = this._nextClientId

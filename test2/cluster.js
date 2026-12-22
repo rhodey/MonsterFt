@@ -161,17 +161,15 @@ test('cluster: end-to-end TcpCluster N=4 with leader failover, proofs, and resta
     await c.members.get('n0').node.awaitLeader(true)
     await c.members.get('n1').node.awaitLeader(true)
 
-    const [s1, v1, qc1] = await c.members.get('n0').node.appendWithProof(
-      Buffer.from(JSON.stringify({ k: 'tcp1', v: 'ok' })),
-    )
+    const p1 = Buffer.from(JSON.stringify({ k: 'tcp1', v: 'ok' }))
+    const [s1, v1, qc1] = await c.members.get('n0').node.appendWithProof(p1)
     t.equal(v1, 'tcp1=ok', 'N=4 TCP leader appendWithProof succeeded')
-    t.equal(verifySyncQc(c.peers, 3, s1, [{ status: 'fulfilled', value: v1 }], qc1), true, 'TCP SyncQC verified off-host')
+    t.equal(verifySyncQc(c.peers, 3, s1, [{ status: 'fulfilled', value: v1 }], qc1, [p1]), true, 'TCP SyncQC verified off-host')
 
-    const [s2, v2, qc2] = await c.members.get('n2').node.appendWithProof(
-      Buffer.from(JSON.stringify({ k: 'tcp2', v: 'fwd' })),
-    )
+    const p2 = Buffer.from(JSON.stringify({ k: 'tcp2', v: 'fwd' }))
+    const [s2, v2, qc2] = await c.members.get('n2').node.appendWithProof(p2)
     t.equal(v2, 'tcp2=fwd', 'N=4 TCP forwarded appendWithProof succeeded')
-    t.equal(verifySyncQc(c.peers, 3, s2, [{ status: 'fulfilled', value: v2 }], qc2), true, 'forwarded TCP SyncQC verified')
+    t.equal(verifySyncQc(c.peers, 3, s2, [{ status: 'fulfilled', value: v2 }], qc2, [p2]), true, 'forwarded TCP SyncQC verified')
 
     // Crash leader n0 over real TCP and verify n1 takes over view 1!
     await c.closeMember('n0')
@@ -215,12 +213,11 @@ test('cluster: end-to-end TcpCluster N=7 (Q=5, f=2) survives 2 simultaneous offl
     const elected = await waitUntil(() => c.members.get('n2').node.state === 'leader' && c.members.get('n2').node.commitView >= 2n)
     t.equal(elected, true, 'N=7 skipped offline n0 & n1 and elected n2 over real TCP')
 
-    const [seq2, v2, qc2] = await c.members.get('n2').node.appendWithProof(
-      Buffer.from(JSON.stringify({ k: 'seven2', v: 'survived-f2' })),
-    )
+    const p7 = Buffer.from(JSON.stringify({ k: 'seven2', v: 'survived-f2' }))
+    const [seq2, v2, qc2] = await c.members.get('n2').node.appendWithProof(p7)
     t.equal(v2, 'seven2=survived-f2', 'N=7 committed with 2 nodes dead')
     t.equal(qc2.signatures.length >= 5, true, 'N=7 SyncQC carries >= Q=5 Ed25519 signatures')
-    t.equal(verifySyncQc(c.peers, 5, seq2, [{ status: 'fulfilled', value: v2 }], qc2), true, 'N=7 SyncQC verifies off-host')
+    t.equal(verifySyncQc(c.peers, 5, seq2, [{ status: 'fulfilled', value: v2 }], qc2, [p7]), true, 'N=7 SyncQC verifies off-host')
   } finally {
     await c.closeAll()
   }

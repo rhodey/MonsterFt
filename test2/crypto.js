@@ -333,8 +333,8 @@ test('crypto: UpRight b+1 RepairManifestQC, signed raw frames (P-4), clusterId (
   ]))
   t.equal(
     C.verifyClientReceipt(c4.peers, 3, 1n, [{ status: 'fulfilled', value: 'ok' }], {
-      ...sqcGood, entryView: 5n, patchsetHash: hash(Buffer.from('ps')),
-    }),
+      ...sqcGood, entryView: 5n, prevHash: Buffer.alloc(16), prevDigest: Buffer.alloc(16), patchsetHash: hash(Buffer.from('ps')),
+    }, [Buffer.from('item')]),
     false,
     'C-12: verifyClientReceipt rejects entryView > view',
   )

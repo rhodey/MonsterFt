@@ -50,12 +50,31 @@ async function main() {
         })
         return
       }
+      if (cfg.mode === 'open_then_need_repair') {
+        send({ type: 'sup_open', id: 'n0' })
+        setTimeout(() => {
+          const err = new Err.ErrorWithCode('post-open corrupt', Err.REPAIR_CORRUPT)
+          send({
+            type: 'sup_fatal',
+            role: 'node',
+            error: wire.errorToWire(err),
+            repairNeeded: true,
+            repairReason: wire.errorToWire(err),
+          })
+        }, 40)
+        return
+      }
       send({ type: 'sup_open', id: 'n0' })
       return
     }
     if (role === 'node' && msg.type === 'sup_repair') {
       if (cfg.mode === 'hang_repair') {
         return // never send sup_repair_done
+      }
+      if (cfg.mode === 'abort_repair') {
+        const err = new Err.ErrorWithCode('repair declined by beforeRepair', Err.REPAIR_FAILED)
+        send({ type: 'sup_repair_aborted', error: wire.errorToWire(err) })
+        return
       }
       send({ type: 'sup_repair_done' })
       return
@@ -70,7 +89,13 @@ async function main() {
     }
   })
 
-  send({ type: 'sup_hello', role, id: 'n0', pid: process.pid })
+  send({
+    type: 'sup_hello',
+    role,
+    id: 'n0',
+    pid: process.pid,
+    ...(role === 'node' && cfg.applyTimeout !== undefined ? { applyTimeout: cfg.applyTimeout } : {}),
+  })
 }
 
 main().catch(() => process.exit(1))

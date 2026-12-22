@@ -200,6 +200,7 @@ export declare class MonsterNode extends EventEmitter {
   readonly commitView: bigint
   readonly replicas: string[]
   readonly isOpen: boolean
+  readonly isStopped: boolean
   readonly repairNeeded: boolean
 
   constructor(
@@ -271,7 +272,7 @@ export interface SupervisorOptions {
   restartDelay?: number
   startupTimeout?: number
   heartbeatInterval?: number
-  applyTimeout?: number
+  applyTimeout?: number | null
   firstEver?: boolean
 }
 
@@ -280,6 +281,7 @@ export declare class Supervisor extends EventEmitter {
   readonly isClosed: boolean
   readonly heartbeatInterval: number
   readonly heartbeatTimeout: number
+  readonly applyTimeout: number | null
   constructor(
     setup: (attempt: number) => SupervisorRunConfig | Promise<SupervisorRunConfig>,
     opts?: SupervisorOptions,
@@ -322,7 +324,7 @@ export declare function udxClient(
 export declare function udxServer(
   path: string,
   onConnection: (socket: Duplex) => void,
-  errCb?: (err: Error) => void,
+  errCb?: (err: Error, socket: Duplex | null) => void,
   opts?: Record<string, unknown>,
 ): Promise<Server>
 
@@ -360,7 +362,7 @@ export declare function verifySyncQc(
   cmdSeq: bigint,
   outcomes: Array<PromiseSettledResult<unknown>>,
   syncQc: SyncQC,
-  items?: Uint8Array[] | null,
+  items: Uint8Array[],
 ): boolean
 export declare function verifyPrepareQc(qc: PrepareQC, pubKeys: PeersMap, quorum: number): boolean
 export declare function verifyTimeoutQc(tqc: TimeoutQC, pubKeys: PeersMap, quorum: number): boolean

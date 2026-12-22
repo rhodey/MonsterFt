@@ -438,3 +438,126 @@ test('scrub: Option 1 local non-consensus DB1 scrubber catches cold bft_log & bf
     await cCmd.closeAll()
   }
 })
+
+test('scrub: B2 rolled-back staged DB2-growing CMD does NOT poison _applyPageCount or livelock scrub with 1 node offline', async (t) => {
+  const stubScrubReader = DBPAGE_OK
+    ? undefined
+    : (db) => ({ hash: Buffer.alloc(16), pageCount: Number(db.prepare('PRAGMA page_count').get().page_count) })
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft2-b2-'))
+  const peers = {}
+  const keys = new Map()
+  for (let i = 0; i < 4; i++) {
+    const id = `n${i}`
+    const kp = C.generateKeyPair(Buffer.alloc(32, i + 171))
+    peers[id] = kp.publicKey
+    keys.set(id, kp)
+  }
+  const { pubKeys } = C.normalizePeers(peers)
+  const nodes = new Map()
+  const applies = new Map()
+  const dropped = new Set()
+  let intercept = null
+  const send = (from) => (to, frame) => {
+    if (dropped.has(from) || dropped.has(to)) { return }
+    const target = nodes.get(to)
+    if (!target) { return }
+    if (intercept) {
+      const msg = C.decodeSignedFrame(frame, pubKeys)
+      if (intercept(from, to, msg) === false) { return }
+    }
+    setImmediate(() => target.onReceive(frame))
+  }
+  const apply = (db, data, _v, seq) => {
+    if (seq === 0n) {
+      db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload BLOB NOT NULL) STRICT')
+      return null
+    }
+    const op = JSON.parse(data.toString('utf8'))
+    db.prepare('INSERT OR REPLACE INTO blobs (id, payload) VALUES (?, ?)').run(op.id, Buffer.alloc(op.size ?? 100, 0x41))
+    return op.id
+  }
+  for (let i = 0; i < 4; i++) {
+    const id = `n${i}`
+    const dbPath = path.join(dir, id)
+    const local = new Map()
+    const node = new MonsterNode(id, peers, keys.get(id).secretKey, send(id), (to, frame) => {
+      local.get(to)?.onReceive(frame, 'node')
+    }, dbPath, {
+      firstEver: true,
+      walCheckpoint: false,
+      viewTimeout: 250,
+      heartbeatInterval: 50,
+      retryMs: 25,
+      rpcTimeout: 100,
+      appendTimeout: 3_000,
+      tickInterval: 10,
+      scrubPages: 4,
+      scrubIntervalCmd: 1,
+      scrubIntervalMs: 0,
+    })
+    const applyProc = new MonsterApply(id, (to, frame) => {
+      local.get(to)?.onReceive(frame, 'apply')
+    }, dbPath, apply, {
+      walCheckpoint: false,
+      ...(stubScrubReader ? { scrubReader: stubScrubReader } : {}),
+    })
+    node.on('error', () => {})
+    applyProc.on('error', () => {})
+    local.set('node', node)
+    local.set('apply', applyProc)
+    nodes.set(id, node)
+    applies.set(id, applyProc)
+  }
+
+  try {
+    await Promise.all([...nodes.values()].map((n) => n.open()))
+    await nodes.get('n0').awaitLeader(true)
+    t.equal(await waitUntil(() => [...nodes.values()].every((n) => n.engine.appliedSeq === 0n)), true, 'B2: all 4 synced genesis')
+
+    const initialPc = nodes.get('n0')._applyPageCount
+    // Drop prepare & sync_vote for seq 1 so ONLY n0 stages a DB2-growing 24 KiB CMD uncommitted!
+    intercept = (_from, _to, msg) => {
+      if (msg.type === 'prepare' && msg.prepareQc?.seq === 1n) { return false }
+      if (msg.type === 'sync_vote' && msg.seq === 1n) { return false }
+      return true
+    }
+    const pAbort = nodes.get('n0').append(Buffer.from(JSON.stringify({ id: 1, size: 24_000 }))).catch(() => {})
+    t.equal(
+      await waitUntil(() => applies.get('n0')._runner._staged !== null),
+      true,
+      'B2: n0 staged 24 KiB DB2-growing CMD uncommitted',
+    )
+    t.equal(nodes.get('n0')._applyPageCount, initialPc, 'B2: staged apply_exec_res did NOT overwrite committed _applyPageCount!')
+
+    // Partition n0 so {n1, n2, n3} rotate to view 1 and commit empty no-op at seq 1, then reconnect n0 & roll back!
+    dropped.add('n0')
+    intercept = null
+    await pAbort
+    t.equal(await waitUntil(() => nodes.get('n1').state === 'leader' && nodes.get('n1').commitView === 1n), true, 'B2: n1 took view 1')
+    dropped.delete('n0')
+    t.equal(
+      await waitUntil(() => nodes.get('n0').engine.appliedSeq >= 1n && applies.get('n0')._runner._staged === null),
+      true,
+      'B2: n0 caught up and rolled back staged DB2 tx',
+    )
+    t.equal(nodes.get('n0')._applyPageCount, nodes.get('n1')._applyPageCount, 'B2: n0._applyPageCount matches n1 after rollback!')
+
+    // Now crash n3 (0 Byzantine, 1 crash!) and verify scrubs + user writes commit with ZERO RPC_ILLEGAL warns!
+    dropped.add('n3')
+    const warns = []
+    for (const id of ['n0', 'n1', 'n2']) {
+      nodes.get(id).on('warn', (e) => { if (e.code === Err.RPC_ILLEGAL) { warns.push([id, e.message]) } })
+    }
+    const [s1] = await nodes.get('n1').append(Buffer.from(JSON.stringify({ id: 2, size: 64 })))
+    const [s2] = await nodes.get('n1').append(Buffer.from(JSON.stringify({ id: 3, size: 64 })))
+    t.ok(s2 > s1, 'B2: user commands and triggered scrubs committed cleanly with n3 offline!')
+    t.equal(warns.length, 0, `B2: ZERO scrub RPC_ILLEGAL warnings (got ${JSON.stringify(warns)})`)
+  } finally {
+    await Promise.allSettled([
+      ...[...nodes.values()].map((n) => n.close()),
+      ...[...applies.values()].map((a) => a.close()),
+    ])
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

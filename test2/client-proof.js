@@ -128,21 +128,21 @@ test('client-proof: appendBatch savepoint isolation, appendWithProof, and off-ho
     t.equal(outcomes1[2].status, 'fulfilled', 'item 2 fulfilled')
     t.deepEqual(outcomes1[2].value, { inserted: 3 }, 'item 2 value')
 
-    // Off-host client verifies SyncQC using ONLY cluster public keys (both with & without optional items binding, C10)!
-    t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, outcomes1, qc1), true, 'off-host verifyClientReceipt passes')
-    t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, outcomes1, qc1, batchItems), true, 'off-host verifyClientReceipt binds input items (C10)')
+    // Off-host client verifies SyncQC using ONLY cluster public keys (items required, P3)!
+    t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, outcomes1, qc1), false, 'P3: omitting items rejected by verifyClientReceipt')
+    t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, outcomes1, qc1, batchItems), true, 'off-host verifyClientReceipt binds input items (C10/P3)')
     t.equal(
       C.verifyClientReceipt(cluster.peers, 3, seq1, outcomes1, qc1, [Buffer.from('wrong-item')]),
       false,
       'tampered input items rejected by verifyClientReceipt (C10)',
     )
     t.equal(
-      C.verifyClientReceipt(cluster.peers, 2, seq1, outcomes1, qc1),
+      C.verifyClientReceipt(cluster.peers, 2, seq1, outcomes1, qc1, batchItems),
       false,
       'unsafe quorum Q=2 on N=4 rejected by verifyClientReceipt (C10)',
     )
     const tamperedOutcomes = [{ status: 'fulfilled', value: { inserted: 999 } }, outcomes1[1], outcomes1[2]]
-    t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, tamperedOutcomes, qc1), false, 'tampered outcome rejected')
+    t.equal(C.verifyClientReceipt(cluster.peers, 3, seq1, tamperedOutcomes, qc1, batchItems), false, 'tampered outcome rejected')
 
     // Verify SQLite SAVEPOINT rolled back item 2 across all 4 replicas!
     const deadlineAll = Date.now() + 3_000
@@ -156,13 +156,12 @@ test('client-proof: appendBatch savepoint isolation, appendWithProof, and off-ho
     }
 
     // 2. appendWithProof forwarded through non-leader replica n1!
-    const [seq2, val2, qc2] = await cluster.nodes.get('n1').appendWithProof(
-      Buffer.from(JSON.stringify({ id: 4, name: 'via_replica' })),
-    )
+    const fwdPayload = Buffer.from(JSON.stringify({ id: 4, name: 'via_replica' }))
+    const [seq2, val2, qc2] = await cluster.nodes.get('n1').appendWithProof(fwdPayload)
     t.equal(seq2, 2n, 'forwarded appendWithProof committed at seq 2')
     t.deepEqual(val2, { inserted: 4 }, 'forwarded result matches')
     t.equal(
-      C.verifyClientReceipt(cluster.peers, 3, seq2, [{ status: 'fulfilled', value: val2 }], qc2),
+      C.verifyClientReceipt(cluster.peers, 3, seq2, [{ status: 'fulfilled', value: val2 }], qc2, [fwdPayload]),
       true,
       'forwarded SyncQC verifies off-host',
     )

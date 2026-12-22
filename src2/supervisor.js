@@ -28,11 +28,12 @@ class Supervisor extends EventEmitter {
     this.restartDelay = opts.restartDelay ?? 1_000
     this.startupTimeout = opts.startupTimeout ?? 60_000
     this.heartbeatInterval = opts.heartbeatInterval ?? DEFAULT_HEARTBEAT_INTERVAL
-    this.applyTimeout = opts.applyTimeout ?? DEFAULT_APPLY_TIMEOUT
+    this._explicitApplyTimeout = opts.applyTimeout !== undefined
+    this.applyTimeout = opts.applyTimeout === undefined ? DEFAULT_APPLY_TIMEOUT : opts.applyTimeout
     if (!Number.isSafeInteger(this.restartDelay) || this.restartDelay < 0 ||
         !Number.isSafeInteger(this.startupTimeout) || this.startupTimeout < 1 ||
         !Number.isSafeInteger(this.heartbeatInterval) || this.heartbeatInterval < 1 ||
-        !Number.isSafeInteger(this.applyTimeout) || this.applyTimeout < 1) {
+        (this.applyTimeout !== null && (!Number.isSafeInteger(this.applyTimeout) || this.applyTimeout < 1))) {
       throw new Err.ErrorWithCode('Supervisor timeouts are illegal', Err.ARGUMENT_ILLEGAL)
     }
     if (opts.firstEver !== undefined && typeof opts.firstEver !== 'boolean') {
@@ -127,8 +128,15 @@ class Supervisor extends EventEmitter {
       return
     }
     if (msg.type === 'sup_hello') {
-      if (from === 'node') { run.nodeHello.resolve(msg) }
-      else if (from === 'apply') { run.applyHello.resolve(msg) }
+      if (from === 'node') {
+        if (!this._explicitApplyTimeout &&
+            (msg.applyTimeout === null || (Number.isSafeInteger(msg.applyTimeout) && msg.applyTimeout >= 1))) {
+          run.applyTimeout = msg.applyTimeout
+        }
+        run.nodeHello.resolve(msg)
+      } else if (from === 'apply') {
+        run.applyHello.resolve(msg)
+      }
       return
     }
     if (msg.type === 'sup_open' && from === 'node') {
@@ -142,6 +150,8 @@ class Supervisor extends EventEmitter {
     if (msg.type === 'sup_repair_aborted' && from === 'node') {
       const err = msg.error ? wire.errorFromWire(msg.error) : supErr('repair aborted')
       run.repairAborted = true
+      // B7: Mark supervisor stopped BEFORE emitting 'error' so listeners checking supervisor.isStopped see true!
+      this._stopped = true
       run.repairDone.reject(err)
       this._fail(run, err)
       return
@@ -248,8 +258,9 @@ class Supervisor extends EventEmitter {
       const now = Date.now()
       seq++
       for (const [role, state] of run.hb.entries()) {
+        const effApplyTimeout = run.applyTimeout
         const limit = (role === 'apply' && state.busy)
-          ? this.applyTimeout + this.heartbeatTimeout
+          ? (effApplyTimeout === null ? Infinity : effApplyTimeout + this.heartbeatTimeout)
           : this.heartbeatTimeout
         if (now - state.lastSeen >= limit) {
           this._fail(run, supErr(`${role} heartbeat timeout`))
@@ -454,6 +465,7 @@ class Supervisor extends EventEmitter {
       const run = {
         attempt,
         setup,
+        applyTimeout: this.applyTimeout,
         children: new Map(),
         records: new Map(),
         hb: new Map(),
@@ -533,6 +545,11 @@ class Supervisor extends EventEmitter {
       if (run.repairAborted) {
         this._stopped = true
         this._openWait.reject(run.error ?? closedErr())
+        // B7: Clean permanent exit after _stopRun succeeded -> mark closed & emit 'close'.
+        if (!this._closeStarted && !this._closed) {
+          this._closed = true
+          this._emitSafe('close')
+        }
         return
       }
       if (!this._stopped && run.repairNeeded) {

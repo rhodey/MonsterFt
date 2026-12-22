@@ -28,10 +28,21 @@ trap 'exit 143' TERM
 export MONSTERFT_HTTP_PORT="${MONSTERFT_HTTP_PORT:-43000}"
 export MONSTERFT_FACT_URL="http://127.0.0.1:${MONSTERFT_HTTP_PORT}/facts"
 "$node_bin" server.js & server_pid="$!"
-if ! kill -0 "$server_pid" 2>/dev/null; then
-  wait "$server_pid"
-  exit 1
-fi
+"$node_bin" -e '
+const net = require("node:net")
+const port = Number(process.env.MONSTERFT_HTTP_PORT)
+const deadline = Date.now() + 5000
+const probe = () => {
+  const s = net.connect(port, "127.0.0.1")
+  s.once("connect", () => { s.destroy(); process.exit(0) })
+  s.once("error", () => {
+    s.destroy()
+    if (Date.now() >= deadline) { process.exit(1) }
+    setTimeout(probe, 25)
+  })
+}
+probe()
+' || { wait "$server_pid" 2>/dev/null || true; exit 1; }
 
 "$node_bin" entry.js 1 & pids+=("$!")
 "$node_bin" entry.js 2 & pids+=("$!")

@@ -36,7 +36,8 @@ class Db1Scrubber {
     if (this.db !== null) { return }
     const db = new DatabaseSync(this.db1Path, { readOnly: true, readBigInts: true })
     try {
-      db.exec('PRAGMA busy_timeout = 100;')
+      // B11 Option A: Never stall the consensus event loop synchronously; RepairEngine retries SQLITE_BUSY cleanly.
+      db.exec('PRAGMA busy_timeout = 0;')
       this._stmts = {
         stateGet: db.prepare('SELECT * FROM bft_state WHERE id = 1'),
         begin: db.prepare('SELECT seq FROM bft_log ORDER BY seq ASC LIMIT 1'),

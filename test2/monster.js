@@ -1000,3 +1000,50 @@ test('monster: C-7 persists REPAIR_CORRUPT on ApplyRunner corruption, C-8 maxInb
     await cNoopCrashB.closeAll()
   }
 })
+
+test('monster: B5 applyTimeout: null honored (not collapsed via ??) and slow seq===0 genesis apply() causes zero view changes', async (t) => {
+  // Slow genesis (seq === 0 takes 450ms > 2 * viewTimeout=200ms) AND slow CMD (550ms > 2.5 * viewTimeout)
+  // with explicit applyTimeout: null!
+  const slowGenesisAndCmdApply = () => async (db, data, view, seq) => {
+    if (seq === 0n) {
+      await sleep(450)
+      db.exec('CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT')
+      return null
+    }
+    const op = JSON.parse(data.toString('utf8'))
+    if (op.delayMs) { await sleep(op.delayMs) }
+    db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)').run(op.k, op.v)
+    return `${op.k}=${op.v}@${view}:${seq}`
+  }
+
+  const c = makeTestCluster(4, slowGenesisAndCmdApply, {
+    viewTimeout: 200,
+    heartbeatInterval: 40,
+    retryMs: 25,
+    appendTimeout: 4_000,
+    applyTimeout: null,
+  })
+  try {
+    await c.openAll()
+    await c.nodes.get('n0').awaitLeader(true)
+    t.equal(c.nodes.get('n0').view, 0n, 'B5b: slow genesis seq===0 (450ms > 2*viewTimeout) committed cleanly in view 0!')
+    t.equal(c.nodes.get('n0').commitView, 0n, 'B5b: commitView is 0n after slow genesis')
+
+    const [seq1, val1] = await c.nodes.get('n0').append(
+      Buffer.from(JSON.stringify({ k: 'slow_null_to', v: 'ok', delayMs: 550 })),
+    )
+    t.equal(seq1, 1n, 'B5a: slow CMD (550ms > 2.5*viewTimeout) with applyTimeout: null committed at seq 1')
+    t.equal(val1, 'slow_null_to=ok@0:1', 'B5a: outcome intact')
+    t.equal(c.nodes.get('n0').view, 0n, 'B5a: ZERO spurious view changes with applyTimeout: null')
+
+    // Forwarded slow CMD via replica n1 also stays in view 0!
+    const [seq2, val2] = await c.nodes.get('n1').append(
+      Buffer.from(JSON.stringify({ k: 'slow_fwd_null', v: 'ok', delayMs: 550 })),
+    )
+    t.equal(seq2, 2n, 'B5a: forwarded slow CMD with applyTimeout: null committed at seq 2')
+    t.equal(val2, 'slow_fwd_null=ok@0:2', 'B5a: forwarded outcome intact')
+    t.equal(c.nodes.get('n0').view, 0n, 'B5a: ZERO spurious view changes on forwarded slow CMD')
+  } finally {
+    await c.closeAll()
+  }
+})

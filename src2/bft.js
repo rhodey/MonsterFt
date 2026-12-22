@@ -419,6 +419,7 @@ class BftEngine {
     // Non-equivocation and lock self-check before signing.
     const st = this.log.state
     if (st.timeoutView >= this.view) { return null }
+    let unlockQc = null
     if (this.lockedQc !== null && this.lockedQc.seq === seq) {
       const matchesLock = hashOfEntry.equals(util.asBuffer(this.lockedQc.entryHash))
       const unlocked = Boolean(
@@ -428,6 +429,7 @@ class BftEngine {
         hashOfEntry.equals(util.asBuffer(newViewQc.highQc.entryHash)),
       )
       if (!matchesLock && !unlocked) { return null }
+      if (unlocked) { unlockQc = newViewQc.highQc }
     }
     if (st.votedView === this.view && st.votedSeq === seq &&
         st.votedHash && !st.votedHash.equals(hashOfEntry)) {
@@ -438,7 +440,13 @@ class BftEngine {
       seq, entryView, prevHash, prevDigest, entry: entryBuf, entryHash: hashOfEntry,
     })
     const myPrepSig = C.signPrepareVote(this.view, seq, prevHash, prevDigest, hashOfEntry, this.secretKey, this.clusterId)
-    this.log.saveState({ votedView: this.view, votedSeq: seq, votedHash: hashOfEntry })
+    const statePatch = { votedView: this.view, votedSeq: seq, votedHash: hashOfEntry }
+    if (unlockQc !== null) {
+      // B1: Atomically advance lockedQc when overwriting bft_log[seq] with a higher-view unlock QC.
+      this.lockedQc = unlockQc
+      statePatch.lockedQc = unlockQc
+    }
+    this.log.saveState(statePatch)
 
     const parentQc = seq === 0n ? null : this.commitQc
     const proposal = {
@@ -737,6 +745,7 @@ class BftEngine {
 
     // Safe locking rule: if locked on this slot, accept only matching entryHash OR
     // a valid higher-view unlock proof for the EXACT same slot (bestQc or verified same-view PrepareQC).
+    let unlockQc = null
     if (this.lockedQc !== null && this.lockedQc.seq === msg.seq) {
       const matchesLock = util.asBuffer(msg.entryHash).equals(util.asBuffer(this.lockedQc.entryHash))
       const unlockedByBest = Boolean(
@@ -750,6 +759,10 @@ class BftEngine {
         matchingPendingPrepare.view > this.lockedQc.view,
       )
       if (!matchesLock && !unlockedByBest && !unlockedByPrepare) { return }
+      if (unlockedByBest) { unlockQc = bestQc }
+    } else if (bestQc && bestQc.seq === msg.seq && C.qcRankCompare(bestQc, this.lockedQc) > 0 &&
+        computed.equals(util.asBuffer(bestQc.entryHash))) {
+      unlockQc = bestQc
     }
 
     // Upper-layer payload validation BEFORE storing or signing PrepareVote (prevents 1-RTT crash!).
@@ -785,7 +798,13 @@ class BftEngine {
       entry: entryBuf,
       entryHash: computed,
     })
-    this.log.saveState({ votedView: msg.view, votedSeq: msg.seq, votedHash: computed })
+    const statePatch = { votedView: msg.view, votedSeq: msg.seq, votedHash: computed }
+    if (unlockQc !== null) {
+      // B1: Atomically advance lockedQc when overwriting bft_log[seq] with a higher-view bestQc.
+      this.lockedQc = unlockQc
+      statePatch.lockedQc = unlockQc
+    }
+    this.log.saveState(statePatch)
     const sig = C.signPrepareVote(msg.view, msg.seq, expectedPrevHash, expectedPrevDigest, computed, this.secretKey, this.clusterId)
     this.send(msg.from, { type: 'prepare_vote', view: msg.view, seq: msg.seq, entryHash: computed, sig })
     this._armViewTimer(this.opts.viewTimeout)
@@ -1072,6 +1091,15 @@ class BftEngine {
         const entry = this._peerExileBackoff.get(signer)
         if (entry && now >= entry.nextAllowedMs) {
           this._peerExileBackoff.delete(signer)
+        }
+      }
+    }
+    // B9: Clear stale higher-view futureTimeouts for any peer actively signing a newly committed lower-view SyncQC (e.g. post-repair).
+    if (syncQc.seq > this.commitSeq && this.futureTimeouts.size > 0 && Array.isArray(syncQc.signatures)) {
+      for (const [signer] of syncQc.signatures) {
+        const ft = this.futureTimeouts.get(signer)
+        if (ft && syncQc.view < ft.view) {
+          this.futureTimeouts.delete(signer)
         }
       }
     }
@@ -1478,20 +1506,33 @@ class BftEngine {
 
     // Future view (> this.view): bound memory strictly to O(N) by storing at most
     // one highest future timeout vote per peer (prevents Byzantine future-view spam!).
+    const futureTtl = Math.max(this.opts.viewTimeout * 4, 10_000)
     const prev = this.futureTimeouts.get(from)
     if (prev && prev.view >= view) {
-      if (prev.view === view && !sameHighQcRef(prev.ref, newRef)) {
-        const benignPostRepairNull = newRef === null && prev.ref !== null && prev.ref[1] <= knownCommitSeq
-        if (!benignPostRepairNull) {
-          this._warnRpc(
-            `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
-            Err.BFT_ILLEGAL,
-          )
+      if (prev.view === view) {
+        if (!sameHighQcRef(prev.ref, newRef)) {
+          const benignPostRepairNull = newRef === null && prev.ref !== null && prev.ref[1] <= knownCommitSeq
+          if (!benignPostRepairNull) {
+            this._warnRpc(
+              `equivocation: peer ${from} signed conflicting timeout vote for view ${view}`,
+              Err.BFT_ILLEGAL,
+            )
+          }
+        } else {
+          // B9: Honest peers stuck in a future view rebroadcast periodically; keep their TTL fresh.
+          prev.ts = this.now
         }
       }
       return
     }
-    this.futureTimeouts.set(from, { view, ref: newRef, sig, highQc, highEntry })
+    this.futureTimeouts.set(from, { view, ref: newRef, sig, highQc, highEntry, ts: this.now })
+
+    // B9: Expire stale ghost futureTimeouts from previously faulted/repaired peers before Bracha amplification.
+    for (const [id, entry] of [...this.futureTimeouts.entries()]) {
+      if (entry.ts !== undefined && this.now - entry.ts > futureTtl) {
+        this.futureTimeouts.delete(id)
+      }
+    }
 
     // Check if >= b+1 distinct peers have timed out at views > this.view (Bracha amplification).
     const futureViews = [...this.futureTimeouts.values()].map((v) => v.view)
@@ -1738,8 +1779,13 @@ class BftEngine {
         commitSeq: this.commitSeq,
         applying: this.isApplyingPrepared(),
       })
-      // Only reset viewTimer if leader has actually committed in this view AND no client work is stalled!
-      if (this.commitView >= this.view && !this.hasStalledClientWork()) {
+      // B5: Reset viewTimer if leader has committed in this view OR is actively applying a verified
+      // PrepareQC for this.view (e.g., slow seq === 0 or post-view-change locked CMD) within applyTimeout!
+      const replicaGrace = this.opts.applyTimeout === undefined ? this.opts.viewTimeout : this.opts.applyTimeout
+      const applyingInView = this.lockedQc !== null && this.lockedQc.view === this.view &&
+        this.lockedQc.seq === this.commitSeq + 1n &&
+        (this.isApplyingPrepared() || replicaGrace === null || (this.now - this._lockedPrepareAt) < replicaGrace)
+      if ((this.commitView >= this.view || applyingInView) && !this.hasStalledClientWork()) {
         this._armViewTimer(this.opts.viewTimeout)
       }
     }
@@ -1765,7 +1811,8 @@ class BftEngine {
     let applyingPrepared = false
     const p = this.activeProposal
     if (p !== null && p.prepareQc !== null) {
-      const grace = this.opts.applyTimeout ?? (this.opts.viewTimeout * 2)
+      // B5: Preserve explicit applyTimeout: null (unlimited) instead of collapsing via ??.
+      const grace = this.opts.applyTimeout === undefined ? (this.opts.viewTimeout * 2) : this.opts.applyTimeout
       const withinGrace = grace === null || (this.now - (p.prepareQcAt ?? this.now)) < grace
       if (withinGrace) {
         if (this.isApplyingPrepared()) {
@@ -1788,7 +1835,7 @@ class BftEngine {
       }
     }
     if (recentAcks >= this.quorum - 1 &&
-        this.commitView >= this.view && (p === null || applyingPrepared)) {
+        ((this.commitView >= this.view && p === null) || applyingPrepared)) {
       this._armViewTimer(this.opts.viewTimeout)
     }
     this.emitChange()

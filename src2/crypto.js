@@ -513,32 +513,30 @@ function verifyClientSyncQc(peers, quorum, cmdSeq, entryView, entryHashBuf, patc
   return syncQc.localDigest !== null && asBuffer(syncQc.localDigest).equals(expected)
 }
 
-function verifyClientReceipt(peers, quorum, cmdSeq, outcomes, syncQc, items = null) {
+function verifyClientReceipt(peers, quorum, cmdSeq, outcomes, syncQc, items) {
   try {
     if (!syncQc || typeof syncQc !== 'object') { return false }
     if (!isNonNegSeq(cmdSeq) || !isView(syncQc.entryView) || !isHash(syncQc.patchsetHash)) {
       return false
     }
+    if (!Array.isArray(items) || items.length === 0 ||
+        !items.every((item) => item instanceof Uint8Array)) {
+      return false
+    }
+    if (!isHash(syncQc.prevHash) || !isHash(syncQc.prevDigest)) { return false }
     const { nodes, pubKeys } = normalizePeers(peers)
     const q = quorum ?? defaultQuorum(nodes.length)
     if (!isSafeQuorum(pubKeys, q)) { return false }
     if (!verifySyncQc(syncQc, pubKeys, q)) { return false }
     if (syncQc.seq !== cmdSeq || syncQc.entryView > syncQc.view) { return false }
-    if (items !== null && items !== undefined) {
-      if (!Array.isArray(items) || items.length === 0 ||
-          !items.every((item) => item instanceof Uint8Array)) {
-        return false
-      }
-      if (!isHash(syncQc.prevHash) || !isHash(syncQc.prevDigest)) { return false }
-      const expectedEntry = wire.encodePayload({
-        type: 'cmd',
-        items: items.map((b) => Buffer.from(asBuffer(b))),
-      })
-      const expectedEntryHash = entryHash(
-        cmdSeq, syncQc.entryView, syncQc.prevHash, syncQc.prevDigest, expectedEntry,
-      )
-      if (!asBuffer(syncQc.entryHash).equals(expectedEntryHash)) { return false }
-    }
+    const expectedEntry = wire.encodePayload({
+      type: 'cmd',
+      items: items.map((b) => Buffer.from(asBuffer(b))),
+    })
+    const expectedEntryHash = entryHash(
+      cmdSeq, syncQc.entryView, syncQc.prevHash, syncQc.prevDigest, expectedEntry,
+    )
+    if (!asBuffer(syncQc.entryHash).equals(expectedEntryHash)) { return false }
     const canonical = outcomesToCanonicalWire(outcomes)
     if (canonical === null) { return false }
     const outHash = digestOutcomes(canonical)
@@ -566,7 +564,7 @@ function signRepairRequest(view, attempt, repairPages, secretKey, cid) {
 }
 
 function verifyRepairRequest(view, attempt, repairPages, sig, publicKey, cid) {
-  if (!isView(view) || typeof attempt !== 'string' || !Number.isSafeInteger(repairPages) || repairPages < 1) {
+  if (!isView(view) || !isAttempt(attempt) || !Number.isSafeInteger(repairPages) || repairPages < 1) {
     return false
   }
   return verifyPayload('repair_request', [view, attempt, repairPages], sig, publicKey, cid)

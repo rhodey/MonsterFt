@@ -43,6 +43,7 @@ class RepairTarget {
     this.admission = null
     this.installing = false
     this.finalizing = false // S-11: once all donor fetches finish, pure-local finalizeRepair ignores VIEW_DIFF
+    this._viewAborted = false
     this.blankDisk = false
     this.observedView = -1n
     this.active = true
@@ -69,6 +70,7 @@ class RepairTarget {
 
   checkActive = () => {
     if (!this.active) { throw this.failure ?? fail('repair is retired', Err.NODE_NOT_OPEN) }
+    if (this._viewAborted) { throw fail('repair view changed', Err.VIEW_DIFF) }
     if (Date.now() >= this.settings.deadline) {
       const err = fail('online repair deadline expired', Err.REPAIR_TIMEOUT)
       this.close(err)
@@ -127,14 +129,12 @@ class RepairTarget {
     }
     const session = this.session ?? this.admission
     if (!this.finalizing && session && this.observedView > session.view) {
-      if (this.installing) {
-        this.close(fail('repair view changed', Err.VIEW_DIFF))
-      } else {
-        // Pre-install view change: cancel in-flight requests with VIEW_DIFF so run() can re-admit seamlessly!
-        const viewErr = fail('repair view changed', Err.VIEW_DIFF)
-        for (const req of [...this.requests.values()]) { req.finish(viewErr) }
-        for (const finish of [...this.waiters]) { finish(viewErr) }
-      }
+      // B3 Option A: Cancel in-flight requests & waiters with VIEW_DIFF without closing this.active,
+      // so run() automatically retries in the new view (falling back to full DB2 rebuild if DB2 was touched).
+      if (this.installing) { this._viewAborted = true }
+      const viewErr = fail('repair view changed', Err.VIEW_DIFF)
+      for (const req of [...this.requests.values()]) { req.finish(viewErr) }
+      for (const finish of [...this.waiters]) { finish(viewErr) }
       return
     }
     if (!util.isCid(msg.cid)) { return }
@@ -537,6 +537,7 @@ class RepairTarget {
       this.checkActive()
       const remaining = maxRows === Infinity ? maxEntries : Math.min(maxEntries, maxRows - writtenCount)
       let progressed = false
+      let sawRetryable = false
       let lastErr = null
 
       for (let attempt = 0; attempt < donors.length; attempt++) {
@@ -609,6 +610,10 @@ class RepairTarget {
         } catch (err) {
           this.checkActive()
           lastErr = Err.wrapError(err)
+          if (lastErr.code === Err.VIEW_DIFF) { throw lastErr }
+          if (lastErr.code === Err.RPC_TIMEOUT || lastErr.code === Err.SEND_ERROR) {
+            sawRetryable = true
+          }
           this.node._emitSafe('warn', lastErr)
         }
       }
@@ -616,6 +621,10 @@ class RepairTarget {
       if (!progressed) {
         if (writtenCount > 0 && donePeers.size >= requiredDone) {
           break
+        }
+        if (sawRetryable) {
+          await this.wait()
+          continue
         }
         throw lastErr ?? fail('all DB1 log donors failed', Err.REPAIR_FAILED)
       }
@@ -630,40 +639,51 @@ class RepairTarget {
     db1Writer.finish()
   }
 
-  // Direct Target -> Agreeing Donor DB2 group fetch with per-group XXH3-128 verification & failover!
+  // Direct Target -> Agreeing Donor DB2 group fetch with per-group XXH3-128 verification, failover & transient retry!
   async fetchDb2Group(db2, group, donorOffset) {
     const donors = db2.groupDonors[group]
     const start = group * db2.repairPages + 1
     const count = Math.min(db2.repairPages, db2.pageCount - start + 1)
     const expectedHash = utilr.hashSlice(db2.hashes, group)
-    let lastErr = null
 
-    for (let i = 0; i < donors.length; i++) {
-      this.checkActive()
-      const donor = donors[(donorOffset + i) % donors.length]
-      try {
-        const reply = await this.requestOnce(donor, 'repair_read_db2', {
-          session: this.session, group,
-        }, this.bulkTimeout)
-        if (!utilr.sameSession(reply.session, this.session) ||
-            !utilr.isValidPageTupleList(reply.pages, start, count, db2.pageSize)) {
-          throw fail(`donor ${donor} returned invalid DB2 group ${group} pages`, Err.RPC_ILLEGAL)
-        }
-        const computed = repairGroupDigest(start, reply.pages)
-        if (!computed.equals(expectedHash)) {
-          throw fail(`donor ${donor} served corrupted DB2 group ${group} (hash mismatch)`, Err.QC_INVALID)
-        }
-        return reply.pages
-      } catch (err) {
+    while (true) {
+      let lastErr = null
+      let sawRetryable = false
+      for (let i = 0; i < donors.length; i++) {
         this.checkActive()
-        lastErr = Err.wrapError(err)
-        this.node._emitSafe('warn', lastErr)
+        const donor = donors[(donorOffset + i) % donors.length]
+        try {
+          const reply = await this.requestOnce(donor, 'repair_read_db2', {
+            session: this.session, group,
+          }, this.bulkTimeout)
+          if (!utilr.sameSession(reply.session, this.session) ||
+              !utilr.isValidPageTupleList(reply.pages, start, count, db2.pageSize)) {
+            throw fail(`donor ${donor} returned invalid DB2 group ${group} pages`, Err.RPC_ILLEGAL)
+          }
+          const computed = repairGroupDigest(start, reply.pages)
+          if (!computed.equals(expectedHash)) {
+            throw fail(`donor ${donor} served corrupted DB2 group ${group} (hash mismatch)`, Err.QC_INVALID)
+          }
+          return reply.pages
+        } catch (err) {
+          this.checkActive()
+          lastErr = Err.wrapError(err)
+          if (lastErr.code === Err.VIEW_DIFF) { throw lastErr }
+          if (lastErr.code === Err.RPC_TIMEOUT || lastErr.code === Err.SEND_ERROR) {
+            sawRetryable = true
+          }
+          this.node._emitSafe('warn', lastErr)
+        }
       }
+      if (sawRetryable) {
+        await this.wait()
+        continue
+      }
+      throw lastErr ?? fail(`all agreeing donors failed for DB2 group ${group}`, Err.REPAIR_FAILED)
     }
-    throw lastErr ?? fail(`all agreeing donors failed for DB2 group ${group}`, Err.REPAIR_FAILED)
   }
 
-  async install(inventory, manifest) {
+  async install(inventory, manifest, onDb2Touch = null) {
     const { db1Donors, db2, boundary, boundarySyncQc, scrubMeta } = manifest
     this.checkActive()
     this.installing = true
@@ -696,6 +716,7 @@ class RepairTarget {
     const fullDb2 = inventory === null ||
       inventory.pageSize !== db2.pageSize ||
       inventory.autoVacuum !== db2.autoVacuum
+    onDb2Touch?.()
     const db2Writer = openRepairWriter(paths.db2, db2, { full: fullDb2, ...options })
     this.writers.push(db2Writer)
 
@@ -737,41 +758,56 @@ class RepairTarget {
     removeRepairMarker(this.settings.databasePath)
   }
 
+  _sendCancelBestEffort(session) {
+    if (!session) { return }
+    try {
+      Promise.resolve(this.node._send(session.leader, C.encodeSignedFrame({
+        from: this.node.id,
+        type: 'repair_cancel',
+        cid: this.nextRpcCid(),
+        session,
+      }, this.node.secretKey, this.node.clusterId))).catch(noop)
+    } catch {}
+  }
+
   async run() {
     let invPromise = null
+    let db2Touched = false
     try {
-      let inventory = null
-      let manifest = null
       while (true) {
         const admission = await this.admit()
-        if (invPromise === null) { invPromise = this.localInventory() }
+        if (!db2Touched && invPromise === null) { invPromise = this.localInventory() }
         try {
-          [inventory, manifest] = await Promise.all([invPromise, this.awaitManifest(admission)])
-          break
+          const [inv, manifest] = await Promise.all([
+            db2Touched ? null : invPromise,
+            this.awaitManifest(admission),
+          ])
+          const inventory = db2Touched ? null : inv
+          await this.install(inventory, manifest, () => { db2Touched = true })
+          return { ...this.session, blankDisk: this.blankDisk }
         } catch (err) {
+          for (const writer of this.writers.splice(0)) {
+            try { writer.close() } catch (e) { this.node._emitSafe('warn', Err.wrapError(e)) }
+          }
           if (this.active && [Err.VIEW_DIFF, Err.NOT_LEADER, Err.REPAIR_FAILED].includes(err?.code)) {
+            const wasInstalling = this.installing
+            if (wasInstalling && err?.code === Err.REPAIR_FAILED) {
+              this._sendCancelBestEffort(this.session ?? this.admission)
+            }
+            this.installing = false
+            this.finalizing = false
+            this._viewAborted = false
             this.admission = null
             this.session = null
+            if (wasInstalling) { this.attempt = crypto.randomUUID() }
             await this.wait()
             continue
           }
           throw err
         }
       }
-      await this.install(inventory, manifest)
-      return { ...this.session, blankDisk: this.blankDisk }
     } catch (err) {
-      const session = this.session ?? this.admission
-      if (session !== null) {
-        try {
-          Promise.resolve(this.node._send(session.leader, C.encodeSignedFrame({
-            from: this.node.id,
-            type: 'repair_cancel',
-            cid: this.nextRpcCid(),
-            session,
-          }, this.node.secretKey, this.node.clusterId))).catch(noop)
-        } catch {}
-      }
+      this._sendCancelBestEffort(this.session ?? this.admission)
       this.close(err)
       if (invPromise !== null) { await invPromise.catch(noop) }
       throw err

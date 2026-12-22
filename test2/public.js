@@ -650,6 +650,92 @@ test('S-12, S-13, S-14: BftLog.open FD cleanup, ApplyRunner deferCommit:false on
       t.equal(repErr?.code, api.ErrorCodes.ARGUMENT_ILLEGAL, `S-14.5: repair() rejected ${label} with ARGUMENT_ILLEGAL`)
     }
     await ctxNode.close()
+
+    // 7. B10: _clientCall succeeds when _queue is full of evictable cluster_message items!
+    const prevMaxInbox = process.env.FT_MAX_INBOX
+    process.env.FT_MAX_INBOX = '4'
+    const b10Pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, path.join(dir, 'b10'), () => {}, {
+      firstEver: true, walCheckpoint: false,
+    })
+    try {
+      b10Pair.node.on('error', () => {})
+      await b10Pair.node.open()
+      // Fill _queue to maxInbox=4 with lossy cluster_message items without pumping yet.
+      b10Pair.node._pumpScheduled = true
+      for (let i = 0; i < 4; i++) {
+        b10Pair.node._queue.push({ type: 'cluster_message', msg: { type: 'heartbeat', from: 'n1', view: 0n, commitSeq: -1n } })
+      }
+      b10Pair.node._pumpScheduled = false
+      const drainP = b10Pair.node.drainCmd()
+      await drainP
+      t.pass('B10: local drainCmd() evicted cluster_message instead of failing SEND_ERROR when _queue was full')
+    } finally {
+      if (prevMaxInbox === undefined) { delete process.env.FT_MAX_INBOX }
+      else { process.env.FT_MAX_INBOX = prevMaxInbox }
+      await b10Pair.close()
+    }
+
+    // 8. B12: Stored highest_commit_qc with localDigest === null rejected on startup with REPAIR_CORRUPT/LOG_CORRUPT!
+    const b12Path = path.join(dir, 'b12')
+    const b12Pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, b12Path, () => {}, {
+      firstEver: true, walCheckpoint: false,
+    })
+    b12Pair.node.on('error', () => {})
+    await b12Pair.node.open()
+    await b12Pair.close()
+    const b12Cid = C.clusterId(C.normalizePeers(peers).pubKeys)
+    const nullDigestQc = C.buildSyncQc(0n, 1n, Buffer.alloc(16, 5), null, new Map(
+      ['n0', 'n1', 'n2'].map((id, i) => [id, C.signSyncVote(0n, 1n, Buffer.alloc(16, 5), null, kps[i].secretKey, b12Cid)]),
+    ))
+    const b12Store = new ProtocolStore(b12Path)
+    b12Store.open()
+    try {
+      b12Store.inTransaction(() => b12Store.log.saveState({ highestCommitQc: nullDigestQc }))
+    } finally {
+      b12Store.close()
+    }
+    const b12Reopen = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, b12Path, () => {}, {
+      firstEver: false, walCheckpoint: false,
+    })
+    b12Reopen.node.on('error', () => {})
+    let b12Err = null
+    try { await b12Reopen.node.open() } catch (e) { b12Err = e } finally { await b12Reopen.close() }
+    t.equal(b12Err?.code, api.ErrorCodes.REPAIR_CORRUPT, 'B12: stored highest_commit_qc missing localDigest fails open() with REPAIR_CORRUPT')
+
+    // 9. B13: _reconcileReceipts rejects out-of-order DB2 receipt WITHOUT mutating DB1 monsterft_meta!
+    const b13Path = path.join(dir, 'b13')
+    const b13Pair = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, b13Path, () => {}, {
+      firstEver: true, walCheckpoint: false,
+    })
+    b13Pair.node.on('error', () => {})
+    await b13Pair.node.open()
+    const row0 = b13Pair.node.store.log.get(0n)
+    const h1 = C.entryHash(1n, 0n, row0.entryHash, util.ZERO_HASH, Buffer.from('uncommitted-seq1'))
+    b13Pair.node.store.inTransaction(() => {
+      b13Pair.node.store.log.putEntry({
+        seq: 1n, entryView: 0n, prevHash: row0.entryHash, prevDigest: util.ZERO_HASH, entry: Buffer.from('uncommitted-seq1'), entryHash: h1,
+      })
+    })
+    b13Pair.applyProc.db.prepare(
+      'UPDATE monsterft_meta_apply SET seq = 1, entry_hash = ?, local_digest = ? WHERE id = 1',
+    ).run(h1, Buffer.alloc(16, 9))
+    await b13Pair.close()
+    const b13Reopen = makeLocalPair('n0', peers, kps[0].secretKey, () => {}, b13Path, () => {}, {
+      firstEver: false, walCheckpoint: false,
+    })
+    b13Reopen.node.on('error', () => {})
+    let b13Err = null
+    try { await b13Reopen.node.open() } catch (e) { b13Err = e } finally { await b13Reopen.close() }
+    t.equal(b13Err?.code, api.ErrorCodes.REPAIR_CORRUPT, 'B13: out-of-order DB2 receipt (seq=1 while applied_seq=-1, commitSeq=-1) rejected with REPAIR_CORRUPT')
+    const b13Check = new ProtocolStore(b13Path)
+    b13Check.open()
+    try {
+      const m = b13Check.loadMeta()
+      t.equal(m.receipt_seq, -1n, 'B13: DB1 monsterft_meta.receipt_seq was NOT mutated before rejection!')
+      t.equal(m.pending_cmd_seq, null, 'B13: DB1 monsterft_meta.pending_cmd_seq stayed null!')
+    } finally {
+      b13Check.close()
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

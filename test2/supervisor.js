@@ -11,6 +11,7 @@ import {
   TcpCluster,
   UdxRouter,
   udxClient,
+  udxServer,
   generateKeyPair,
   verifySyncQc,
   ErrorCodes,
@@ -121,11 +122,13 @@ test('supervisor: concise single-process Map localSend wiring commits append and
   try {
     await Promise.all([...nodes.values()].map((n) => n.open()))
     await nodes.get('n0').awaitLeader(true)
-    const [seq1, val1, qc1] = await nodes.get('n0').appendWithProof(Buffer.from(JSON.stringify({ k: 'a', v: '1' })))
+    const p1 = Buffer.from(JSON.stringify({ k: 'a', v: '1' }))
+    const [seq1, val1, qc1] = await nodes.get('n0').appendWithProof(p1)
     const [seq2, val2] = await nodes.get('n2').append(Buffer.from(JSON.stringify({ k: 'b', v: '2' })))
     t.equal(seq1, 1n, 'single-process localSend leader append committed at seq 1')
     t.equal(val1, 'a:1', 'leader append value matches')
-    t.equal(verifySyncQc(peers, 3, seq1, [{ status: 'fulfilled', value: val1 }], qc1), true, 'off-host SyncQC verified')
+    t.equal(verifySyncQc(peers, 3, seq1, [{ status: 'fulfilled', value: val1 }], qc1, [p1]), true, 'off-host SyncQC verified')
+    t.equal(verifySyncQc(peers, 3, seq1, [{ status: 'fulfilled', value: val1 }], qc1), false, 'P3: verifySyncQc requires items')
     t.equal(seq2, 2n, 'forwarded replica append committed at seq 2')
     t.equal(val2, 'b:2', 'forwarded value matches')
   } finally {
@@ -687,4 +690,143 @@ test('supervisor: UdxRouter partial ready, option validation, and v1 permanent s
     closeErr = err
   }
   t.equal(closeErr?.code, ErrorCodes.SUPERVISOR_ERROR, 'v1 lesson: close() also surfaces failed cleanup SUPERVISOR_ERROR')
+})
+
+test('supervisor: B3a (supervise repair throw -> sup_fatal), B5c (applyTimeout: null & sup_hello sync), B7 (post-open sup_repair_aborted), B8 (node.isStopped), B14 (udxServer default errCb)', async (t) => {
+  // 1. B5c: Supervisor accepts applyTimeout: null AND adopts node's applyTimeout via sup_hello when omitted!
+  const nullSup = new Supervisor(async () => {}, { applyTimeout: null })
+  t.equal(nullSup.applyTimeout, null, 'B5c: Supervisor accepts applyTimeout: null')
+
+  let seenRunApplyTimeout = undefined
+  let adoptSup = null
+  adoptSup = new Supervisor(async (attempt) => {
+    const local = new UdxRouter(['node', 'apply'])
+    local.on('error', () => {})
+    local.on('message', (from, frame) => adoptSup.onReceive(frame, from))
+    await local.open()
+    const cfgPath = path.join(local.directory, `adopt-${attempt}.json`)
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      superNodePath: local.paths.node,
+      superApplyPath: local.paths.apply,
+      heartbeatInterval: 100,
+      mode: 'ok',
+      applyTimeout: 12_345,
+    }))
+    return {
+      localSend: (to, frame) => local.send(to, frame),
+      children: {
+        node: { file: MOCK_CHILD_FILE, args: [cfgPath] },
+        apply: { file: MOCK_CHILD_FILE, args: [cfgPath] },
+      },
+      ready: (roles) => local.ready(roles),
+      failed: local.failed,
+      stop: () => local.stop(),
+      cleanup: () => local.close(),
+    }
+  }, { restartDelay: 20, startupTimeout: 5_000, heartbeatInterval: 100 })
+  adoptSup.on('error', () => {})
+  try {
+    await adoptSup.open()
+    seenRunApplyTimeout = adoptSup._run?.applyTimeout
+    t.equal(seenRunApplyTimeout, 12_345, 'B5c: Supervisor adopted MonsterNode applyTimeout (12_345) from sup_hello!')
+  } finally {
+    await adoptSup.close()
+  }
+
+  // 2. B7: Post-open sup_repair_aborted sets isStopped === true BEFORE emitting 'error', then emits 'close' with isClosed === true!
+  let abortSup = null
+  const abortEvents = []
+  let closedCount = 0
+  abortSup = new Supervisor(async (attempt) => {
+    const local = new UdxRouter(['node', 'apply'])
+    local.on('error', () => {})
+    local.on('message', (from, frame) => abortSup.onReceive(frame, from))
+    await local.open()
+    const cfgPath = path.join(local.directory, `abort-${attempt}.json`)
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      superNodePath: local.paths.node,
+      superApplyPath: local.paths.apply,
+      heartbeatInterval: 100,
+      mode: attempt === 1 ? 'open_then_need_repair' : 'abort_repair',
+    }))
+    return {
+      localSend: (to, frame) => local.send(to, frame),
+      children: {
+        node: { file: MOCK_CHILD_FILE, args: [cfgPath] },
+        apply: { file: MOCK_CHILD_FILE, args: [cfgPath] },
+      },
+      ready: (roles) => local.ready(roles),
+      failed: local.failed,
+      stop: () => local.stop(),
+      cleanup: () => local.close(),
+    }
+  }, { restartDelay: 20, startupTimeout: 5_000, heartbeatInterval: 100 })
+  abortSup.on('error', (err) => {
+    abortEvents.push({ message: err.message, isStoppedInHandler: abortSup.isStopped })
+  })
+  const closeP = new Promise((resolve) => abortSup.on('close', () => { closedCount++; resolve() }))
+  try {
+    await abortSup.open()
+    await Promise.race([closeP, sleep(5_000)])
+    t.equal(closedCount, 1, 'B7: post-open sup_repair_aborted emitted close event')
+    t.equal(abortSup.isStopped, true, 'B7: supervisor.isStopped is true')
+    t.equal(abortSup.isClosed, true, 'B7: supervisor.isClosed is true')
+    const abortEv = abortEvents.find((e) => /declined/.test(e.message))
+    t.equal(abortEv?.isStoppedInHandler, true, 'B7: supervisor.isStopped was ALREADY true inside error handler for sup_repair_aborted!')
+  } finally {
+    await abortSup.close()
+  }
+
+  // 3. B3a + B8: MonsterNode.isStopped flips cleanly AND supervise() repair failure sends sup_fatal & stops heartbeat timer!
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mft2-b3a-b8-'))
+  try {
+    const peers = {}
+    const kps = []
+    for (let i = 0; i < 4; i++) {
+      const kp = generateKeyPair(Buffer.alloc(32, i + 181))
+      peers[`n${i}`] = kp.publicKey
+      kps.push(kp)
+    }
+    const superSent = []
+    const node = new MonsterNode('n0', peers, kps[0].secretKey, () => {}, (to, frame) => {
+      if (to === 'super') {
+        const msg = wire.decodeFrame(frame)
+        superSent.push(msg)
+        if (msg.type === 'sup_hello') {
+          setImmediate(() => node.onReceive(wire.encodeFrame({
+            type: 'sup_repair',
+            reason: { message: 'corrupt', code: ErrorCodes.REPAIR_OUTSIDE, sqlCode: null },
+          }), 'super'))
+        }
+      }
+    }, path.join(dir, 'n0'), {
+      supervised: true,
+      supervisorHeartbeatInterval: 80,
+      beforeRepair: async () => { throw new Error('boom-in-beforeRepair') },
+    })
+    node.on('error', () => {})
+    t.equal(node.isStopped, false, 'B8: fresh MonsterNode.isStopped is false')
+    let supErr = null
+    try { await node.supervise() } catch (e) { supErr = e }
+    t.equal(supErr?.message, 'boom-in-beforeRepair', 'B3a: supervise() propagated prepareAutoRepair() throw')
+    t.equal(node.isStopped, true, 'B8 + B3a: MonsterNode.isStopped flipped to true on supervise() repair throw')
+    t.equal(node._supHbTimer, null, 'B3a: _supHbTimer stopped on supervise() repair throw (cannot keep heartbeating Supervisor!)')
+    t.equal(superSent.some((m) => m.type === 'sup_fatal'), true, 'B3a: sent sup_fatal to super when repair threw!')
+    await node.close()
+
+    // 4. B14: udxServer works cleanly when optional errCb is omitted!
+    const sockPath = path.join(dir, 'b14.sock')
+    let accepted = false
+    const srv = await udxServer(sockPath, (conn) => {
+      accepted = true
+      conn.destroy()
+    })
+    const cli = await udxClient(sockPath)
+    await waitUntil(() => accepted, 2_000)
+    t.equal(accepted, true, 'B14: udxServer accepted connection with omitted errCb without TypeError')
+    cli.destroy()
+    await new Promise((r) => srv.close(() => r()))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

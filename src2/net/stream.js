@@ -245,7 +245,8 @@ class FrameSocket extends Duplex {
   }
 }
 
-function listenFrames(address, onConnection, errCb, opts = {}) {
+function listenFrames(address, onConnection, errCb = noop, opts = {}) {
+  if (typeof errCb !== 'function') { errCb = noop }
   frameOptions(opts)
   const isTcp = Boolean(address && typeof address === 'object' && !('path' in address))
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {

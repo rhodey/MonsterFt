@@ -72,6 +72,9 @@ class MonsterEngine extends BftEngine {
     if (this.commitQc !== null && this.commitQc.localDigest === null) {
       throw failure('stored commit_qc missing localDigest', Err.LOG_CORRUPT)
     }
+    if (this.highestSeenCommitQc !== null && this.highestSeenCommitQc.localDigest === null) {
+      throw failure('stored highest_commit_qc missing localDigest', Err.LOG_CORRUPT)
+    }
 
     const meta = this.store.loadMeta()
     // F-05: Enforce cross-table invariant applied_seq <= commit_seq on startup.
@@ -276,7 +279,7 @@ class MonsterEngine extends BftEngine {
     if (this.isApplyingPrepared()) { return false }
     if (this.lockedQc !== null && this.lockedQc.view === this.view &&
         this.lockedQc.seq === this.commitSeq + 1n) {
-      const grace = this.opts.applyTimeout ?? this.opts.viewTimeout
+      const grace = this.opts.applyTimeout === undefined ? this.opts.viewTimeout : this.opts.applyTimeout
       if (grace === null || (this.now - this._lockedPrepareAt) < grace) {
         return false
       }

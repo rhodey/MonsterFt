@@ -735,9 +735,8 @@ class MonsterApply extends EventEmitter {
       }
       if (msg.type === 'apply_rollback') {
         this._runner.rollbackStaged()
-        if (cid !== undefined) {
-          this._send('node', { type: 'apply_rollback_ack', cid })
-        }
+        const pageCount = this._runner.isOpen ? this._runner.pageCount() : 0
+        this._send('node', { type: 'apply_rollback_ack', cid, pageCount })
         return
       }
       if (msg.type === 'repair_pin_db2') {

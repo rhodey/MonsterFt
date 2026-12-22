@@ -1455,3 +1455,96 @@ test('bft view-change: C-1 viewTimer freeze blocked, C-3 immutable TimeoutVote, 
   }
   t.end()
 })
+
+test('bft view change: B1 unlocking lockedQc via higher-view bestQc advances & persists lockedQc cleanly (no permanent deadlock)', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 300, retryMs: 25 })
+  try {
+    c.start()
+    const n0 = c.instances.get('n0')
+    const n1 = c.instances.get('n1')
+    const n2 = c.instances.get('n2')
+    const n3 = c.instances.get('n3')
+    const pred0 = n0.store.log.get(0n)
+
+    // Construct two distinct verified PrepareQCs at seq=1:
+    //   pqc0A in view 0 (held by n1 & n2 as lockedQc with entryA in bft_log[1])
+    //   pqc2B in view 2 (outranks pqc0A, carried in TimeoutQC(2) when n3 proposes B in view 3!)
+    const entryA = Buffer.from('fork-A')
+    const hashA = C.entryHash(1n, 0n, pred0.entryHash, util.ZERO_HASH, entryA)
+    const pqc0A = C.buildPrepareQc(0n, 1n, pred0.entryHash, util.ZERO_HASH, hashA, new Map(
+      ['n0', 'n1', 'n2'].map((id) => [id, C.signPrepareVote(0n, 1n, pred0.entryHash, util.ZERO_HASH, hashA, c.secrets.get(id), c.cid)]),
+    ))
+
+    const entryB = Buffer.from('fork-B')
+    const hashB = C.entryHash(1n, 2n, pred0.entryHash, util.ZERO_HASH, entryB)
+    const pqc2B = C.buildPrepareQc(2n, 1n, pred0.entryHash, util.ZERO_HASH, hashB, new Map(
+      ['n0', 'n2', 'n3'].map((id) => [id, C.signPrepareVote(2n, 1n, pred0.entryHash, util.ZERO_HASH, hashB, c.secrets.get(id), c.cid)]),
+    ))
+
+    // Put n1 & n2 in view 3 locked on pqc0A with entryA in bft_log[1], and isolate n0 so only {n1, n2, n3} are online!
+    const tqc2 = C.buildTimeoutQc(2n, [
+      ['n0', C.highQcRef(pqc2B), C.signTimeoutVote(2n, pqc2B, c.secrets.get('n0'), c.cid)],
+      ['n2', C.highQcRef(pqc2B), C.signTimeoutVote(2n, pqc2B, c.secrets.get('n2'), c.cid)],
+      ['n3', C.highQcRef(pqc2B), C.signTimeoutVote(2n, pqc2B, c.secrets.get('n3'), c.cid)],
+    ], pqc2B)
+
+    c.isolated.add('n0')
+    for (const inst of [n1, n2]) {
+      inst.store.inTransaction(() => inst.executor.run(c.now, () => {
+        inst.store.log.putEntry({
+          seq: 1n, entryView: 0n, prevHash: pred0.entryHash, prevDigest: util.ZERO_HASH, entry: entryA, entryHash: hashA,
+        })
+        inst.engine.lockedQc = pqc0A
+        inst.store.log.saveState({ lockedQc: pqc0A })
+      }))
+    }
+    // Also give leader n3 stale lockedQc=pqc0A so leader-side _proposeSlot unlock is exercised too!
+    n3.store.inTransaction(() => n3.executor.run(c.now, () => {
+      n3.store.log.putEntry({
+        seq: 1n, entryView: 0n, prevHash: pred0.entryHash, prevDigest: util.ZERO_HASH, entry: entryA, entryHash: hashA,
+      })
+      n3.engine.lockedQc = pqc0A
+      n3.store.log.saveState({ lockedQc: pqc0A })
+      n3.engine._enterView(3n, tqc2, { entryView: 2n, entry: entryB })
+    }))
+
+    // Let n3 propose (3, 1, B) and deliver Propose to n1 & n2, while dropping prepare_vote so PrepareQC(3) NEVER forms!
+    c.queue.length = 0
+    for (const inst of [n1, n2]) {
+      inst.store.inTransaction(() => inst.executor.run(c.now, () => {
+        inst.engine.onMessage({
+          type: 'propose', from: 'n3', view: 3n, seq: 1n, entryView: 2n,
+          prevHash: pred0.entryHash, prevDigest: util.ZERO_HASH,
+          entry: entryB, entryHash: hashB, parentQc: pred0.seq === 0n ? n0.engine.commitQc : null,
+          newView: tqc2, lockQc: null,
+        })
+      }))
+    }
+
+    // B1 invariant: ALL THREE nodes (leader n3 + replicas n1, n2) atomically advanced lockedQc to pqc2B matching bft_log[1]!
+    for (const inst of [n1, n2, n3]) {
+      t.equal(inst.engine.lockedQc.view, 2n, `B1: ${inst.id} advanced in-memory lockedQc to pqc2B (view 2)`)
+      t.equal(inst.store.log.state.lockedQc.view, 2n, `B1: ${inst.id} persisted lockedQc=pqc2B to DB1`)
+      t.equal(inst.store.log.get(1n).entryHash.equals(hashB), true, `B1: ${inst.id} bft_log[1] matches lockedQc.entryHash`)
+    }
+
+    // Isolate n3 just long enough for view 3 to time out before PrepareQC(3) forms, then reconnect n3!
+    // Survivors {n1, n2, n3} MUST form TimeoutQC(3) (with ZERO withheld-highEntry rejections!), advance to view >= 4, and commit B!
+    c.queue.length = 0
+    c.isolated.add('n3')
+    c.stepAll(350)
+    c.isolated.delete('n3')
+    for (let step = 0; step < 30; step++) { c.stepAll(60) }
+
+    for (const inst of [n1, n2, n3]) {
+      const withheldWarns = inst.events.filter((e) => e.type === 'warn' && /withheld highEntry/.test(e.payload?.message ?? '')).length
+      t.equal(withheldWarns, 0, `B1: ${inst.id} had ZERO withheld-highEntry rejections`)
+      t.ok(inst.engine.view >= 4n, `B1: ${inst.id} rotated cleanly past view 3 to view ${inst.engine.view}`)
+      t.ok(inst.engine.commitSeq >= 1n, `B1: ${inst.id} committed locked slot 1 (commitSeq=${inst.engine.commitSeq})`)
+      t.equal(inst.store.log.get(1n).entryHash.equals(hashB), true, `B1: ${inst.id} committed fork-B safely`)
+    }
+  } finally {
+    c.close()
+  }
+  t.end()
+})

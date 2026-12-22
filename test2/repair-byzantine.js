@@ -1076,3 +1076,159 @@ test('repair-byzantine: C-3 spoofed repair_installed(blankDisk:true) ignored, P-
     await cs01.closeAll()
   }
 })
+
+test('repair-byzantine: B3 (mid-install VIEW_DIFF retry + transient bulk timeout retry), B4 (short/retired attempt), and B6 (multi-target pendingRepairStalls)', async (t) => {
+  if (!DBPAGE_OK) {
+    t.pass('SKIP: sqlite_dbpage not enabled on host Node (run npm run test2nix)')
+    return
+  }
+
+  // --- 1. B4: Short attempt ("x") AND replayed retired attempt MUST NOT stall or depose honest leader! ---
+  const cb4 = makeByzantineRepairCluster(4, { viewTimeout: 300, rpcTimeout: 100 })
+  try {
+    await cb4.openAll()
+    const n0 = cb4.nodes.get('n0')
+    await n0.awaitLeader(true)
+    await n0.append(Buffer.from(JSON.stringify({ k: 1, v: 'b4-ok' })))
+    t.equal(await waitUntil(() => [...cb4.nodes.values()].every((n) => n.engine.appliedSeq === 1n)), true, 'B4: synced seq 1')
+
+    const replicaWarns = []
+    for (const id of ['n1', 'n2', 'n3']) {
+      cb4.nodes.get(id).on('warn', (e) => { if (e.code === Err.RPC_ILLEGAL) { replicaWarns.push([id, e.message]) } })
+    }
+    const errReplies = []
+    cb4.setIntercept((from, to, msg) => {
+      if (from === 'n0' && to === 'n3' && msg.type === 'repair_err') { errReplies.push(msg) }
+      return true
+    })
+
+    // Part A: Short attempt="x" signed by n3 -> leader MUST reject immediately without admitting!
+    const shortSig = C.signRepairRequest(0n, 'x', 4, cb4.keys.get('n3').secretKey, cb4.cid)
+    n0.onReceive(C.encodeSignedFrame({
+      type: 'repair_request', from: 'n3', cid: 11n, view: 0n, attempt: 'x', repairPages: 4, sig: shortSig,
+    }, cb4.keys.get('n3').secretKey, cb4.cid))
+
+    // Part B: Valid 32-char attempt that is already in leader's retiredAttempts -> leader MUST reject with REPAIR_FAILED!
+    const retiredAtt = 'r'.repeat(36)
+    const utilr = await import('../src2/repair/utilr.js')
+    n0.engine.retiredAttempts.add(utilr.attemptKey({ target: 'n3', attempt: retiredAtt, leader: 'n0', view: 0n }))
+    const retSig = C.signRepairRequest(0n, retiredAtt, 4, cb4.keys.get('n3').secretKey, cb4.cid)
+    n0.onReceive(C.encodeSignedFrame({
+      type: 'repair_request', from: 'n3', cid: 12n, view: 0n, attempt: retiredAtt, repairPages: 4, sig: retSig,
+    }, cb4.keys.get('n3').secretKey, cb4.cid))
+
+    await sleep(400)
+    t.equal(n0.view, 0n, 'B4: honest leader stayed in view 0 (NOT deposed by short or retired attempt!)')
+    t.equal(n0.engine.donor, null, 'B4: leader did not admit short or retired attempt into donor')
+    t.equal(replicaWarns.length, 0, 'B4: zero replica RPC_ILLEGAL warnings from invalid RepairBegin')
+    t.equal(errReplies.some((m) => m.cid === 11n && m.error?.code === Err.SIG_INVALID), true, 'B4: short attempt rejected at signature verification')
+    t.equal(errReplies.some((m) => m.cid === 12n && m.error?.code === Err.REPAIR_FAILED), true, 'B4: retired attempt rejected cleanly with REPAIR_FAILED')
+
+    // --- 2. B6: Multi-target pendingRepairStalls while localRepair active MUST NOT depose leader on release! ---
+    const n1 = cb4.nodes.get('n1')
+    const fakeActiveSession = { target: 'n2', attempt: 'a'.repeat(36), leader: 'n0', view: 0n, seq: 1n, hash: Buffer.alloc(16, 1) }
+    n1.engine.localRepair = {
+      session: fakeActiveSession,
+      pages: 4,
+      receipt: null,
+      scrubMeta: null,
+      boundarySyncQc: null,
+      blocked: false,
+      report: null,
+      reportReadyAt: null,
+      reportCids: new Set(),
+      reportAcked: false,
+      reportAckedAt: null,
+      statusStalled: false,
+      timer: null,
+    }
+    const attB = 'b'.repeat(36)
+    const sigB = C.signRepairRequest(0n, attB, 4, cb4.keys.get('n3').secretKey, cb4.cid)
+    n1.onReceive(C.encodeSignedFrame({
+      type: 'repair_request', from: 'n3', cid: 99n, view: 0n, attempt: attB, repairPages: 4, sig: sigB, escalate: true,
+    }, cb4.keys.get('n3').secretKey, cb4.cid))
+    await sleep(40)
+    t.equal(n1.engine.pendingRepairStalls.has('n3'), false, 'B6: replica did NOT record stale pendingRepairStalls for target B while target A localRepair was active!')
+    n1.engine._releaseLocal(fakeActiveSession)
+    t.equal(n1.engine.pendingRepairStalls.size, 0, 'B6: pendingRepairStalls cleared on _releaseLocal')
+  } finally {
+    await cb4.closeAll()
+  }
+
+  // --- 3. B3: Mid-install VIEW_DIFF retries automatically (falling back to full DB2) + transient bulk drop retries! ---
+  const cb3 = makeByzantineRepairCluster(4, { viewTimeout: 300, rpcTimeout: 60, repairPages: 1 })
+  try {
+    await cb3.openAll()
+    const leader = cb3.nodes.get('n0')
+    await leader.awaitLeader(true)
+    for (let k = 1; k <= 8; k++) {
+      await leader.append(Buffer.from(JSON.stringify({ k, v: `b3-row-${k}-${'Z'.repeat(600)}` })))
+    }
+    t.equal(await waitUntil(() => [...cb3.nodes.values()].every((n) => n.engine.appliedSeq === 8n)), true, 'B3: all 4 synced seq 8')
+
+    // Keep DB2 on disk (partial repair) and flip 1 byte so DB2 install actually runs, then trigger:
+    //   (a) mid-install VIEW_DIFF after the 1st DB2 group read (by voluntarily advancing n0 view 0 -> 1!)
+    //   (b) 1 transient dropped repair_read_db1_log AND 1 dropped repair_read_db2 on EVERY donor in view 1 (bulk retry!)
+    const oldN3 = cb3.nodes.get('n3')
+    const n3Base = oldN3.databasePath
+    cb3.applies.get('n3').db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+    await cb3.closeNode('n3')
+    const n3Db2 = databasePaths(n3Base).db2
+    const raw = fs.readFileSync(n3Db2)
+    const off = raw.indexOf(Buffer.from('b3-row-1-ZZZZ'))
+    const fd = fs.openSync(n3Db2, 'r+')
+    try { fs.writeSync(fd, Buffer.from([raw[off + 5] ^ 0xff]), 0, 1, off + 5); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+
+    let triggeredViewDiffMidInstall = false
+    const droppedDb1Once = new Set()
+    const droppedDb2Once = new Set()
+    cb3.setIntercept((from, to, msg) => {
+      // (a) Right as target fetches DB2 group in view 0, advance cluster view 0 -> 1 so VIEW_DIFF aborts mid-install!
+      if (!triggeredViewDiffMidInstall && from === 'n3' && msg.type === 'repair_read_db2' && msg.session?.view === 0n) {
+        triggeredViewDiffMidInstall = true
+        setImmediate(() => {
+          const n0 = cb3.nodes.get('n0')
+          if (n0?.isOpen && n0.view === 0n) {
+            n0.store.inTransaction(() => n0.executor.run(n0._nextTimems(), () => n0.engine._executeExileAdvance()))
+          }
+        })
+        return true
+      }
+      // (b) On the retried view >= 1 install, drop the FIRST DB1 read and FIRST DB2 read across ALL donors once!
+      if (from === 'n3' && msg.session?.view >= 1n) {
+        if (msg.type === 'repair_read_db1_log' && !droppedDb1Once.has(to)) {
+          droppedDb1Once.add(to)
+          return false
+        }
+        if (msg.type === 'repair_read_db2' && !droppedDb2Once.has(to)) {
+          droppedDb2Once.add(to)
+          return false
+        }
+      }
+      return true
+    })
+
+    const repairedN3 = cb3.createNode('n3', false)
+    await repairedN3.repair({
+      id: 'n3',
+      reason: new Err.ErrorWithCode('bitflip', Err.REPAIR_OUTSIDE),
+      databasePath: n3Base,
+      repairPages: 1,
+      repairTimeout: 12_000,
+      rpcTimeout: 60,
+      deadline: Date.now() + 12_000,
+    })
+    cb3.setIntercept(null)
+
+    t.equal(triggeredViewDiffMidInstall, true, 'B3c: triggered mid-install VIEW_DIFF after DB2 partial write began')
+    t.ok(droppedDb1Once.size >= 2, `B3b: dropped initial DB1 log read across ${droppedDb1Once.size} donors (retried cleanly!)`)
+    t.ok(droppedDb2Once.size >= 2, `B3b: dropped initial DB2 group read across ${droppedDb2Once.size} donors (retried cleanly!)`)
+
+    await repairedN3.open()
+    const rows = cb3.applies.get('n3').db.prepare('SELECT k, v FROM t ORDER BY k').all().map((r) => ({ k: Number(r.k), v: r.v }))
+    t.equal(rows.length, 8, 'B3: mid-install VIEW_DIFF retry (fullDb2 fallback) + transient bulk retries recovered all 8 rows cleanly!')
+    t.equal(rows[0].v.startsWith('b3-row-1-ZZZZ'), true, 'B3: corrupted row 1 restored identically!')
+  } finally {
+    await cb3.closeAll()
+  }
+})

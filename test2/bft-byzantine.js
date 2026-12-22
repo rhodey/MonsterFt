@@ -381,3 +381,57 @@ test('bft byzantine: C-1 _onHeartbeat rejects commitSeq=-1 with forged 0-sig com
   }
   t.end()
 })
+
+test('bft byzantine: B9 stale high-view futureTimeouts cleared on SyncQC participation and TTL expiry', (t) => {
+  const c = createBftCluster(4, { viewTimeout: 300 })
+  try {
+    c.start()
+    const n0 = c.instances.get('n0')
+    const n1 = c.instances.get('n1')
+    const n2 = c.instances.get('n2')
+    const n3 = c.instances.get('n3')
+
+    // 1. Faulty n3 sends a one-off Timeout(view = 2^50) to n1, then repairs and signs a committed SyncQC in view 0!
+    const hugeView = 1n << 50n
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({
+        type: 'timeout', from: 'n3', view: hugeView, highQc: null, highEntry: null,
+        sig: C.signTimeoutVote(hugeView, null, c.secrets.get('n3'), c.cid),
+      })
+    }))
+    t.equal(n1.engine.futureTimeouts.has('n3'), true, 'B9: n1 buffered n3 high-view timeout initially')
+
+    // Isolate n2 briefly so n3 MUST participate in Q=3 SyncQC(view = 0, seq = 1) -> n1 clears n3's ghost futureTimeout!
+    c.isolated.add('n2')
+    n0.store.inTransaction(() => n0.executor.run(c.now, () => n0.engine.proposeEntry(Buffer.from('b9-entry'))))
+    c.stepAll(20)
+    c.isolated.delete('n2')
+    t.equal(n1.engine.commitSeq, 1n, 'B9: seq 1 committed across cluster with n3 signing SyncQC')
+    t.equal(n1.engine.futureTimeouts.has('n3'), false, 'B9: SyncQC participation cleared n3 stale ghost futureTimeout!')
+
+    // 2. Also verify TTL expiry even when n3 stays offline and never signs another SyncQC:
+    n1.store.inTransaction(() => n1.executor.run(c.now, () => {
+      n1.engine.onMessage({
+        type: 'timeout', from: 'n3', view: hugeView, highQc: null, highEntry: null,
+        sig: C.signTimeoutVote(hugeView, null, c.secrets.get('n3'), c.cid),
+      })
+    }))
+    t.equal(n1.engine.futureTimeouts.has('n3'), true, 'B9-TTL: buffered n3 future timeout')
+    // Advance clock past futureTtl (max(4 * 300, 10_000) = 10_000 ms) and have ONE peer (n2) send Timeout(5n) ->
+    // n3's expired ghost entry MUST NOT combine with n2 to trigger Bracha amplification on N=4 (ampThreshold=2)!
+    const later = c.now + 11_000
+    n1.store.inTransaction(() => n1.executor.run(later, () => {
+      n1.engine.onMessage({
+        type: 'timeout', from: 'n2', view: 5n, highQc: null, highEntry: null,
+        sig: C.signTimeoutVote(5n, null, c.secrets.get('n2'), c.cid),
+      })
+    }))
+    t.equal(n1.engine.view, 0n, 'B9-TTL: expired ghost futureTimeout from n3 did NOT Bracha-amplify with 1 peer n2!')
+    t.equal(n1.engine.futureTimeouts.has('n3'), false, 'B9-TTL: pruned expired n3 futureTimeout entry')
+    void n2
+    void n3
+  } finally {
+    c.close()
+  }
+  t.end()
+})

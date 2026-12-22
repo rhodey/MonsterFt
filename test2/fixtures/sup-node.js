@@ -197,7 +197,12 @@ async function main() {
     })
   }
 
-  node.supervise()
+  node.supervise().catch((err) => {
+    if (cfg.logPath) {
+      try { fs.appendFileSync(cfg.logPath, JSON.stringify({ event: 'supervise_error', code: err?.code ?? null, message: err?.message ?? String(err) }) + '\n') } catch {}
+    }
+    exitSoon(1)
+  })
 }
 
 main().catch((err) => {
