@@ -217,14 +217,14 @@ impl Cluster {
             let send: SendFrame =
                 Box::new(move |_, frame| to_gate.on_receive(frame, Some(role.as_str())));
             let protocol = engine::Options {
-                election_timeout: 3_000,
-                append_timeout: 8_000,
+                election_timeout: Duration::from_secs(3),
+                append_timeout: Duration::from_secs(8),
                 keep: None,
                 scrub: None,
-                repair: RepairOptions {
+                repair: Some(RepairOptions {
                     pages: self.pages,
-                    timeout: 30_000,
-                },
+                    timeout: Duration::from_secs(30),
+                }),
                 ..Default::default()
             };
             let proc = Proc::new(

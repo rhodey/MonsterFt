@@ -341,7 +341,7 @@ impl Engine {
         let pin_cid = self.next_local_cid();
         let timer = if session.leader != self.id {
             Some(ctx.executor.after(
-                self.opts.repair.timeout,
+                self.opts.repair_timeout_ms(),
                 Task::Repair(RepairTask::ExpireLocal(session.clone())),
                 0,
             )?)
@@ -917,7 +917,7 @@ impl Engine {
         if term != self.term {
             return Err(Error::new(Code::TermDiff, "repair leader term changed"));
         }
-        if self.opts.repair.pages == 0 {
+        if self.opts.repair_pages() == 0 {
             return Err(failed("online repair is disabled"));
         }
         if self.quorum >= self.nodes.len() {
@@ -940,7 +940,7 @@ impl Engine {
         if self.repair.retired.contains(&session.key()) {
             return Err(failed("repair attempt is already retired"));
         }
-        if pages > self.opts.repair.pages {
+        if pages > self.opts.repair_pages() {
             return Err(Error::new(
                 Code::RpcIllegal,
                 "repair group size exceeds local limit",
@@ -949,7 +949,7 @@ impl Engine {
         self.repair.next = None;
         self.hold_replication(ctx, from);
         let timer = ctx.executor.after(
-            self.opts.repair.timeout,
+            self.opts.repair_timeout_ms(),
             Task::Repair(RepairTask::Expire(session.clone())),
             0,
         )?;
@@ -1313,7 +1313,7 @@ impl Engine {
                     self.repair.followers.remove(&to);
                 } else {
                     let delay = release.delay;
-                    release.delay = delay.saturating_mul(2).min(self.opts.election_timeout);
+                    release.delay = delay.saturating_mul(2).min(self.opts.election_timeout_ms());
                     release.timer = Some(ctx.executor.after(
                         delay,
                         Task::Repair(RepairTask::Release(to)),

@@ -2,37 +2,37 @@
 use super::pages::ImageInfo;
 use crate::{
     Value,
+    engine::duration_ms,
     error::{Code, Error, Result},
     protocol::Hash,
     storage::Receipt,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RepairOptions {
     pub pages: u32,
-    pub timeout: u64,
+    pub timeout: Duration,
 }
 impl Default for RepairOptions {
     fn default() -> Self {
         Self {
             pages: 1_024,
-            timeout: 3_600_000,
+            timeout: Duration::from_secs(3_600),
         }
     }
 }
 impl RepairOptions {
     pub fn validate(&self) -> Result<()> {
-        if self.pages > 0xffff_fffe
-            || self.timeout > i64::MAX as u64
-            || (self.pages == 0) != (self.timeout == 0)
-        {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "repairPages and repairTimeout must both be positive or both zero",
-            ));
+        const MESSAGE: &str = "repairPages and repairTimeout must both be positive or both zero";
+        if self.pages == 0 && self.timeout.is_zero() {
+            return Ok(());
         }
+        if self.pages == 0 || self.pages > 0xffff_fffe {
+            return Err(Error::new(Code::ArgumentIllegal, MESSAGE));
+        }
+        duration_ms(self.timeout, 1, MESSAGE)?;
         Ok(())
     }
 }

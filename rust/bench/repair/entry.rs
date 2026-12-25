@@ -1014,14 +1014,18 @@ async fn run_child(role: &str, args: &[String]) -> Result<()> {
         };
         let mut options = ProcOptions::default();
         if args[5] != "default" {
-            options.protocol.repair.timeout = args[5]
+            let ms = args[5]
                 .parse()
                 .map_err(|_| error("invalid repair timeout"))?;
+            if let Some(repair) = options.protocol.repair.as_mut() {
+                repair.timeout = Duration::from_millis(ms);
+            }
         }
         if args[6] != "default" {
-            options.protocol.append_timeout = args[6]
+            let ms = args[6]
                 .parse()
                 .map_err(|_| error("invalid append timeout"))?;
+            options.protocol.append_timeout = Duration::from_millis(ms);
         }
         let proc = Proc::new(
             proc_role,

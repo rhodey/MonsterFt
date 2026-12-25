@@ -118,7 +118,7 @@ impl Node {
                 local_timeout: Duration::from_secs(10),
                 ..Default::default()
             };
-            opts.protocol.election_timeout = 60_000;
+            opts.protocol.election_timeout = Duration::from_secs(60);
             let proc = Proc::new(role, "a", ids.clone(), send, base, opts).unwrap();
             let capture = errors.clone();
             proc.diagnostics.on_error(move |error| {

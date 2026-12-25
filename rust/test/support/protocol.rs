@@ -302,7 +302,7 @@ impl Protocol {
         self.input(Input::Tick)
     }
     pub fn elect(&mut self) -> Outputs {
-        self.tick(self.clock + self.options.election_timeout * 2);
+        self.tick(self.clock + (self.options.election_timeout.as_millis() as u64) * 2);
         let term = self.status.as_ref().unwrap().term;
         let peers: Vec<_> = self
             .nodes

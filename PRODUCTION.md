@@ -10,20 +10,20 @@ Each node stores two SQLite database types: **DB1** (three copies, one per `Proc
 // Rust configuration (monsterft::{proc, engine, gate, repair, supervisor})
 // All values below match the library defaults for a 100 GiB DB2 baseline.
 let mut proc_opts = monsterft::proc::Options::default();
-proc_opts.protocol.election_timeout = 1_500; // rpc_timeout = 0.3x, retryms = 0.1x
-proc_opts.protocol.append_timeout = 3_000;   // tolerate brief failovers/stalls without spurious client timeouts
+proc_opts.protocol.election_timeout = Duration::from_millis(1_500); // rpc_timeout = 0.3x, retryms = 0.1x
+proc_opts.protocol.append_timeout = Duration::from_millis(3_000);   // tolerate brief failovers/stalls without spurious client timeouts
 proc_opts.protocol.keep = Some(monsterft::engine::Retention {
     target: 400_000,                         // 33.3 min of Raft log at 200 entries/s (~11.2 GiB across 3 Procs)
     trigger: 410_000,                        // prune 10,000 entries every ~50 s (0.02% of batches — outside p99)
 });
 proc_opts.protocol.scrub = Some(monsterft::engine::Scrub {
     pages: 4_096,                            // 16 MiB/scrub; 6,400 scrubs x 4 s ≈ 7.14 h full cycle (4.0 MiB/s)
-    interval: 4_000,
+    interval: Duration::from_secs(4),
 });
-proc_opts.protocol.repair = monsterft::repair::types::RepairOptions {
+proc_opts.protocol.repair = Some(monsterft::repair::types::RepairOptions {
     pages: 1_024,                            // 4 MiB/group -> 25,600 groups (400 KiB hash list); ~16-69 ms per RPC
-    timeout: 3_600_000,                      // 60 min: covers idle/active-localized (~3-5 min), idle-full (~11-20 min), and active-uniform-full (~36.3 min)
-};
+    timeout: Duration::from_secs(3_600),     // 60 min: covers idle/active-localized (~3-5 min), idle-full (~11-20 min), and active-uniform-full (~36.3 min)
+});
 
 let gate_opts = monsterft::gate::GateOptions {
     tick_interval: Duration::from_millis(10),
@@ -59,8 +59,8 @@ Sizing notes for 100 GB DB2 at 10,000 CMD/s (`100` batches/s × `100` CMDs/batch
 | `keep.trigger` | `410,000` | Prune threshold; must be strictly greater than `target` when enabled. |
 | `scrub.pages` | `4,096` | DB2 pages hashed per scrub step (`0` / `None` disables scrubbing and ignores `scrub.interval`). |
 | `scrub.interval` | `4,000` ms | Milliseconds between scrubs (must be positive when scrubbing is enabled). |
-| `repair.pages` | `1,024` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` disables repair). |
-| `repair.timeout` | `3,600,000` ms | Total wall-clock budget per repair attempt (`0` disables repair). |
+| `repair.pages` | `1,024` | Pages per DB2 hash/transfer group and DB1 donation batch (`0` / `None` disables repair). |
+| `repair.timeout` | `3,600,000` ms | Total wall-clock budget per repair attempt (`0` / `None` disables repair). |
 | `rpc_max` | `1,024` | Max log entries per replication RPC. |
 | `rpc_max_bytes` | `32 MiB` | Max bytes per replication RPC. |
 

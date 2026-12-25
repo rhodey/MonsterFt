@@ -95,7 +95,7 @@ impl Proc {
         let local_ms = u64::try_from(options.local_timeout.as_millis()).unwrap_or(u64::MAX);
         let max_time_step = options
             .protocol
-            .election_timeout
+            .election_timeout_ms()
             .saturating_mul(10)
             .max(local_ms.saturating_mul(2));
         Ok(Self {
@@ -148,10 +148,9 @@ impl Proc {
             return;
         }
         if let Some(scrub) = engine.opts.scrub
-            && scrub.interval > 0
+            && !scrub.interval.is_zero()
         {
-            self.db1_scrub_timer =
-                Some(tokio::time::Instant::now() + Duration::from_millis(scrub.interval));
+            self.db1_scrub_timer = Some(tokio::time::Instant::now() + scrub.interval);
         }
     }
 

@@ -34,17 +34,17 @@ pub(crate) struct Startup {
 
 impl Startup {
     pub fn new(base: &std::path::Path, options: &crate::engine::Options) -> Self {
+        let election_ms = options.election_timeout_ms();
         Self {
             seed: None,
             step: Step::Hello,
-            append_timeout: options.append_timeout,
+            append_timeout: options.append_timeout_ms(),
             repair: RepairSettings {
                 database_path: base.to_owned(),
-                repair_pages: options.repair.pages,
-                repair_timeout: options.repair.timeout,
-                rpc_timeout: (options.election_timeout / 10) * 3
-                    + ((options.election_timeout % 10) * 3).div_ceil(10),
-                retryms: options.election_timeout.div_ceil(10).max(2),
+                repair_pages: options.repair_pages(),
+                repair_timeout: options.repair_timeout_ms(),
+                rpc_timeout: (election_ms / 10) * 3 + ((election_ms % 10) * 3).div_ceil(10),
+                retryms: election_ms.div_ceil(10).max(2),
                 rpc_max: options.rpc_max,
                 rpc_max_bytes: options.rpc_max_bytes,
             },

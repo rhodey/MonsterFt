@@ -361,17 +361,17 @@ async fn run_db1_scrub_e2e(corrupt_both: bool) {
                 Box::new(move |_, frame| to_gate.on_receive(frame, Some(role.as_str())));
             let opts = ProcOptions {
                 protocol: engine::Options {
-                    election_timeout: 500,
-                    append_timeout: 3000,
+                    election_timeout: Duration::from_millis(500),
+                    append_timeout: Duration::from_secs(3),
                     keep: None,
                     scrub: Some(Scrub {
                         pages: 4,
-                        interval: 40,
+                        interval: Duration::from_millis(40),
                     }),
-                    repair: RepairOptions {
+                    repair: Some(RepairOptions {
                         pages: 8,
-                        timeout: 10_000,
-                    },
+                        timeout: Duration::from_secs(10),
+                    }),
                     ..Default::default()
                 },
                 local_timeout: Duration::from_secs(5),

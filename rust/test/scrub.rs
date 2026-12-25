@@ -73,8 +73,8 @@ impl Driver {
         Self::with_options(Options {
             scrub: Some(scrub),
             keep: None,
-            election_timeout: 1000,
-            append_timeout: 100,
+            election_timeout: std::time::Duration::from_secs(1),
+            append_timeout: std::time::Duration::from_millis(100),
             ..Options::default()
         })
     }
@@ -248,10 +248,10 @@ impl Driver {
 #[test]
 fn defaults_enable_scrubbing_and_retention() {
     let options = Options::default();
-    assert_eq!(options.append_timeout, 3_000);
+    assert_eq!(options.append_timeout, std::time::Duration::from_secs(3));
     let scrub = options.scrub.unwrap();
     assert_eq!(scrub.pages, 4_096);
-    assert_eq!(scrub.interval, 4_000);
+    assert_eq!(scrub.interval, std::time::Duration::from_secs(4));
     let keep = options.keep.unwrap();
     assert_eq!(keep.target, 400_000);
     assert_eq!(keep.trigger, 410_000);
@@ -259,9 +259,10 @@ fn defaults_enable_scrubbing_and_retention() {
     Options {
         scrub: Some(Scrub {
             pages: 0,
-            interval: u64::MAX,
+            interval: std::time::Duration::from_millis(u64::MAX),
         }),
         keep: None,
+        repair: None,
         ..Options::default()
     }
     .validate()
@@ -273,32 +274,52 @@ fn defaults_enable_scrubbing_and_retention() {
             trigger: -1,
         }),
         scrub: None,
+        repair: None,
         ..Options::default()
     }
     .validate()
     .unwrap();
-    for scrub in [
-        Scrub {
-            pages: u32::MAX,
-            ..Scrub::default()
+    for bad in [
+        Options {
+            election_timeout: std::time::Duration::from_millis(10)
+                + std::time::Duration::from_nanos(1),
+            ..Options::default()
         },
-        Scrub {
-            pages: 1,
-            interval: 0,
+        Options {
+            append_timeout: std::time::Duration::from_micros(500),
+            ..Options::default()
         },
-        Scrub {
-            interval: u64::MAX,
-            ..Scrub::default()
+        Options {
+            scrub: Some(Scrub {
+                pages: u32::MAX,
+                ..Scrub::default()
+            }),
+            ..Options::default()
+        },
+        Options {
+            scrub: Some(Scrub {
+                pages: 1,
+                interval: std::time::Duration::ZERO,
+            }),
+            ..Options::default()
+        },
+        Options {
+            scrub: Some(Scrub {
+                pages: 1,
+                interval: std::time::Duration::from_micros(500),
+            }),
+            ..Options::default()
+        },
+        Options {
+            scrub: Some(Scrub {
+                interval: std::time::Duration::from_millis(u64::MAX),
+                ..Scrub::default()
+            }),
+            ..Options::default()
         },
     ] {
         assert_eq!(
-            Options {
-                scrub: Some(scrub),
-                ..Options::default()
-            }
-            .validate()
-            .unwrap_err()
-            .code,
+            bad.validate().unwrap_err().code,
             Some(Code::ArgumentIllegal)
         );
     }
@@ -326,7 +347,7 @@ fn defaults_enable_scrubbing_and_retention() {
     let mut disabled = Driver::with_options(Options {
         scrub: Some(Scrub {
             pages: 0,
-            interval: u64::MAX,
+            interval: std::time::Duration::from_millis(u64::MAX),
         }),
         keep: Some(Retention {
             target: 0,
@@ -343,7 +364,7 @@ fn defaults_enable_scrubbing_and_retention() {
 fn due_scrubs_are_not_starved_by_the_application_queue() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.elect();
     assert_eq!(driver.scrubs().len(), 1);
@@ -374,7 +395,7 @@ fn due_scrubs_are_not_starved_by_the_application_queue() {
 fn cycles_keep_their_boundary_during_growth_then_use_the_refreshed_size() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.elect();
     let initial = page_count(&driver.f);
@@ -410,7 +431,7 @@ fn cycles_keep_their_boundary_during_growth_then_use_the_refreshed_size() {
 fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
     let mut driver = Driver::new(Scrub {
         pages: 2,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.elect();
     let pages = page_count(&driver.f);
@@ -460,7 +481,7 @@ fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
 fn idle_timer_and_new_leader_continue_the_saved_cycle() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.elect();
     assert_eq!(driver.scrubs().len(), 1);
@@ -487,7 +508,7 @@ fn pruning_and_restart_preserve_the_cursor() {
     let mut driver = Driver::with_options(Options {
         scrub: Some(Scrub {
             pages: 1,
-            interval: 60_000,
+            interval: std::time::Duration::from_secs(60),
         }),
         keep: Some(Retention {
             target: 2,
@@ -519,7 +540,7 @@ fn pruning_and_restart_preserve_the_cursor() {
 fn lost_scrub_completion_recovers_its_decision_without_reexecution() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.elect();
     assert_eq!(progress(&driver.f)[0], 2);
@@ -594,7 +615,7 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
     for (name, outcome, expected) in cases {
         let mut driver = Driver::new(Scrub {
             pages: 1,
-            interval: 500,
+            interval: std::time::Duration::from_millis(500),
         });
         driver.hold_scrub = true;
         driver.elect();
@@ -626,7 +647,7 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
 
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.hold_scrub = true;
     driver.elect();
@@ -655,7 +676,7 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
 fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 500,
+        interval: std::time::Duration::from_millis(500),
     });
     driver.hold_scrub = true;
     driver.elect();
@@ -709,7 +730,7 @@ fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
     for sync in [false, true] {
         let mut driver = Driver::new(Scrub {
             pages: 1,
-            interval: 60_000,
+            interval: std::time::Duration::from_secs(60),
         });
         driver.hold_replication_seq = Some(if sync { 2 } else { 1 });
         let warnings = Rc::new(RefCell::new(vec![]));
@@ -774,7 +795,7 @@ fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
 fn scrub_completion_rejects_non_empty_patchset_hash_even_with_matching_digest() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval: 60_000,
+        interval: std::time::Duration::from_secs(60),
     });
     driver.hold_scrub = true;
     driver.elect();

@@ -502,10 +502,21 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         RepairOptions::default(),
         RepairOptions {
             pages: 1_024,
-            timeout: 3_600_000
+            timeout: std::time::Duration::from_secs(3_600),
         }
     );
-    for (pages, timeout, valid) in [(0, 0, true), (1, 1, true), (0, 1, false), (1, 0, false)] {
+    for (pages, timeout, valid) in [
+        (0, std::time::Duration::ZERO, true),
+        (1, std::time::Duration::from_millis(1), true),
+        (0, std::time::Duration::from_millis(1), false),
+        (1, std::time::Duration::ZERO, false),
+        (1, std::time::Duration::from_micros(500), false),
+        (
+            1,
+            std::time::Duration::from_millis(1) + std::time::Duration::from_nanos(1),
+            false,
+        ),
+    ] {
         assert_eq!(RepairOptions { pages, timeout }.validate().is_ok(), valid);
     }
 }

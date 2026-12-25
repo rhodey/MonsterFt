@@ -29,10 +29,10 @@ fn options() -> engine::Options {
     engine::Options {
         keep: None,
         scrub: None,
-        repair: RepairOptions {
+        repair: Some(RepairOptions {
             pages: 256,
-            timeout: 200,
-        },
+            timeout: std::time::Duration::from_millis(200),
+        }),
         ..Default::default()
     }
 }
@@ -305,9 +305,12 @@ fn admission_holds_replication_and_duplicate_does_not_extend_total_deadline() {
 fn boundary_commit_timeout_keeps_the_attempt_until_commit_or_repair_expiry() {
     for expire in [false, true] {
         let mut opts = options();
-        opts.election_timeout = 1000;
-        opts.append_timeout = 50;
-        opts.repair.timeout = 500;
+        opts.election_timeout = std::time::Duration::from_secs(1);
+        opts.append_timeout = std::time::Duration::from_millis(50);
+        opts.repair = Some(RepairOptions {
+            pages: opts.repair.unwrap().pages,
+            timeout: std::time::Duration::from_millis(500),
+        });
         let mut f = Protocol::new(opts);
         let out = f.elect();
         let out = f.rpc("b", ack(&page(&out, "b", true)));
@@ -431,7 +434,10 @@ fn release_before_boundary_replay_prevents_reopening_retired_snapshot() {
 #[test]
 fn pin_report_retries_rpc_timeout_but_terminal_rejection_closes_snapshot() {
     let mut opts = options();
-    opts.repair.timeout = 2_000;
+    opts.repair = Some(RepairOptions {
+        pages: opts.repair.unwrap().pages,
+        timeout: std::time::Duration::from_secs(2),
+    });
     let mut f = Protocol::new(opts);
     f.setup();
     let session = RepairSession {
@@ -1219,8 +1225,11 @@ fn follower_release_retries_back_off_until_ack_replacement_or_term_change() {
 #[test]
 fn follower_auto_releases_db2_on_repair_timeout_and_enforces_seq_watermark() {
     let mut opts = options();
-    opts.repair.timeout = 500;
-    opts.election_timeout = 5_000;
+    opts.repair = Some(RepairOptions {
+        pages: opts.repair.unwrap().pages,
+        timeout: std::time::Duration::from_millis(500),
+    });
+    opts.election_timeout = std::time::Duration::from_secs(5);
     let mut f = Protocol::new(opts);
     f.setup();
     let make_begin = |attempt: &str| LogEntry {

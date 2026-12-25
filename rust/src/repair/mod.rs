@@ -44,7 +44,11 @@ impl Engine {
             && !self.draining
             && let Some(scrub) = self.opts.scrub
         {
-            self.scrub_timer = Some(ctx.executor.after(scrub.interval, Task::ScrubDue, 0)?);
+            self.scrub_timer = Some(ctx.executor.after(
+                crate::engine::to_ms(scrub.interval),
+                Task::ScrubDue,
+                0,
+            )?);
         }
         Ok(())
     }

@@ -448,7 +448,7 @@ impl Cluster {
 #[test]
 fn queued_fifo_batches_pair_sync_and_cmd_and_keep_events_ordered() -> Result<()> {
     let mut c = Cluster::new(Options {
-        election_timeout: 100,
+        election_timeout: std::time::Duration::from_millis(100),
         ..options()
     })?;
     c.start()?;
@@ -1221,7 +1221,7 @@ fn repeated_final_status_does_not_emit_change_and_candidates_have_no_followers()
 #[test]
 fn fractional_derived_deadlines_round_up_instead_of_firing_early() -> Result<()> {
     let mut c = Cluster::new(Options {
-        election_timeout: 11,
+        election_timeout: std::time::Duration::from_millis(11),
         ..options()
     })?;
     c.start()?;
@@ -1249,7 +1249,7 @@ fn fractional_derived_deadlines_round_up_instead_of_firing_early() -> Result<()>
             })
         )));
     let mut c = Cluster::new(Options {
-        election_timeout: 101,
+        election_timeout: std::time::Duration::from_millis(101),
         ..options()
     })?;
     c.start()?;
@@ -1314,8 +1314,8 @@ struct DelayedNetwork {
 impl DelayedNetwork {
     fn new(delay: u64) -> Result<Self> {
         let mut cluster = Cluster::new(Options {
-            election_timeout: 10_000,
-            append_timeout: 10_000,
+            election_timeout: std::time::Duration::from_secs(10),
+            append_timeout: std::time::Duration::from_secs(10),
             ..options()
         })?;
         cluster.start()?;
@@ -1530,7 +1530,7 @@ fn raft_rejects_mismatched_vote_sentinels_future_entry_terms_and_preserves_vote_
         "a",
         &members,
         Options {
-            election_timeout: 150,
+            election_timeout: std::time::Duration::from_millis(150),
             ..options()
         },
     )?;
@@ -1638,7 +1638,7 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
         "a",
         &members,
         Options {
-            election_timeout: 150,
+            election_timeout: std::time::Duration::from_millis(150),
             ..options()
         },
     )?;
@@ -1934,10 +1934,10 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
         "a",
         &nodes,
         Options {
-            election_timeout: 150,
+            election_timeout: std::time::Duration::from_millis(150),
             scrub: Some(monsterft::engine::Scrub {
                 pages: 1,
-                interval: 60_000,
+                interval: std::time::Duration::from_secs(60),
             }),
             ..options()
         },
@@ -2403,10 +2403,10 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         "a",
         &nodes,
         Options {
-            repair: RepairOptions {
+            repair: Some(RepairOptions {
                 pages: 2,
-                timeout: 1_000,
-            },
+                timeout: std::time::Duration::from_secs(1),
+            }),
             ..options()
         },
     )?;

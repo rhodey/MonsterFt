@@ -148,8 +148,8 @@ impl Cluster {
                     local_timeout: LOCAL_TIMEOUT,
                     protocol: protocol.clone(),
                 };
-                opts.protocol.election_timeout = 3_000;
-                opts.protocol.append_timeout = 10_000;
+                opts.protocol.election_timeout = Duration::from_secs(3);
+                opts.protocol.append_timeout = Duration::from_secs(10);
                 let proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
                 let capture = errors.clone();
                 proc.diagnostics
@@ -336,7 +336,7 @@ async fn actual_scrub_hash_disagreement_uses_the_existing_repair_fences() {
                     Rc::new(Cell::new(0)),
                     monsterft::engine::Options {
                         scrub: Some(monsterft::engine::Scrub {
-                            interval: 200,
+                            interval: Duration::from_millis(200),
                             ..Default::default()
                         }),
                         ..Default::default()

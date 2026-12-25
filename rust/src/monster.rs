@@ -1098,7 +1098,7 @@ impl Engine {
                 ctx,
                 to,
                 message,
-                self.opts.append_timeout,
+                self.opts.append_timeout_ms(),
                 RequestKind::Forward { request },
                 Error::new(Code::AppendTimeout, "fwd_cmd timeout"),
             )?;

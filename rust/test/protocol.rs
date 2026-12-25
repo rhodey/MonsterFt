@@ -608,8 +608,8 @@ fn failed_replacement_rolls_back_trim_and_new_election_term_together() {
 
 fn liveness_options() -> Options {
     Options {
-        election_timeout: 150,
-        append_timeout: 1000,
+        election_timeout: std::time::Duration::from_millis(150),
+        append_timeout: std::time::Duration::from_secs(1),
         ..options()
     }
 }
@@ -759,8 +759,8 @@ fn lost_page_ack_can_fence_a_caught_up_follower_after_retention_prunes_the_retry
             target: 2,
             trigger: 5,
         }),
-        election_timeout: 1000,
-        append_timeout: 100,
+        election_timeout: std::time::Duration::from_secs(1),
+        append_timeout: std::time::Duration::from_millis(100),
         ..options()
     };
     let mut a = Protocol::new(options.clone());
@@ -948,8 +948,8 @@ fn heartbeat_does_not_change_data_retry_deadline_and_new_term_cancels_old_work()
 fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() {
     for paired in [false, true] {
         let mut f = Protocol::new(Options {
-            election_timeout: 1000,
-            append_timeout: 100,
+            election_timeout: std::time::Duration::from_secs(1),
+            append_timeout: std::time::Duration::from_millis(100),
             ..options()
         });
         let out = f.elect();
