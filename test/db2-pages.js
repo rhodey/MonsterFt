@@ -78,14 +78,19 @@ function member(base, id) {
       apply.db.exec(`PRAGMA wal_autocheckpoint=0; PRAGMA secure_delete=OFF;
         PRAGMA cache_size=50; PRAGMA cache_spill=ON;`)
     },
-    execute(seq, index=0) {
+    async execute(seq, index=0) {
       const items = seq === 0n ? null : [Buffer.from(JSON.stringify({ index }))]
       if (items && index % 5 === 0) { items.push(Buffer.from(JSON.stringify({ index, fail: true }))) }
-      return request({
+      const entryHash = digestEntry(7n, Buffer.from(`entry:${seq}`))
+      const reply = await request({
         type: 'execute', term: 7n, seq, tickCount: ++tick,
-        entryHash: digestEntry(7n, Buffer.from(`entry:${seq}`)), items,
+        entryHash, items,
         matchIndex: seq === 0n ? null : [0n, 0n, seq - 1n],
       })
+      if (seq > 0n) {
+        await request({ type: 'commit', tickCount: ++tick, seq, entryHash })
+      }
+      return reply
     },
     async close() { if (apply) { await apply.close() } },
   }

@@ -37,8 +37,9 @@ for (const forwarded of [false, true]) {
       t.deepEqual(queries(decided), [], 'a ready announcement needs no retry, even at the deadline')
       t.equal(unpack(page(decided).data[0].entry).type, 'sync')
       t.ok(!f.proc.executor.timers.has(timer))
-      const result = forwarded ? messages(decided, 'ack', 'c').find((m) => m.cid === 10n)
-        : messages(decided, 'ack', 'gate').find((m) => m.clientId === rpcId('caller'))
+      const committed = f.completeCommit(messages(decided, 'commit', 'apply')[0])
+      const result = forwarded ? messages(committed, 'ack', 'c').find((m) => m.cid === 10n)
+        : messages(committed, 'ack', 'gate').find((m) => m.clientId === rpcId('caller'))
       t.deepEqual(result.results, [[0, 'ok']])
       t.ok(f.procs.every((proc) => proc.engine.leaderCommand.phase === 'sync'))
     } finally { f.close() }

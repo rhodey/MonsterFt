@@ -152,6 +152,8 @@ no findings
 ## `applySync`
 
 Applies a command agreement decision, including any required repair status.
+Commits a staged DB2 transaction, replays an uncommitted Crash A command when
+needed, or rolls back on repair.
 
 ### findings
 
@@ -182,10 +184,27 @@ Starts a leader command, optionally paired with the preceding SYNC decision.
 
 no findings
 
+## `commitApply`
+
+Requests Apply to commit the staged DB2 transaction for the current command.
+
+### findings
+
+no findings
+
+## `rollbackApply`
+
+Requests Apply to roll back the staged DB2 transaction for the current command.
+
+### findings
+
+no findings
+
 ## `decide`
 
-Decides command agreement and pairs an agreeing SYNC with the next queued
-command when available.
+Decides command agreement, starts leader DB2 commit in parallel with pairing an
+agreeing SYNC with the next queued command, and waits for commit before
+replying.
 
 ### findings
 
@@ -226,8 +245,26 @@ no findings
 
 ## `receiveApply`
 
-Accepts a matching Apply completion and advances protocol state or installs a
-repair fence for an unreadable scrub result.
+Accepts a matching Apply completion, records staged or committed state, and
+advances protocol state or installs a repair fence for an unreadable scrub
+result.
+
+### findings
+
+no findings
+
+## `receiveApplyCommit`
+
+Records the committed DB2 receipt and completes pending leader replies or SYNC
+finalization.
+
+### findings
+
+no findings
+
+## `receiveApplyRollback`
+
+Clears a rolled-back staged DB2 transaction after repair or shutdown.
 
 ### findings
 

@@ -22,8 +22,8 @@ no findings
 
 ## `close`
 
-Closes Apply and DB2 after active execution settles, retaining the result for
-repeated calls.
+Closes Apply and DB2 after active execution settles, rolling back any staged
+transaction and retaining the result for repeated calls.
 
 ### findings
 
@@ -55,8 +55,9 @@ no findings
 
 ## `_execute`
 
-Executes setup, user commands, or internal commands in DB2 and commits their
-outcomes with a durable apply receipt.
+Executes setup, user commands, or internal commands in DB2. When
+`deferCommit` is set (default for `seq > 0`), holds the `BEGIN IMMEDIATE`
+transaction open with its receipt written until commit or rollback.
 
 ### findings
 
@@ -67,11 +68,29 @@ outcomes with a durable apply receipt.
   are never dropped), while Node.js omits `posix_fadvise` to stay free of
   custom native addons.
 
+## `_commit`
+
+Commits the currently staged DB2 transaction matching the request coordinates
+and entry hash.
+
+### findings
+
+no findings
+
+## `_rollback`
+
+Rolls back the currently staged DB2 transaction matching the request
+coordinates and entry hash.
+
+### findings
+
+no findings
+
 ## `onReceive`
 
-Handles Gate’s database startup, execution, repair-read, and shutdown requests.
-Startup SQLite locks remain ordinary failures eligible for restart; they do
-not request database repair.
+Handles Gate’s database startup, execution, commit, rollback, repair-read, and
+shutdown requests. Startup SQLite locks remain ordinary failures eligible for
+restart; they do not request database repair.
 
 ### findings
 

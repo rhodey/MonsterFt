@@ -321,6 +321,11 @@ test('an active Apply transaction blocks generation takeover until it completes'
     const reply = await work
     t.equal(reply?.type, 'ack', 'original Apply can finish its transaction')
     t.equal(reply?.receipt.seq, 1n)
+    const committed = await old.request('apply', {
+      type: 'commit', tickCount: execute.tickCount + 1n,
+      seq: execute.seq, entryHash: execute.entryHash,
+    })
+    t.equal(committed?.type, 'ack', 'original Apply commits its staged transaction')
     const next = f.group(Buffer.alloc(16, 3))
     await next.open()
     await next.finish()
@@ -353,6 +358,10 @@ for (const imports of [0, 1, 2, 3]) {
       }
       t.equal(roles.filter((role) => readMeta(old.components[role].db).applied_seq === 1n).length,
         imports, 'only the selected imports reached DB1')
+      // Close the old Apply so its staged write transaction rolls back before
+      // replacement claims the DB2 generation, or commit DB2 directly for Crash B.
+      const db2 = old.components.apply.db
+      if (db2?.isTransaction) { db2.exec('COMMIT') }
       const next = f.group(replacementSeed)
       await next.open()
       await next.finish()

@@ -2,7 +2,7 @@
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, Entry, Event, Execute, Hash, State, command_bytes},
+    protocol::{ApplyCompletion, ApplyTx, Entry, Event, Execute, Hash, Outcome, State, command_bytes},
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
@@ -75,6 +75,8 @@ impl Engine {
         };
         if ctx.store.log.begin < 0
             || self.pending_command.is_some()
+            || self.pending_apply.is_some()
+            || self.pending_commit.is_some()
             || i128::from(self.applied_seq) - i128::from(ctx.store.log.begin) + 1
                 < i128::from(keep.trigger)
         {
@@ -120,6 +122,10 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn replication_cancelled(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if let Some(mut command) = self.pending_command.take() {
+            self.rollback_apply(ctx, &mut command);
+            self.pending_command = Some(command);
+        }
         self.write_one(
             ctx,
             "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
@@ -131,6 +137,10 @@ impl Engine {
         Ok(())
     }
     fn fence_leader(&mut self, ctx: &mut Context<'_>) -> Result<()> {
+        if let Some(mut command) = self.pending_command.take() {
+            self.rollback_apply(ctx, &mut command);
+            self.pending_command = Some(command);
+        }
         self.write_one(
             ctx,
             "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
@@ -143,7 +153,11 @@ impl Engine {
         Ok(())
     }
     fn finish_drain(&mut self, ctx: &mut Context<'_>) -> bool {
-        if !self.draining || self.pending_apply.is_some() || self.pending_command.is_some() {
+        if !self.draining
+            || self.pending_apply.is_some()
+            || self.pending_commit.is_some()
+            || self.pending_command.is_some()
+        {
             return false;
         }
         for client_id in std::mem::take(&mut self.drain_requests) {
@@ -180,6 +194,7 @@ impl Engine {
         seq: i64,
         hash: Hash,
         entry: Option<Entry>,
+        replay: bool,
     ) -> Result<()> {
         let cid = self.next_local_cid();
         let (items, match_index, scrub, repair_complete) = match entry {
@@ -193,7 +208,9 @@ impl Engine {
             _ => return Err(Error::new(Code::MonsterIllegal, "Apply entry is not CMD")),
         };
         // Reports belong to this execution, including any received before Apply finishes.
-        self.reports.clear();
+        if !replay {
+            self.reports.clear();
+        }
         self.pending_apply = Some(PendingApply {
             cid,
             term,
@@ -207,6 +224,7 @@ impl Engine {
             },
             scrub,
             repair_complete: repair_complete.clone(),
+            replay,
         });
         ctx.outputs.push(Output {
             to: "apply".into(),
@@ -221,10 +239,62 @@ impl Engine {
                     match_index,
                     scrub,
                     repair_complete,
+                    defer_commit: Some(seq > 0),
                 },
             }),
         });
         Ok(())
+    }
+    fn commit_apply(
+        &mut self,
+        ctx: &mut Context<'_>,
+        seq: i64,
+        entry_hash: Hash,
+        local_digest: Hash,
+        reply: Option<(CommandRequest, i64, Option<Vec<Outcome>>)>,
+    ) {
+        let cid = self.next_local_cid();
+        self.pending_commit = Some(PendingCommit {
+            cid,
+            tick_count: ctx.tick_count,
+            seq,
+            entry_hash,
+            local_digest,
+            reply,
+        });
+        ctx.outputs.push(Output {
+            to: "apply".into(),
+            message: OutputMessage::Apply(ApplyRequest::Commit {
+                tx: ApplyTx {
+                    cid,
+                    tick_count: ctx.tick_count,
+                    seq,
+                    entry_hash,
+                },
+            }),
+        });
+    }
+    fn rollback_apply(&mut self, ctx: &mut Context<'_>, command: &mut PendingCommand) {
+        if !command.staged
+            || command.committed
+            || self.pending_apply.is_some()
+            || self.pending_commit.is_some()
+        {
+            return;
+        }
+        command.staged = false;
+        let cid = self.next_local_cid();
+        ctx.outputs.push(Output {
+            to: "apply".into(),
+            message: OutputMessage::Apply(ApplyRequest::Rollback {
+                tx: ApplyTx {
+                    cid,
+                    tick_count: ctx.tick_count,
+                    seq: command.seq,
+                    entry_hash: command.entry_hash,
+                },
+            }),
+        });
     }
     fn sync_agrees(&self, entry: &Entry, digest: &Hash) -> Result<bool> {
         let Entry::Sync {
@@ -261,7 +331,7 @@ impl Engine {
         entry: Entry,
         seq: i64,
         hash: Hash,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         entry.validate(&self.nodes, self.quorum, seq)?;
         let Entry::Sync {
             cmd_seq,
@@ -273,20 +343,43 @@ impl Engine {
         else {
             return Err(Error::new(Code::MonsterCorrupt, "decision is not SYNC"));
         };
-        let repair = {
+        let (repair, staged, committed, entry_hash, digest) = {
             let command = self
                 .pending_command
                 .as_ref()
                 .filter(|c| c.seq == cmd_seq)
                 .ok_or_else(|| Error::new(Code::MonsterCorrupt, "SYNC entry is missing CMD"))?;
-            if !quorum {
+            let repair = if !quorum {
                 REPAIR_NO_QUORUM
             } else if self.sync_agrees(&entry, &command.digest)? {
                 REPAIR_NONE
             } else {
                 REPAIR_OUTSIDE
-            }
+            };
+            (
+                repair,
+                command.staged,
+                command.committed,
+                command.entry_hash,
+                command.digest,
+            )
         };
+        if repair == REPAIR_NONE && !committed {
+            if staged {
+                self.commit_apply(ctx, cmd_seq, entry_hash, digest, None);
+                return Ok(false);
+            }
+            // Crash A: DB2 rolled back while pending CMD awaited SYNC; replay and verify before committing.
+            let record = self.entry(ctx, cmd_seq)?.ok_or_else(|| {
+                Error::new(Code::MonsterCorrupt, "pending CMD entry is missing")
+            })?;
+            let cmd_entry: Entry = wire::decode_payload(&record.entry)
+                .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
+            cmd_entry.validate(&self.nodes, self.quorum, cmd_seq)?;
+            let cmd_hash = storage::digest_entry(record.term, &record.entry);
+            self.execute(ctx, record.term, cmd_seq, cmd_hash, Some(cmd_entry), true)?;
+            return Ok(false);
+        }
         let mut command = self.pending_command.take().unwrap();
         if let Err(err) = self.write_command_decision(ctx, &command, seq, hash, repair) {
             self.pending_command = Some(command);
@@ -313,10 +406,11 @@ impl Engine {
             },
         );
         if repair != REPAIR_NONE {
+            self.rollback_apply(ctx, &mut command);
             self.notify_commit(ctx, self.commit_seq)?;
             self.fatal(ctx, self.repair_error(None));
         }
-        Ok(())
+        Ok(true)
     }
     fn remember_report(&mut self, ctx: &mut Context<'_>, from: String, digest: Hash) {
         self.reports.entry(from).or_insert(digest);
@@ -441,41 +535,68 @@ impl Engine {
                 disagree: self.reports.keys().cloned().collect(),
             }
         };
-        let local = self
-            .pending_command
-            .as_ref()
-            .ok_or_else(|| Error::new(Code::MonsterIllegal, "decision has no pending CMD"))?
-            .digest;
+        let (cmd_seq, entry_hash, local, staged, committed, completing) = {
+            let pending = self
+                .pending_command
+                .as_ref()
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "decision has no pending CMD"))?;
+            (
+                pending.seq,
+                pending.entry_hash,
+                pending.digest,
+                pending.staged,
+                pending.committed,
+                (pending.scrub.is_some(), pending.repair_complete.is_some()),
+            )
+        };
         let agrees = self.sync_agrees(&sync, &local)?;
         let has_quorum = matches!(sync, Entry::Sync { quorum: true, .. });
-        let mut command = self.leader_command.take().unwrap();
-        if let Some(request) = &mut command.request {
-            self.reply(
-                ctx,
-                request,
-                if agrees {
-                    None
-                } else {
+        if !agrees {
+            let mut command = self.leader_command.take().unwrap();
+            if let Some(request) = &mut command.request {
+                self.reply(
+                    ctx,
+                    request,
                     Some(self.repair_error(Some(if has_quorum {
                         REPAIR_OUTSIDE
                     } else {
                         REPAIR_NO_QUORUM
-                    })))
-                },
-                command.cmd_seq,
-                command.outcomes.take(),
-            );
+                    }))),
+                    command.cmd_seq,
+                    command.outcomes.take(),
+                );
+            }
+            self.leader_command = Some(command);
+            if has_quorum {
+                return self.fence_leader(ctx);
+            }
+            let command = self.leader_command.as_mut().unwrap();
+            command.phase = Phase::Sync;
+            command.sync_seq = None;
+            let id = command.id;
+            let seq = self.append_entries(
+                ctx,
+                vec![wire::encode_payload(&sync)?],
+                AppendKind::Command { id },
+            )?;
+            self.leader_command.as_mut().unwrap().sync_seq = Some(seq);
+            return Ok(());
         }
+        let mut command = self.leader_command.take().unwrap();
+        let pending_reply = command
+            .request
+            .take()
+            .map(|request| (request, command.cmd_seq, command.outcomes.take()));
         self.leader_command = Some(command);
-        if has_quorum && !agrees {
-            return self.fence_leader(ctx);
+        if !committed {
+            if staged {
+                self.commit_apply(ctx, cmd_seq, entry_hash, local, pending_reply);
+            }
+        } else if let Some((mut request, seq, outcomes)) = pending_reply {
+            self.reply(ctx, &mut request, None, seq, outcomes);
         }
-        let completing = self
-            .pending_command
-            .as_ref()
-            .map(|c| (c.scrub.is_some(), c.repair_complete.is_some()));
-        if agrees && let Some(command) = self.next_command(completing)? {
-            return self.append_command(ctx, command, Some(sync));
+        if let Some(next) = self.next_command(Some(completing))? {
+            return self.append_command(ctx, next, Some(sync));
         }
         let command = self.leader_command.as_mut().unwrap();
         command.phase = Phase::Sync;
@@ -591,6 +712,7 @@ impl Engine {
                 self.await_decision(ctx)?;
             } else if command.phase == Phase::Sync
                 && command.sync_seq.is_some_and(|seq| self.applied_seq >= seq)
+                && self.pending_commit.is_none()
             {
                 self.leader_command = None;
                 self.pump_leader(ctx)?;
@@ -600,6 +722,7 @@ impl Engine {
         if self.commit_term != self.term
             || self.applied_seq < self.commit_seq
             || self.pending_apply.is_some()
+            || self.pending_commit.is_some()
         {
             return Ok(());
         }
@@ -636,6 +759,7 @@ impl Engine {
         if self.stopped
             || self.fatal_error.is_some()
             || self.pending_apply.is_some()
+            || self.pending_commit.is_some()
             || self
                 .repair
                 .local
@@ -655,7 +779,7 @@ impl Engine {
             let hash = storage::digest_entry(record.term, &record.entry);
             if record.entry.is_empty() {
                 if seq == 0 {
-                    return self.execute(ctx, record.term, seq, hash, None);
+                    return self.execute(ctx, record.term, seq, hash, None, false);
                 }
                 self.advance_applied(ctx, seq, hash)?;
             } else {
@@ -691,9 +815,11 @@ impl Engine {
                             "CMD entry while another CMD is pending",
                         ));
                     }
-                    return self.execute(ctx, record.term, seq, hash, Some(entry));
+                    return self.execute(ctx, record.term, seq, hash, Some(entry), false);
                 }
-                self.apply_sync(ctx, entry, seq, hash)?;
+                if !self.apply_sync(ctx, entry, seq, hash)? {
+                    return Ok(());
+                }
                 if self.fatal_error.is_some() {
                     return Ok(());
                 }
@@ -803,11 +929,44 @@ impl Engine {
                 ));
             }
         }
-        self.record_apply(ctx, &reply, pending.scrub)?;
-        self.repair.last_receipt = reply.receipt.clone();
-        self.applied_seq = reply.receipt.seq;
-        self.pending_apply = None;
-        if reply.receipt.seq > 0 {
+        if pending.replay {
+            self.pending_apply = None;
+            let digest = reply.receipt.local_digest.expect("receipt validated");
+            let matches = self
+                .pending_command
+                .as_ref()
+                .is_some_and(|c| c.seq == reply.receipt.seq && c.digest == digest);
+            if !matches {
+                let mut temp = PendingCommand {
+                    seq: reply.receipt.seq,
+                    entry_hash: pending.hash,
+                    digest,
+                    scrub: pending.scrub,
+                    repair_complete: pending.repair_complete,
+                    outcomes: None,
+                    staged: true,
+                    committed: false,
+                };
+                self.rollback_apply(ctx, &mut temp);
+                return Err(Error::new(
+                    Code::MonsterCorrupt,
+                    "replayed CMD digest differs from pending CMD",
+                ));
+            }
+            if let Some(command) = self.pending_command.as_mut() {
+                command.staged = true;
+            }
+            return self.apply_ready(ctx);
+        }
+        if reply.receipt.seq == 0 {
+            self.record_apply(ctx, &reply, pending.scrub)?;
+            self.repair.last_receipt = reply.receipt.clone();
+            self.applied_seq = reply.receipt.seq;
+            self.pending_apply = None;
+        } else {
+            self.record_staged_apply(ctx, &reply, pending.scrub)?;
+            self.applied_seq = reply.receipt.seq;
+            self.pending_apply = None;
             let digest = reply.receipt.local_digest.expect("receipt validated");
             let is_internal = pending.scrub.is_some() || pending.repair_complete.is_some();
             if let Some(command) = self
@@ -819,10 +978,13 @@ impl Engine {
             }
             self.pending_command = Some(PendingCommand {
                 seq: reply.receipt.seq,
+                entry_hash: pending.hash,
                 digest,
                 scrub: pending.scrub,
                 repair_complete: pending.repair_complete.clone(),
                 outcomes: (!is_internal).then_some(reply.outcomes),
+                staged: true,
+                committed: false,
             });
             self.event(
                 ctx,
@@ -840,6 +1002,52 @@ impl Engine {
         }
         self.prune(ctx)?;
         self.apply_ready(ctx)
+    }
+    pub(crate) fn receive_apply_commit(
+        &mut self,
+        ctx: &mut Context<'_>,
+        cid: u64,
+        tick_count: i64,
+        error: Option<Error>,
+    ) -> Result<()> {
+        let mut pending = self
+            .pending_commit
+            .take()
+            .filter(|p| p.cid == cid && p.tick_count == tick_count)
+            .ok_or_else(|| {
+                Error::new(
+                    Code::MonsterIllegal,
+                    "Apply commit reply has no matching request",
+                )
+            })?;
+        if let Some(err) = error {
+            if let Some((mut request, _, _)) = pending.reply.take() {
+                self.reply(ctx, &mut request, Some(err.clone()), -1, None);
+            }
+            return Err(err);
+        }
+        let receipt = storage::Receipt {
+            seq: pending.seq,
+            entry_hash: Some(pending.entry_hash),
+            local_digest: Some(pending.local_digest),
+        };
+        self.record_commit_receipt(ctx, &receipt)?;
+        if let Some(command) = self
+            .pending_command
+            .as_mut()
+            .filter(|c| c.seq == pending.seq)
+        {
+            command.staged = false;
+            command.committed = true;
+        }
+        if let Some((mut request, cmd_seq, outcomes)) = pending.reply.take() {
+            self.reply(ctx, &mut request, None, cmd_seq, outcomes);
+        }
+        self.prune(ctx)?;
+        self.apply_ready(ctx)?;
+        self.pump_leader(ctx)?;
+        self.finish_drain(ctx);
+        Ok(())
     }
     pub(crate) fn submit(
         &mut self,

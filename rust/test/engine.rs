@@ -41,7 +41,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         store.db()?.execute_batch(
             "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
                 receipt_seq=1, receipt_entry_hash=zeroblob(16),
-                applied_local_digest=zeroblob(16), pending_cmd_seq=1",
+                applied_local_digest=zeroblob(16), pending_cmd_seq=1, pending_local_digest=zeroblob(16)",
         )?;
         store.db()?.execute_batch(rows)?;
         let error = Engine::new(
@@ -83,7 +83,8 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         store.db()?.execute_batch(
             "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
                 receipt_seq=1, receipt_entry_hash=zeroblob(16),
-                applied_local_digest=zeroblob(16), pending_cmd_seq=1;
+                applied_local_digest=zeroblob(16), pending_cmd_seq=1,
+                pending_local_digest=zeroblob(16);
              INSERT INTO raft_log VALUES(2,1,x'')",
         )?;
         let bytes = wire::encode_payload(&entry)?;
@@ -319,10 +320,36 @@ impl Cluster {
                     },
                 )?;
             }
+            OutputMessage::Apply(ApplyRequest::Commit { tx }) => {
+                self.input(
+                    &from,
+                    Task::ApplyCommit {
+                        cid: tx.cid,
+                        tick_count: tx.tick_count,
+                    },
+                )?;
+            }
+            OutputMessage::Apply(ApplyRequest::Rollback { tx }) => {
+                self.input(
+                    &from,
+                    Task::ApplyRollback {
+                        cid: tx.cid,
+                        tick_count: tx.tick_count,
+                    },
+                )?;
+            }
             OutputMessage::Apply(ApplyRequest::Execute { execute }) => {
                 let node = self.nodes.get_mut(&from).unwrap();
-                assert!(!node.executed.contains(&execute.seq));
-                node.executed.push(execute.seq);
+                if node.executed.contains(&execute.seq) {
+                    let meta = node.store.load()?;
+                    assert!(
+                        meta.pending_cmd_seq == Some(execute.seq)
+                            && meta.receipt_seq < execute.seq,
+                        "only an uncommitted Crash A pending CMD may replay"
+                    );
+                } else {
+                    node.executed.push(execute.seq);
+                }
                 let outcomes = execute
                     .items
                     .as_ref()
@@ -1804,6 +1831,17 @@ fn check_commit_skips_offline_followers_and_caps_inflight_heartbeats() -> Result
                 ("digest".into(), Value::Binary(digest.to_vec())),
             ]),
         })?;
+        let commit_tx = decided
+            .iter()
+            .find_map(|out| match &out.message {
+                OutputMessage::Apply(ApplyRequest::Commit { tx }) => Some(tx.clone()),
+                _ => None,
+            })
+            .unwrap();
+        node.input(Task::ApplyCommit {
+            cid: commit_tx.cid,
+            tick_count: commit_tx.tick_count,
+        })?;
         let sync_cid = decided
             .iter()
             .find_map(|out| match &out.message {
@@ -2042,6 +2080,7 @@ fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
         receipt_entry_hash: Some([1; 16]),
         repair_state: 0,
         pending_cmd_seq: None,
+        pending_local_digest: None,
         applied_local_digest: Some([0; 16]),
         scrub_next_page: 1,
         scrub_cycle_end: 0,

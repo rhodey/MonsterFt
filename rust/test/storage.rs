@@ -528,8 +528,11 @@ fn cancellation_fence_preserves_receipt_identity_gap_and_pending_checks() {
         db.execute("UPDATE monsterft_meta SET repair_state=?", [repair])
             .unwrap();
         if fault == "pending" {
-            db.execute("UPDATE monsterft_meta SET pending_cmd_seq=0", [])
-                .unwrap();
+            db.execute(
+                "UPDATE monsterft_meta SET pending_cmd_seq=0, pending_local_digest=zeroblob(16)",
+                [],
+            )
+            .unwrap();
         }
         if fault == "missing" {
             db.execute("DELETE FROM raft_log WHERE seq=1", []).unwrap();
@@ -998,7 +1001,7 @@ fn reconcile_receipt_rejects_post_pruning_seq_and_entry_hash_corruption() {
     for store in &mut locals.stores {
         let db = store.db().unwrap();
         db.execute(
-            "UPDATE monsterft_meta SET applied_seq=4, applied_entry_hash=?, pending_cmd_seq=NULL WHERE id=1",
+            "UPDATE monsterft_meta SET applied_seq=4, applied_entry_hash=?, pending_cmd_seq=NULL, pending_local_digest=NULL WHERE id=1",
             [tail_hash.as_slice()],
         )
         .unwrap();

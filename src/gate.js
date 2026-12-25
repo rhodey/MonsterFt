@@ -533,6 +533,16 @@ class Gate extends EventEmitter {
         }, (err) => this._fatal(err))
         return
       }
+      if (message.type === 'commit' || message.type === 'rollback') {
+        utilm.validateApplyTx(message)
+        const inputType = message.type === 'commit' ? 'apply_commit_result' : 'apply_rollback_result'
+        this._request('apply', message, this.localTimeout,
+          wire.framePayload(payload, hash)).then((replyFrame) => {
+          if (this._stopped) { return }
+          this._enqueue({ type: inputType, frame: replyFrame })
+        }, (err) => { if (!this._stopped) { this._fatal(err) } })
+        return
+      }
       utilm.validateExecute(message)
       if (message.seq > 0n && message.matchIndex.length !== this.nodes.length) {
         throw rpcIllegal('Apply matchIndex has illegal length')
@@ -732,7 +742,9 @@ class Gate extends EventEmitter {
         request.finish(null, utilm.asBuffer(frame))
         return
       }
-      if (from === 'apply' && (request.message.type === 'execute' || request.message.type.startsWith('repair_'))) {
+      if (from === 'apply' && (request.message.type === 'execute' ||
+          request.message.type === 'commit' || request.message.type === 'rollback' ||
+          request.message.type.startsWith('repair_'))) {
         if (request.message.type === 'execute' && message.type === 'err') {
           const error = wire.errorFromWire(message.error ?? message)
           if (error.code !== Err.REPAIR_OUTSIDE) {
@@ -740,6 +752,12 @@ class Gate extends EventEmitter {
             request.finish(error, message)
             return
           }
+        }
+        if ((request.message.type === 'commit' || request.message.type === 'rollback') && message.type === 'err') {
+          const error = wire.errorFromWire(message.error ?? message)
+          if (error.code === Err.REPAIR_CORRUPT) { this._repairReason = error }
+          request.finish(error, message)
+          return
         }
         if (request.message.type === 'repair_db2_inventory' && message.type === 'ack') {
           request.finish(null, null)

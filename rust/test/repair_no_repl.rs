@@ -360,6 +360,7 @@ async fn race(seq: i64, boundary: Boundary) {
     );
 
     let committed = !matches!(boundary, Boundary::RollbackOnClose);
+    let db2_committed = committed && seq == 0;
     if committed {
         node.release.notify_one();
         until(|| node.receipts.borrow().len() == 1).await;
@@ -387,13 +388,13 @@ async fn race(seq: i64, boundary: Boundary) {
 
     let paths = storage::database_paths(&base).unwrap();
     let receipt = storage::read_database(&paths.apply, storage::read_apply).unwrap();
-    assert_eq!(receipt.seq, if committed { seq } else { seq - 1 });
+    assert_eq!(receipt.seq, if db2_committed { seq } else { seq - 1 });
     if seq == 1 {
         let rows: i64 = storage::read_database(&paths.apply, |db| {
             Ok(db.query_row("SELECT count(*) FROM items", [], |r| r.get(0))?)
         })
         .unwrap();
-        assert_eq!(rows, i64::from(committed));
+        assert_eq!(rows, 0);
     }
     let reopened = Node::new(&base, None);
     assert_eq!(
@@ -412,7 +413,10 @@ async fn race(seq: i64, boundary: Boundary) {
         let meta = reopened.meta(role);
         assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL);
         assert_eq!(meta.applied_seq, receipt.seq);
-        assert_eq!(meta.pending_cmd_seq, (committed && seq > 0).then_some(seq));
+        assert_eq!(
+            meta.pending_cmd_seq,
+            (db2_committed && seq > 0).then_some(seq)
+        );
     }
     reopened.finish().await;
 }

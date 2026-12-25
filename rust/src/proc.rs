@@ -365,6 +365,60 @@ impl Proc {
                     }
                 }
             }
+            Input::ApplyCommitResult { frame } | Input::ApplyRollbackResult { frame } => {
+                let is_commit = matches!(input.input, Input::ApplyCommitResult { .. });
+                let payload = wire::verify_frame(frame)?;
+                let reply: LocalReply = wire::decode_payload(payload)
+                    .map_err(|error| error.with_code(Code::RpcIllegal))?;
+                match reply {
+                    LocalReply::Ack {
+                        cid, tick_count, ..
+                    } => {
+                        let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc apply tx reply is illegal")
+                        })?;
+                        if cid < 1 {
+                            return Err(Error::new(
+                                Code::RpcIllegal,
+                                "Proc apply tx reply is illegal",
+                            ));
+                        }
+                        if is_commit {
+                            Task::ApplyCommit { cid, tick_count }
+                        } else {
+                            Task::ApplyRollback { cid, tick_count }
+                        }
+                    }
+                    LocalReply::Err {
+                        cid,
+                        tick_count,
+                        error,
+                    } => {
+                        let tick_count = tick_count.filter(|t| *t >= 0).ok_or_else(|| {
+                            Error::new(Code::RpcIllegal, "Proc apply tx reply is illegal")
+                        })?;
+                        if cid < 1 {
+                            return Err(Error::new(
+                                Code::RpcIllegal,
+                                "Proc apply tx reply is illegal",
+                            ));
+                        }
+                        if is_commit {
+                            Task::ApplyCommitError {
+                                cid,
+                                tick_count,
+                                error,
+                            }
+                        } else {
+                            Task::ApplyRollbackError {
+                                cid,
+                                tick_count,
+                                error,
+                            }
+                        }
+                    }
+                }
+            }
             Input::Repair(input) => Task::Repair(RepairTask::Input(input.decode()?)),
             Input::ClusterMessage { frame } => {
                 // Gate accepted this checksum already. A failure here is local and terminal.

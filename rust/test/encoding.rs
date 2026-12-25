@@ -85,6 +85,7 @@ fn binary_vectors_and_hashes_accept_both_wire_and_owned_value_paths() {
         items: Some(vec![Bytes::from_static(b"command")]),
         match_index: Some(vec![1, 1, 1]),
         scrub: None,
+        defer_commit: None,
     };
     let data = wire::encode_payload(&execute).unwrap();
     assert_eq!(wire::decode_payload::<Execute>(&data).unwrap(), execute);
@@ -229,6 +230,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
             items: Some(vec![]),
             match_index: Some(vec![0; 3]),
             scrub: Some(range),
+            defer_commit: None,
         };
         execute.validate().unwrap();
         assert_eq!(
@@ -296,6 +298,7 @@ fn scrub_commands_encode_standalone_ranges_and_binary_results() {
             items: Some(vec![]),
             match_index: Some(vec![0; 3]),
             scrub: Some(range),
+            defer_commit: None,
         };
         assert_eq!(execute.validate().unwrap_err().code, Some(Code::RpcIllegal));
     }
@@ -471,6 +474,7 @@ fn repair_hash_vectors_use_binary_values_and_control_commands_remain_distinct() 
         match_index: Some(vec![2; 3]),
         scrub: None,
         repair_complete: Some("A".into()),
+        defer_commit: None,
     };
     execute.validate().unwrap();
     let value: Value = wire::decode_payload(&wire::encode_payload(&execute).unwrap()).unwrap();

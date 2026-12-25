@@ -36,7 +36,8 @@ no findings
 
 ## `stateDigest`
 
-Produces the digest used to compare captured Proc states.
+Produces the digest used to compare captured Proc states, including
+`pending_local_digest`.
 
 ### findings
 
@@ -87,7 +88,8 @@ no findings
 
 ## `copyDb1Into`
 
-Replaces a Proc's stored protocol state with the selected donor's state.
+Replaces a Proc's stored protocol state (including `pending_local_digest`) with
+the selected donor's state.
 
 ### findings
 
@@ -153,7 +155,9 @@ no findings
 
 ## `ProtocolStore.reconcile`
 
-Reconciles the adopted protocol state with the captured Apply receipt.
+Reconciles the adopted protocol state with the captured Apply receipt,
+supporting uncommitted staged commands (Crash A) and committed-before-SYNC
+receipts (Crash B).
 
 ### findings
 

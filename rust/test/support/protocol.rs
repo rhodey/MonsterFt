@@ -29,6 +29,7 @@ pub struct Protocol {
     options: engine::Options,
     replies: Replies,
     apply: Option<Connection>,
+    staged: Option<Receipt>,
     tick: i64,
     generation: u8,
 }
@@ -52,6 +53,7 @@ impl Protocol {
             options,
             replies: Rc::new(RefCell::new(vec![])),
             apply: None,
+            staged: None,
             tick: 0,
             generation: 0,
         };
@@ -187,6 +189,7 @@ impl Protocol {
             proc.close().unwrap();
         }
         self.procs.clear();
+        self.staged = None;
         if let Some(db) = self.apply.take() {
             db.close().unwrap();
         }
@@ -344,10 +347,16 @@ impl Protocol {
             entry_hash: Some(execute.entry_hash),
             local_digest: Some(local_digest),
         };
-        let db = self.apply.as_ref().unwrap();
-        db.execute_batch("BEGIN IMMEDIATE").unwrap();
-        storage::write_receipt(db, &receipt).unwrap();
-        db.execute_batch("COMMIT").unwrap();
+        let defer = execute.defer_commit.unwrap_or(execute.seq > 0);
+        if defer {
+            self.staged = Some(receipt.clone());
+        } else {
+            let db = self.apply.as_ref().unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            storage::write_receipt(db, &receipt).unwrap();
+            db.execute_batch("COMMIT").unwrap();
+            self.staged = None;
+        }
         self.input(Input::ApplyResult {
             frame: wire::encode_frame(&monsterft::local::LocalReply::completion(ApplyCompletion {
                 cid: execute.cid,
@@ -357,6 +366,37 @@ impl Protocol {
                 patchset_hash,
             }))
             .unwrap(),
+        })
+    }
+    #[allow(dead_code)]
+    pub fn complete_commit(&mut self, tx: monsterft::protocol::ApplyTx) -> Outputs {
+        let receipt = self
+            .staged
+            .take()
+            .expect("no staged DB2 transaction in protocol fixture");
+        assert_eq!(receipt.seq, tx.seq);
+        assert_eq!(receipt.entry_hash, Some(tx.entry_hash));
+        let db = self.apply.as_ref().unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        storage::write_receipt(db, &receipt).unwrap();
+        db.execute_batch("COMMIT").unwrap();
+        let mut reply = monsterft::local::LocalReply::ack(tx.cid);
+        if let monsterft::local::LocalReply::Ack { tick_count, .. } = &mut reply {
+            *tick_count = Some(tx.tick_count);
+        }
+        self.input(Input::ApplyCommitResult {
+            frame: wire::encode_frame(&reply).unwrap(),
+        })
+    }
+    #[allow(dead_code)]
+    pub fn complete_rollback(&mut self, tx: monsterft::protocol::ApplyTx) -> Outputs {
+        self.staged = None;
+        let mut reply = monsterft::local::LocalReply::ack(tx.cid);
+        if let monsterft::local::LocalReply::Ack { tick_count, .. } = &mut reply {
+            *tick_count = Some(tx.tick_count);
+        }
+        self.input(Input::ApplyRollbackResult {
+            frame: wire::encode_frame(&reply).unwrap(),
         })
     }
     pub fn setup(&mut self) {
@@ -504,10 +544,29 @@ pub fn ack(request: &Rpc) -> Rpc {
 pub fn executes(out: &Outputs) -> Vec<Execute> {
     out.iter()
         .filter(|o| o.to == "apply")
-        .map(|o| {
-            let ApplyRequest::Execute { execute } =
-                rmpv::ext::from_value(o.message.clone()).unwrap();
-            execute
+        .filter_map(|o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
+            ApplyRequest::Execute { execute } => Some(execute),
+            _ => None,
+        })
+        .collect()
+}
+#[allow(dead_code)]
+pub fn commits(out: &Outputs) -> Vec<monsterft::protocol::ApplyTx> {
+    out.iter()
+        .filter(|o| o.to == "apply")
+        .filter_map(|o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
+            ApplyRequest::Commit { tx } => Some(tx),
+            _ => None,
+        })
+        .collect()
+}
+#[allow(dead_code)]
+pub fn rollbacks(out: &Outputs) -> Vec<monsterft::protocol::ApplyTx> {
+    out.iter()
+        .filter(|o| o.to == "apply")
+        .filter_map(|o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
+            ApplyRequest::Rollback { tx } => Some(tx),
+            _ => None,
         })
         .collect()
 }

@@ -189,8 +189,8 @@ test('Supervisor restarts four owners and imports a committed Apply receipt with
     receive({ id, role, frame, run }) {
       if (id !== target || role !== 'apply') { return }
       const message = decodeFrame(frame)
-      if (message.type === 'ack' && message.receipt?.seq > 0n) {
-        held = { run, receipt: message.receipt }
+      if (message.type === 'ack' && !message.receipt && message.tickCount !== undefined) {
+        held = { run, receipt: read(path.join(c.directory, `${id}2`), readApply) }
         return false
       }
     },
@@ -208,8 +208,8 @@ test('Supervisor restarts four owners and imports a committed Apply receipt with
     const receipt = read(`${base}2`, readApply)
     t.equal(receipt.seq, held.receipt.seq)
     t.ok(roles.every((role) =>
-      read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).applied_seq < receipt.seq),
-    'all DB1 copies still precede the completed Apply receipt')
+      read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).receipt_seq < receipt.seq),
+    'all DB1 copies still precede the completed Apply commit receipt')
     const previous = held.run
     target = null
     previous.children.get('procB').kill('SIGKILL')

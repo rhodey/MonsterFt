@@ -27,7 +27,7 @@ function command(f, count = 1) {
 }
 function sync(f, quorum = true) {
   const head = f.proc.log.seq
-  return f.rpc(append({
+  const r = f.rpc(append({
     seqP: head, termP: f.proc.log.term, term: f.proc.engine.term, commitSeq: head + 1n,
     data: [record(f.proc.engine.term, pack({
       type: 'sync', cmdSeq: f.proc.engine.pendingCommand.cmdSeq, quorum,
@@ -35,6 +35,8 @@ function sync(f, quorum = true) {
       digest: quorum ? digest : null,
     }))],
   }))
+  const commit = quorum ? messages(r, 'commit', 'apply')[0] : undefined
+  return commit ? f.completeCommit(commit) : r
 }
 function editAll(f, sql) {
   for (const key of ['procA', 'procB', 'procC']) {
@@ -81,7 +83,7 @@ test('pending batches pin history through no-ops, restart and election until SYN
   try {
     const execute = command(f, 20)
     f.complete(execute, Array.from({ length: 20 }, () => [0, 'ok']))
-    const batchDigest = Buffer.from(f.state().meta.applied_local_digest)
+    const batchDigest = Buffer.from(f.state().meta.pending_local_digest)
     t.equal(f.proc.log.seq, 1n, 'twenty items occupy a single CMD entry')
     noops(f, 7)
     t.equal(f.proc.log.begin, 0n, 'unresolved CMD protects all retained history')
@@ -92,9 +94,13 @@ test('pending batches pin history through no-ops, restart and election until SYN
     const r = f.rpc({ type: 'ack', cid: page.cid, term: page.term, seq: 9n }, 'b')
     t.equal(messages(r, 'execute').length, 0, 'election no-op does not reexecute the batch')
     t.equal(f.proc.log.begin, 0n)
-    f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: batchDigest }, 'b')
+    const decided = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: batchDigest }, 'b')
     const state = f.proc.engine.replication.get('b')
-    f.rpc({ type: 'ack', cid: state.cid, term: f.proc.engine.term, seq: f.proc.log.seq }, 'b')
+    const synced = f.rpc({ type: 'ack', cid: state.cid, term: f.proc.engine.term, seq: f.proc.log.seq }, 'b')
+    const replayExec = messages(synced, 'execute', 'apply')[0]
+    t.equal(replayExec.seq, 1n, 'Crash A replays pending batch on SYNC')
+    const replayed = f.complete(replayExec, Array.from({ length: 20 }, () => [0, 'ok']))
+    f.completeCommit(messages(replayed, 'commit', 'apply')[0])
     t.equal(f.proc.engine.pendingCommand, null)
     t.equal(f.proc.log.begin, f.proc.engine.appliedSeq - 2n, 'SYNC releases the pin and leaves target history')
     t.equal(readApply(f.db2).seq, 1n)
@@ -192,7 +198,8 @@ test('runtime pruning and SYNC checkpoint failures roll back the entire input', 
       if (fault === 'delete') {
         t.ok(Number.isInteger(f.proc._fatalError.sqlCode), 'native SQLite code retained')
       }
-      t.deepEqual(f.state(), before, 'checkpoint, SYNC insertion and deletions roll back together')
+      t.deepEqual(f.state().meta, before.meta, 'checkpoint and deletions roll back together')
+      t.equal(f.state().head.seq, 6n, 'committed SYNC entry remains in raft_log')
       t.equal(readApply(f.db2).seq, 1n, 'completed Apply receipt survives')
       t.ok(f.diagnostics.some(({ type, error }) => type === 'error' &&
         /retention|SYNC checkpoint/.test(error.message)), 'owner reports injected failure')
@@ -200,7 +207,15 @@ test('runtime pruning and SYNC checkpoint failures roll back the entire input', 
       editAll(f, 'DROP TRIGGER IF EXISTS retention_fault')
       f.reopen()
       t.equal(f.proc.engine.pendingApply, null)
-      sync(f)
+      const reaffirmed = f.rpc(append({ seqP: 6n, termP: 1n, term: f.proc.engine.term, commitSeq: 6n }))
+      const commit = messages(reaffirmed, 'commit', 'apply')[0]
+      const replay = messages(reaffirmed, 'execute', 'apply')[0]
+      if (commit) {
+        f.completeCommit(commit)
+      } else if (replay) {
+        const replayed = f.complete(replay, [[0, 'ok']], digest)
+        f.completeCommit(messages(replayed, 'commit', 'apply')[0])
+      }
       t.equal(f.proc.engine.pendingCommand, null)
       t.equal(f.proc.log.begin, 4n)
     } finally { f.close() }

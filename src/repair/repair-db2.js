@@ -48,7 +48,7 @@ class RepairDb2 {
       }
       return snapshot.info
     }
-    if (this.owner._work !== null) {
+    if (this.owner._work !== null || this.owner._staged !== null) {
       throw new Err.ErrorWithCode('repair pin overlaps unfinished Apply work', Err.MONSTER_ILLEGAL)
     }
     const image = pinRepairImage(databasePaths(this.owner._databasePath).apply, 'db2')

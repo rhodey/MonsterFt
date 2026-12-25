@@ -429,10 +429,16 @@ pub struct Execute {
     pub scrub: Option<ScrubRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_complete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_commit: Option<bool>,
 }
 impl Execute {
     pub fn validate(&self) -> Result<()> {
-        let valid = self.cid >= 1 && self.tick_count >= 0 && self.term >= 0 && self.seq >= 0;
+        let valid = self.cid >= 1
+            && self.tick_count >= 0
+            && self.term >= 0
+            && self.seq >= 0
+            && !(self.seq == 0 && self.defer_commit == Some(true));
         let fields = if self.seq == 0 {
             self.items.is_none() && self.match_index.is_none()
         } else {
@@ -455,6 +461,31 @@ impl Execute {
             Err(Error::new(
                 Code::RpcIllegal,
                 "Apply execute fields are illegal",
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyTx {
+    pub cid: u64,
+    pub tick_count: i64,
+    pub seq: Seq,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub entry_hash: Hash,
+}
+impl ApplyTx {
+    pub fn validate(&self) -> Result<()> {
+        if self.cid >= 1 && self.tick_count >= 0 && self.seq > 0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                Code::RpcIllegal,
+                "Apply transaction fields are illegal",
             ))
         }
     }

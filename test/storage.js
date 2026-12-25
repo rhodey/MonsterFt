@@ -424,9 +424,10 @@ test('receipt validation retains hash, pending and gap protections', (t) => {
         const next = record(1n, 'cmd')
         f.stores.forEach((store) => {
           store.log.append(next)
-          store.db.exec(kind === 'pending' ?
-            'UPDATE monsterft_meta SET pending_cmd_seq = 0' :
-            `UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_QUORUM}`)
+          store.db.prepare(kind === 'pending'
+            ? 'UPDATE monsterft_meta SET pending_cmd_seq = 0, pending_local_digest = ?'
+            : `UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_QUORUM}`)
+            .run(...(kind === 'pending' ? [Buffer.alloc(16)] : []))
         })
         receipt(f.apply, 1n, next, Buffer.alloc(16, 4))
       }
@@ -458,7 +459,8 @@ test('retained digest permits reopening after the receipt entry was pruned', (t)
     f.reconcile()
     for (const store of f.stores) {
       store.db.prepare(`
-        UPDATE monsterft_meta SET applied_seq = 4, applied_entry_hash = ?, pending_cmd_seq = NULL
+        UPDATE monsterft_meta SET applied_seq = 4, applied_entry_hash = ?,
+          pending_cmd_seq = NULL, pending_local_digest = NULL
       `).run(digestEntry(tail.term, tail.entry))
       store.db.exec('DELETE FROM raft_log WHERE seq < 3')
       store.log.readHead()

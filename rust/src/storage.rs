@@ -108,6 +108,8 @@ pub struct Meta {
     pub repair_state: i64,
     pub pending_cmd_seq: Option<i64>,
     #[serde(with = "optional_digest")]
+    pub pending_local_digest: Option<Digest>,
+    #[serde(with = "optional_digest")]
     pub applied_local_digest: Option<Digest>,
     pub scrub_next_page: i64,
     pub scrub_cycle_end: i64,
@@ -148,9 +150,12 @@ impl Meta {
         if self.applied_seq >= 0 && self.receipt_seq > self.applied_seq {
             return Err(corrupt("receipt sequence exceeds applied sequence"));
         }
+        if self.pending_cmd_seq.is_some() != self.pending_local_digest.is_some() {
+            return Err(corrupt("pending command metadata is incomplete"));
+        }
         if self
             .pending_cmd_seq
-            .is_some_and(|seq| seq < 0 || seq > self.applied_seq || seq != self.receipt_seq)
+            .is_some_and(|seq| seq < 0 || seq > self.applied_seq || self.receipt_seq > seq)
         {
             return Err(corrupt("pending command sequence is corrupt"));
         }
@@ -344,7 +349,7 @@ pub fn read_apply(db: &Connection) -> Result<Receipt> {
 
 pub fn read_meta(db: &Connection) -> Result<Meta> {
     require_table(db, "monsterft_meta", Code::MonsterCorrupt)?;
-    let mut statement = db.prepare("SELECT id,generation,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count FROM monsterft_meta")?;
+    let mut statement = db.prepare("SELECT id,generation,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,repair_state,pending_cmd_seq,pending_local_digest,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count FROM monsterft_meta")?;
     let mut rows = statement.query([])?;
     let row = rows
         .next()?
@@ -360,10 +365,11 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
             row.get::<_, i64>(6)?,
             row.get::<_, Option<i64>>(7)?,
             row.get::<_, Option<Vec<u8>>>(8)?,
-            row.get::<_, i64>(9)?,
+            row.get::<_, Option<Vec<u8>>>(9)?,
             row.get::<_, i64>(10)?,
             row.get::<_, i64>(11)?,
             row.get::<_, i64>(12)?,
+            row.get::<_, i64>(13)?,
         ))
     })()
     .map_err(|e| row_error(e, Code::MonsterCorrupt, "DB1 meta"))?;
@@ -378,11 +384,12 @@ pub fn read_meta(db: &Connection) -> Result<Meta> {
         receipt_entry_hash: digest_column(fields.5, "receipt entry hash")?,
         repair_state: fields.6,
         pending_cmd_seq: fields.7,
-        applied_local_digest: digest_column(fields.8, "applied local digest")?,
-        scrub_next_page: fields.9,
-        scrub_cycle_end: fields.10,
-        scrub_cmd_count: fields.11,
-        scrub_page_count: fields.12,
+        pending_local_digest: digest_column(fields.8, "pending local digest")?,
+        applied_local_digest: digest_column(fields.9, "applied local digest")?,
+        scrub_next_page: fields.10,
+        scrub_cycle_end: fields.11,
+        scrub_cmd_count: fields.12,
+        scrub_page_count: fields.13,
     };
     meta.validate()?;
     Ok(meta)
@@ -485,6 +492,7 @@ pub fn state_digest(state: &State) -> Result<Digest> {
             .meta
             .pending_cmd_seq
             .map_or(rmpv::Value::Nil, Into::into),
+        binary(state.meta.pending_local_digest),
         binary(state.meta.applied_local_digest),
         state.meta.scrub_next_page.into(),
         state.meta.scrub_cycle_end.into(),
@@ -715,7 +723,7 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
         id INTEGER PRIMARY KEY CHECK(id=1), generation BLOB NOT NULL CHECK(length(generation)=16),
         applied_seq INTEGER NOT NULL, applied_entry_hash BLOB,
         receipt_seq INTEGER NOT NULL, receipt_entry_hash BLOB,
-        repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10021)), pending_cmd_seq INTEGER, applied_local_digest BLOB,
+        repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10021)), pending_cmd_seq INTEGER, pending_local_digest BLOB, applied_local_digest BLOB,
         scrub_next_page INTEGER NOT NULL CHECK(scrub_next_page BETWEEN 1 AND 4294967294),
         scrub_cycle_end INTEGER NOT NULL CHECK(scrub_cycle_end BETWEEN 0 AND 4294967294),
         scrub_cmd_count INTEGER NOT NULL CHECK(scrub_cmd_count>=0),
@@ -724,10 +732,12 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
             (applied_seq>=0 AND applied_entry_hash IS NOT NULL AND length(applied_entry_hash)=16 AND
              receipt_seq>=0 AND receipt_seq<=applied_seq AND receipt_entry_hash IS NOT NULL AND length(receipt_entry_hash)=16 AND
              applied_local_digest IS NOT NULL AND length(applied_local_digest)=16)),
-        CHECK(pending_cmd_seq IS NULL OR(pending_cmd_seq>=0 AND pending_cmd_seq=receipt_seq)),
+        CHECK((pending_cmd_seq IS NULL AND pending_local_digest IS NULL) OR
+            (pending_cmd_seq>=0 AND pending_cmd_seq<=applied_seq AND receipt_seq<=pending_cmd_seq AND
+             pending_local_digest IS NOT NULL AND length(pending_local_digest)=16)),
         CHECK((scrub_cycle_end=0 AND scrub_next_page=1) OR (scrub_cycle_end>0 AND scrub_next_page<=scrub_cycle_end))
     ) STRICT;")?;
-    db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,repair_state,pending_cmd_seq,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count) VALUES(1,?,-1,NULL,-1,NULL,0,NULL,NULL,1,0,0,0)", [generation.as_slice()])?;
+    db.execute("INSERT INTO monsterft_meta(id,generation,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,repair_state,pending_cmd_seq,pending_local_digest,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count) VALUES(1,?,-1,NULL,-1,NULL,0,NULL,NULL,NULL,1,0,0,0)", [generation.as_slice()])?;
     Ok(())
 }
 
@@ -861,14 +871,72 @@ pub fn copy_apply_into(db: &Connection, receipt: &Receipt) -> Result<()> {
         return Err(corrupt("apply receipt sequence is illegal"));
     }
     let previous = receipt.seq - 1;
-    let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,receipt_seq=?,receipt_entry_hash=?,pending_cmd_seq=?,applied_local_digest=?
+    let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,receipt_seq=?,receipt_entry_hash=?,pending_cmd_seq=?,pending_local_digest=?,applied_local_digest=?
         WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10021)")?
-        .execute(params![receipt.seq, receipt.entry_hash.as_ref().map(|h| h.as_slice()), receipt.seq, receipt.entry_hash.as_ref().map(|h| h.as_slice()), if receipt.seq == 0 {None} else {Some(receipt.seq)},
-            receipt.local_digest.as_ref().map(|h| h.as_slice()), previous])?;
+        .execute(params![
+            receipt.seq,
+            receipt.entry_hash.as_ref().map(|h| h.as_slice()),
+            receipt.seq,
+            receipt.entry_hash.as_ref().map(|h| h.as_slice()),
+            if receipt.seq == 0 { None } else { Some(receipt.seq) },
+            if receipt.seq == 0 { None } else { receipt.local_digest.as_ref().map(|h| h.as_slice()) },
+            receipt.local_digest.as_ref().map(|h| h.as_slice()),
+            previous,
+        ])
+        .map_err(|e| Error::from(e).context("DB1 copy apply "))?;
     if changed != 1 {
         return Err(Error::new(
             Code::SqliteError,
             "DB1 copy apply update count not one",
+        ));
+    }
+    Ok(())
+}
+
+pub fn record_staged_apply(db: &Connection, receipt: &Receipt) -> Result<()> {
+    receipt.validate()?;
+    if receipt.seq <= 0 {
+        return Err(corrupt("staged apply receipt sequence is illegal"));
+    }
+    let previous = receipt.seq - 1;
+    let changed = db.prepare_cached("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,pending_cmd_seq=?,pending_local_digest=?
+        WHERE id=1 AND applied_seq=? AND pending_cmd_seq IS NULL AND repair_state IN(0,10021)")?
+        .execute(params![
+            receipt.seq,
+            receipt.entry_hash.as_ref().map(|h| h.as_slice()),
+            receipt.seq,
+            receipt.local_digest.as_ref().map(|h| h.as_slice()),
+            previous,
+        ])
+        .map_err(|e| Error::from(e).context("DB1 record staged apply "))?;
+    if changed != 1 {
+        return Err(Error::new(
+            Code::SqliteError,
+            "DB1 record staged apply update count not one",
+        ));
+    }
+    Ok(())
+}
+
+pub fn commit_apply_receipt(db: &Connection, receipt: &Receipt) -> Result<()> {
+    receipt.validate()?;
+    if receipt.seq <= 0 {
+        return Err(corrupt("committed apply receipt sequence is illegal"));
+    }
+    let changed = db.prepare_cached("UPDATE monsterft_meta SET receipt_seq=?,receipt_entry_hash=?,applied_local_digest=?
+        WHERE id=1 AND pending_cmd_seq=? AND receipt_seq<? AND repair_state IN(0,10021)")?
+        .execute(params![
+            receipt.seq,
+            receipt.entry_hash.as_ref().map(|h| h.as_slice()),
+            receipt.local_digest.as_ref().map(|h| h.as_slice()),
+            receipt.seq,
+            receipt.seq,
+        ])
+        .map_err(|e| Error::from(e).context("DB1 commit apply receipt "))?;
+    if changed != 1 {
+        return Err(Error::new(
+            Code::SqliteError,
+            "DB1 commit apply receipt update count not one",
         ));
     }
     Ok(())
@@ -918,6 +986,30 @@ pub fn reconcile_receipt(db: &Connection, receipt: &Receipt) -> Result<Meta> {
         }
         return Ok(meta);
     }
+    // Crash B: DB2 committed the pending CMD before DB1 imported the committed receipt.
+    if let Some(pending_seq) = meta.pending_cmd_seq
+        && receipt.seq == pending_seq
+        && receipt.seq > meta.receipt_seq
+    {
+        if ![REPAIR_NONE, REPAIR_NO_REPL].contains(&meta.repair_state) {
+            return Err(corrupt(
+                "apply receipt is ahead of DB1 receipt while a repair fence is set",
+            ));
+        }
+        if meta.pending_local_digest != receipt.local_digest {
+            return Err(corrupt(
+                "apply local digest does not match pending CMD digest",
+            ));
+        }
+        verify_entry(
+            db,
+            receipt.seq,
+            &receipt.entry_hash.expect("validated hash"),
+            "apply",
+        )?;
+        commit_apply_receipt(db, receipt)?;
+        return read_meta(db);
+    }
     if receipt.seq != meta.receipt_seq {
         return Err(corrupt("apply receipt sequence does not match"));
     }
@@ -927,8 +1019,26 @@ pub fn reconcile_receipt(db: &Connection, receipt: &Receipt) -> Result<Meta> {
     if meta.applied_local_digest != receipt.local_digest {
         return Err(corrupt("apply local digest does not match"));
     }
-    if meta.pending_cmd_seq.is_some_and(|seq| seq != receipt.seq) {
-        return Err(corrupt("pending command seq does not match apply receipt"));
+    if let Some(pending_seq) = meta.pending_cmd_seq {
+        if receipt.seq > pending_seq {
+            return Err(corrupt("pending command seq does not match apply receipt"));
+        }
+        if receipt.seq == pending_seq {
+            if meta.pending_local_digest != receipt.local_digest {
+                return Err(corrupt(
+                    "pending command digest does not match apply receipt",
+                ));
+            }
+        } else {
+            // Crash A: DB2 rolled back while pending CMD awaited SYNC; ensure log entry exists.
+            let row = db
+                .prepare_cached("SELECT seq,term,entry FROM raft_log WHERE seq=?")?
+                .query_row([pending_seq], stored_row)
+                .optional()
+                .map_err(|e| row_error(e, Code::LogCorrupt, "stored log"))?
+                .ok_or_else(|| corrupt("pending command log entry not found"))?;
+            validate_row(&row, Some(pending_seq))?;
+        }
     }
     let first: i64 = db
         .query_row("SELECT seq FROM raft_log ORDER BY seq LIMIT 1", [], |r| {
@@ -979,8 +1089,8 @@ pub fn copy_db1_into(db: &Connection, donor: &Connection, donor_digest: &Digest)
     )?;
     // Generation belongs to the destination owner, not the donor's protocol state.
     let meta = state.meta;
-    let changed = db.execute("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,receipt_seq=?,receipt_entry_hash=?,repair_state=?,pending_cmd_seq=?,applied_local_digest=?,scrub_next_page=?,scrub_cycle_end=?,scrub_cmd_count=?,scrub_page_count=? WHERE id=1",
-        params![meta.applied_seq,meta.applied_entry_hash.as_ref().map(|h|h.as_slice()),meta.receipt_seq,meta.receipt_entry_hash.as_ref().map(|h|h.as_slice()),meta.repair_state,meta.pending_cmd_seq,meta.applied_local_digest.as_ref().map(|h|h.as_slice()),meta.scrub_next_page,meta.scrub_cycle_end,meta.scrub_cmd_count,meta.scrub_page_count])?;
+    let changed = db.execute("UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,receipt_seq=?,receipt_entry_hash=?,repair_state=?,pending_cmd_seq=?,pending_local_digest=?,applied_local_digest=?,scrub_next_page=?,scrub_cycle_end=?,scrub_cmd_count=?,scrub_page_count=? WHERE id=1",
+        params![meta.applied_seq,meta.applied_entry_hash.as_ref().map(|h|h.as_slice()),meta.receipt_seq,meta.receipt_entry_hash.as_ref().map(|h|h.as_slice()),meta.repair_state,meta.pending_cmd_seq,meta.pending_local_digest.as_ref().map(|h|h.as_slice()),meta.applied_local_digest.as_ref().map(|h|h.as_slice()),meta.scrub_next_page,meta.scrub_cycle_end,meta.scrub_cmd_count,meta.scrub_page_count])?;
     if changed != 1 {
         return Err(corrupt("meta row is missing"));
     }

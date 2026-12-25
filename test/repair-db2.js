@@ -70,6 +70,10 @@ function fixture(callback, { pageSize=4096 }={}) {
         entryHash: digestEntry(3n, Buffer.from(String(seq))), items,
         matchIndex: seq === 0n ? null : [seq - 1n, seq - 1n, seq - 1n], ...extra })
     },
+    commit(seq) {
+      return send({ type: 'commit', tickCount: ++tick, seq,
+        entryHash: digestEntry(3n, Buffer.from(String(seq))) })
+    },
     pin(identity=session(), extra={}) {
       return send({ type: 'repair_db2_pin', session: identity,
         receipt: readApply(apply.db), pages: 64, ...extra })
@@ -123,6 +127,7 @@ test('Apply repair pins DB2 before newer writes and hashes without blocking comm
   try {
     await f.start()
     await f.execute(1n, [Buffer.from(String(4 * 1024 * 1024))])
+    await f.commit(1n)
     const pinned = await f.pin()
     t.equal(pinned.type, 'ack')
     t.equal(pinned.receipt.seq, 1n)
@@ -153,6 +158,7 @@ test('Apply returns a complete configured group even above 256 pages with 64 KiB
   try {
     await f.start()
     await f.execute(1n, [Buffer.from(String(280 * 65536))])
+    await f.commit(1n)
     const pinned = await f.pin(session(), { pages: 257 })
     t.equal(pinned.pageSize, 65536)
     t.ok(pinned.pageCount > 257, 'the snapshot spans a full large group and a final shorter group')
@@ -311,6 +317,7 @@ test('release interrupts an inventory between page batches and leaves the writer
   try {
     await f.start()
     await f.execute(1n, [Buffer.from(String(4 * 1024 * 1024))])
+    await f.commit(1n)
     await f.pin()
     const image = f.apply._repair.snapshot.image
     const page = image.page.bind(image)

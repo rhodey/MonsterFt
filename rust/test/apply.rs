@@ -23,6 +23,7 @@ fn request(seq: i64, items: &[&[u8]]) -> Execute {
         },
         match_index: if seq == 0 { None } else { Some(vec![-1; 3]) },
         scrub: None,
+        defer_commit: None,
     }
 }
 fn initialize_locals(path: &std::path::Path) {
@@ -97,6 +98,14 @@ async fn atomic_receipt_rejections_and_no_reexecution() {
     let result = apply
         .execute(request(1, &[b"ok", b"reject", b"ok"]))
         .await
+        .unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-1"),
+            tick_count: 3,
+            seq: 1,
+            entry_hash: [2; 16],
+        })
         .unwrap();
     assert_eq!(result.outcomes[0], Outcome::Fulfilled(1.into()));
     assert_eq!(result.outcomes[2], Outcome::Fulfilled(2.into()));
@@ -480,6 +489,14 @@ async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_
     let mut scrub = request(1, &[]);
     scrub.scrub = Some(range);
     let completion = apply.execute(scrub).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-1"),
+            tick_count: 3,
+            seq: 1,
+            entry_hash: [2; 16],
+        })
+        .unwrap();
     let [Outcome::Fulfilled(result)] = completion.outcomes.as_slice() else {
         panic!("scrub returns one successful outcome");
     };
@@ -500,7 +517,18 @@ async fn scrub_returns_page_count_and_hashes_before_its_receipt_without_calling_
         "the committed scrub receipt was written after its page hash"
     );
     db.execute_batch("ROLLBACK").unwrap();
-    apply.execute(request(2, &[b"application"])).await.unwrap();
+    let mut next_req = request(2, &[b"application"]);
+    next_req.tick_count = 4;
+    let next_hash = next_req.entry_hash;
+    apply.execute(next_req).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-2"),
+            tick_count: 5,
+            seq: 2,
+            entry_hash: next_hash,
+        })
+        .unwrap();
     assert_eq!(calls.borrow().as_slice(), &[0, 2]);
     assert_eq!(
         db.query_row("SELECT value FROM counter", [], |row| row.get::<_, i64>(0))
@@ -589,10 +617,19 @@ async fn active_apply_transaction_blocks_generation_takeover_until_its_receipt_c
     });
     let committed = result.unwrap().receipt;
     assert_eq!(committed.seq, 1);
+    old.commit(monsterft::protocol::ApplyTx {
+        cid: rpc_id("commit-1"),
+        tick_count: 3,
+        seq: 1,
+        entry_hash: [2; 16],
+    })
+    .unwrap();
     let replacement = storage::open_apply_database(&path, &[3; 16]).unwrap();
     assert_eq!(storage::read_apply(&replacement).unwrap(), committed);
+    let mut req2 = request(2, &[b"must not run"]);
+    req2.tick_count = 4;
     assert_eq!(
-        old.execute(request(2, &[b"must not run"]))
+        old.execute(req2)
             .await
             .unwrap_err()
             .code,
@@ -1084,7 +1121,17 @@ async fn scrub_flushes_pcache_to_detect_disk_flip() {
     apply.open().unwrap();
     apply.ready().unwrap();
     apply.execute(request(0, &[])).await.unwrap();
-    apply.execute(request(1, &[b"insert"])).await.unwrap();
+    let req1 = request(1, &[b"insert"]);
+    let hash1 = req1.entry_hash;
+    apply.execute(req1).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-1"),
+            tick_count: 3,
+            seq: 1,
+            entry_hash: hash1,
+        })
+        .unwrap();
 
     let paths = storage::database_paths(&path).unwrap();
     let (page_size, root_page, page_count): (usize, u32, u32) = {
@@ -1112,6 +1159,7 @@ async fn scrub_flushes_pcache_to_detect_disk_flip() {
 
     let scrub_req = |seq: i64, start: u32, count: u32| {
         let mut req = request(seq, &[]);
+        req.tick_count = seq * 2;
         req.items = Some(vec![]);
         req.scrub = Some(ScrubRange {
             start,
@@ -1122,6 +1170,14 @@ async fn scrub_flushes_pcache_to_detect_disk_flip() {
     };
 
     let baseline = apply.execute(scrub_req(2, root_page, 1)).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-2"),
+            tick_count: 5,
+            seq: 2,
+            entry_hash: [3; 16],
+        })
+        .unwrap();
 
     // Mutate one byte of the blobs row directly on disk in DB2 (bypassing SQLite PCache).
     let raw = std::fs::read(&paths.apply).unwrap();
@@ -1142,11 +1198,31 @@ async fn scrub_flushes_pcache_to_detect_disk_flip() {
     file.sync_all().unwrap();
 
     // Post-flip scrub must flush PCache via PRAGMA shrink_memory and observe the on-disk byte flip.
-    let after_flip = apply.execute(scrub_req(3, root_page, 1)).await.unwrap();
+    let s3 = scrub_req(3, root_page, 1);
+    let h3 = s3.entry_hash;
+    let after_flip = apply.execute(s3).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-3"),
+            tick_count: 7,
+            seq: 3,
+            entry_hash: h3,
+        })
+        .unwrap();
     assert_ne!(after_flip.outcomes, baseline.outcomes);
 
     // Verify DB2 Page 1 is also evicted from PCache (not left pinned inside BEGIN IMMEDIATE).
-    let baseline_p1 = apply.execute(scrub_req(4, 1, 1)).await.unwrap();
+    let s4 = scrub_req(4, 1, 1);
+    let h4 = s4.entry_hash;
+    let baseline_p1 = apply.execute(s4).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-4"),
+            tick_count: 9,
+            seq: 4,
+            entry_hash: h4,
+        })
+        .unwrap();
     let raw_p1 = std::fs::read(&paths.apply).unwrap();
     let schema_needle = b"CREATE TABLE blobs";
     let p1_offset = raw_p1[100..page_size]
@@ -1235,6 +1311,14 @@ async fn scrub_preserves_sqlite_wal_locks_across_processes() {
         cycle_end: 4,
     });
     apply.execute(scrub).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-1"),
+            tick_count: 3,
+            seq: 1,
+            entry_hash: [2; 16],
+        })
+        .unwrap();
 
     // Another process opens and closes DB2 right after the scrub. If the scrub
     // accidentally released SQLite's POSIX fcntl locks on DB2, the probe's close()
@@ -1243,6 +1327,16 @@ async fn scrub_preserves_sqlite_wal_locks_across_processes() {
 
     // Commit a new command after the external probe and verify a fresh subprocess
     // immediately observes the committed counter and receipt in WAL.
-    apply.execute(request(2, &[b"inc"])).await.unwrap();
+    let mut inc_req = request(2, &[b"inc"]);
+    inc_req.tick_count = 4;
+    apply.execute(inc_req).await.unwrap();
+    apply
+        .commit(monsterft::protocol::ApplyTx {
+            cid: rpc_id("commit-2"),
+            tick_count: 5,
+            seq: 2,
+            entry_hash: [3; 16],
+        })
+        .unwrap();
     assert_eq!(probe(), (1, 2));
 }

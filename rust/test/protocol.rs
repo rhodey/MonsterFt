@@ -967,7 +967,7 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
                 items: vec![Bytes::from_static(b"next")],
             });
             f.complete(executes(&committed).remove(0));
-            let first_digest = f.receipt().local_digest.unwrap();
+            let first_digest = f.snapshot()[0].0.meta.pending_local_digest.unwrap();
             out = f.rpc(
                 "b",
                 Rpc::MonsterOutcome {
@@ -975,6 +975,8 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
                     digest: first_digest,
                 },
             );
+            let commit = commits(&out).remove(0);
+            f.complete_commit(commit);
             next_id
         } else {
             first_id
@@ -1006,7 +1008,7 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
         let cmd_seq = if paired { 3 } else { 1 };
         assert_eq!(execute.seq, cmd_seq);
         f.complete(execute);
-        let cmd_digest = f.receipt().local_digest.unwrap();
+        let cmd_digest = f.snapshot()[0].0.meta.pending_local_digest.unwrap();
         let decision = f.rpc(
             "b",
             Rpc::MonsterOutcome {
@@ -1014,8 +1016,10 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
                 digest: cmd_digest,
             },
         );
+        let commit = commits(&decision).remove(0);
+        let after_commit = f.complete_commit(commit);
         assert!(
-            !decision.iter().any(|output| output.to == "gate"
+            !decision.iter().chain(after_commit.iter()).any(|output| output.to == "gate"
                 && rmpv::ext::from_value::<ClientReply>(output.message.clone()).is_ok()),
             "late agreement does not reply to the timed-out caller again"
         );
@@ -1097,6 +1101,8 @@ fn drain_between_paired_entries_leaves_applied_sync_and_resumable_command() {
     });
     let out = f.rpc("b", append(1, 1, 1, 3, Some(vec![sync(1), command()])));
     assert!(executes(&out).is_empty());
+    let commit = commits(&out).remove(0);
+    let out = f.complete_commit(commit);
     let replies: Vec<ClientReply> = out
         .iter()
         .filter(|o| o.to == "gate")
@@ -1121,7 +1127,7 @@ fn drain_between_paired_entries_leaves_applied_sync_and_resumable_command() {
         &[Bytes::from_static(b"next")]
     );
     f.complete(execute);
-    assert_eq!(f.receipt().seq, 3);
+    assert_eq!(f.receipt().seq, 1);
 }
 
 #[test]
@@ -1145,22 +1151,38 @@ fn retention_and_sync_checkpoint_failures_rollback_input_without_repeating_apply
             "CREATE TRIGGER retention_fault BEFORE UPDATE ON monsterft_meta BEGIN SELECT RAISE(ABORT,'SYNC checkpoint failed'); END;"
         });
         let input = f.rpc_input("b", append(1, 5, 1, 6, Some(vec![sync(1)])));
-        assert!(f.try_input(input).is_none(), "{fault}");
+        let out = f.try_input(input).expect("SYNC commits and requests DB2 commit");
+        let commit = commits(&out).remove(0);
+        let mut reply = monsterft::local::LocalReply::ack(commit.cid);
+        if let monsterft::local::LocalReply::Ack { tick_count, .. } = &mut reply {
+            *tick_count = Some(commit.tick_count);
+        }
+        assert!(
+            f.try_input(Input::ApplyCommitResult {
+                frame: monsterft::wire::encode_frame(&reply).unwrap(),
+            })
+            .is_none(),
+            "{fault}"
+        );
         assert!(
             f.procs
                 .iter()
                 .all(|p| p.fatal_error().unwrap().code == Some(Code::SqliteError))
         );
         assert_eq!(
-            f.snapshot(),
-            before,
-            "SYNC insert, pruning and checkpoint rollback together"
+            f.snapshot()[0].0.meta,
+            before[0].0.meta,
+            "pruning and checkpoint rollback together"
         );
         assert_eq!(f.receipt(), receipt);
         f.sql("DROP TRIGGER retention_fault");
         f.reopen();
-        let out = f.rpc("b", append(1, 5, 1, 6, Some(vec![sync(1)])));
-        assert!(executes(&out).is_empty());
+        let out = f.rpc("b", append(1, 6, 1, 6, None));
+        let replay = executes(&out).remove(0);
+        assert_eq!(replay.seq, 1);
+        let out = f.complete(replay);
+        let commit = commits(&out).remove(0);
+        f.complete_commit(commit);
         for (state, rows) in f.snapshot() {
             assert_eq!(state.meta.applied_seq, 6);
             assert_eq!(state.meta.pending_cmd_seq, None);
@@ -1186,6 +1208,8 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
             "b",
             append(1, head, 1, head + 2, Some(vec![sync(head), command()])),
         );
+        let commit = commits(&out).remove(0);
+        let out = f.complete_commit(commit);
         let execute = executes(&out).remove(0);
         assert_eq!(execute.seq, head + 2);
         assert!(
@@ -1197,25 +1221,30 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
         assert!(f.snapshot().iter().all(|(_, rows)| rows.len() <= 6));
     }
     assert!(f.snapshot()[0].1[0].seq > 0);
+    let pending_seq = f.snapshot()[0].0.meta.pending_cmd_seq.unwrap();
     let receipt = f.receipt();
     f.reopen();
     assert_eq!(f.receipt(), receipt);
     assert!(
         f.snapshot()
             .iter()
-            .all(|(s, _)| s.meta.pending_cmd_seq == Some(receipt.seq))
+            .all(|(s, _)| s.meta.pending_cmd_seq == Some(pending_seq))
     );
     let out = f.rpc(
         "b",
         append(
             1,
-            receipt.seq,
+            pending_seq,
             1,
-            receipt.seq + 1,
-            Some(vec![sync(receipt.seq)]),
+            pending_seq + 1,
+            Some(vec![sync(pending_seq)]),
         ),
     );
-    assert!(executes(&out).is_empty());
+    let replay = executes(&out).remove(0);
+    assert_eq!(replay.seq, pending_seq);
+    let out = f.complete(replay);
+    let commit = commits(&out).remove(0);
+    let out = f.complete_commit(commit);
     let events: Vec<Event> = out
         .iter()
         .filter(|o| o.to == "gate")
@@ -1224,7 +1253,7 @@ fn repeated_paired_entries_prune_history_and_restart_without_reexecuting_receipt
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, Event::Sync { cmd_seq, .. } if *cmd_seq == receipt.seq))
+            .any(|e| matches!(e, Event::Sync { cmd_seq, .. } if *cmd_seq == pending_seq))
     );
     assert!(
         f.snapshot()
@@ -1255,7 +1284,7 @@ fn apply_sync_rejects_agree_or_disagree_contradicting_local_digest() {
         f.setup();
         f.pending();
         let before = f.snapshot();
-        let mut sync_digest = f.receipt().local_digest.unwrap();
+        let mut sync_digest = before[0].0.meta.pending_local_digest.unwrap();
         if flip_digest {
             sync_digest[0] ^= 1;
         }

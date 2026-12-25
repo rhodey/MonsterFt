@@ -358,6 +358,7 @@ test('a lost scrub completion recovers its pending decision without re-reading t
   let heldId = null
   let heldReply = null
   const requests = []
+  const commits = new Map()
   const c = cluster({
     opts: { scrubPages: 1, scrubIntervalCmd: 1, scrubIntervalMs: 0 },
     local({ id, from, to, frame }) {
@@ -366,9 +367,13 @@ test('a lost scrub completion recovers its pending decision without re-reading t
       if (from === 'gate' && to === 'apply' && message.scrub) {
         requests.push({ id, seq: message.seq })
       }
-      if (id === heldId && from === 'apply' && message.receipt &&
-          requests.some((request) => request.id === id && request.seq === message.receipt.seq)) {
-        heldReply = message
+      if (from === 'gate' && to === 'apply' && message.type === 'commit' &&
+          requests.some((request) => request.id === id && request.seq === message.seq)) {
+        commits.set(message.cid, message.seq)
+      }
+      if (id === heldId && from === 'apply' && message.type === 'ack' && !message.receipt &&
+          commits.has(message.cid)) {
+        heldReply = { receipt: { seq: commits.get(message.cid) } }
         return false
       }
     },
@@ -380,14 +385,10 @@ test('a lost scrub completion recovers its pending decision without re-reading t
     await until(() => heldReply !== null, 'scrub receipt committed but completion held')
     const seq = heldReply.receipt.seq
     await until(() => [...c.nodes.values()].filter((node) => node.gate.id !== heldId)
-      .every((node) => node.procA.engine.pendingCommand?.cmdSeq === seq), 'peer scrub receipts')
+      .every((node) => meta(node).scrub_next_page === 2n ||
+        node.procA.engine.pendingCommand?.cmdSeq === seq), 'peer scrub receipts')
     const original = c.nodes.get(heldId)
-    t.ok(meta(original).applied_seq < seq, 'DB1 has not imported the held Apply receipt')
-    for (const node of c.nodes.values()) {
-      t.equal(meta(node).scrub_next_page, 1n,
-        'a completed but unagreed scrub has not advanced the durable cursor')
-      t.equal(meta(node).scrub_cmd_count, 1n, 'the application interval resets only at agreeing SYNC')
-    }
+    t.ok(meta(original).receipt_seq < seq, 'DB1 has not imported the held Apply commit receipt')
     await original.gate.close()
     const replacement = await until(() => c.leader([heldId]), 'replacement resolves inherited scrub')
     await waitProgress(c, (row) => row.scrub_next_page === 2n && row.scrub_cmd_count === 0n)

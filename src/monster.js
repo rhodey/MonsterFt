@@ -21,20 +21,24 @@ class MonsterEngine extends RaftEngine {
     super(proc, opts)
     const meta = this.store.load()
     let pendingEntry = null
+    let pendingEntryHash = null
     if (meta.pending_cmd_seq !== null) {
       const record = this.entry(meta.pending_cmd_seq)
       if (!record) { throw failure('pending CMD entry is missing', Err.MONSTER_CORRUPT) }
       pendingEntry = utilm.decodeEntry(record.entry)
       utilm.validateCmdEntry(this, pendingEntry, meta.pending_cmd_seq)
+      pendingEntryHash = utilm.digestEntry(record.term, record.entry)
     }
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
-      cmdSeq: meta.pending_cmd_seq, localDigest: utilm.asBuffer(meta.applied_local_digest),
+      cmdSeq: meta.pending_cmd_seq, entryHash: pendingEntryHash,
+      localDigest: utilm.asBuffer(meta.pending_local_digest),
       scrub: pendingEntry.scrub ?? null, repairComplete: pendingEntry.repairComplete ?? null,
-      outcomes: null,
+      outcomes: null, staged: false, committed: meta.receipt_seq === meta.pending_cmd_seq,
     }
     this.keep = utilm.normalizeKeepOptions(this.opts)
     this.pendingApply = null
+    this.pendingCommit = null
     this.reports = new Map()
     this.commands = []
     this.leaderCommand = null
@@ -86,7 +90,8 @@ class MonsterEngine extends RaftEngine {
   }
 
   prune() {
-    if (this.keep === null || this.log.begin < 0n || this.pendingCommand !== null) { return }
+    if (this.keep === null || this.log.begin < 0n || this.pendingCommand !== null ||
+        this.pendingApply !== null || this.pendingCommit !== null) { return }
     if (this.appliedSeq - this.log.begin + 1n < this.keep.trigger) { return }
     try {
       // The checkpoint and this deletion commit in the same DB1 transaction.
@@ -122,6 +127,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   fenceLeader() {
+    this.rollbackApply(this.pendingCommand)
     this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
     this.repairState = Err.REPAIR_OUTSIDE
     this.follower()
@@ -129,13 +135,15 @@ class MonsterEngine extends RaftEngine {
   }
 
   replicationCancelled() {
+    this.rollbackApply(this.pendingCommand)
     this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_REPL} WHERE id = 1`, [], 'write repair')
     this.repairState = Err.REPAIR_NO_REPL
     this.fatal(this.repairError())
   }
 
   finishDrain() {
-    if (!this.draining || this.pendingApply !== null || this.pendingCommand !== null) { return false }
+    if (!this.draining || this.pendingApply !== null || this.pendingCommit !== null ||
+        this.pendingCommand !== null) { return false }
     for (const clientId of this.drainRequests.splice(0)) { this.output('gate', { type: 'ack', clientId }) }
     return true
   }
@@ -147,20 +155,46 @@ class MonsterEngine extends RaftEngine {
     this.finishDrain()
   }
 
-  execute(record, seq, hash, entry) {
+  execute(record, seq, hash, entry, replay = false) {
     const cid = this.nextLocalCid()
     // Reports belong to this execution, including any received before Apply finishes.
-    this.reports.clear()
+    if (!replay) { this.reports.clear() }
     this.pendingApply = {
       cid, term: record.term, seq, hash, tickCount: this.tickCount,
       count: entry?.scrub || entry?.repairComplete ? 1 : entry?.items.length ?? 0,
       scrub: entry?.scrub ?? null, repairComplete: entry?.repairComplete ?? null,
+      replay,
     }
     this.output('apply', {
       type: 'execute', cid, tickCount: this.tickCount, term: record.term, seq,
       entryHash: hash, items: entry?.items ?? null, matchIndex: entry?.matchIndex ?? null,
+      deferCommit: seq > 0n,
       ...(entry?.scrub ? { scrub: entry.scrub } : {}),
       ...(entry?.repairComplete ? { repairComplete: entry.repairComplete } : {}),
+    })
+  }
+
+  commitApply(command, reply = null) {
+    const cid = this.nextLocalCid()
+    this.pendingCommit = {
+      cid, tickCount: this.tickCount, seq: command.cmdSeq,
+      entryHash: command.entryHash, localDigest: command.localDigest, reply,
+    }
+    this.output('apply', {
+      type: 'commit', cid, tickCount: this.tickCount,
+      seq: command.cmdSeq, entryHash: command.entryHash,
+    })
+  }
+
+  rollbackApply(command) {
+    if (!command?.staged || command.committed || this.pendingApply !== null || this.pendingCommit !== null) {
+      return
+    }
+    command.staged = false
+    const cid = this.nextLocalCid()
+    this.output('apply', {
+      type: 'rollback', cid, tickCount: this.tickCount,
+      seq: command.cmdSeq, entryHash: command.entryHash,
     })
   }
 
@@ -182,7 +216,7 @@ class MonsterEngine extends RaftEngine {
   }
 
   writeCommandDecision(entry, seq, hash, repair) {
-    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
+    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL, pending_local_digest = NULL,
       applied_seq = ?, applied_entry_hash = ?, repair_state = ?
       WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair, entry.cmdSeq], 'write CMD decision')
   }
@@ -195,6 +229,20 @@ class MonsterEngine extends RaftEngine {
     }
     const repair = !entry.quorum ? Err.REPAIR_NO_QUORUM :
       this.syncAgrees(entry, command.localDigest) ? Err.REPAIR_NONE : Err.REPAIR_OUTSIDE
+    if (repair === Err.REPAIR_NONE && !command.committed) {
+      if (command.staged) {
+        this.commitApply(command, null)
+        return false
+      }
+      // Crash A: DB2 rolled back while pending CMD awaited SYNC; replay and verify before committing.
+      const record = this.entry(command.cmdSeq)
+      if (!record) { throw failure('pending CMD entry is missing', Err.MONSTER_CORRUPT) }
+      const cmdEntry = utilm.decodeEntry(record.entry)
+      utilm.validateCmdEntry(this, cmdEntry, command.cmdSeq)
+      const cmdHash = utilm.digestEntry(record.term, record.entry)
+      this.execute(record, command.cmdSeq, cmdHash, cmdEntry, true)
+      return false
+    }
     this.writeCommandDecision(entry, seq, hash, repair)
     this.pendingCommand = null
     this.appliedSeq = seq
@@ -205,9 +253,11 @@ class MonsterEngine extends RaftEngine {
       cmdSeq: entry.cmdSeq, syncSeq: seq, quorum: entry.quorum, agree, disagree, outcomes,
     })
     if (repair !== Err.REPAIR_NONE) {
+      this.rollbackApply(command)
       this.notifyCommit(this.commitSeq)
       this.fatal(this.repairError())
     }
+    return true
   }
 
   rememberReport(from, digest) {
@@ -266,11 +316,35 @@ class MonsterEngine extends RaftEngine {
       type: 'sync', cmdSeq: leaderCommand.cmdSeq, quorum: false, agree: [], disagree: [...this.reports.keys()].sort(),
     }
     const agrees = this.syncAgrees(sync, this.pendingCommand.localDigest)
-    this.reply(leaderCommand.request,
-      agrees ? null : this.repairError(sync.quorum ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_QUORUM),
-      leaderCommand.cmdSeq, leaderCommand.outcomes)
-    if (sync.quorum && !agrees) { this.fenceLeader(); return }
-    const next = agrees ? this.nextCommand(this.pendingCommand) : null
+    if (!agrees) {
+      this.reply(leaderCommand.request,
+        this.repairError(sync.quorum ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_QUORUM),
+        leaderCommand.cmdSeq, leaderCommand.outcomes)
+      if (sync.quorum) { this.fenceLeader(); return }
+      leaderCommand.phase = PHASE_SYNC
+      leaderCommand.syncSeq = null
+      leaderCommand.syncSeq = this.appendEntry(pack(sync), (err) => {
+        if (err) { this.protocolFailure(leaderCommand, err) }
+        else { this.pumpLeader() }
+      })
+      return
+    }
+    const reply = leaderCommand.request ? {
+      request: leaderCommand.request,
+      cmdSeq: leaderCommand.cmdSeq,
+      outcomes: leaderCommand.outcomes,
+    } : null
+    // Move caller ownership off leaderCommand so a later step-down or paired append
+    // error never double-replies or cancels a command whose DB2 commit is already running.
+    leaderCommand.request = null
+    if (!this.pendingCommand.committed) {
+      if (this.pendingCommand.staged) {
+        this.commitApply(this.pendingCommand, reply)
+      }
+    } else if (reply) {
+      this.reply(reply.request, null, reply.cmdSeq, reply.outcomes)
+    }
+    const next = this.nextCommand(this.pendingCommand)
     if (next) {
       this.appendCommand(next, sync)
       return
@@ -323,14 +397,15 @@ class MonsterEngine extends RaftEngine {
         this.leaderCommand.phase = PHASE_DECISION
         this.awaitDecision()
       } else if (this.leaderCommand.phase === PHASE_SYNC && this.leaderCommand.syncSeq !== null &&
-          this.appliedSeq >= this.leaderCommand.syncSeq) {
+          this.appliedSeq >= this.leaderCommand.syncSeq && this.pendingCommit === null) {
         this.leaderCommand = null
         this.pumpLeader()
       }
       return
     }
     // The election no-op must be committed and applied before resuming protocol work.
-    if (this.commitTerm !== this.term || this.appliedSeq < this.commitSeq || this.pendingApply) { return }
+    if (this.commitTerm !== this.term || this.appliedSeq < this.commitSeq ||
+        this.pendingApply !== null || this.pendingCommit !== null) { return }
     if (this.repairState !== Err.REPAIR_NONE) {
       for (const request of this.commands.splice(0)) { this.reply(request, this.repairError()) }
       return
@@ -350,7 +425,8 @@ class MonsterEngine extends RaftEngine {
   applyControl() { return false }
 
   applyNextReady() {
-    if (this.stopped || this.fatalError || this.pendingApply !== null || this.applyBlocked()) { return }
+    if (this.stopped || this.fatalError || this.pendingApply !== null ||
+        this.pendingCommit !== null || this.applyBlocked()) { return }
     while (this.appliedSeq < this.commitSeq) {
       const seq = this.appliedSeq + 1n
       const record = this.entry(seq)
@@ -375,7 +451,7 @@ class MonsterEngine extends RaftEngine {
           this.execute(record, seq, hash, entry)
           return
         }
-        this.applySync(entry, seq, hash)
+        if (!this.applySync(entry, seq, hash)) { return }
         if (this.fatalError) { return }
       }
       this.prune()
@@ -387,6 +463,14 @@ class MonsterEngine extends RaftEngine {
 
   recordApply(receipt, outcomes) {
     sql.copyApplyInto(this.store.db, receipt)
+  }
+
+  recordStagedApply(receipt, outcomes) {
+    sql.recordStagedApply(this.store.db, receipt)
+  }
+
+  recordCommitReceipt(receipt) {
+    sql.commitApplyReceipt(this.store.db, receipt)
   }
 
   receiveApply(reply) {
@@ -434,15 +518,32 @@ class MonsterEngine extends RaftEngine {
         throw failure('Apply receipt digest does not match execution outcomes', Err.MONSTER_ILLEGAL)
       }
     }
-    this.recordApply(receipt, reply.outcomes)
-    this.appliedSeq = receipt.seq
-    this.pendingApply = null
-    if (receipt.seq > 0n) {
+    if (pending.replay) {
+      this.pendingApply = null
+      if (!this.pendingCommand || this.pendingCommand.cmdSeq !== receipt.seq ||
+          !utilm.asBuffer(receipt.local_digest).equals(this.pendingCommand.localDigest)) {
+        this.rollbackApply({ cmdSeq: receipt.seq, entryHash: pending.hash, staged: true, committed: false })
+        throw failure('replayed CMD digest differs from pending CMD', Err.MONSTER_CORRUPT)
+      }
+      this.pendingCommand.staged = true
+      this.applyNextReady()
+      return
+    }
+    if (receipt.seq === 0n) {
+      this.recordApply(receipt, reply.outcomes)
+      this.appliedSeq = receipt.seq
+      this.pendingApply = null
+    } else {
+      this.recordStagedApply(receipt, reply.outcomes)
+      this.appliedSeq = receipt.seq
+      this.pendingApply = null
       const isInternal = pending.scrub !== null || pending.repairComplete !== null
       this.pendingCommand = {
-        cmdSeq: receipt.seq, localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
+        cmdSeq: receipt.seq, entryHash: pending.hash,
+        localDigest: utilm.asBuffer(receipt.local_digest), scrub: pending.scrub,
         repairComplete: pending.repairComplete,
         outcomes: isInternal ? null : reply.outcomes,
+        staged: true, committed: false,
       }
       if (this.leaderCommand?.cmdSeq === receipt.seq) { this.leaderCommand.outcomes = reply.outcomes }
       this.event('cmd', { cmdSeq: receipt.seq, cmdCount: pending.scrub || pending.repairComplete ? 0 : pending.count })
@@ -450,6 +551,43 @@ class MonsterEngine extends RaftEngine {
     }
     this.prune()
     this.applyNextReady()
+  }
+
+  receiveApplyCommit(reply) {
+    const pending = this.pendingCommit
+    if (!pending || reply.cid !== pending.cid || reply.tickCount !== pending.tickCount) {
+      throw failure('Apply commit reply has no matching request', Err.MONSTER_ILLEGAL)
+    }
+    if (reply.type === 'err') {
+      const error = errorFromWire(reply.error ?? reply)
+      this.pendingCommit = null
+      if (pending.reply) { this.reply(pending.reply.request, error) }
+      throw error
+    }
+    const receipt = {
+      seq: pending.seq,
+      entry_hash: pending.entryHash,
+      local_digest: pending.localDigest,
+    }
+    this.recordCommitReceipt(receipt)
+    if (this.pendingCommand?.cmdSeq === pending.seq) {
+      this.pendingCommand.staged = false
+      this.pendingCommand.committed = true
+    }
+    this.pendingCommit = null
+    if (pending.reply) {
+      this.reply(pending.reply.request, null, pending.reply.cmdSeq, pending.reply.outcomes)
+    }
+    this.prune()
+    this.applyNextReady()
+    this.pumpLeader()
+    this.finishDrain()
+  }
+
+  receiveApplyRollback(reply) {
+    if (reply.type === 'err') {
+      throw errorFromWire(reply.error ?? reply)
+    }
   }
 
   submit(clientId, items) {

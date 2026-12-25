@@ -71,8 +71,14 @@ test('agreement covers the complete batch vector and DB2 transition', async (t) 
         }
       }
       if (mode === 'different patchsets') {
-        const digests = [...c.nodes.values()].map((node) => Buffer.from(readApply(node.apply.db).local_digest).toString('hex'))
-        t.equal(new Set(digests).size, 3, 'identical return values cannot hide different DB2 writes')
+        t.equal(new Set(completedNodes.flatMap((node) => decisions(node).map((sync) => sync.disagree.join(',')))).size, 1)
+        t.equal(completedNodes[0].procA.engine.reports.size, 0)
+        for (const node of completedNodes) {
+          t.equal(decisions(node).at(-1).disagree.length, 3,
+            'identical return values cannot hide different DB2 writes')
+          t.equal(readApply(node.apply.db).seq, 0n, 'no-quorum CMD rolls back DB2')
+          t.deepEqual(rows(node.apply.db), [], 'no-quorum CMD leaves DB2 unchanged')
+        }
         await Promise.all(c.gates().map((gate) => gate.close()))
         const restarted = completedNodes.map((node) => c.makeNode(node.gate.id))
         await Promise.all(restarted.map((node) => rejection(node.gate.open())))

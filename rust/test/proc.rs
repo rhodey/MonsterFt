@@ -911,7 +911,10 @@ fn latest_execute(locals: &LocalProcs) -> monsterft::protocol::Execute {
                 return None;
             }
             let ApplyRequest::Execute { execute } =
-                rmpv::ext::from_value(envelope.message).unwrap();
+                rmpv::ext::from_value(envelope.message).unwrap()
+            else {
+                return None;
+            };
             Some(execute)
         })
         .expect("input did not execute Apply")

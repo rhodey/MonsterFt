@@ -40,7 +40,8 @@ test('impossible command agreement shuts down a durably fenced majority', async 
         t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_QUORUM), `${role} fence is durable`)
         t.equal(meta.pending_cmd_seq, null, `${role} completed the SYNC`)
       }
-      t.deepEqual(writes(node.apply.db), ['different outcomes'])
+      t.deepEqual(writes(node.apply.db), [])
+      t.equal(readApply(node.apply.db).seq, 0n, 'no-quorum CMD rolls back DB2')
     }
     t.ok(c.errors.filter(({ role }) => roles.includes(role))
       .every(({ error }) => error.code === Err.REPAIR_NO_QUORUM), 'Proc shutdown reports the repair reason')
@@ -166,8 +167,8 @@ test('slow Apply preserves protocol order across leadership change and pending-c
     await reopened.gate.open()
     await until(() => writes(reopened.apply.db).length === 3, 'old leader recovers through pending receipt')
     t.deepEqual(writes(reopened.apply.db), ['one', 'two', 'three'])
-    t.equal(c.calls.filter((call) => call.id === original.id && call.buffer?.toString() === 'two').length, 1,
-      'reopening does not rerun already committed Apply work')
+    t.equal(c.calls.filter((call) => call.id === original.id && call.buffer?.toString() === 'two').length, 2,
+      'reopening replays the uncommitted staged CMD once SYNC agrees')
     t.equal(c.errors.length, 0)
   } finally {
     held.resolve()
@@ -209,10 +210,13 @@ test('delayed Proc receipt import holds the next Apply request until all three c
     await until(() => resumeProcC !== null, 'ProcC first receipt import is delayed')
     t.equal(node.procC.engine.pendingApply.seq, firstSeq)
     t.equal(node.procC.engine.appliedSeq, firstSeq - 1n)
-    t.equal(node.procA.engine.pendingApply.seq, secondSeq)
-    t.equal(node.procB.engine.pendingApply.seq, secondSeq)
-    t.equal(readApply(node.apply.db).seq, firstSeq, 'Apply receipt cannot advance before ProcC completes')
-    t.deepEqual(writes(node.apply.db), ['one'], 'the second execution remains buffered in Procs')
+    t.equal(node.procA.engine.pendingCommand.cmdSeq, firstSeq)
+    t.equal(node.procB.engine.pendingCommand.cmdSeq, firstSeq)
+    const ro = new DatabaseSync(`${c.directory}/${slow}2`, { readOnly: true, readBigInts: true })
+    try {
+      t.equal(readApply(ro).seq, 0n, 'external reader cannot see uncommitted receipt')
+      t.deepEqual(writes(ro), [], 'external reader cannot see uncommitted write')
+    } finally { ro.close() }
     resumeProcC()
     resumeProcC = null
     await c.settled()

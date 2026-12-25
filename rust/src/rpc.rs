@@ -4,7 +4,7 @@ use crate::{
     Value,
     error::{Code, Error, Result},
     log::LogEntry,
-    protocol::{CommandResult, Event, Execute, Hash, Outcome},
+    protocol::{ApplyTx, CommandResult, Event, Execute, Hash, Outcome},
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -238,6 +238,14 @@ pub enum ApplyRequest {
     Execute {
         #[serde(flatten)]
         execute: Execute,
+    },
+    Commit {
+        #[serde(flatten)]
+        tx: ApplyTx,
+    },
+    Rollback {
+        #[serde(flatten)]
+        tx: ApplyTx,
     },
 }
 

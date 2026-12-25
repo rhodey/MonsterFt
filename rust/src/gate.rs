@@ -6,7 +6,7 @@ use crate::{
     diagnostics::{ErrorListener, Listeners, emit_error, emit_warn, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
-    protocol::{self, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
+    protocol::{self, ApplyTx, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
     repair::{
         pages,
         target::{Outgoing, RepairInstalled, RepairTarget},
@@ -600,6 +600,8 @@ enum Purpose {
     Startup(bool),
     Input(i64),
     Apply(Execute),
+    ApplyCommit(ApplyTx),
+    ApplyRollback(ApplyTx),
     RepairApply(RepairApplyRequest),
     RepairPrepare,
     Close,
@@ -1543,6 +1545,16 @@ impl GateRunner {
                 }
                 error
             }
+            Purpose::ApplyCommit(request) | Purpose::ApplyRollback(request) => {
+                let local::ApplyHeader::Err { tick_count, error } = wire::decode_payload(payload)?
+                else {
+                    return Ok(());
+                };
+                if tick_count != Some(request.tick_count) {
+                    return Ok(());
+                }
+                error
+            }
             _ => {
                 let LocalReply::Err { error, .. } = wire::decode_payload(payload)? else {
                     return Ok(());
@@ -1723,6 +1735,70 @@ impl GateRunner {
                 }
             }
         }
+        if let Purpose::ApplyCommit(request) = &pending.purpose {
+            let expected = request.tick_count;
+            let header: local::ApplyHeader = wire::decode_payload(payload)?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(expected) {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyCommitResult { frame });
+                }
+                local::ApplyHeader::Err { tick_count, error } => {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != expected {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    if error.code == Some(Code::RepairCorrupt) {
+                        self.view.borrow_mut().repair_reason = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Purpose::ApplyRollback(request) = &pending.purpose {
+            let expected = request.tick_count;
+            let header: local::ApplyHeader = wire::decode_payload(payload)?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(expected) {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyRollbackResult { frame });
+                }
+                local::ApplyHeader::Err { tick_count, error } => {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != expected {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    if error.code == Some(Code::RepairCorrupt) {
+                        self.view.borrow_mut().repair_reason = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let purpose = pending.purpose.clone();
         let reply: LocalReply = wire::decode_payload(payload)?;
         if let LocalReply::Ack {
@@ -1832,7 +1908,10 @@ impl GateRunner {
                     self.startup_reply(&from, selection, state, page_count, frame)
                 }
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
-                Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
+                Purpose::Apply(_)
+                | Purpose::ApplyCommit(_)
+                | Purpose::ApplyRollback(_)
+                | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::RepairPrepare => Ok(()),
                 Purpose::Close => {
                     self.finish_close();
@@ -1909,6 +1988,22 @@ impl GateRunner {
                     Component::Apply,
                     cid,
                     Purpose::RepairApply(request),
+                    wire::frame_payload(&payload, &hash)?,
+                );
+            }
+            if kind == "commit" || kind == "rollback" {
+                let tx: ApplyTx = local::decode_value(envelope.message)?;
+                tx.validate()?;
+                let cid = tx.cid;
+                let purpose = if kind == "commit" {
+                    Purpose::ApplyCommit(tx)
+                } else {
+                    Purpose::ApplyRollback(tx)
+                };
+                return self.request(
+                    Component::Apply,
+                    cid,
+                    purpose,
                     wire::frame_payload(&payload, &hash)?,
                 );
             }

@@ -1,4 +1,5 @@
 import test from 'tape'
+import { DatabaseSync } from 'node:sqlite'
 import { cluster, until, pause, roles } from './helper.js'
 import { decodeFrame } from '../src/wire.js'
 import { readMeta, readApply } from '../src/utils.js'
@@ -31,19 +32,18 @@ for (const imports of [0, 1, 2, 3]) {
       command.catch(() => {})
       await until(() => captured, 'interrupted receipt input')
       const members = c.nodes.get(target)
-      const receipt = readApply(members.apply.db)
-      t.ok(receipt.seq > 0n, 'DB2 receipt committed')
-      t.equal(roles.filter((role) => readMeta(members[role].db).applied_seq === receipt.seq).length,
+      const ro = new DatabaseSync(`${c.directory}/${target}2`, { readOnly: true, readBigInts: true })
+      try {
+        t.equal(readApply(ro).seq, 0n, 'DB2 receipt remains uncommitted before SYNC agreement')
+      } finally { ro.close() }
+      t.ok(roles.filter((role) => readMeta(members[role].db).applied_seq > 0n).length ===
         imports, 'only selected imports reached DB1')
       await Promise.all(c.gates().map((gate) => gate.close()))
       armed = false
-      const before = c.calls.filter((call) => call.id === target && call.seq === receipt.seq).length
       c.ids.forEach(c.makeNode)
       await c.open()
       await c.settled()
       const reopened = c.nodes.get(target)
-      t.equal(c.calls.filter((call) => call.id === target && call.seq === receipt.seq).length,
-        before, 'completed Apply work is not repeated')
       t.equal(reopened.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 1n)
       const states = roles.map((role) => stateDigest(readState(reopened[role].db)))
       t.ok(states.every((state) => state.equals(states[0])), 'reconciliation restores matching copies')

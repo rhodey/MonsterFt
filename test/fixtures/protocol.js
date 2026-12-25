@@ -32,11 +32,13 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
   let db2
   let cid = 0
   let sent = []
+  let staged = null
   const f = {
     base, paths, nodes, id, diagnostics,
     get proc() { return procs[0] },
     get procs() { return procs },
     get db2() { return db2 },
+    get staged() { return staged },
     outputs, messages,
     state() { return readDatabase(paths.procA, readState) },
     rows() { return readDatabase(paths.procA, (db) => db.prepare('SELECT * FROM raft_log ORDER BY seq').all()) },
@@ -104,10 +106,33 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
         ? zero
         : digestWireCmd(execute.term, execute.seq, patchsetHash, outcomes))
       const receipt = { seq: execute.seq, entry_hash: execute.entryHash, local_digest: digest }
-      db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
-        .run(receipt.seq, receipt.entry_hash, digest)
+      const defer = execute.deferCommit ?? (execute.seq > 0n)
+      if (defer) {
+        staged = { ...receipt }
+      } else {
+        db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
+          .run(receipt.seq, receipt.entry_hash, digest)
+        staged = null
+      }
       return f.input('apply_result', { frame: encodeFrame({
         type: 'ack', cid: execute.cid, tickCount: execute.tickCount, receipt, outcomes, patchsetHash,
+      }) })
+    },
+    completeCommit(commit) {
+      if (!staged || staged.seq !== commit.seq || !Buffer.from(staged.entry_hash).equals(Buffer.from(commit.entryHash))) {
+        throw new Error('no matching staged DB2 transaction in protocol fixture')
+      }
+      db2.prepare('UPDATE monsterft_meta_apply SET seq=?, entry_hash=?, local_digest=?')
+        .run(staged.seq, staged.entry_hash, staged.local_digest)
+      staged = null
+      return f.input('apply_commit_result', { frame: encodeFrame({
+        type: 'ack', cid: commit.cid, tickCount: commit.tickCount,
+      }) })
+    },
+    completeRollback(rollback) {
+      staged = null
+      return f.input('apply_rollback_result', { frame: encodeFrame({
+        type: 'ack', cid: rollback.cid, tickCount: rollback.tickCount,
       }) })
     },
     setup() {
@@ -127,6 +152,7 @@ function protocol(opts={}, nodes=['a', 'b', 'c'], id='a') {
     },
     stop() {
       for (const proc of procs ?? []) proc.close()
+      staged = null
       if (db2) { db2.close(); db2 = null }
     },
     reopen() { f.stop(); return f.open() },

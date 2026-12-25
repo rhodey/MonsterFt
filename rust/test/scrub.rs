@@ -109,29 +109,53 @@ impl Driver {
             assert!(steps < 10_000, "protocol output must quiesce");
             self.published.push(output.clone());
             if output.to == "apply" {
-                let ApplyRequest::Execute { execute } =
-                    rmpv::ext::from_value(output.message).unwrap();
-                self.executed.push(execute.clone());
-                if self.hold_scrub && execute.scrub.is_some() {
-                    assert!(self.held.replace(execute).is_none());
-                    continue;
-                }
-                let reply = self.completion(&execute);
-                let digest = reply.receipt.local_digest.unwrap();
-                queue.extend(
-                    self.f.input(Input::ApplyResult {
-                        frame: wire::encode_frame(&monsterft::local::LocalReply::completion(reply))
-                            .unwrap(),
-                    }),
-                );
-                if execute.seq > 0 {
-                    queue.extend(self.f.rpc(
-                        "b",
-                        Rpc::MonsterOutcome {
-                            cmd_seq: execute.seq,
-                            digest,
-                        },
-                    ));
+                match rmpv::ext::from_value::<ApplyRequest>(output.message).unwrap() {
+                    ApplyRequest::Commit { tx } => {
+                        let mut reply = monsterft::local::LocalReply::ack(tx.cid);
+                        if let monsterft::local::LocalReply::Ack { tick_count, .. } = &mut reply {
+                            *tick_count = Some(tx.tick_count);
+                        }
+                        queue.extend(self.f.input(Input::ApplyCommitResult {
+                            frame: wire::encode_frame(&reply).unwrap(),
+                        }));
+                        continue;
+                    }
+                    ApplyRequest::Rollback { tx } => {
+                        let mut reply = monsterft::local::LocalReply::ack(tx.cid);
+                        if let monsterft::local::LocalReply::Ack { tick_count, .. } = &mut reply {
+                            *tick_count = Some(tx.tick_count);
+                        }
+                        queue.extend(self.f.input(Input::ApplyRollbackResult {
+                            frame: wire::encode_frame(&reply).unwrap(),
+                        }));
+                        continue;
+                    }
+                    ApplyRequest::Execute { execute } => {
+                        self.executed.push(execute.clone());
+                        if self.hold_scrub && execute.scrub.is_some() {
+                            assert!(self.held.replace(execute).is_none());
+                            continue;
+                        }
+                        let reply = self.completion(&execute);
+                        let digest = reply.receipt.local_digest.unwrap();
+                        queue.extend(
+                            self.f.input(Input::ApplyResult {
+                                frame: wire::encode_frame(&monsterft::local::LocalReply::completion(
+                                    reply,
+                                ))
+                                .unwrap(),
+                            }),
+                        );
+                        if execute.seq > 0 {
+                            queue.extend(self.f.rpc(
+                                "b",
+                                Rpc::MonsterOutcome {
+                                    cmd_seq: execute.seq,
+                                    digest,
+                                },
+                            ));
+                        }
+                    }
                 }
             } else if output.to != "gate" {
                 let envelope: RpcEnvelope = rmpv::ext::from_value(output.message).unwrap();

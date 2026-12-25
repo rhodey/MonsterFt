@@ -111,7 +111,10 @@ test('a cancellation fence retains receipt identity, gap and pending-CMD checks'
       const repair = fault === 'no quorum' ? Err.REPAIR_NO_QUORUM :
         fault === 'outside' ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_REPL
       db.prepare('UPDATE monsterft_meta SET repair_state=?').run(repair)
-      if (fault === 'pending') { db.exec('UPDATE monsterft_meta SET pending_cmd_seq=0') }
+      if (fault === 'pending') {
+        db.prepare('UPDATE monsterft_meta SET pending_cmd_seq=0, pending_local_digest=?')
+          .run(Buffer.alloc(16))
+      }
       if (fault === 'missing') { db.exec('DELETE FROM raft_log WHERE seq=1') }
       const receipt = { seq: fault === 'gap' ? 2n : 1n,
         entry_hash: fault === 'hash' ? Buffer.alloc(16, 1) : hash, local_digest: Buffer.alloc(16, 2) }

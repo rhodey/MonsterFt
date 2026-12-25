@@ -41,6 +41,7 @@ class MonsterApply extends EventEmitter {
     this._stopped = false
     this._closeWork = null
     this._work = null
+    this._staged = null
     this._fatalError = null
     this._checkpointer = null
     this._repair = new RepairDb2(this)
@@ -78,7 +79,11 @@ class MonsterApply extends EventEmitter {
     }
     let dbErr = null
     if (this.db !== null) {
+      this._staged = null
       try {
+        if (this.db.isTransaction) {
+          try { this.db.exec('ROLLBACK') } catch {}
+        }
         this.db.close()
         this.db = null
       } catch (err) {
@@ -117,7 +122,11 @@ class MonsterApply extends EventEmitter {
     }).then((repairErr) => {
       let dbErr = null
       if (this.db !== null) {
+        this._staged = null
         try {
+          if (this.db.isTransaction) {
+            try { this.db.exec('ROLLBACK') } catch {}
+          }
           this.db.close()
           this.db = null
         } catch (err) {
@@ -190,7 +199,7 @@ class MonsterApply extends EventEmitter {
     }
   }
 
-  async _execute(msg) {
+  async _execute(msg, deferCommit) {
     this._throwIfStopped()
     const db = this.db
     const receipt = {
@@ -268,6 +277,13 @@ class MonsterApply extends EventEmitter {
     this._throwIfStopped()
     this._writeReceipt(receipt)
     this._throwIfStopped()
+    if (deferCommit) {
+      if (!db.isTransaction) {
+        throw new Err.ErrorWithCode('DB2 transaction ended before staging', Err.SQLITE_ERROR)
+      }
+      this._staged = { seq: msg.seq, entryHash: Buffer.from(asBuffer(msg.entryHash)) }
+      return { receipt, outcomes: outcomesWire(outcomes), patchsetHash }
+    }
     db.exec('COMMIT')
     this._checkpointer?.maybeFinishReset(db)
     return { receipt, outcomes: outcomesWire(outcomes), patchsetHash }
@@ -344,8 +360,56 @@ class MonsterApply extends EventEmitter {
       if (this._work !== null) {
         throw new Err.ErrorWithCode('Apply is already executing', Err.MONSTER_ILLEGAL)
       }
+      if (msg.type === 'commit' || msg.type === 'rollback') {
+        if (msg.tickCount <= this.tickCount) {
+          throw new Err.ErrorWithCode('Apply execution tickCount is not advancing', Err.MONSTER_ILLEGAL)
+        }
+        const staged = this._staged
+        if (staged === null || staged.seq !== msg.seq || !staged.entryHash.equals(asBuffer(msg.entryHash))) {
+          throw new Err.ErrorWithCode(`no matching staged DB2 transaction to ${msg.type}`, Err.MONSTER_ILLEGAL)
+        }
+        this.tickCount = msg.tickCount
+        if (msg.type === 'rollback') {
+          this._staged = null
+          try {
+            if (this.db.isTransaction) { this.db.exec('ROLLBACK') }
+          } catch (err) {
+            err = Err.wrapError(err)
+            if (Err.isCorruptionError(err)) { throw Err.wrapError(err, Err.REPAIR_CORRUPT) }
+            throw Err.wrapError(err, err.code ?? Err.APPLY_ERROR, '(apply) ')
+          }
+          this._ack(msg)
+          return
+        }
+        try {
+          if (!this.db.isTransaction) {
+            throw new Err.ErrorWithCode('DB2 staged transaction ended before commit', Err.MONSTER_ILLEGAL)
+          }
+          checkGeneration(this.db, 'monsterft_generation', this._seed)
+          this.db.exec('COMMIT')
+          this._staged = null
+          this._checkpointer?.maybeFinishReset(this.db)
+        } catch (err) {
+          this._staged = null
+          if (this.db.isTransaction) {
+            try { this.db.exec('ROLLBACK') } catch {}
+          }
+          err = Err.wrapError(err)
+          if (Err.isCorruptionError(err)) { throw Err.wrapError(err, Err.REPAIR_CORRUPT) }
+          throw Err.wrapError(err, err.code ?? Err.APPLY_ERROR, '(apply) ')
+        }
+        this._ack(msg)
+        return
+      }
+      if (this._staged !== null) {
+        throw new Err.ErrorWithCode('Apply already has a staged transaction', Err.MONSTER_ILLEGAL)
+      }
       if (msg.tickCount <= this.tickCount) {
         throw new Err.ErrorWithCode('Apply execution tickCount is not advancing', Err.MONSTER_ILLEGAL)
+      }
+      const deferCommit = msg.deferCommit ?? (msg.seq > 0n)
+      if (msg.seq === 0n && deferCommit) {
+        throw new Err.ErrorWithCode('Apply setup cannot defer commit', Err.RPC_ILLEGAL)
       }
       this.tickCount = msg.tickCount
       if (msg.scrub) {
@@ -360,7 +424,7 @@ class MonsterApply extends EventEmitter {
       if (msg.seq <= previous.seq || (previous.seq === -1n && msg.seq !== 0n)) {
         throw new Err.ErrorWithCode('Apply sequence is not advancing', Err.MONSTER_ILLEGAL)
       }
-      const work = Promise.resolve().then(() => this._execute(msg))
+      const work = Promise.resolve().then(() => this._execute(msg, deferCommit))
       this._work = work
       try {
         const result = await work
@@ -368,6 +432,10 @@ class MonsterApply extends EventEmitter {
         this._work = null
         this._ack(msg, result)
       } catch (err) {
+        this._staged = null
+        if (this.db?.isTransaction) {
+          try { this.db.exec('ROLLBACK') } catch {}
+        }
         this._throwIfStopped()
         err = Err.wrapError(err)
         if (Err.isCorruptionError(err)) {
@@ -378,7 +446,6 @@ class MonsterApply extends EventEmitter {
         }
         // No scrub receipt is committed. Proc persists the repair fence before
         // Gate coordinates shutdown, so Apply stays alive for that cleanup.
-        if (this.db.isTransaction) { this.db.exec('ROLLBACK') }
         this._send({ type: 'err', cid: msg.cid, tickCount: msg.tickCount,
           ...errorToWire(err, false) })
       } finally {

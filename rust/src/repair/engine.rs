@@ -313,7 +313,7 @@ impl Engine {
                 "repair boundary precedes setup",
             ));
         }
-        if self.pending_command.is_some() {
+        if self.pending_command.is_some() || self.pending_commit.is_some() {
             return Err(Error::new(
                 Code::MonsterCorrupt,
                 "repair boundary while a CMD is pending",
@@ -861,6 +861,7 @@ impl Engine {
                     .is_none_or(|d| d.phase != Phase::Draining)
                 || self.state != State::Leader
                 || self.pending_apply.is_some()
+                || self.pending_commit.is_some()
                 || self.pending_command.is_some()
                 || self.leader_command.is_some()
                 || self.applied_seq < self.commit_seq

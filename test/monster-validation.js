@@ -48,9 +48,10 @@ test('queued commands resume after first setup and later election no-ops', (t) =
       const execute = messages(committed, 'execute', 'apply')[0]
       t.deepEqual(execute.items, [Buffer.from('item')])
       f.complete(execute, [[0, 'ok']])
-      const cmdDigest = Buffer.from(f.state().meta.applied_local_digest)
+      const cmdDigest = Buffer.from(f.state().meta.pending_local_digest)
       const decision = f.rpc({ type: 'monster_outcome', cmdSeq: execute.seq, digest: cmdDigest })
-      t.deepEqual(messages(decision, 'ack', 'gate').map(({ clientId, results }) => [clientId, results]),
+      const committed1 = f.completeCommit(messages(decision, 'commit', 'apply')[0])
+      t.deepEqual(messages(committed1, 'ack', 'gate').map(({ clientId, results }) => [clientId, results]),
         [[rpcId('queued'), [[0, 'ok']]]], 'queued caller receives its command result')
       ack(f, page(decision))
       t.equal(f.state().meta.pending_cmd_seq, null, 'SYNC completes the queued command')
@@ -230,6 +231,7 @@ test('early and stale reports remain isolated from later command decisions', (t)
     const decided = f.complete(messages(r, 'execute', 'apply')[0], [[0, 'ok']], digest)
     t.equal(messages(decided, 'monster_outcome_request').length, 0, 'early report needs no query')
     t.equal(f.proc.log.seq, 2n, 'local receipt and retained report decide in the same input')
+    f.completeCommit(messages(decided, 'commit', 'apply')[0])
     ack(f, page(decided))
     f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest })
     t.equal(f.proc.engine.reports.size, 0, 'late report cannot restore a completed decision')
@@ -394,7 +396,8 @@ test('SYNC insertion failure discards buffered success; later timeout cannot rep
         digest: failure === 'fence' ? Buffer.alloc(16, 8) : digest })
       if (failure === 'fence') r = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.alloc(16, 8) }, 'c')
       if (failure === 'timeout') {
-        const results = messages(r, 'ack', 'gate')
+        const committed = f.completeCommit(messages(r, 'commit', 'apply')[0])
+        const results = messages(committed, 'ack', 'gate')
         t.equal(results.length, 1)
         t.equal(results[0].clientId, rpcId('user'), 'leader result retains the client ID')
         t.notOk(Object.hasOwn(results[0], 'cid'))
@@ -427,7 +430,9 @@ test('MonsterEngine constructor rejects missing, non-CMD, or invalid pending CMD
       log,
       load: () => ({
         applied_seq: 2n,
+        receipt_seq: 0n,
         pending_cmd_seq: 1n,
+        pending_local_digest: Buffer.alloc(16, 7),
         repair_state: 0n,
         applied_local_digest: Buffer.alloc(16, 7),
       }),

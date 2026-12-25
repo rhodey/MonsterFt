@@ -14,7 +14,7 @@ const ack = (f, message) => f.rpc({
 })
 const submit = (f, label, values=[label]) =>
   f.input('append', { clientId: rpcId(label), items: values.map(buf) })
-const decision = (f, seq, digest=Buffer.from(f.state().meta.applied_local_digest), from='b') =>
+const decision = (f, seq, digest=Buffer.from(f.state().meta.pending_local_digest), from='b') =>
   f.rpc({ type: 'monster_outcome', cmdSeq: seq, digest }, from)
 const pending = (f) => {
   const first = submit(f, 'first')
@@ -33,7 +33,10 @@ test('an empty queue keeps initial CMD and final SYNC separate without waiting f
     t.deepEqual(types(page(first)), ['cmd'])
     const decided = decision(f, 1n)
     t.deepEqual(types(page(decided)), ['sync'])
-    t.deepEqual(clientReplies(decided, 'first').map(({ cmdSeq, results }) => [cmdSeq, results]),
+    t.equal(clientReplies(decided, 'first').length, 0,
+      'client reply waits for leader DB2 commit')
+    const committed = f.completeCommit(messages(decided, 'commit', 'apply')[0])
+    t.deepEqual(clientReplies(committed, 'first').map(({ cmdSeq, results }) => [cmdSeq, results]),
       [[1n, [[0, 'first']]]], 'the result still precedes SYNC commitment')
     const settled = ack(f, page(decided))
     t.equal(messages(settled, 'execute', 'apply').length, 0)
@@ -59,6 +62,10 @@ test('backlogged local and forwarded commands pair in FIFO order with separate r
     t.equal(f.proc.engine.leaderCommand.cmdSeq, 3n)
     t.equal(f.proc.engine.pendingCommand.cmdSeq, 1n, 'the prior command remains pending until SYNC applies')
     t.equal(clientReplies(decided, 'second').length, 0)
+    const commit1 = messages(decided, 'commit', 'apply')[0]
+    t.equal(clientReplies(decided, 'first').length, 0)
+    const committed1 = f.completeCommit(commit1)
+    t.equal(clientReplies(committed1, 'first').length, 1)
     const committed = ack(f, pair)
     t.deepEqual(outputs(committed).filter(({ message }) =>
       ['sync', 'execute'].includes(message.type)).map(({ message }) => message.type),
@@ -71,13 +78,15 @@ test('backlogged local and forwarded commands pair in FIFO order with separate r
     t.equal(messages(completed, 'cmd', 'gate')[0].cmdSeq, 3n)
     const again = decision(f, 3n)
     t.deepEqual(types(page(again)), ['sync', 'cmd'], 'a continuous backlog pairs repeatedly')
-    t.deepEqual(clientReplies(again, 'second')[0].results, [[0, 'second-0'], [0, 'second-1']])
+    const committed2 = f.completeCommit(messages(again, 'commit', 'apply')[0])
+    t.deepEqual(clientReplies(committed2, 'second')[0].results, [[0, 'second-0'], [0, 'second-1']])
     const third = messages(ack(f, page(again)), 'execute', 'apply')[0]
     t.equal(third.seq, 5n)
     f.complete(third, [[0, 'third']])
     const final = decision(f, 5n)
     t.deepEqual(types(page(final)), ['sync'])
-    t.deepEqual(messages(final, 'ack', 'c').filter(({ cid }) => cid === 3n)
+    const committed3 = f.completeCommit(messages(final, 'commit', 'apply')[0])
+    t.deepEqual(messages(committed3, 'ack', 'c').filter(({ cid }) => cid === 3n)
       .map(({ cmdSeq, results }) => [cmdSeq, results]), [[5n, [[0, 'third']]]])
     ack(f, page(final))
     t.deepEqual(f.rows().slice(1).map(({ entry }) => unpack(entry).type),
@@ -94,6 +103,7 @@ for (const opts of [{ rpcMax: 1 }, { rpcMaxBytes: 1 }]) {
       pending(f)
       submit(f, 'second')
       const decided = decision(f, 1n)
+      f.completeCommit(messages(decided, 'commit', 'apply')[0])
       t.equal(f.proc.log.seq, 3n, 'both rows are already appended')
       t.deepEqual(types(page(decided)), ['sync'], 'the first page obeys its configured limit')
       const synced = ack(f, page(decided))
@@ -160,7 +170,8 @@ test('a dissenting follower fences before executing the CMD paired with SYNC', (
     t.equal(messages(fenced, 'execute', 'apply').length, 0, 'the next command is not executed')
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE), 'the repair fence commits')
     t.equal(f.state().meta.applied_seq, 2n, 'only the SYNC is applied')
-    t.equal(readApply(f.db2).seq, 1n, 'the prior Apply receipt remains unchanged')
+    t.equal(readApply(f.db2).seq, 0n, 'dissenting CMD is never committed to DB2')
+    t.equal(messages(fenced, 'rollback', 'apply').length, 1, 'dissenting follower rolls back staged DB2 tx')
     t.deepEqual(errors(f).map(({ error }) => error.code), roles.map(() => Err.REPAIR_OUTSIDE))
     t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced))
   } finally { f.close() }
@@ -176,6 +187,7 @@ test('drain before deciding rejects queued work and appends only SYNC', (t) => {
     t.equal(clientReplies(draining, 'second')[0].code, Err.DRAINING)
     t.equal(clientReplies(draining, 'drain').length, 0)
     const decided = decision(f, 1n)
+    f.completeCommit(messages(decided, 'commit', 'apply')[0])
     t.deepEqual(types(page(decided)), ['sync'])
     const drained = ack(f, page(decided))
     t.equal(clientReplies(drained, 'drain')[0].type, 'ack')
@@ -191,7 +203,9 @@ test('drain after paired replication applies SYNC and leaves the unstarted CMD f
   try {
     pending(f)
     submit(f, 'second')
-    const pair = page(decision(f, 1n))
+    const decided = decision(f, 1n)
+    f.completeCommit(messages(decided, 'commit', 'apply')[0])
+    const pair = page(decided)
     f.input('drain', { clientId: rpcId('drain') })
     const drained = ack(f, pair)
     t.equal(clientReplies(drained, 'drain')[0].type, 'ack')
@@ -214,7 +228,8 @@ for (const cause of ['term', 'timeout']) {
       pending(f)
       submit(f, 'second')
       const decided = decision(f, 1n)
-      t.equal(clientReplies(decided, 'first')[0].type, 'ack')
+      const committed1 = f.completeCommit(messages(decided, 'commit', 'apply')[0])
+      t.equal(clientReplies(committed1, 'first')[0].type, 'ack')
       const failed = cause === 'term'
         ? f.rpc(append({ term: 2n, seqP: 3n, termP: 1n, commitSeq: 1n }))
         : f.tick(f.proc.executor.timems + 101)
@@ -233,7 +248,8 @@ for (const cause of ['term', 'timeout']) {
         t.equal(execute.seq, 3n, 'a later retry commits the original pair')
         f.complete(execute, [[0, 'second']])
         const completed = decision(f, 3n)
-        t.equal(clientReplies(completed, 'second').length, 0, 'later agreement cannot settle the timed-out caller twice')
+        const committed3 = f.completeCommit(messages(completed, 'commit', 'apply')[0])
+        t.equal(clientReplies(committed3, 'second').length, 0, 'later agreement cannot settle the timed-out caller twice')
         ack(f, page(completed))
         t.equal(engine.leaderCommand, null, 'ordinary application completes the pending command')
         t.deepEqual(f.rows().slice(1).map(({ entry }) => unpack(entry).type),

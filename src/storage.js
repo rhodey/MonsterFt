@@ -54,7 +54,7 @@ function stateDigest(state) {
     meta.applied_seq, asBuffer(meta.applied_entry_hash),
     meta.receipt_seq, asBuffer(meta.receipt_entry_hash),
     meta.repair_state,
-    meta.pending_cmd_seq, asBuffer(meta.applied_local_digest),
+    meta.pending_cmd_seq, asBuffer(meta.pending_local_digest), asBuffer(meta.applied_local_digest),
     meta.scrub_next_page, meta.scrub_cycle_end, meta.scrub_cmd_count, meta.scrub_page_count,
     head === null ? null : [head.seq, head.term, head.entry],
   ]))
@@ -259,12 +259,12 @@ function copyDb1Into(db1, donor, donorDigest) {
   const result = db1.prepare(`
     UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?,
       receipt_seq = ?, receipt_entry_hash = ?,
-      repair_state = ?, pending_cmd_seq = ?, applied_local_digest = ?,
+      repair_state = ?, pending_cmd_seq = ?, pending_local_digest = ?, applied_local_digest = ?,
       scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?, scrub_page_count = ?
     WHERE id = 1
   `).run(meta.applied_seq, meta.applied_entry_hash,
     meta.receipt_seq, meta.receipt_entry_hash,
-    meta.repair_state, meta.pending_cmd_seq, meta.applied_local_digest, meta.scrub_next_page,
+    meta.repair_state, meta.pending_cmd_seq, meta.pending_local_digest, meta.applied_local_digest, meta.scrub_next_page,
     meta.scrub_cycle_end, meta.scrub_cmd_count, meta.scrub_page_count)
   if (result.changes !== 1n) { corrupt('meta row is missing') }
   if (!stateDigest(readState(db1)).equals(donorDigest)) {

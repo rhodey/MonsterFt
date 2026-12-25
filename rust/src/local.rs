@@ -91,6 +91,14 @@ pub enum Input {
         #[serde(deserialize_with = "crate::binary::bytes")]
         frame: Bytes,
     },
+    ApplyCommitResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
+    },
+    ApplyRollbackResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
+    },
     #[serde(untagged)]
     Repair(RepairInput),
 }

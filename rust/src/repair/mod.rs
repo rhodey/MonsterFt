@@ -144,7 +144,7 @@ impl Engine {
                 })?;
             }
         }
-        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL,
+        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL, pending_local_digest=NULL,
             applied_seq=?, applied_entry_hash=?, repair_state=?,
             scrub_next_page=?, scrub_cycle_end=?, scrub_cmd_count=? WHERE id=1 AND pending_cmd_seq=?",
             params![seq, hash.as_slice(), repair, self.scrub_next_page,
@@ -174,6 +174,35 @@ impl Engine {
             result.validate()?;
             self.cache_scrub_page_count(ctx, result.page_count)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn record_staged_apply(
+        &mut self,
+        ctx: &Context<'_>,
+        reply: &ApplyCompletion,
+        scrub: Option<ScrubRange>,
+    ) -> Result<()> {
+        storage::record_staged_apply(ctx.store.db()?, &reply.receipt)?;
+        if scrub.is_some() {
+            let Outcome::Fulfilled(value) = &reply.outcomes[0] else {
+                return Err(Error::new(Code::RpcIllegal, "scrub result is illegal"));
+            };
+            let result: ScrubResult = rmpv::ext::from_value(value.clone())
+                .map_err(|error| Error::new(Code::RpcIllegal, format!("scrub result: {error}")))?;
+            result.validate()?;
+            self.cache_scrub_page_count(ctx, result.page_count)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_commit_receipt(
+        &mut self,
+        ctx: &Context<'_>,
+        receipt: &storage::Receipt,
+    ) -> Result<()> {
+        storage::commit_apply_receipt(ctx.store.db()?, receipt)?;
+        self.repair.last_receipt = receipt.clone();
         Ok(())
     }
 }

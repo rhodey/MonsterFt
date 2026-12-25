@@ -255,6 +255,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             match_index: command.map(|_| vec![-1; 3]),
             scrub: None,
             repair_complete: None,
+            defer_commit: Some(seq == 2),
         },
     };
     let controller = async {
@@ -363,6 +364,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             Some(14)
         );
         assert!(replies.recv().await.is_none());
+        // Deferred commit: an interrupted/closed staged CMD rolls back to the last committed receipt (seq 1).
         assert_eq!(storage::read_apply(&db).unwrap().seq, 1);
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -413,6 +415,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
         match_index: None,
         scrub: None,
         repair_complete: None,
+        defer_commit: None,
     };
     let receipt = apply.execute(setup).await.unwrap().receipt;
     let db = rusqlite::Connection::open(storage::database_paths(&base).unwrap().apply).unwrap();
@@ -455,6 +458,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
             cycle_end: page_count,
         }),
         repair_complete: None,
+        defer_commit: None,
     };
     let error = apply.execute(scrub).await.unwrap_err();
     assert_eq!(error.code, Some(Code::RepairOutside));

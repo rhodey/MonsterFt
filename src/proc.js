@@ -191,6 +191,8 @@ class MonsterProc extends EventEmitter {
         case 'append': this.engine.submit(message.clientId, message.items); break
         case 'drain': this.engine.drain(message.clientId); break
         case 'apply_result': this.engine.receiveApply(parsed.applyReply); break
+        case 'apply_commit_result': this.engine.receiveApplyCommit(parsed.applyReply); break
+        case 'apply_rollback_result': this.engine.receiveApplyRollback(parsed.applyReply); break
         case 'repair_db1_prepare_finish': this.engine.receiveRepairDb1PrepareFinish(message.reply); break
         case 'repair_db2_pin_result': this.engine.receiveRepairDb2PinResult(parsed.repairReply); break
         case 'repair_db2_inventory_result': this.engine.receiveRepairDb2InventoryResult(parsed.repairReply); break

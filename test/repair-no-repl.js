@@ -253,11 +253,12 @@ for (const seq of [0n, 1n]) {
           await node.close()
         }
         const committed = boundary !== 'rollback on close'
+        const db2Committed = committed && seq === 0n
         const receipt = readDatabase(node.paths.apply, readApply)
-        t.equal(receipt.seq, committed ? seq : seq - 1n)
+        t.equal(receipt.seq, db2Committed ? seq : seq - 1n)
         if (seq === 1n) {
           t.equal(readDatabase(node.paths.apply, (db) =>
-            db.prepare('SELECT count(*) AS n FROM items').get().n), committed ? 1n : 0n)
+            db.prepare('SELECT count(*) AS n FROM items').get().n), 0n)
         }
         let replayed = 0
         replacement = localNode(base, () => { replayed++; throw new Error('fenced Apply ran') })
@@ -269,7 +270,7 @@ for (const seq of [0n, 1n]) {
           const meta = readDatabase(node.paths[role], readMeta)
           t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_REPL))
           t.equal(meta.applied_seq, receipt.seq, 'reconciliation imports only committed receipt progress')
-          t.equal(meta.pending_cmd_seq, committed && seq > 0n ? seq : null)
+          t.equal(meta.pending_cmd_seq, db2Committed && seq > 0n ? seq : null)
         }
         t.equal(calls.filter((called) => called === seq).length, 1)
       } finally {

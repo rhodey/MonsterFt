@@ -1599,6 +1599,7 @@ async fn apply_watchdog_defaults_to_twice_append_timeout_and_allows_an_override(
                     match_index: Some(vec![0; 3]),
                     scrub: None,
                     repair_complete: None,
+                    defer_commit: None,
                 };
                 let payload: Bytes = wire::encode_payload(&Output {
                     to: "apply".into(),
@@ -2083,6 +2084,7 @@ async fn gate_handles_runtime_repair_corrupt_and_immediate_apply_execute_err() {
                 items: None,
                 scrub: None,
                 repair_complete: None,
+                defer_commit: None,
             };
             let payload: Bytes = wire::encode_payload(&Output {
                 to: "apply".into(),
@@ -2133,6 +2135,7 @@ async fn gate_handles_runtime_repair_corrupt_and_immediate_apply_execute_err() {
                 items: None,
                 scrub: None,
                 repair_complete: None,
+                defer_commit: None,
             };
             let payload3: Bytes = wire::encode_payload(&Output {
                 to: "apply".into(),
@@ -2346,6 +2349,7 @@ async fn gate_captures_late_repair_corrupt_after_stop() {
                 items: None,
                 scrub: None,
                 repair_complete: None,
+                defer_commit: None,
             };
             let payload: Bytes = wire::encode_payload(&Output {
                 to: "apply".into(),
@@ -2405,6 +2409,7 @@ async fn runtime_apply_result_evicts_droppable_cluster_message_when_inbox_full()
                 items: None,
                 scrub: None,
                 repair_complete: None,
+                defer_commit: None,
             };
             let payload: Bytes = wire::encode_payload(&Output {
                 to: "apply".into(),
@@ -2562,6 +2567,7 @@ async fn command_bytes_boundary_accounts_for_longest_node_id_and_append_rpc_enve
                         match_index: Some(vec![1 << 60, 1 << 60, 1 << 60]),
                         scrub: None,
                         repair_complete: None,
+                        defer_commit: None,
                     },
                 }),
             })

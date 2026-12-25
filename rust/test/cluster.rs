@@ -93,14 +93,9 @@ impl Cluster {
                 if inject.get() == 2
                     && to != "procA"
                     && let Ok(monsterft::local::OrderedInput {
-                        input: monsterft::local::Input::ApplyResult { frame: reply_frame },
+                        input: monsterft::local::Input::ApplyCommitResult { .. },
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
-                    && let Ok(monsterft::local::LocalReply::Ack {
-                        receipt: Some(receipt),
-                        ..
-                    }) = monsterft::wire::decode_frame(&reply_frame)
-                    && receipt.seq > 0
                 {
                     return Ok(());
                 }
@@ -169,10 +164,10 @@ impl Cluster {
             let send: SendFrame = Box::new(move |_, frame| {
                 if inject.get() == 1
                     && let Ok(monsterft::local::LocalReply::Ack {
-                        receipt: Some(receipt),
+                        receipt: None,
+                        tick_count: Some(_),
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
-                    && receipt.seq > 0
                 {
                     return Ok(());
                 }
@@ -580,30 +575,25 @@ async fn committed_receipt_recovers_after_ack_loss_and_partial_proc_import() {
                 timeout(WAIT_TIMEOUT, async {
                     loop {
                         let done = ["1", "2", "3"].iter().all(|id| {
-                            let path = dir.path().join(format!("{id}2"));
-                            let db = Connection::open(path).unwrap();
-                            let seq = db
-                                .query_row("SELECT seq FROM monsterft_meta_apply", [], |r| {
-                                    r.get::<_, i64>(0)
+                            let db2 = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
+                            let db2_seq = storage::read_apply(&db2).unwrap().seq;
+                            db2_seq > 0
+                                && ["a", "b", "c"].iter().all(|role| {
+                                    let db = Connection::open(dir.path().join(format!("{id}1{role}")))
+                                        .unwrap();
+                                    let receipt_seq: i64 = db
+                                        .query_row(
+                                            "SELECT receipt_seq FROM monsterft_meta",
+                                            [],
+                                            |r| r.get(0),
+                                        )
+                                        .unwrap();
+                                    if mode == 2 && *role == "a" {
+                                        receipt_seq > 0
+                                    } else {
+                                        receipt_seq == 0
+                                    }
                                 })
-                                .unwrap();
-                            if seq <= 0 {
-                                return false;
-                            }
-                            ["a", "b", "c"].iter().all(|role| {
-                                let db = Connection::open(dir.path().join(format!("{id}1{role}")))
-                                    .unwrap();
-                                let applied: i64 = db
-                                    .query_row("SELECT applied_seq FROM monsterft_meta", [], |r| {
-                                        r.get(0)
-                                    })
-                                    .unwrap();
-                                if mode == 2 && *role == "a" {
-                                    applied == seq
-                                } else {
-                                    applied < seq
-                                }
-                            })
                         });
                         if done {
                             break;
@@ -613,7 +603,8 @@ async fn committed_receipt_recovers_after_ack_loss_and_partial_proc_import() {
                 })
                 .await
                 .unwrap();
-                // No acknowledged public result exists; all DB2 receipts are durable.
+                // Wait briefly for DB2 staging on the leader/followers when mode == 1;
+                // under deferred commit, closing rolls back uncommitted DB2 txs and recovery replays on SYNC.
                 cluster.close().await;
                 assert!(abandoned.await.is_err());
                 let recovered = Cluster::new(dir.path());

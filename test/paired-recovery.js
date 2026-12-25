@@ -46,7 +46,7 @@ test('a failed second paired insert rolls back SYNC and releases no outputs', (t
       'neither the prior caller result nor replication is published')
     t.deepEqual(f.rows(), rows, 'the first insert is rolled back with the failed second insert')
     t.deepEqual(f.state(), before, 'checkpoint and pending command remain unchanged')
-    t.equal(readApply(f.db2).seq, 1n, 'the completed first Apply is retained')
+    t.equal(readApply(f.db2).seq, 0n, 'the uncommitted staged Apply has not committed to DB2')
     for (const proc of f.procs) {
       t.notOk(proc.isOpen, `${proc.role} stops`)
       t.match(proc._fatalError.message, /paired CMD insert failed/, 'original SQL failure is reported')
@@ -104,11 +104,11 @@ for (const imports of [0, 1, 2, 3]) {
         message.data.map(({ entry }) => unpack(entry).type).join(',') === 'sync,cmd'),
       'the leader replicated the two ordinary records together')
       const interrupted = c.nodes.get(target)
-      t.equal(readApply(interrupted.apply.db).seq, secondSeq, 'paired command committed in DB2')
+      t.equal(readApply(interrupted.apply.db).seq, secondSeq, 'paired command staged in DB2')
       for (const [index, role] of roles.entries()) {
         const meta = readMeta(interrupted[role].db)
         t.equal(meta.applied_seq, index < imports ? secondSeq : secondSeq - 1n,
-          `${role} retains the CMD receipt or its preceding SYNC checkpoint`)
+          `${role} retains the CMD staged checkpoint or its preceding SYNC checkpoint`)
         t.equal(meta.pending_cmd_seq, index < imports ? secondSeq : null,
           `${role} has only the appropriate unresolved command`)
       }
@@ -121,7 +121,7 @@ for (const imports of [0, 1, 2, 3]) {
       await c.settled()
       const reopened = c.nodes.get(target)
       t.equal(c.calls.filter((call) => call.id === target && call.buffer?.toString() === 'two').length,
-        1, 'reconciliation does not execute the committed paired command again')
+        2, 'Crash A rolls back uncommitted DB2 tx and replays once SYNC agrees')
       t.deepEqual(reopened.apply.db.prepare('SELECT value FROM items ORDER BY id').all()
         .map(({ value }) => Buffer.from(value).toString()), ['one', 'two'])
       const states = roles.map((role) => stateDigest(readState(reopened[role].db)))
@@ -180,8 +180,9 @@ test('failed paired CMD commit preserves its SYNC checkpoint and retries only un
     await until(() => injected && c.nodes.get(target).apply.db === null, 'failed Apply closes DB2')
     for (const role of roles) {
       const meta = readMeta(c.nodes.get(target)[role].db)
-      t.equal(meta.applied_seq, secondSeq - 1n, `${role} retains the completed SYNC`)
-      t.equal(meta.pending_cmd_seq, null, `${role} has not imported the failed CMD`)
+      t.equal(meta.applied_seq, secondSeq, `${role} retains the staged CMD checkpoint`)
+      t.equal(meta.receipt_seq, firstSeq, `${role} keeps the last committed DB2 receipt`)
+      t.equal(meta.pending_cmd_seq, secondSeq, `${role} keeps the unresolved CMD for replay`)
     }
     const before = readDatabase(`${c.directory}/${target}2`, (db) => ({
       receipt: readApply(db), count: db.prepare('SELECT count(*) AS n FROM items').get().n,
@@ -213,15 +214,16 @@ test('drain between paired records leaves a complete SYNC checkpoint and restart
   try {
     pending(f)
     f.input('drain', { clientId: rpcId('drain') })
-    const reply = f.rpc(append({
+    const pendingDrain = f.rpc(append({
       seqP: 1n, termP: 1n, commitSeq: 3n,
       data: [record(1n, sync(1n)), record(1n, cmd([Buffer.from('next')]))],
     }))
-    t.equal(messages(reply, 'execute', 'apply').length, 0, 'drain does not start the paired command')
+    t.equal(messages(pendingDrain, 'execute', 'apply').length, 0, 'drain does not start the paired command')
+    const reply = f.completeCommit(messages(pendingDrain, 'commit', 'apply')[0])
     t.deepEqual(messages(reply, 'ack', 'gate').map(({ clientId }) => clientId), [rpcId('drain')])
     t.equal(f.state().meta.applied_seq, 2n, 'SYNC is durably applied')
     t.equal(f.state().meta.pending_cmd_seq, null)
-    t.equal(readApply(f.db2).seq, 1n, 'DB2 still identifies the already completed command')
+    t.equal(readApply(f.db2).seq, 1n, 'DB2 identifies the committed command')
     f.stop()
     f.reopen()
     t.equal(f.proc.engine.pendingApply, null, 'restart does not replay the old command')
@@ -230,7 +232,7 @@ test('drain between paired records leaves a complete SYNC checkpoint and restart
     t.equal(execute.seq, 3n, 'reaffirmed commitment resumes at the paired CMD')
     t.deepEqual(execute.items, [Buffer.from('next')])
     f.complete(execute, [[0, 'next']])
-    t.equal(readApply(f.db2).seq, 3n)
+    t.equal(readApply(f.db2).seq, 1n, 'staged CMD waits for SYNC commit')
   } finally { f.close() }
   t.end()
 })
@@ -245,22 +247,31 @@ test('sustained paired records retain bounded history and preserve receipt recov
         seqP: head, termP: 1n, commitSeq: head + 2n,
         data: [record(1n, sync(head)), record(1n, cmd())],
       }))
-      const execute = messages(reply, 'execute', 'apply')[0]
+      const commit = messages(reply, 'commit', 'apply')[0]
+      const afterCommit = f.completeCommit(commit)
+      const execute = messages(afterCommit, 'execute', 'apply')[0]
       t.equal(execute.seq, head + 2n)
       t.equal(f.state().meta.applied_seq, head + 1n, 'each SYNC advances before Apply')
       f.complete(execute, [[0, 'ok']])
       t.ok(f.rows().length <= 6, 'continuous pairing still permits pruning')
     }
     t.ok(f.proc.log.begin > 0n, 'completed history was removed')
-    const receipt = readApply(f.db2)
+    const pendingSeq = f.proc.engine.pendingCommand.cmdSeq
+    const committedSeq = readApply(f.db2).seq
+    t.equal(committedSeq, pendingSeq - 2n, 'DB2 receipt trails staged CMD until SYNC')
     f.reopen()
-    t.equal(f.proc.engine.pendingApply, null, 'restart needs no repeated Apply')
-    t.equal(f.proc.engine.pendingCommand.cmdSeq, receipt.seq, 'latest unresolved CMD survives')
-    t.equal(readApply(f.db2).seq, receipt.seq)
+    t.equal(f.proc.engine.pendingApply, null, 'restart needs no immediate Apply before SYNC')
+    t.equal(f.proc.engine.pendingCommand.cmdSeq, pendingSeq, 'latest unresolved CMD survives')
+    t.equal(readApply(f.db2).seq, committedSeq)
     const head = f.proc.log.seq
-    f.rpc(append({ seqP: head, termP: 1n, commitSeq: head + 1n,
+    const syncReply = f.rpc(append({ seqP: head, termP: 1n, commitSeq: head + 1n,
       data: [record(1n, sync(head))] }))
+    const replayExec = messages(syncReply, 'execute', 'apply')[0]
+    t.equal(replayExec.seq, pendingSeq, 'Crash A replays pending CMD on SYNC')
+    const replayDone = f.complete(replayExec, [[0, 'ok']])
+    f.completeCommit(messages(replayDone, 'commit', 'apply')[0])
     t.equal(f.proc.engine.pendingCommand, null, 'final standalone SYNC completes the chain')
+    t.equal(readApply(f.db2).seq, pendingSeq)
   } finally { f.close() }
   t.end()
 })

@@ -121,7 +121,7 @@ class RepairEngine extends MonsterEngine {
         this.restartScrubTimer()
       } else if (!command.repairComplete) { this.scrubCmdCount++ }
     }
-    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
+    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL, pending_local_digest = NULL,
       applied_seq = ?, applied_entry_hash = ?, repair_state = ?,
       scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?
       WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair,
@@ -156,11 +156,20 @@ class RepairEngine extends MonsterEngine {
   recordApply(receipt, outcomes) {
     super.recordApply(receipt, outcomes)
     this.lastReceipt = receipt
+  }
+
+  recordStagedApply(receipt, outcomes) {
+    super.recordStagedApply(receipt, outcomes)
     if (this.pendingApply.scrub) {
       const result = util.validate(utilr.scrubResultSchema, outcomes[0][1],
         'scrub result', Err.RPC_ILLEGAL)
       this.cacheScrubPageCount(result.pageCount)
     }
+  }
+
+  recordCommitReceipt(receipt) {
+    super.recordCommitReceipt(receipt)
+    this.lastReceipt = receipt
   }
 
   afterCommit() {
@@ -204,7 +213,7 @@ class RepairEngine extends MonsterEngine {
     if (seq === 0n || this.lastReceipt.seq < 0n) {
       throw new Err.ErrorWithCode('repair boundary precedes setup', Err.MONSTER_CORRUPT)
     }
-    if (this.pendingCommand !== null) {
+    if (this.pendingCommand !== null || this.pendingCommit !== null) {
       throw new Err.ErrorWithCode('repair boundary while a CMD is pending', Err.MONSTER_CORRUPT)
     }
     this.advanceApplied(seq, hash)
@@ -438,7 +447,8 @@ class RepairEngine extends MonsterEngine {
       const donor = this.donor
       if (this.stopped || this.fatalError || this.repairState !== Err.REPAIR_NONE ||
           !donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
-          this.pendingCommand || this.leaderCommand || this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
+          this.pendingCommit || this.pendingCommand || this.leaderCommand ||
+          this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
       donor.phase = PHASE_COMMITTING
       const payload = pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages })
       const seq = this.appendEntry(payload, (error) => {

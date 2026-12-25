@@ -154,6 +154,24 @@ pub enum Task {
         tick_count: i64,
         error: Error,
     },
+    ApplyCommit {
+        cid: u64,
+        tick_count: i64,
+    },
+    ApplyCommitError {
+        cid: u64,
+        tick_count: i64,
+        error: Error,
+    },
+    ApplyRollback {
+        cid: u64,
+        tick_count: i64,
+    },
+    ApplyRollbackError {
+        cid: u64,
+        tick_count: i64,
+        error: Error,
+    },
     Repair(RepairTask),
     Election,
     Heartbeat,
@@ -277,10 +295,22 @@ pub(crate) struct LeaderCommand {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingCommand {
     pub seq: i64,
+    pub entry_hash: Hash,
     pub digest: Hash,
     pub scrub: Option<ScrubRange>,
     pub repair_complete: Option<String>,
     pub outcomes: Option<Vec<Outcome>>,
+    pub staged: bool,
+    pub committed: bool,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCommit {
+    pub cid: u64,
+    pub tick_count: i64,
+    pub seq: i64,
+    pub entry_hash: Hash,
+    pub local_digest: Hash,
+    pub reply: Option<(CommandRequest, i64, Option<Vec<Outcome>>)>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -292,6 +322,7 @@ pub(crate) struct PendingApply {
     pub count: usize,
     pub scrub: Option<ScrubRange>,
     pub repair_complete: Option<String>,
+    pub replay: bool,
 }
 
 pub struct Engine {
@@ -322,6 +353,7 @@ pub struct Engine {
     pub(crate) repair_state: i64,
     pub(crate) pending_command: Option<PendingCommand>,
     pub(crate) pending_apply: Option<PendingApply>,
+    pub(crate) pending_commit: Option<PendingCommit>,
     pub(crate) reports: BTreeMap<String, Hash>,
     pub(crate) commands: VecDeque<CommandRequest>,
     pub(crate) leader_command: Option<LeaderCommand>,
@@ -393,12 +425,16 @@ impl Engine {
                         ));
                     }
                 };
+                let entry_hash = crate::storage::digest_entry(record.term, &record.entry);
                 Ok(PendingCommand {
                     seq,
-                    digest: meta.applied_local_digest.expect("validated metadata"),
+                    entry_hash,
+                    digest: meta.pending_local_digest.expect("validated metadata"),
                     scrub,
                     repair_complete,
                     outcomes: None,
+                    staged: false,
+                    committed: meta.receipt_seq == seq,
                 })
             })
             .transpose()?;
@@ -432,6 +468,7 @@ impl Engine {
             repair_state: meta.repair_state,
             pending_command,
             pending_apply: None,
+            pending_commit: None,
             reports: BTreeMap::new(),
             commands: VecDeque::new(),
             leader_command: None,
@@ -648,6 +685,16 @@ impl Engine {
                 tick_count,
                 error,
             } => self.receive_apply_error(ctx, cid, tick_count, error),
+            Task::ApplyCommit { cid, tick_count } => {
+                self.receive_apply_commit(ctx, cid, tick_count, None)
+            }
+            Task::ApplyCommitError {
+                cid,
+                tick_count,
+                error,
+            } => self.receive_apply_commit(ctx, cid, tick_count, Some(error)),
+            Task::ApplyRollback { .. } => Ok(()),
+            Task::ApplyRollbackError { error, .. } => Err(error),
             Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
                 self.vote_self(ctx)?;

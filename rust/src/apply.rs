@@ -5,7 +5,7 @@ use crate::{
     diagnostics::{Diagnostics, StopHandle, panic_error},
     error::{Code, Error, Result},
     local::{self, LocalReply, Received, SendFrame, StartupRequest},
-    protocol::{ApplyCompletion, Execute, Outcome, ScrubRange, Seed, digest_cmd},
+    protocol::{ApplyCompletion, ApplyTx, Execute, Hash, Outcome, ScrubRange, Seed, digest_cmd},
     repair::{
         db2::{Dispatch, RepairDb2},
         types::RepairApplyRequest,
@@ -232,6 +232,11 @@ where
     }
 }
 
+struct Staged {
+    seq: i64,
+    entry_hash: Hash,
+}
+
 pub struct Apply<C> {
     id: String,
     path: PathBuf,
@@ -241,6 +246,7 @@ pub struct Apply<C> {
     past_hello: bool,
     ready: bool,
     tick_count: i64,
+    staged: Option<Staged>,
     stop: StopHandle,
     close_result: Option<Result<()>>,
     fatal_error: Option<Error>,
@@ -276,6 +282,7 @@ impl<C: ApplyCallback> Apply<C> {
             past_hello: false,
             ready: false,
             tick_count: 0,
+            staged: None,
             stop: StopHandle::default(),
             close_result: None,
             fatal_error: None,
@@ -467,6 +474,12 @@ impl<C: ApplyCallback> Apply<C> {
                 Err(error)
             }
             Ok(Err(error)) => {
+                self.staged = None;
+                if let Some(db) = &self.db
+                    && !db.is_autocommit()
+                {
+                    let _ = db.execute_batch("ROLLBACK");
+                }
                 let error = if error.is_corruption() {
                     error.with_code(Code::RepairCorrupt)
                 } else {
@@ -474,7 +487,15 @@ impl<C: ApplyCallback> Apply<C> {
                 };
                 Err(error)
             }
-            Err(panic) => Err(panic_error(panic)),
+            Err(panic) => {
+                self.staged = None;
+                if let Some(db) = &self.db
+                    && !db.is_autocommit()
+                {
+                    let _ = db.execute_batch("ROLLBACK");
+                }
+                Err(panic_error(panic))
+            }
         }
     }
     async fn execute_inner(&mut self, request: &Execute) -> Result<ApplyCompletion> {
@@ -483,10 +504,23 @@ impl<C: ApplyCallback> Apply<C> {
         if !self.ready {
             return Err(Error::new(Code::MonsterIllegal, "Apply is not ready"));
         }
+        if self.staged.is_some() {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "Apply already has a staged transaction",
+            ));
+        }
         if request.tick_count <= self.tick_count {
             return Err(Error::new(
                 Code::MonsterIllegal,
                 "Apply execution tickCount is not advancing",
+            ));
+        }
+        let defer_commit = request.defer_commit.unwrap_or(request.seq > 0);
+        if request.seq == 0 && defer_commit {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "Apply setup cannot defer commit",
             ));
         }
         self.tick_count = request.tick_count;
@@ -620,9 +654,16 @@ impl<C: ApplyCallback> Apply<C> {
         };
         storage::write_receipt(db, &receipt)?;
         check_transaction(db, &self.stop)?;
-        db.prepare_cached("COMMIT")?.execute([])?;
-        if let Some(checkpointer) = &self.checkpointer {
-            checkpointer.maybe_finish_reset(db)?;
+        if defer_commit {
+            self.staged = Some(Staged {
+                seq: request.seq,
+                entry_hash: request.entry_hash,
+            });
+        } else {
+            db.prepare_cached("COMMIT")?.execute([])?;
+            if let Some(checkpointer) = &self.checkpointer {
+                checkpointer.maybe_finish_reset(db)?;
+            }
         }
         Ok(ApplyCompletion {
             cid: request.cid,
@@ -631,6 +672,120 @@ impl<C: ApplyCallback> Apply<C> {
             outcomes,
             patchset_hash,
         })
+    }
+    pub fn commit(&mut self, request: ApplyTx) -> Result<()> {
+        match self.commit_inner(&request) {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail(error),
+        }
+    }
+    fn commit_inner(&mut self, request: &ApplyTx) -> Result<()> {
+        let result = (|| -> Result<()> {
+            self.check_running()?;
+            request.validate()?;
+            if !self.ready {
+                return Err(Error::new(Code::MonsterIllegal, "Apply is not ready"));
+            }
+            if request.tick_count <= self.tick_count {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "Apply execution tickCount is not advancing",
+                ));
+            }
+            let staged = self
+                .staged
+                .as_ref()
+                .filter(|s| s.seq == request.seq && s.entry_hash == request.entry_hash)
+                .ok_or_else(|| {
+                    Error::new(
+                        Code::MonsterIllegal,
+                        "no matching staged DB2 transaction to commit",
+                    )
+                })?;
+            let _ = staged;
+            self.tick_count = request.tick_count;
+            let db = self
+                .db
+                .as_ref()
+                .ok_or_else(|| Error::new(Code::MonsterIllegal, "Apply is not open"))?;
+            if db.is_autocommit() {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "DB2 staged transaction ended before commit",
+                ));
+            }
+            storage::check_generation(db, "monsterft_generation", self.seed.as_ref().unwrap())?;
+            db.prepare_cached("COMMIT")?.execute([])?;
+            self.staged = None;
+            if let Some(checkpointer) = &self.checkpointer {
+                checkpointer.maybe_finish_reset(db)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.staged = None;
+            if let Some(db) = &self.db
+                && !db.is_autocommit()
+            {
+                let _ = db.execute_batch("ROLLBACK");
+            }
+            let error = if error.is_corruption() {
+                error.with_code(Code::RepairCorrupt)
+            } else {
+                error
+            };
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn rollback(&mut self, request: ApplyTx) -> Result<()> {
+        match self.rollback_inner(&request) {
+            Ok(()) => Ok(()),
+            Err(error) => self.fail(error),
+        }
+    }
+    fn rollback_inner(&mut self, request: &ApplyTx) -> Result<()> {
+        let result = (|| -> Result<()> {
+            self.check_running()?;
+            request.validate()?;
+            if !self.ready {
+                return Err(Error::new(Code::MonsterIllegal, "Apply is not ready"));
+            }
+            if request.tick_count <= self.tick_count {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "Apply execution tickCount is not advancing",
+                ));
+            }
+            let matched = self
+                .staged
+                .as_ref()
+                .is_some_and(|s| s.seq == request.seq && s.entry_hash == request.entry_hash);
+            if !matched {
+                return Err(Error::new(
+                    Code::MonsterIllegal,
+                    "no matching staged DB2 transaction to rollback",
+                ));
+            }
+            self.tick_count = request.tick_count;
+            self.staged = None;
+            if let Some(db) = &self.db
+                && !db.is_autocommit()
+            {
+                db.execute_batch("ROLLBACK")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.staged = None;
+            let error = if error.is_corruption() {
+                error.with_code(Code::RepairCorrupt)
+            } else {
+                error
+            };
+            return Err(error);
+        }
+        Ok(())
     }
     fn close_resources(&mut self) -> Result<()> {
         if let Some(result) = &self.close_result {
@@ -644,15 +799,21 @@ impl<C: ApplyCallback> Apply<C> {
             checkpointer.close();
         }
         let repair_result = self.repair.close();
+        self.staged = None;
         let db_result = match self.db.take() {
             None => Ok(()),
-            Some(db) => match db.close() {
-                Ok(()) => Ok(()),
-                Err((db, error)) => {
-                    self.db = Some(db);
-                    Err(Error::from(error))
+            Some(db) => {
+                if !db.is_autocommit() {
+                    let _ = db.execute_batch("ROLLBACK");
                 }
-            },
+                match db.close() {
+                    Ok(()) => Ok(()),
+                    Err((db, error)) => {
+                        self.db = Some(db);
+                        Err(Error::from(error))
+                    }
+                }
+            }
         };
         let result = repair_result.and(db_result);
         self.close_result = Some(result.clone());
@@ -759,9 +920,63 @@ impl<C: ApplyCallback> Apply<C> {
                         break;
                     }
                     let seed = self.seed.unwrap_or_default();
-                    let dispatch = self.repair.receive(request, &seed, false);
+                    let dispatch = self.repair.receive(request, &seed, self.staged.is_some());
                     if let Err(error) = dispatch_repair(dispatch, &mut send, &mut repair_work) {
                         let _ = self.fail::<()>(error);
+                    }
+                }
+                Request::Commit(request) => {
+                    let cid = request.cid;
+                    let tick_count = request.tick_count;
+                    match self.commit_inner(&request) {
+                        Ok(()) => {
+                            let mut reply = LocalReply::ack(cid);
+                            if let LocalReply::Ack {
+                                tick_count: reply_tick,
+                                ..
+                            } = &mut reply
+                            {
+                                *reply_tick = Some(tick_count);
+                            }
+                            if let Err(error) = send_reply(&mut send, reply) {
+                                let _ = self.fail::<()>(error);
+                            }
+                        }
+                        Err(error) => {
+                            let reply = LocalReply::Err {
+                                cid,
+                                tick_count: Some(tick_count),
+                                error: error.clone().without_stack(),
+                            };
+                            let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
+                        }
+                    }
+                }
+                Request::Rollback(request) => {
+                    let cid = request.cid;
+                    let tick_count = request.tick_count;
+                    match self.rollback_inner(&request) {
+                        Ok(()) => {
+                            let mut reply = LocalReply::ack(cid);
+                            if let LocalReply::Ack {
+                                tick_count: reply_tick,
+                                ..
+                            } = &mut reply
+                            {
+                                *reply_tick = Some(tick_count);
+                            }
+                            if let Err(error) = send_reply(&mut send, reply) {
+                                let _ = self.fail::<()>(error);
+                            }
+                        }
+                        Err(error) => {
+                            let reply = LocalReply::Err {
+                                cid,
+                                tick_count: Some(tick_count),
+                                error: error.clone().without_stack(),
+                            };
+                            let _ = self.fail_with_reply::<()>(error, Some(&mut send), Some(reply));
+                        }
                     }
                 }
                 Request::Startup(request) => {
@@ -880,7 +1095,9 @@ impl<C: ApplyCallback> Apply<C> {
                                                 Request::Startup(StartupRequest::Open{..}) => Error::new(Code::MonsterIllegal,"Apply is already open"),
                                                 Request::Startup(StartupRequest::Ready{..}) => Error::new(Code::MonsterIllegal,"Apply startup is illegal"),
                                                 Request::Startup(_) => Error::new(Code::RpcIllegal,"Apply request is not execute"),
-                                                Request::Execute(_) => Error::new(Code::MonsterIllegal,"Apply is already executing"),
+                                                Request::Execute(_)
+                                                | Request::Commit(_)
+                                                | Request::Rollback(_) => Error::new(Code::MonsterIllegal,"Apply is already executing"),
                                                 Request::Repair(_) => unreachable!(),
                                             };
                                             let _ = send_reply(&mut send, LocalReply::Err { cid: req_cid, tick_count: req_tick, error: error.clone().without_stack() });
@@ -974,6 +1191,8 @@ impl<C: ApplyCallback> Apply<C> {
 enum Request {
     Startup(StartupRequest),
     Execute(Execute),
+    Commit(ApplyTx),
+    Rollback(ApplyTx),
     Repair(RepairApplyRequest),
 }
 impl Request {
@@ -981,6 +1200,9 @@ impl Request {
         match self {
             Self::Startup(request) => (request.cid(), None),
             Self::Execute(request) => (request.cid, Some(request.tick_count)),
+            Self::Commit(request) | Self::Rollback(request) => {
+                (request.cid, Some(request.tick_count))
+            }
             Self::Repair(request) => (request.identity().cid, None),
         }
     }
@@ -1013,9 +1235,28 @@ fn parse_request(frame: &[u8]) -> (Option<(u64, Option<i64>)>, Result<Request>) 
         });
     let parsed = (|| -> Result<Request> {
         if local::kind(&value)? == "execute" {
-            let ApplyRequest::Execute { execute } = local::decode_value(value)?;
+            let ApplyRequest::Execute { execute } = local::decode_value(value)? else {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "Apply request is not execute",
+                ));
+            };
             execute.validate()?;
             return Ok(Request::Execute(execute));
+        }
+        if matches!(local::kind(&value)?, "commit" | "rollback") {
+            let request: ApplyRequest = local::decode_value(value)?;
+            return match request {
+                ApplyRequest::Commit { tx } => {
+                    tx.validate()?;
+                    Ok(Request::Commit(tx))
+                }
+                ApplyRequest::Rollback { tx } => {
+                    tx.validate()?;
+                    Ok(Request::Rollback(tx))
+                }
+                ApplyRequest::Execute { .. } => unreachable!(),
+            };
         }
         if local::kind(&value)?.starts_with("repair_") {
             let request: RepairApplyRequest = local::decode_value(value)?;
