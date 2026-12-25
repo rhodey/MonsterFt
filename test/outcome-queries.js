@@ -100,7 +100,7 @@ for (const dissent of [false, true]) {
         t.equal(messages(decided, 'fence', 'gate')[0].code, Err.REPAIR_OUTSIDE,
           'leader reports its durable fence in the completion')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
-        t.equal(f.diagnostics.filter(({ type }) => type === 'error').length, 3)
+        t.equal(f.diagnostics.filter(({ type }) => type === 'error').length, 2)
       } else {
         t.equal(unpack(page(decided).data[0].entry).quorum, false)
         t.ok(f.procs.every((proc) => proc.isOpen), 'early error and uncommitted SYNC do not close')

@@ -104,10 +104,10 @@ const inputSchemas = {
 const envelopeSchema = z.looseObject({ to: schemas.id, message: schemas.rpc })
 const outputCompletionSchema = completionSchema.extend({ outputs: z.array(schemas.buffer) })
 const checksumCompletionSchema = completionSchema.extend({
-  outputs: z.array(z.custom((value) => Buffer.isBuffer(value) && value.length === HASH_BYTES / 2)),
+  outputs: z.array(z.custom((value) => Buffer.isBuffer(value) && value.length === HASH_BYTES)),
 })
 const captureSchema = z.looseObject({ selection: z.looseObject({
-  state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB', 'procC']),
+  state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB']),
 }) })
 const reconciledSchema = z.looseObject({ state: schemas.hash })
 const statusSchema = z.looseObject({
@@ -223,11 +223,11 @@ const outcomesPublic = (outcomes) => outcomes.map((item) => {
   }
 })
 
-const digestEntry = (term, buffer) => {
-  const prefix = Buffer.allocUnsafe(8)
-  prefix.writeBigUInt64LE(term)
-  return buffer === null ? hash(prefix) : hashParts(prefix, buffer)
-}
+const ENTRY_DOMAIN = Buffer.from('monsterft:entry:v1\0')
+const entryHash = (seq, term, prevHash, entry) => hashParts(
+  ENTRY_DOMAIN,
+  wire.encodePayload([seq, term, asBuffer(prevHash), asBuffer(entry)]),
+)
 
 const EMPTY_PATCHSET_HASH = hash(Buffer.alloc(0))
 const digestCmd = (term, seq, patchsetHash, outcomes) =>
@@ -505,7 +505,7 @@ export {
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
   asBuffer, outcomesWire, outcomesPublic, EMPTY_PATCHSET_HASH, digestCmd, digestWireCmd, assertEncodable,
-  digestEntry, isDigest, isInputType,
+  entryHash, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,
   isFwdCmdMsg, isFwdCmdAck, isOutcomeTuple, isOutcomes,

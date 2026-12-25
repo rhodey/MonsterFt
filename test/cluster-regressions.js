@@ -450,7 +450,7 @@ test('drain rejects on transaction loss, pending SYNC failure, and terminal clos
         t.equal(closed, 1, 'first explicit cleanup succeeds after a protocol failure')
       }
       if (fault === 'sync') {
-        for (const suffix of ['a', 'b', 'c']) {
+        for (const suffix of ['a', 'b']) {
           const db = new DatabaseSync(`${c.directory}/${target}1${suffix}`)
           try { db.exec('DROP TRIGGER fail_sync') } finally { db.close() }
         }

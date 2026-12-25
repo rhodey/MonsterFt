@@ -3,6 +3,7 @@ pub mod db1;
 pub mod db2;
 mod engine;
 pub mod pages;
+pub mod scrub_db1;
 pub mod target;
 pub mod types;
 use crate::{
@@ -13,20 +14,19 @@ use crate::{
 };
 pub(crate) use engine::RepairState;
 pub use engine::RepairTask;
-use rusqlite::params;
 
 impl Engine {
     pub(crate) fn cache_scrub_page_count(
         &mut self,
-        ctx: &Context<'_>,
+        ctx: &mut Context<'_>,
         page_count: u32,
     ) -> Result<()> {
-        self.write_one(
-            ctx,
-            "UPDATE monsterft_meta SET scrub_page_count=? WHERE id=1",
-            [page_count],
-            "cache scrub page count",
-        )?;
+        ctx.store
+            .update_meta(|row| {
+                row.scrub_page_count = i64::from(page_count);
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 cache scrub page count "))?;
         self.scrub_page_count = i64::from(page_count);
         Ok(())
     }
@@ -144,11 +144,26 @@ impl Engine {
                 })?;
             }
         }
-        self.write_one(ctx, "UPDATE monsterft_meta SET pending_cmd_seq=NULL, pending_local_digest=NULL,
-            applied_seq=?, applied_entry_hash=?, repair_state=?,
-            scrub_next_page=?, scrub_cycle_end=?, scrub_cmd_count=? WHERE id=1 AND pending_cmd_seq=?",
-            params![seq, hash.as_slice(), repair, self.scrub_next_page,
-                self.scrub_cycle_end, self.scrub_cmd_count, command.seq], "write CMD decision")
+        ctx.store
+            .update_meta(|row| {
+                if row.pending_cmd_seq != Some(command.seq) {
+                    return Err(Error::new(
+                        Code::SqliteError,
+                        "DB1 write CMD decision update count not one",
+                    ));
+                }
+                row.pending_cmd_seq = None;
+                row.pending_local_digest = None;
+                row.applied_seq = seq;
+                row.applied_entry_hash = Some(hash);
+                row.repair_state = repair;
+                row.scrub_next_page = self.scrub_next_page;
+                row.scrub_cycle_end = self.scrub_cycle_end;
+                row.scrub_cmd_count = self.scrub_cmd_count;
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 write CMD decision "))?;
+        Ok(())
     }
 
     pub(crate) fn scrub_leader_changed(&mut self, ctx: &mut Context<'_>) {
@@ -160,11 +175,12 @@ impl Engine {
 
     pub(crate) fn record_apply(
         &mut self,
-        ctx: &Context<'_>,
+        ctx: &mut Context<'_>,
         reply: &ApplyCompletion,
         scrub: Option<ScrubRange>,
     ) -> Result<()> {
         storage::copy_apply_into(ctx.store.db()?, &reply.receipt)?;
+        ctx.store.dirty = true;
         if scrub.is_some() {
             let Outcome::Fulfilled(value) = &reply.outcomes[0] else {
                 return Err(Error::new(Code::RpcIllegal, "scrub result is illegal"));
@@ -179,11 +195,12 @@ impl Engine {
 
     pub(crate) fn record_staged_apply(
         &mut self,
-        ctx: &Context<'_>,
+        ctx: &mut Context<'_>,
         reply: &ApplyCompletion,
         scrub: Option<ScrubRange>,
     ) -> Result<()> {
         storage::record_staged_apply(ctx.store.db()?, &reply.receipt)?;
+        ctx.store.dirty = true;
         if scrub.is_some() {
             let Outcome::Fulfilled(value) = &reply.outcomes[0] else {
                 return Err(Error::new(Code::RpcIllegal, "scrub result is illegal"));
@@ -198,10 +215,11 @@ impl Engine {
 
     pub(crate) fn record_commit_receipt(
         &mut self,
-        ctx: &Context<'_>,
+        ctx: &mut Context<'_>,
         receipt: &storage::Receipt,
     ) -> Result<()> {
         storage::commit_apply_receipt(ctx.store.db()?, receipt)?;
+        ctx.store.dirty = true;
         self.repair.last_receipt = receipt.clone();
         Ok(())
     }

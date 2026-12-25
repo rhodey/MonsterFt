@@ -6,9 +6,10 @@ import xxhash from 'xxhash-addon'
 import * as Err from '../error.js'
 import * as util from '../util.js'
 import { readGeneration, canonicalGenerationPage } from '../generation.js'
-import { databasePaths, readDatabase, readState } from '../storage.js'
-import { claimGeneration, readApply, reconcileReceipt } from '../utils.js'
-import { digestEntry } from '../utilm.js'
+import { SQLiteLog, computeElectionHash } from '../log.js'
+import { PROCS, databasePaths, readDatabase, readState } from '../storage.js'
+import { claimGeneration, createMeta, readApply, reconcileReceipt, writeMetaRow, readMetaRaw } from '../utils.js'
+import { entryHash } from '../utilm.js'
 import { encodeFrame, decodeFrame } from '../wire.js'
 
 const { XXHash128 } = xxhash
@@ -19,7 +20,6 @@ const FREE_LEAF = 3
 const MAX_PAGE = 0xfffffffe
 const STEP_PAGES = 256
 const MAGIC = Buffer.from('SQLite format 3\0')
-const DB1_DOMAIN = Buffer.from('monsterft:db1:canonical:v1\0')
 const GROUP_DOMAIN = Buffer.from('monsterft:db2:repair:v1\0')
 const quoted = (schema) => `"${schema.replaceAll('"', '""')}"`
 const scalar = (db, statement) => Object.values(db.prepare(statement).get())[0]
@@ -242,11 +242,58 @@ function repairGroupDigest(start, pages) {
   return hash.digest()
 }
 
-function createDb1Digest(pageSize, pageCount) {
-  const dimensions = Buffer.alloc(8)
-  dimensions.writeUInt32BE(pageSize)
-  dimensions.writeUInt32BE(pageCount, 4)
-  return pageDigest(DB1_DOMAIN, dimensions, 1, pageCount)
+// Streams verified descending raft_log batches straight into a fresh DB1 SQLite
+// file so target RAM stays bounded at O(rpcMaxBytes).
+function openDb1LogWriter(filename, options = {}) {
+  active(options)
+  util.deleteSQLiteFiles(filename)
+  const tempGen = randomBytes(16)
+  if (!tempGen.some((b) => b !== 0)) { tempGen[0] = 1 }
+  const log = new SQLiteLog(filename)
+  log.open({ initialize: (db1) => createMeta(db1, tempGen) })
+  let closed = false
+  try {
+    log.db.exec('PRAGMA synchronous = OFF')
+    const insert = log.db.prepare(
+      'INSERT INTO raft_log (seq, term, prev_hash, entry, entry_hash) VALUES (?, ?, ?, ?, ?)',
+    )
+    return {
+      writeBatch(rows) {
+        active(options)
+        if (closed) { throw new Err.ErrorWithCode('DB1 log writer is closed', Err.NODE_NOT_OPEN) }
+        log.db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const r of rows) {
+            const entryBuf = r.entry.byteLength ? Buffer.from(r.entry) : Buffer.alloc(0)
+            insert.run(r.seq, r.term, Buffer.from(r.prevHash), entryBuf, Buffer.from(r.entryHash))
+          }
+          log.db.exec('COMMIT')
+        } catch (err) {
+          if (log.db.isTransaction) { try { log.db.exec('ROLLBACK') } catch { } }
+          throw err
+        }
+      },
+      finish() {
+        active(options)
+        if (closed) { throw new Err.ErrorWithCode('DB1 log writer is closed', Err.NODE_NOT_OPEN) }
+        log.db.exec('PRAGMA synchronous = FULL')
+        const fd = fs.openSync(filename, 'r')
+        try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+        syncDirectory(filename)
+        closed = true
+        log.close()
+      },
+      close() {
+        if (closed) { return }
+        closed = true
+        try { log.close() } catch { }
+      },
+    }
+  } catch (err) {
+    closed = true
+    try { log.close() } catch { }
+    throw err
+  }
 }
 
 // The caller has stopped every old owner and durably created the repair marker.
@@ -363,79 +410,100 @@ function readPreservedElection(base) {
   }
   const paths = databasePaths(base)
   const elections = []
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of PROCS) {
     try {
       const state = readDatabase(paths[role], readState)
       elections.push(state.election)
     } catch { }
   }
-  for (const candidate of elections) {
-    if (elections.filter((peer) => sameElection(candidate, peer)).length >= 2) {
-      return { term: candidate.term, votedFor: candidate.votedFor }
+  if (elections.length === 0) { return null }
+  let best = elections[0]
+  for (const candidate of elections.slice(1)) {
+    if (candidate.term > best.term) {
+      best = candidate
+    } else if (candidate.term === best.term) {
+      if (best.votedFor === null && candidate.votedFor !== null) {
+        best = candidate
+      } else if (best.votedFor !== null && candidate.votedFor !== null &&
+          best.votedFor !== candidate.votedFor) {
+        // Conflicting non-null votes in the same term: advance term so Raft cannot double-vote.
+        best = { term: best.term + 1n, votedFor: null }
+      }
     }
   }
-  return null
+  return { term: best.term, votedFor: best.votedFor }
 }
 
-async function db1Digest(image, options) {
-  await image.prepare(options)
-  const hash = createDb1Digest(image.pageSize, image.pageCount)
-  for (let pgno = 1; pgno <= image.pageCount; pgno++) {
-    active(options)
-    hash.update(image.page(pgno))
-    if (pgno % STEP_PAGES === 0) { await yieldWork(options) }
-  }
-  return hash.digest()
-}
 function same(left, right) { return Buffer.from(left).equals(Buffer.from(right)) }
-function claim(filename, table, generation, election=null) {
+function claimDb2(filename, generation) {
   const db = new DatabaseSync(filename, { readBigInts: true })
   try {
     db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
-    claimGeneration(db, table, generation)
-    if (election !== null) {
-      const result = db.prepare(
-        'UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1',
-      ).run(election.term, election.votedFor)
-      if (result.changes !== 1n) { repairFailed('election row is missing') }
-    }
+    claimGeneration(db, 'monsterft_generation', generation)
     db.exec('COMMIT')
   } finally { db.close() }
 }
 
-async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boundary, election=null }, options={}) {
+async function finalizeRepair(base, { db2, generation=randomBytes(16), boundary, election=null }, options={}) {
   if (election !== null) {
     util.validate(util.logSchemas.election, election, 'preserved election', Err.REPAIR_FAILED)
   }
   const paths = databasePaths(base)
-  const roles = ['procA', 'procB', 'procC']
-  let donatedElection = null
-  for (const role of roles) {
+  const safeElection = election !== null && (
+    election.term > boundary.term ||
+    (election.term === boundary.term && election.votedFor !== null)
+  ) ? { term: election.term, votedFor: election.votedFor }
+    : { term: boundary.term, votedFor: null }
+  const electionRowHash = computeElectionHash({
+    current_term: safeElection.term,
+    voted_for: safeElection.votedFor,
+  })
+  const scrubMeta = boundary.scrubMeta ?? { nextPage: 1, cycleEnd: 0, cmdCount: 0n }
+  for (const role of PROCS) {
     active(options)
-    const image = pinRepairImage(paths[role], 'db1')
+    const db = new DatabaseSync(paths[role], { readBigInts: true })
     try {
-      if (image.pageCount !== db1.pageCount || image.pageSize !== db1.pageSize ||
-          !same(await db1Digest(image, options), db1.digest)) { repairFailed(`${role} donation digest differs`) }
-      const state = readState(image.db)
-      if (state.meta.pending_cmd_seq !== null || state.meta.repair_state !== 0n ||
-          state.meta.applied_seq !== boundary.seq || state.head?.seq !== boundary.seq ||
-          !same(state.meta.applied_entry_hash, boundary.hash) ||
-          !same(digestEntry(state.head.term, state.head.entry), boundary.hash)) {
+      db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
+      const head = db.prepare(
+        'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log ORDER BY seq DESC LIMIT 1',
+      ).get()
+      if (!head || head.seq !== boundary.seq ||
+          !same(head.entry_hash, boundary.hash) ||
+          !same(entryHash(head.seq, head.term, head.prev_hash, head.entry), boundary.hash)) {
         repairFailed(`${role} does not contain the donated repair boundary`)
       }
-      donatedElection = state.election
-    } finally { image.close() }
-  }
-  const restoredElection = election !== null && donatedElection !== null && (
-    election.term > donatedElection.term ||
-    (election.term === donatedElection.term && election.votedFor !== null)
-  ) ? election : null
-  for (const role of roles) {
-    active(options)
-    claim(paths[role], 'monsterft_meta', generation, restoredElection)
+      const elecResult = db.prepare(
+        'UPDATE raft_election SET current_term = ?, voted_for = ?, row_hash = ? WHERE id = 1',
+      ).run(safeElection.term, safeElection.votedFor, electionRowHash)
+      if (elecResult.changes !== 1n) { repairFailed('election row is missing') }
+      readMetaRaw(db)
+      writeMetaRow(db, {
+        generation,
+        rev: 0n,
+        applied_seq: boundary.seq,
+        applied_entry_hash: Buffer.from(boundary.hash),
+        receipt_seq: boundary.receipt.seq,
+        receipt_entry_hash: Buffer.from(boundary.receipt.entry_hash),
+        repair_state: BigInt(Err.REPAIR_NONE),
+        pending_cmd_seq: null,
+        pending_local_digest: null,
+        applied_local_digest: Buffer.from(boundary.receipt.local_digest),
+        scrub_next_page: BigInt(scrubMeta.nextPage),
+        scrub_cycle_end: BigInt(scrubMeta.cycleEnd),
+        scrub_cmd_count: BigInt(scrubMeta.cmdCount),
+        scrub_page_count: BigInt(db2.pageCount),
+      })
+      db.exec('COMMIT')
+    } catch (err) {
+      if (db.isTransaction) { try { db.exec('ROLLBACK') } catch { } }
+      throw err
+    } finally { db.close() }
+    const fd = fs.openSync(paths[role], 'r')
+    try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    syncDirectory(paths[role])
   }
   active(options)
-  claim(paths.apply, 'monsterft_generation', generation)
+  claimDb2(paths.apply, generation)
   let receipt
   const image = pinRepairImage(paths.apply, 'db2')
   try {
@@ -452,16 +520,14 @@ async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boun
       repairFailed('DB2 receipt differs from the repair boundary')
     }
   } finally { image.close() }
-  let agreed = null
-  for (const role of roles) {
+  for (const role of PROCS) {
     active(options)
-    const image = pinRepairImage(paths[role], 'db1')
+    const db = new DatabaseSync(paths[role], { readOnly: true, readBigInts: true })
     try {
-      const digest = await db1Digest(image, options)
-      if (agreed !== null && !same(digest, agreed)) { repairFailed('DB1 generations do not agree') }
-      agreed = digest
-      reconcileReceipt(image.db, receipt)
-    } finally { image.close() }
+      db.exec('BEGIN')
+      reconcileReceipt(db, receipt)
+      db.exec('COMMIT')
+    } finally { db.close() }
   }
   active(options)
   return { generation, receipt }
@@ -469,7 +535,7 @@ async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boun
 
 export {
   pinRepairImage, readRepairImage, repairPageFormat,
-  createRepairGroupDigest, repairGroupDigest, createDb1Digest,
-  openRepairWriter, repairMarkerPath, writeRepairMarker, readRepairMarker,
+  createRepairGroupDigest, repairGroupDigest,
+  openRepairWriter, openDb1LogWriter, repairMarkerPath, writeRepairMarker, readRepairMarker,
   removeRepairMarker, readPreservedElection, finalizeRepair,
 }

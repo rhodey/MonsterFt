@@ -1,16 +1,17 @@
 import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
-import { SQLiteLog } from './log.js'
+import { SQLiteLog, computeElectionHash } from './log.js'
 import * as Err from './error.js'
 import * as util from './util.js'
 import * as sql from './utils.js'
-import { readDb1Image, writeDb1Image } from './dbpage.js'
+import { entryHash } from './utilm.js'
 import { configureManagedWal } from './wal/checkpoint.js'
 
-const PROCS = ['procA', 'procB', 'procC']
+const PROCS = ['procA', 'procB']
 const TABLES = ['raft_log', 'raft_election', 'monsterft_meta']
-const asBuffer = (value) => value === null ? null :
+const VERIFY_BATCH = 1024
+const asBuffer = (value) => value === null || value === undefined ? null :
   Buffer.from(value.buffer, value.byteOffset, value.byteLength)
 
 const corrupt = (message) => {
@@ -23,7 +24,7 @@ function databasePaths(base) {
       'databasePath must be a non-empty file path', Err.ARGUMENT_ILLEGAL)
   }
   return {
-    procA: `${base}1a`, procB: `${base}1b`, procC: `${base}1c`, apply: `${base}2`,
+    procA: `${base}1a`, procB: `${base}1b`, apply: `${base}2`,
   }
 }
 
@@ -48,15 +49,17 @@ function receiptDigest(receipt) {
 }
 
 function stateDigest(state) {
-  const { election, meta, head } = state
+  const { election, meta, head, begin } = state
   return util.hash(pack([
     election.term, election.votedFor,
+    meta.rev,
     meta.applied_seq, asBuffer(meta.applied_entry_hash),
     meta.receipt_seq, asBuffer(meta.receipt_entry_hash),
     meta.repair_state,
     meta.pending_cmd_seq, asBuffer(meta.pending_local_digest), asBuffer(meta.applied_local_digest),
     meta.scrub_next_page, meta.scrub_cycle_end, meta.scrub_cmd_count, meta.scrub_page_count,
-    head === null ? null : [head.seq, head.term, head.entry],
+    begin ?? -1n,
+    head === null ? null : [head.seq, head.term, asBuffer(head.prev_hash), asBuffer(head.entry_hash)],
   ]))
 }
 
@@ -85,6 +88,23 @@ function closeReaders(readers) {
   if (failure) { throw failure }
 }
 
+function verifyLogRow(row, expectedSeq = undefined) {
+  util.validate(util.logSchemas.row, row, 'stored log', Err.LOG_CORRUPT)
+  if (expectedSeq !== undefined && row.seq !== expectedSeq) {
+    throw new Err.ErrorWithCode(`stored log gap: expected seq ${expectedSeq}, got ${row.seq}`, Err.LOG_CORRUPT)
+  }
+  const prevHash = asBuffer(row.prev_hash)
+  const entry = asBuffer(row.entry)
+  const storedHash = asBuffer(row.entry_hash)
+  if (row.seq === 0n && !prevHash.equals(util.ZERO_HASH)) {
+    throw new Err.ErrorWithCode('stored genesis prev_hash must be zero', Err.LOG_CORRUPT)
+  }
+  if (!entryHash(row.seq, row.term, prevHash, entry).equals(storedHash)) {
+    throw new Err.ErrorWithCode(`stored log hash mismatch at seq ${row.seq}`, Err.LOG_CORRUPT)
+  }
+  return { seq: row.seq, term: row.term, prev_hash: prevHash, entry, entry_hash: storedHash }
+}
+
 function readState(db) {
   const tables = schema(db)
   for (const name of TABLES) {
@@ -93,51 +113,173 @@ function readState(db) {
       throw new Err.ErrorWithCode(`${name} table is missing`, code)
     }
   }
-  const election = db.prepare(`
-    SELECT id, current_term AS term, voted_for AS votedFor FROM raft_election
+  const elections = db.prepare(`
+    SELECT id, current_term, voted_for, row_hash FROM raft_election
   `).all()
-  if (election.length !== 1 || election[0].id !== 1n) {
+  if (elections.length !== 1 || elections[0].id !== 1n) {
     throw new Err.ErrorWithCode('election row is missing or not singleton', Err.LOG_CORRUPT)
   }
-  util.validate(util.logSchemas.election, election[0], 'stored election', Err.LOG_CORRUPT)
-  const { term, votedFor } = election[0]
-  const head = db.prepare('SELECT seq, term, entry FROM raft_log ORDER BY seq DESC LIMIT 1').get()
+  util.validate(util.logSchemas.electionRow, elections[0], 'stored election', Err.LOG_CORRUPT)
+  if (!computeElectionHash(elections[0]).equals(asBuffer(elections[0].row_hash))) {
+    throw new Err.ErrorWithCode('stored election row_hash mismatch', Err.LOG_CORRUPT)
+  }
+  const rawHead = db.prepare(
+    'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log ORDER BY seq DESC LIMIT 1',
+  ).get()
   const first = db.prepare('SELECT seq FROM raft_log ORDER BY seq LIMIT 1').get()
-  if (head !== undefined) {
-    util.validate(util.logSchemas.row, head, 'stored log head', Err.LOG_CORRUPT)
-    util.validate(util.schemas.nonnegativeSeq, first.seq, 'stored log begin', Err.LOG_CORRUPT)
-    head.entry = asBuffer(head.entry)
+  let head = null
+  let begin = -1n
+  if (rawHead !== undefined) {
+    head = verifyLogRow(rawHead)
+    util.validate(util.schemas.nonnegativeSeq, first?.seq, 'stored log begin', Err.LOG_CORRUPT)
+    begin = first.seq
   }
   const meta = sql.readMeta(db)
-  return { election: { term, votedFor }, meta, head: head ?? null }
-}
-
-function readDb1Format(db) {
-  const pageSize = Number(Object.values(db.prepare('PRAGMA page_size').get())[0])
-  const autoVacuum = Number(Object.values(db.prepare('PRAGMA auto_vacuum').get())[0])
-  return { pageSize, autoVacuum }
-}
-
-function resetDamagedDb1(filename, { pageSize, autoVacuum }) {
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    fs.rmSync(filename + suffix, { force: true })
+  return {
+    election: { term: elections[0].current_term, votedFor: elections[0].voted_for },
+    meta,
+    head,
+    begin,
   }
-  util.createSQLiteDirectory(filename)
-  const fresh = new DatabaseSync(filename, { readBigInts: true })
-  try {
-    fresh.exec(`PRAGMA page_size = ${pageSize}; PRAGMA auto_vacuum = ${autoVacuum};
-      PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
-      CREATE TABLE monsterft_heal_seed(value); DROP TABLE monsterft_heal_seed;`)
-  } finally { fresh.close() }
+}
+
+// Self-verifying logical DB1 check (no PRAGMA integrity_check needed): verifies
+// metadata row hashes, cross-table invariants, and walks the entire retained
+// raft_log hash chain backwards from head to begin.
+function verifyDb1Full(db) {
+  const state = readState(db)
+  const { meta, head, begin } = state
+  if (head === null) {
+    if (meta.applied_seq !== -1n || meta.pending_cmd_seq !== null) {
+      corrupt('applied state exists without raft_log rows')
+    }
+    return state
+  }
+  if (meta.applied_seq >= 0n) {
+    if (meta.applied_seq > head.seq) {
+      corrupt('applied_seq exceeds raft_log head')
+    }
+    if (meta.applied_seq >= begin) {
+      sql.verifyEntry(db, meta.applied_seq, meta.applied_entry_hash, 'applied')
+    }
+  }
+  if (meta.pending_cmd_seq !== null) {
+    if (meta.pending_cmd_seq < begin) {
+      corrupt('pending command log entry is before log begin')
+    }
+    const row = db.prepare(
+      'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log WHERE seq = ?',
+    ).get(meta.pending_cmd_seq)
+    if (row === undefined) { corrupt('pending command log entry not found') }
+    verifyLogRow(row, meta.pending_cmd_seq)
+  }
+  const rangeDesc = db.prepare(
+    'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log WHERE seq <= ? ORDER BY seq DESC LIMIT ?',
+  )
+  let expSeq = head.seq
+  let expHash = head.entry_hash
+  while (expSeq >= begin && expSeq >= 0n) {
+    const rows = rangeDesc.all(expSeq, VERIFY_BATCH)
+    if (rows.length === 0) {
+      throw new Err.ErrorWithCode(`stored log gap at seq ${expSeq}`, Err.LOG_CORRUPT)
+    }
+    for (const raw of rows) {
+      const row = verifyLogRow(raw, expSeq)
+      if (!row.entry_hash.equals(expHash)) {
+        throw new Err.ErrorWithCode(`stored log hash chain broken at seq ${row.seq}`, Err.LOG_CORRUPT)
+      }
+      expSeq = row.seq - 1n
+      expHash = row.prev_hash
+    }
+  }
+  return state
+}
+
+function isConsistentWithDb2(db1, state, receipt) {
+  sql.validateReceipt(receipt)
+  const { meta, begin } = state
+  if (receipt.seq > meta.applied_seq) {
+    if (receipt.seq !== meta.applied_seq + 1n) {
+      corrupt('apply receipt is more than one entry ahead of DB1 checkpoint')
+    }
+    if (meta.pending_cmd_seq !== null) {
+      corrupt('apply receipt is ahead of DB1 checkpoint while a CMD is pending')
+    }
+    if (meta.repair_state !== BigInt(Err.REPAIR_NONE) && meta.repair_state !== BigInt(Err.REPAIR_NO_REPL)) {
+      corrupt('apply receipt is ahead of DB1 checkpoint while a repair fence is set')
+    }
+    sql.verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')
+    return true
+  }
+  if (receipt.seq === -1n) {
+    if (meta.applied_seq !== -1n) {
+      corrupt('apply receipt seq is -1 but DB1 applied_seq is not')
+    }
+    return true
+  }
+  if (meta.pending_cmd_seq !== null &&
+      receipt.seq === meta.pending_cmd_seq &&
+      receipt.seq > meta.receipt_seq) {
+    if (meta.repair_state !== BigInt(Err.REPAIR_NONE) && meta.repair_state !== BigInt(Err.REPAIR_NO_REPL)) {
+      corrupt('apply receipt is ahead of DB1 receipt while a repair fence is set')
+    }
+    if (!asBuffer(meta.pending_local_digest).equals(asBuffer(receipt.local_digest))) {
+      corrupt('apply local digest does not match pending CMD digest')
+    }
+    sql.verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')
+    return true
+  }
+  if (receipt.seq !== meta.receipt_seq) {
+    corrupt('apply receipt sequence does not match')
+  }
+  if (!asBuffer(meta.receipt_entry_hash).equals(asBuffer(receipt.entry_hash))) {
+    corrupt('apply receipt entry hash does not match')
+  }
+  if (!asBuffer(meta.applied_local_digest).equals(asBuffer(receipt.local_digest))) {
+    corrupt('apply local digest does not match')
+  }
+  if (begin >= 0n && receipt.seq >= begin) {
+    sql.verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')
+  }
+  return true
+}
+
+function canRollForward(winnerDb, winner, loser) {
+  if (winner.meta.rev !== loser.meta.rev + 1n) {
+    corrupt('DB1 revisions are not adjacent')
+  }
+  if (winner.election.term < loser.election.term) {
+    corrupt('DB1 newer revision regressed election term')
+  }
+  if (winner.meta.applied_seq < loser.meta.applied_seq) {
+    corrupt('DB1 newer revision regressed applied_seq')
+  }
+  if (winner.meta.receipt_seq < loser.meta.receipt_seq) {
+    corrupt('DB1 newer revision regressed receipt_seq')
+  }
+  if (loser.meta.repair_state !== BigInt(Err.REPAIR_NONE) &&
+      winner.meta.repair_state !== loser.meta.repair_state) {
+    corrupt('DB1 newer revision cleared repair fence')
+  }
+  if (loser.meta.applied_seq >= 0n && winner.begin >= 0n && loser.meta.applied_seq >= winner.begin) {
+    sql.verifyEntry(winnerDb, loser.meta.applied_seq, loser.meta.applied_entry_hash, 'roll-forward')
+  }
+  return true
+}
+
+function resetDamagedDb1(filename) {
+  util.deleteSQLiteFiles(filename)
 }
 
 // Resume interrupted initialization only while all existing local databases
-// are still pristine. Once established, tolerate at most one missing, empty,
-// or corrupt DB1 when DB2 exists and the other two DB1s pass full canonical
-// page-image validation and agree.
+// are still pristine. With 2 Procs, tolerate one missing, empty, or corrupt DB1
+// when DB2 exists and the surviving DB1 passes full logical hash-chain verification.
+const corruptHintPath = (filename) => `${filename}.corrupt`
+
 function checkLocals(paths, firstEver = true) {
   let applyIncomplete = false
   let applyPristine = true
+  let applyReceipt = null
   if (!fileExists(paths.apply)) {
     applyIncomplete = true
   } else {
@@ -147,11 +289,12 @@ function checkLocals(paths, firstEver = true) {
         applyIncomplete = true
         return
       }
-      const receipt = sql.readApply(db)
-      applyPristine = receipt.seq === -1n && tables.every((row) =>
+      applyReceipt = sql.readApply(db)
+      applyPristine = applyReceipt.seq === -1n && tables.every((row) =>
         row.type === 'table' && ['monsterft_generation', 'monsterft_meta_apply'].includes(row.name))
     })
   }
+  const verifyFull = PROCS.some((role) => fs.existsSync(corruptHintPath(paths[role])))
   const healthy = []
   const missing = []
   const damaged = []
@@ -165,16 +308,16 @@ function checkLocals(paths, firstEver = true) {
       const info = readDatabase(path, (db) => {
         const tables = schema(db)
         if (tables.length === 0) { return { empty: true } }
-        const state = readState(db)
+        const state = verifyFull ? verifyDb1Full(db) : readState(db)
         const pristine = state.head === null &&
           state.election.term === 0n && state.election.votedFor === null &&
+          state.meta.rev === 0n &&
           state.meta.applied_seq === -1n && state.meta.repair_state === BigInt(Err.REPAIR_NONE) &&
           state.meta.scrub_next_page === 1n && state.meta.scrub_cycle_end === 0n &&
           state.meta.scrub_cmd_count === 0n && state.meta.scrub_page_count === 0n &&
           tables.every((row) => row.type === 'table' && TABLES.includes(row.name))
-        const generation = asBuffer(db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1').get().generation)
         return {
-          empty: false, role, pristine, state, generation, digest: stateDigest(state), format: readDb1Format(db),
+          empty: false, role, pristine, state, digest: stateDigest(state),
         }
       })
       if (info.empty) { missing.push(role) }
@@ -188,23 +331,20 @@ function checkLocals(paths, firstEver = true) {
     if (applyIncomplete && (!firstEver || !healthy.every((entry) => entry.pristine))) {
       corrupt('missing database or schema beside established state')
     }
-    return { heal: null, format: null }
+    return { heal: null, survivor: null }
   }
   if (firstEver && damaged.length === 0 && applyPristine && healthy.every((entry) => entry.pristine)) {
-    return { heal: null, format: null }
+    return { heal: null, survivor: null }
   }
-  if (!applyIncomplete && healthy.length === 2 && missing.length + damaged.length === 1) {
-    const [a, b] = healthy
-    if (a.digest.equals(b.digest) &&
-        a.format.pageSize === b.format.pageSize &&
-        a.format.autoVacuum === b.format.autoVacuum) {
-      const imgA = readDatabase(paths[a.role], (db) => readDb1Image(db))
-      const imgB = readDatabase(paths[b.role], (db) => readDb1Image(db))
-      if (!a.generation.equals(b.generation) || imgA.digest.equals(imgB.digest)) {
-        return { heal: damaged[0]?.role ?? missing[0], format: a.format }
+  if (!applyIncomplete && healthy.length === 1 && missing.length + damaged.length === 1) {
+    const survivor = healthy[0]
+    readDatabase(paths[survivor.role], (db) => {
+      const verified = verifyDb1Full(db)
+      if (applyReceipt !== null) {
+        isConsistentWithDb2(db, verified, applyReceipt)
       }
-      corrupt('DB1 states have no majority')
-    }
+    })
+    return { heal: damaged[0]?.role ?? missing[0], survivor: survivor.role }
   }
   if (damaged.length > 0) { throw damaged[0].err }
   corrupt('missing database or schema beside established state')
@@ -241,34 +381,38 @@ function copyDb1Into(db1, donor, donorDigest) {
   const state = readState(donor)
   if (!stateDigest(state).equals(donorDigest)) { corrupt('DB1 donor changed after capture') }
   db1.exec('DELETE FROM raft_log; DELETE FROM raft_election')
-  const insert = db1.prepare('INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)')
+  const insert = db1.prepare(
+    'INSERT INTO raft_log (seq, term, prev_hash, entry, entry_hash) VALUES (?, ?, ?, ?, ?)',
+  )
   let next = null
-  for (const row of donor.prepare('SELECT seq, term, entry FROM raft_log ORDER BY seq').iterate()) {
-    util.validate(util.logSchemas.row, row, 'stored log', Err.LOG_CORRUPT)
-    if (next !== null && row.seq !== next) {
-      throw new Err.ErrorWithCode('stored log row is corrupt', Err.LOG_CORRUPT)
+  let prevExpected = null
+  for (const raw of donor.prepare(
+    'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log ORDER BY seq',
+  ).iterate()) {
+    const row = verifyLogRow(raw, next ?? undefined)
+    if (prevExpected !== null && !row.prev_hash.equals(prevExpected)) {
+      throw new Err.ErrorWithCode(`stored log hash chain broken at seq ${row.seq}`, Err.LOG_CORRUPT)
     }
-    insert.run(row.seq, row.term, row.entry.byteLength ? row.entry : Buffer.alloc(0))
+    insert.run(row.seq, row.term, row.prev_hash, row.entry.byteLength ? row.entry : Buffer.alloc(0), row.entry_hash)
     next = row.seq + 1n
+    prevExpected = row.entry_hash
   }
+  const electionRowHash = computeElectionHash({
+    current_term: state.election.term,
+    voted_for: state.election.votedFor,
+  })
   db1.prepare(`
-    INSERT INTO raft_election (id, current_term, voted_for) VALUES (1, ?, ?)
-  `).run(state.election.term, state.election.votedFor)
+    INSERT INTO raft_election (id, current_term, voted_for, row_hash) VALUES (1, ?, ?, ?)
+  `).run(state.election.term, state.election.votedFor, electionRowHash)
+  const localMeta = sql.readMetaRaw(db1)
   const meta = state.meta
   // Generation is local to this file, not part of the donor's protocol state.
-  const result = db1.prepare(`
-    UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?,
-      receipt_seq = ?, receipt_entry_hash = ?,
-      repair_state = ?, pending_cmd_seq = ?, pending_local_digest = ?, applied_local_digest = ?,
-      scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?, scrub_page_count = ?
-    WHERE id = 1
-  `).run(meta.applied_seq, meta.applied_entry_hash,
-    meta.receipt_seq, meta.receipt_entry_hash,
-    meta.repair_state, meta.pending_cmd_seq, meta.pending_local_digest, meta.applied_local_digest, meta.scrub_next_page,
-    meta.scrub_cycle_end, meta.scrub_cmd_count, meta.scrub_page_count)
-  if (result.changes !== 1n) { corrupt('meta row is missing') }
+  sql.writeMetaRow(db1, {
+    ...meta,
+    generation: localMeta.generation,
+  })
   if (!stateDigest(readState(db1)).equals(donorDigest)) {
-    corrupt('adopted DB1 state does not match majority')
+    corrupt('adopted DB1 state does not match selected donor')
   }
 }
 
@@ -280,6 +424,7 @@ class ProtocolStore {
     this.role = role
     this.paths = databasePaths(base)
     this.log = new SQLiteLog(this.paths[role], opts)
+    this.dirty = false
     this._captured = null
     this._donorSnapshot = null
     this._adopted = false
@@ -303,6 +448,7 @@ class ProtocolStore {
     this._generationGet = null
     this._captured = null
     this._adopted = false
+    this.dirty = false
     if (failure) { throw failure }
   }
 
@@ -327,8 +473,18 @@ class ProtocolStore {
     // Proc owns teardown if startup fails; only roll back any open transaction here
     // so native db.close() is attempted once and cleanup failures are not swallowed.
     try {
-      if (local.heal === this.role) { resetDamagedDb1(this.paths[this.role], local.format) }
-      this.log.open({ initialize: (db1) => sql.createMeta(db1, generation) })
+      if (local.heal === this.role) { resetDamagedDb1(this.paths[this.role]) }
+      this.log.open({
+        initialize: (db1) => {
+          sql.createMeta(db1, generation)
+          if (local.heal === this.role && local.survivor !== null) {
+            readDatabase(this.paths[local.survivor], (donorDb) => {
+              const donorState = verifyDb1Full(donorDb)
+              copyDb1Into(db1, donorDb, stateDigest(donorState))
+            })
+          }
+        },
+      })
       configureManagedWal(this.db)
       this.db.exec('BEGIN IMMEDIATE')
       sql.readMeta(this.db)
@@ -338,6 +494,7 @@ class ProtocolStore {
       this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
       this.db.exec('COMMIT')
       this._generation = generation
+      try { fs.rmSync(corruptHintPath(this.paths[this.role]), { force: true }) } catch { }
     } catch (err) {
       if (this.db?.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
       throw err
@@ -359,32 +516,58 @@ class ProtocolStore {
           db = new DatabaseSync(path, { readOnly: true, readBigInts: true })
           db.exec('BEGIN')
           sql.checkGeneration(db, 'monsterft_meta', this._generation)
-          readState(db)
-          const image = readDb1Image(db)
+          const state = readState(db)
           readers.push(db)
-          return { db, image }
+          return { role, db, state, digest: stateDigest(state) }
         } catch (err) {
           if (db !== null) { try { db.close() } catch { } }
           if (!Err.isStartupCorruptionError(Err.wrapError(err))) { throw err }
           return null
         }
       })
-      const winner = entries.findIndex((entry) => entry !== null &&
-        entries.filter((peer) => peer !== null && entry.image.digest.equals(peer.image.digest)).length >= 2)
-      if (winner < 0) { corrupt('DB1 states have no majority') }
       const receipt = readDatabase(this.paths.apply, (db2) => {
         sql.checkGeneration(db2, 'monsterft_generation', this._generation)
         return sql.readApply(db2)
       })
-      const selectedDigest = entries[winner].image.digest
-      const donorRole = PROCS[winner]
+      const [a, b] = entries
+      let winner = null
+      if (a && b) {
+        if (a.state.meta.rev === b.state.meta.rev) {
+          if (!a.digest.equals(b.digest)) {
+            corrupt('DB1 states disagree at the same revision')
+          }
+          winner = a
+        } else if (a.state.meta.rev === b.state.meta.rev + 1n) {
+          verifyDb1Full(a.db)
+          verifyDb1Full(b.db)
+          canRollForward(a.db, a.state, b.state)
+          isConsistentWithDb2(a.db, a.state, receipt)
+          winner = a
+        } else if (b.state.meta.rev === a.state.meta.rev + 1n) {
+          verifyDb1Full(b.db)
+          verifyDb1Full(a.db)
+          canRollForward(b.db, b.state, a.state)
+          isConsistentWithDb2(b.db, b.state, receipt)
+          winner = b
+        } else {
+          corrupt('DB1 revisions diverged by more than one step')
+        }
+      } else if (a || b) {
+        const survivor = a ?? b
+        verifyDb1Full(survivor.db)
+        isConsistentWithDb2(survivor.db, survivor.state, receipt)
+        winner = survivor
+      } else {
+        corrupt('DB1 states are both unavailable')
+      }
+      const selectedDigest = winner.digest
+      const donorRole = winner.role
       const own = entries[PROCS.indexOf(this.role)]
-      if (own === null || !own.image.digest.equals(selectedDigest)) {
-        // Adoption streams the image already approved by this capture.
-        const donorDb = entries[winner].db
+      if (own === null || !own.digest.equals(selectedDigest)) {
+        const donorDb = winner.db
         const readerIndex = readers.indexOf(donorDb)
         if (readerIndex >= 0) { readers.splice(readerIndex, 1) }
-        this._donorSnapshot = { db: donorDb, image: entries[winner].image }
+        this._donorSnapshot = { db: donorDb, digest: selectedDigest }
       }
       closeReaders(readers)
       this._captured = { selectedDigest, receipt }
@@ -404,33 +587,20 @@ class ProtocolStore {
     const { selectedDigest } = captured
     try {
       if (this._donorSnapshot !== null) {
-        const donorImage = this._donorSnapshot.image
-        const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
+        this.db.exec('BEGIN IMMEDIATE')
         try {
-          installer.prepare('ATTACH DATABASE ? AS repair').run(this.paths[this.role])
-          installer.exec('PRAGMA repair.journal_mode = WAL; PRAGMA repair.synchronous = FULL; BEGIN IMMEDIATE')
-          sql.checkGeneration(installer, 'monsterft_meta', this._generation,
-            installer.prepare('SELECT generation FROM repair.monsterft_meta WHERE id = 1'))
-          writeDb1Image(installer, donorImage)
-          installer.exec('COMMIT')
+          this.checkGeneration()
+          copyDb1Into(this.db, this._donorSnapshot.db, selectedDigest)
+          this.db.exec('COMMIT')
         } catch (err) {
-          try { installer.close() } catch { }
+          if (this.db.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
           throw err
         }
-        installer.close()
-        // Discard schema, prepared statements and log caches after page replacement.
-        this.log.close()
-        this._generationGet = null
-        this.log.open()
-        configureManagedWal(this.db)
-        this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
-        if (!this.pageDigest().equals(selectedDigest)) {
-          corrupt('adopted DB1 state does not match majority')
-        }
+        this.log.readHead()
       } else {
         this.checkGeneration()
+        this.log.readHead()
       }
-      this.log.readHead()
     } catch (err) {
       this._captured = null
       this._adopted = false
@@ -441,11 +611,11 @@ class ProtocolStore {
     this._adopted = true
   }
 
-  pageDigest() {
+  stateDigest() {
     this.db.exec('BEGIN')
     try {
       this.checkGeneration()
-      const digest = readDb1Image(this.db).digest
+      const digest = stateDigest(readState(this.db))
       this.db.exec('COMMIT')
       return digest
     } catch (err) {
@@ -472,6 +642,7 @@ class ProtocolStore {
 }
 
 export {
-  ProtocolStore, databasePaths, openApplyDatabase,
-  readDatabase, readState, stateDigest, receiptDigest, copyDb1Into,
+  PROCS, ProtocolStore, databasePaths, openApplyDatabase,
+  readDatabase, readState, verifyDb1Full, verifyLogRow,
+  isConsistentWithDb2, canRollForward, stateDigest, receiptDigest, copyDb1Into,
 }

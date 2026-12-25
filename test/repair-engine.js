@@ -29,16 +29,11 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
   const pin = (request, image=report()) => local(request, {
     receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
   })
-  const finishDb1 = (request, outcomes=f.procs.map(() => ({
-    result: { pageSize: 4096, pageCount: 8, autoVacuum: 0 },
-  }))) => {
-    f.procs.forEach((proc, index) => { proc._repair1.finishPrepare = () => outcomes[index] })
-    return f.input('repair_db1_prepare_finish', { reply: { cid: request.cid, session: request.session } })
-  }
+  const finishDb1 = () => {}
   return Object.assign(f, {
     rpcRepair: rpc, report, local, pin, finishDb1,
     getSession() { return f.proc.engine.donor.session },
-    begin({ localReport=report(), attempt=attemptId('first'), finishLocal=true, finishDb1=true }={}) {
+    begin({ localReport=report(), attempt=attemptId('first'), finishLocal=true }={}) {
       // All healthy followers have the setup entry. Their repair readers may
       // become available in any order after the boundary commits.
       for (const from of nodes.slice(1, -1)) {
@@ -49,14 +44,11 @@ function fixture(nodes=['a', 'b', 'c', 'd', 'e'], options={}) {
       let committed
       for (const from of nodes.slice(1, f.proc.engine.quorum)) { committed = ack(page(proposed, from), from) }
       const pinRequest = envelope(committed, 'repair_db2_pin', 'apply')
-      const db1 = envelope(committed, 'repair_db1_prepare', 'gate')
-      f.db1Request = db1
       const pinned = pin(pinRequest, localReport)
       f.inventoryRequest = envelope(pinned, 'repair_db2_inventory', 'apply')
       if (finishLocal) {
         local(f.inventoryRequest, { pageCount: localReport.pageCount, hashes: localReport.hashes })
       }
-      if (finishDb1) { f.finishDb1(db1) }
       return proposed
     },
     pinned(from, image=report()) {
@@ -94,8 +86,8 @@ for (const type of ['repair_pinned', 'repair_report']) {
         t.match(proc._fatalError.message, /repair append failed/)
       }
       t.equal(f.diagnostics.filter(({ type, error }) =>
-        type === 'error' && error.code === Err.SQLITE_ERROR).length, 3,
-      'all three Procs report the local storage failure')
+        type === 'error' && error.code === Err.SQLITE_ERROR).length, 2,
+      'both Procs report the local storage failure')
       t.notOk(f.diagnostics.some(({ type, error }) =>
         type === 'warn' && error.code === Err.SQLITE_ERROR), 'storage failure is not downgraded to a warning')
       t.deepEqual(f.rows(), rows, 'the failed input leaves no partial log append')
@@ -170,12 +162,10 @@ for (const expire of [false, true]) {
       if (expire) {
         t.equal(engine.localRepair, null, 'late commitment cannot recreate retired readers')
         t.equal(messages(committed, 'repair_db2_pin', 'apply').length, 0)
-        t.equal(messages(committed, 'repair_db1_prepare', 'gate').length, 0)
       } else {
         t.equal(engine.donor, donor)
         t.equal(engine.donor.session.seq, seq)
         t.equal(messages(committed, 'repair_db2_pin', 'apply').length, 1)
-        t.equal(messages(committed, 'repair_db1_prepare', 'gate').length, 1)
       }
       t.notOk(f.diagnostics.some(({ type }) => type === 'error'))
     } finally { f.close() }
@@ -183,66 +173,7 @@ for (const expire of [false, true]) {
   })
 }
 
-test('DB1 preparation keeps each Proc outcome until ordinary output agreement', async (t) => {
-  for (const fails of [false, true]) {
-    const f = fixture()
-    const sent = []
-    const errors = []
-    const gate = new Gate('a', f.nodes, (to, frame) => sent.push(wire.decodeFrame(frame)),
-      (role, frame) => f.procs.find((proc) => proc.role === role).onReceive(frame, 'gate'))
-    try {
-      f.begin({ finishDb1: false })
-      f.pinned('b'); f.pinned('c'); f.vote('b'); f.vote('c')
-      const session = f.getSession()
-      const outcomes = f.procs.map((proc) => {
-        if (fails) {
-          return { error: new Err.ErrorWithCode(`${proc.role} DB1 read failed`, Err.SQLITE_ERROR) }
-        }
-        return { result: { pageSize: 4096, pageCount: proc.role === 'procC' ? 9 : 8, autoVacuum: 0 } }
-      })
-      f.finishDb1(f.db1Request, outcomes)
-      f.procs.forEach((proc, index) => {
-        t.equal(proc.engine.localRepair?.db1 ?? proc.engine.readyRepair.error,
-          outcomes[index].result ?? outcomes[index].error, 'each Proc consumes its own retained outcome')
-      })
-      f.onSend = (proc, reply) => gate.onReceive(wire.encodeFrame(reply), proc.role)
-      gate._open = true
-      gate.on('error', (error) => errors.push(error))
-      const work = gate._runInput({ type: 'cluster_message', cid: rpcId('prepare-status-input'),
-        tickCount: f.proc.tickCount + 1n, timems: f.proc.executor.timems,
-        frame: wire.encodeFrame({ to: 'a', message: {
-          from: 'e', type: 'repair_status', cid: 102n,
-          term: session.term, attempt: session.attempt,
-        } }),
-      })
-      const failure = await work.catch((error) => error)
-      t.equal(failure.code, Err.LOCAL_DISAGREE, 'metadata or error disagreement follows normal output checks')
-      t.deepEqual(errors.map((error) => error.code), [Err.LOCAL_DISAGREE])
-      t.equal(sent.length, 0, 'Gate releases no disagreeing preparation outcome')
-    } finally { gate.stop(); f.close() }
-  }
-  t.end()
-})
-
-test('a DB1 prepare finish after release cannot consume a retired outcome', (t) => {
-  const f = fixture()
-  try {
-    f.begin({ finishDb1: false })
-    const request = f.db1Request
-    let finishes = 0
-    for (const proc of f.procs) {
-      proc._repair1.finishPrepare = () => { finishes++; return { result: {} } }
-    }
-    f.rpcRepair('repair_cancel', { session: f.getSession() })
-    f.input('repair_db1_prepare_finish', { reply: { cid: request.cid, session: request.session } })
-    t.equal(finishes, 0, 'no Proc consults preparation state after its repair was released')
-    t.ok(f.procs.every((proc) => proc.engine.localRepair === null))
-    t.ok(f.procs.every((proc) => proc.isOpen), 'stale readiness leaves ordinary Proc execution available')
-  } finally { f.close() }
-  t.end()
-})
-
-test('DB1 reads finish in the ordinary input and use its three-Proc output agreement', async (t) => {
+test('DB1 log reads finish in the ordinary input and use two-Proc output agreement', async (t) => {
   for (const disagree of [false, true]) {
     const f = fixture()
     const sent = []
@@ -258,11 +189,18 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
       f.begin()
       f.pinned('b'); f.pinned('c'); f.vote('b'); f.vote('c')
       const session = f.getSession()
+      const row = {
+        seq: session.seq, term: session.term,
+        prevHash: Buffer.alloc(16, 0), entry: Buffer.from('x'),
+        entryHash: Buffer.alloc(16, 1),
+      }
       for (const proc of f.procs) {
-        proc._repair1.read = (identity, start, count) => {
-          reads.push({ role: proc.role, identity, start, count, transaction: proc.db.isTransaction })
-          return { pages: [{ pgno: 1, type: 0,
-            canonical: Buffer.alloc(4096, disagree && proc.role === 'procC' ? 2 : 1) }] }
+        proc._repair1.readLog = (identity, toSeq, maxEntries, maxBytes) => {
+          reads.push({ role: proc.role, identity, toSeq, maxEntries, maxBytes, transaction: proc.db.isTransaction })
+          return {
+            entries: [{ ...row, entry: Buffer.from(disagree && proc.role === 'procB' ? 'y' : 'x') }],
+            nextSeq: null,
+          }
         }
       }
       f.onSend = (proc, reply) => gate.onReceive(wire.encodeFrame(reply), proc.role)
@@ -271,24 +209,25 @@ test('DB1 reads finish in the ordinary input and use its three-Proc output agree
       const work = gate._runInput({ type: 'cluster_message', cid: rpcId('read-input'),
         tickCount: f.proc.tickCount + 1n, timems: f.proc.executor.timems,
         frame: wire.encodeFrame({ to: 'a', message: {
-          from: 'e', type: 'repair_read_db1', cid: 103n, session, start: 1, count: 1,
+          from: 'e', type: 'repair_read_db1', cid: 103n, session,
+          toSeq: session.seq, maxEntries: 2, maxBytes: 4096,
         } }),
       })
-      t.equal(reads.length, 3, 'each Proc reads before its ordinary input returns')
-      t.ok(reads.every((read) => read.transaction && read.start === 1 && read.count === 1),
+      t.equal(reads.length, 2, 'each Proc reads before its ordinary input returns')
+      t.ok(reads.every((read) => read.transaction && read.toSeq === session.seq && read.maxEntries === 2),
         'reads run inside normal Proc input execution')
-      t.deepEqual(reads.map((read) => read.identity), [session, session, session])
+      t.deepEqual(reads.map((read) => read.identity), [session, session])
       const failure = await work.catch((error) => error)
-      t.deepEqual(localTypes, ['cluster_message', 'cluster_message', 'cluster_message'],
-        'page reads need no separate local work request')
+      t.deepEqual(localTypes, ['cluster_message', 'cluster_message'],
+        'log reads need no separate local work request')
       if (disagree) {
         t.equal(failure.code, Err.LOCAL_DISAGREE)
         t.deepEqual(errors.map((error) => error.code), [Err.LOCAL_DISAGREE])
-        t.equal(sent.length, 0, 'disagreeing page bytes never leave Gate')
+        t.equal(sent.length, 0, 'disagreeing log bytes never leave Gate')
       } else {
         const reply = sent.find(({ to, message }) => to === 'e' && message.cid === 103n).message
         t.equal(reply.type, 'ack')
-        t.deepEqual(reply.pages[0].canonical, Buffer.alloc(4096, 1))
+        t.deepEqual(reply.entries[0].entry, Buffer.from('x'))
         t.deepEqual(errors, [])
       }
     } finally { gate.stop(); f.close() }
@@ -807,36 +746,23 @@ test('whole-group reads retry independently and relay supplied bytes without ano
   t.end()
 })
 
-test('leader DB2 read failures may use follower quorum but DB1 donation must remain available', (t) => {
-  for (const owner of ['apply', 'db1']) {
-    const f = fixture()
-    try {
-      f.begin({ finishLocal: false, finishDb1: owner !== 'db1' })
-      const session = f.getSession()
-      const request = owner === 'apply' ? f.inventoryRequest : f.db1Request
-      const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
-      if (owner === 'db1') { f.finishDb1(request, f.procs.map(() => ({ error }))) }
-      else {
-        f.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
-          type: 'repair_db2_inventory_result',
-          reply: { cid: request.cid, session, error: wire.errorToWire(error, false) },
-        }) })
-      }
-      if (owner === 'db1') {
-        t.equal(f.proc.engine.donor, null, 'DB1 has no alternate donor and aborts the attempt')
-        t.equal(f.proc.engine.readyRepair.error.code, Err.SQLITE_ERROR)
-        const status = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt })
-        t.equal(envelope(status, 'err', 'e').code, Err.SQLITE_ERROR, 'status returns the recorded snapshot failure')
-        t.ok(f.procs.every((proc) => proc.isOpen), 'reporting an earlier repair failure does not stop the donor')
-      } else {
-        t.ok(f.proc.engine.donor, 'a failed leader DB2 inventory is an unavailable vote')
-        for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
-        t.equal(f.proc.engine.donor.phase, 'ready', 'the remaining three healthy members can agree')
-        t.deepEqual(f.proc.engine.donor.sources, [['b', 'c', 'd'], ['b', 'c', 'd']])
-        t.equal(f.proc.engine.donor.nominee, null, 'a missing report alone does not nominate a node')
-      }
-    } finally { f.close() }
-  }
+test('leader DB2 read failures may use follower quorum', (t) => {
+  const f = fixture()
+  try {
+    f.begin({ finishLocal: false })
+    const session = f.getSession()
+    const request = f.inventoryRequest
+    const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
+    f.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result',
+      reply: { cid: request.cid, session, error: wire.errorToWire(error, false) },
+    }) })
+    t.ok(f.proc.engine.donor, 'a failed leader DB2 inventory is an unavailable vote')
+    for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
+    t.equal(f.proc.engine.donor.phase, 'ready', 'the remaining three healthy members can agree')
+    t.deepEqual(f.proc.engine.donor.sources, [['b', 'c', 'd'], ['b', 'c', 'd']])
+    t.equal(f.proc.engine.donor.nominee, null, 'a missing report alone does not nominate a node')
+  } finally { f.close() }
   t.end()
 })
 
@@ -869,19 +795,6 @@ test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t)
   t.end()
 })
 
-test('receiveRepairDb1PrepareFinish fails with MONSTER_ILLEGAL when preparation result is missing', (t) => {
-  const f = fixture()
-  try {
-    f.begin({ finishDb1: false })
-    for (const proc of f.procs) { proc._repair1.close() }
-    f.input('repair_db1_prepare_finish', { reply: { cid: f.db1Request.cid, session: f.db1Request.session } })
-    const err = f.diagnostics.find(({ type }) => type === 'error')?.error
-    t.equal(err?.code, Err.MONSTER_ILLEGAL, 'missing DB1 preparation reports MONSTER_ILLEGAL, not TypeError')
-    t.match(err?.message, /DB1 preparation result is missing/)
-  } finally { f.close() }
-  t.end()
-})
-
 test('leaderChanged keeps scrubDue cleared while draining', (t) => {
   const f = protocol({ scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 1_000 }, ['a', 'b', 'c'])
   try {
@@ -893,14 +806,13 @@ test('leaderChanged keeps scrubDue cleared while draining', (t) => {
 })
 
 test('repair_status only returns readyRepair.error for the matching target, attempt, and term', (t) => {
-  const f = fixture()
+  const f = fixture(undefined, { electionTimeout: 5_000, repairTimeout: 300 })
   try {
-    f.begin({ finishDb1: false })
+    f.begin()
     const session = f.getSession()
-    const error = new Err.ErrorWithCode('unreadable repair page', Err.SQLITE_ERROR)
-    f.finishDb1(f.db1Request, f.procs.map(() => ({ error })))
+    f.tick(f.proc.executor.timers.get(f.proc.engine.donor.timer).due)
     const same = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'e')
-    t.equal(envelope(same, 'err', 'e').code, Err.SQLITE_ERROR, 'matching attempt receives its saved failure')
+    t.equal(envelope(same, 'err', 'e').code, Err.REPAIR_TIMEOUT, 'matching attempt receives its saved failure')
     const otherAttempt = f.rpcRepair('repair_status', { term: session.term, attempt: attemptId('other-attempt') }, 'e')
     t.equal(envelope(otherAttempt, 'err', 'e').code, Err.REPAIR_FAILED, 'different attempt does not inherit previous failure')
     const otherTarget = f.rpcRepair('repair_status', { term: session.term, attempt: session.attempt }, 'd')
@@ -947,7 +859,7 @@ test('pumpLeader does not append repair_begin when leader is fenced or fatal dur
   t.end()
 })
 
-test('repair_request and repair_read_db1 reject group sizes exceeding local repairPages', (t) => {
+test('repair_request rejects group sizes exceeding local repairPages and repair_read_db1 validates slice bounds', (t) => {
   const f = fixture()
   try {
     const tooLarge = f.rpcRepair('repair_request', {
@@ -959,11 +871,11 @@ test('repair_request and repair_read_db1 reject group sizes exceeding local repa
     f.begin({ localReport: f.report() })
     for (const id of ['b', 'c', 'd']) { f.pinned(id); f.vote(id) }
     const donor = f.proc.engine.donor
-    const oversizedRead = f.rpcRepair('repair_read_db1', {
-      session: donor.session, start: 1, count: 3,
+    const badRead = f.rpcRepair('repair_read_db1', {
+      session: donor.session, toSeq: donor.session.seq + 1n, maxEntries: 10, maxBytes: 4096,
     })
-    t.equal(envelope(oversizedRead, 'err', 'e').code, Err.RPC_ILLEGAL,
-      'repair_read_db1 count exceeding donor repairPages is rejected')
+    t.equal(envelope(badRead, 'err', 'e').code, Err.RPC_ILLEGAL,
+      'repair_read_db1 beyond boundary seq is rejected')
   } finally { f.close() }
   t.end()
 })
@@ -1053,7 +965,6 @@ test('followers do not pin DB1, auto-release DB2 on repairTimeout, and apply (te
     // 1. Applying repair_begin on follower pins DB2 (not DB1) and arms local repairTimeout.
     const r1 = f.rpc(append({ seqP: 0n, termP: 1n, data: [record(1n, beginEntry('first'))], commitSeq: 1n }), 'a')
     t.equal(messages(r1, 'repair_db2_pin', 'apply').length, 1, 'follower requests DB2 pin')
-    t.equal(messages(r1, 'repair_db1_prepare', 'gate').length, 0, 'follower never prepares DB1')
     t.ok(f.procs.every((proc) => proc._repair1.active === null), 'follower never pins DB1 readers')
     const timer = f.proc.engine.localRepair.timer
     t.ok(timer, 'follower arms local repairTimeout timer')

@@ -235,7 +235,11 @@ impl Protocol {
             );
             return None;
         }
-        assert_eq!(replies.len(), 3, "each Proc must complete exactly once");
+        assert_eq!(
+            replies.len(),
+            ProcRole::ALL.len(),
+            "each Proc must complete exactly once"
+        );
         let payloads: Vec<_> = replies
             .iter()
             .map(|(role, reply)| {
@@ -252,11 +256,9 @@ impl Protocol {
             })
             .collect();
         assert_eq!(payloads[0].len(), payloads[1].len());
-        assert_eq!(payloads[0].len(), payloads[2].len());
         for (i, payload) in payloads[0].iter().enumerate() {
             let hash = wire::checksum(payload);
-            assert_eq!(payloads[1][i].as_ref(), &hash[..8]);
-            assert_eq!(payloads[2][i].as_ref(), &hash[8..]);
+            assert_eq!(payloads[1][i].as_ref(), &hash[..]);
         }
         let outputs: Outputs = payloads[0]
             .iter()
@@ -416,16 +418,12 @@ impl Protocol {
             .map(|role| {
                 let db = self.db(*role);
                 let mut statement = db
-                    .prepare("SELECT seq,term,entry FROM raft_log ORDER BY seq")
+                    .prepare(
+                        "SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log ORDER BY seq",
+                    )
                     .unwrap();
                 let rows = statement
-                    .query_map([], |r| {
-                        Ok(LogRow {
-                            seq: r.get(0)?,
-                            term: r.get(1)?,
-                            entry: r.get(2)?,
-                        })
-                    })
+                    .query_map([], monsterft::log::stored_row)
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .unwrap();
@@ -544,30 +542,36 @@ pub fn ack(request: &Rpc) -> Rpc {
 pub fn executes(out: &Outputs) -> Vec<Execute> {
     out.iter()
         .filter(|o| o.to == "apply")
-        .filter_map(|o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
-            ApplyRequest::Execute { execute } => Some(execute),
-            _ => None,
-        })
+        .filter_map(
+            |o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
+                ApplyRequest::Execute { execute } => Some(execute),
+                _ => None,
+            },
+        )
         .collect()
 }
 #[allow(dead_code)]
 pub fn commits(out: &Outputs) -> Vec<monsterft::protocol::ApplyTx> {
     out.iter()
         .filter(|o| o.to == "apply")
-        .filter_map(|o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
-            ApplyRequest::Commit { tx } => Some(tx),
-            _ => None,
-        })
+        .filter_map(
+            |o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
+                ApplyRequest::Commit { tx } => Some(tx),
+                _ => None,
+            },
+        )
         .collect()
 }
 #[allow(dead_code)]
 pub fn rollbacks(out: &Outputs) -> Vec<monsterft::protocol::ApplyTx> {
     out.iter()
         .filter(|o| o.to == "apply")
-        .filter_map(|o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
-            ApplyRequest::Rollback { tx } => Some(tx),
-            _ => None,
-        })
+        .filter_map(
+            |o| match rmpv::ext::from_value::<ApplyRequest>(o.message.clone()).unwrap() {
+                ApplyRequest::Rollback { tx } => Some(tx),
+                _ => None,
+            },
+        )
         .collect()
 }
 

@@ -9,7 +9,6 @@ const HEADER: u8 = 1;
 const GENERATION: u8 = 2;
 const FREE_LEAF: u8 = 3;
 const MISSING: u8 = 4;
-const DB1_DOMAIN: &[u8] = b"monsterft:db1:canonical:v1\0";
 const DB2_DOMAIN: &[u8] = b"monsterft:db2:canonical:v1\0";
 const SCRUB_DOMAIN: &[u8] = b"monsterft:db2:scrub:v1\0";
 const MAGIC: &[u8] = b"SQLite format 3\0";
@@ -274,12 +273,8 @@ fn read_image(db: &Connection, schema: &str, db2: bool) -> Result<PageImage> {
         leaves,
         generation_page,
     };
-    image.digest = image_digest(if db2 { DB2_DOMAIN } else { DB1_DOMAIN }, &image, db)?;
+    image.digest = image_digest(DB2_DOMAIN, &image, db)?;
     Ok(image)
-}
-
-pub fn read_db1_image(db: &Connection, schema: &str) -> Result<PageImage> {
-    read_image(db, schema, false)
 }
 
 pub fn read_db2_image(db: &Connection, schema: &str) -> Result<PageImage> {
@@ -375,86 +370,4 @@ pub fn read_db2_range(db: &Connection, range: &ScrubRange, schema: &str) -> Resu
         page_count,
         digest: hash.digest128().to_be_bytes(),
     })
-}
-
-// Use an in-memory main database controlling an attached recipient. The caller
-// checks generation before these writes, commits immediately after them, and
-// closes/reopens the recipient before interpreting its new schema through SQL.
-pub fn write_db1_image(
-    controller: &Connection,
-    donor: &Connection,
-    image: &PageImage,
-    schema: &str,
-) -> Result<()> {
-    write_image(
-        controller,
-        image.page_size,
-        image.page_count,
-        schema,
-        || image.pages(donor),
-    )
-}
-
-fn write_image<I: Iterator<Item = Result<Page>>>(
-    controller: &Connection,
-    page_size: u32,
-    page_count: u32,
-    schema: &str,
-    mut pages: impl FnMut() -> Result<I>,
-) -> Result<()> {
-    require_transaction(controller)?;
-    let name = quoted(schema);
-    let recipient_size: u32 =
-        controller.query_row(&format!("PRAGMA {name}.page_size"), [], |row| row.get(0))?;
-    if recipient_size != page_size {
-        return Err(corrupt("recipient page size differs from the donor"));
-    }
-    let original_count: u32 =
-        controller.query_row(&format!("PRAGMA {name}.page_count"), [], |row| row.get(0))?;
-    let mut insert = controller
-        .prepare("INSERT INTO main.sqlite_dbpage(pgno, data, schema) VALUES (?, ?, ?)")?;
-    let mut read =
-        controller.prepare("SELECT data FROM main.sqlite_dbpage WHERE schema = ? AND pgno = ?")?;
-    let lock_page = 0x4000_0000 / page_size + 1;
-    for page in pages()? {
-        let page = page?;
-        // DBPAGE synthesizes zeros for the reserved lock-byte page but rejects writes.
-        if page.pgno == lock_page {
-            continue;
-        }
-        let bytes = if page.kind == HEADER {
-            &page.raw
-        } else {
-            &page.canonical
-        };
-        insert.execute(params![page.pgno, bytes, schema])?;
-    }
-    // A later DBPAGE write would cancel this pending truncation. At SQLite's
-    // maximum page count no larger recipient exists, and N+1 is illegal.
-    if page_count < MAX_PAGE_COUNT {
-        insert.execute(params![page_count + 1, Option::<Vec<u8>>::None, schema])?;
-    }
-    // DBPAGE reads stop at the B-tree's original page count until commit. The
-    // caller verifies the complete image after reopening, including grown pages.
-    // Donor classification avoids reading the recipient's new schema/freelist.
-    for page in pages()? {
-        let page = page?;
-        if page.pgno > original_count {
-            break;
-        }
-        let mut bytes = read_page(&mut read, schema, page.pgno, page_size)?;
-        if page.kind == FREE_LEAF {
-            continue;
-        }
-        if page.kind == HEADER {
-            mask_header(&mut bytes);
-        }
-        if bytes != page.canonical {
-            return Err(corrupt(format!(
-                "installed page {} differs from the donor",
-                page.pgno
-            )));
-        }
-    }
-    Ok(())
 }

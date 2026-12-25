@@ -11,7 +11,7 @@ import { RepairTarget, RepairInstalled } from './repair/repair-target.js'
 import { readRepairMarker } from './repair/repair-pages.js'
 import * as utilr from './repair/utilr.js'
 
-const PROCS = ['procA', 'procB', 'procC']
+const PROCS = ['procA', 'procB']
 const COMPONENTS = [...PROCS, 'apply']
 const DEFAULT_MAX_INBOX = 1_024
 const noop = () => {}
@@ -121,7 +121,6 @@ class Gate extends EventEmitter {
     this._repairWork = null
     this._repairInstalled = null
     this._repairSession = null
-    this._db1PrepareWork = new Map()
     this._nextCid = 1n
     this._nextClient = 1n
   }
@@ -384,7 +383,6 @@ class Gate extends EventEmitter {
     this._repairTarget?.close(err)
     this._repairInstalled?.close()
     this._repairInstalled = null
-    this._db1PrepareWork.clear()
     clearTimeout(this._tickTimer)
     this._tickTimer = null
     if (this._repairReason === null) {
@@ -521,11 +519,6 @@ class Gate extends EventEmitter {
     if (to === 'apply') {
       if (message.type.startsWith('repair_')) {
         utilm.validateApplyRequest(message)
-        if (message.type === 'repair_db2_release') {
-          for (const [cid, work] of this._db1PrepareWork) {
-            if (utilr.sameAttempt(work.message.session, message.session)) { this._db1PrepareWork.delete(cid) }
-          }
-        }
         this._request('apply', message, this.localTimeout,
           wire.framePayload(payload, hash)).then((replyFrame) => {
           if (this._stopped || replyFrame === null) { return }
@@ -554,11 +547,7 @@ class Gate extends EventEmitter {
         this._enqueue({ type: 'apply_result', frame: replyFrame })
       }, (err) => this._fatal(err))
     } else if (to === 'gate') {
-      if (message.type === 'repair_db1_prepare') {
-        utilr.validateRepairProcRequest(message)
-        this._db1PrepareWork.set(message.cid, { message, ready: new Set() })
-        Promise.all(PROCS.map((role) => this._request(role, message))).catch((err) => this._fatal(err))
-      } else if (message.type === 'fence') {
+      if (message.type === 'fence') {
         utilr.validateFence(message)
         throw new Err.ErrorWithCode('repair required', message.code)
       } else if (message.type === 'ack' || message.type === 'err') { this._clientResult(message) }
@@ -575,36 +564,21 @@ class Gate extends EventEmitter {
     }
   }
 
-  _receiveRepairDb1Prepare(from, message) {
-    utilr.validateRepairProcResult(message)
-    const work = this._db1PrepareWork.get(message.cid)
-    if (!work) { return }
-    if (!utilr.sameSession(message.session, work.message.session)) {
-      throw new Err.ErrorWithCode('DB1 preparation session disagrees', Err.LOCAL_DISAGREE)
-    }
-    work.ready.add(from)
-    if (work.ready.size !== PROCS.length) { return }
-    this._db1PrepareWork.delete(message.cid)
-    this._enqueue({ type: 'repair_db1_prepare_finish', reply: {
-      cid: work.message.cid, session: work.message.session,
-    } })
-  }
-
   async _runInput(input) {
     let frame
     try { frame = wire.encodeFrame(input) }
     catch (err) { throw Err.wrapError(err, Err.SEND_ERROR, '(localSend) ') }
     try {
-      const [a, b, c] = await Promise.all(PROCS.map((to) =>
+      const [a, b] = await Promise.all(PROCS.map((to) =>
         this._request(to, input, this.localTimeout, frame)))
       if (this._stopped) { throw this._shutdownError ?? nodeClosed() }
-      if (a.outputs.length !== b.outputs.length || a.outputs.length !== c.outputs.length) {
+      if (a.outputs.length !== b.outputs.length) {
         throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DISAGREE)
       }
       // Check the complete list before releasing any output. The outgoing
-      // checksum comes only from B and C, never from Gate's comparison hash.
+      // checksum comes only from Proc B, never from Gate's comparison hash.
       const hashes = a.outputs.map((payload, i) => {
-        const hash = Buffer.concat([b.outputs[i], c.outputs[i]])
+        const hash = b.outputs[i]
         if (!wire.checksum(payload).equals(hash)) {
           throw new Err.ErrorWithCode('Proc outputs disagree', Err.LOCAL_DISAGREE)
         }
@@ -703,9 +677,22 @@ class Gate extends EventEmitter {
     }
     try {
       const message = wire.decodeFrame(frame)
-      if (from !== 'apply' && message.type === 'repair_db1_prepare_result') {
-        if (this._stopped) { return }
-        this._receiveRepairDb1Prepare(from, message)
+      if (PROCS.includes(from) && message.type === 'db1_scrub_error') {
+        const error = wire.errorFromWire(message.error ?? message)
+        if (error.code !== Err.REPAIR_CORRUPT) {
+          throw new Err.ErrorWithCode('db1_scrub_error must carry REPAIR_CORRUPT', Err.RPC_ILLEGAL)
+        }
+        if (this._stopped) {
+          if (canCaptureLateRepair && this._repairReason === null) {
+            this._repairReason = error
+            this._localRepairCandidate = true
+            this._repairNotice?.()
+          }
+          return
+        }
+        this._repairReason = error
+        if (this._open && !this._opening) { this._localRepairCandidate = true }
+        this._fatal(error)
         return
       }
       if (from === 'apply' && message.type === 'repair_db2_inventory_result') {

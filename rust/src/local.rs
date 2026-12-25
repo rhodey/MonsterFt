@@ -8,8 +8,8 @@ use crate::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-pub const PROCS: [&str; 3] = ["procA", "procB", "procC"];
-pub const COMPONENTS: [&str; 4] = ["procA", "procB", "procC", "apply"];
+pub const PROCS: [&str; 2] = ["procA", "procB"];
+pub const COMPONENTS: [&str; 3] = ["procA", "procB", "apply"];
 pub type SendFrame = Box<dyn FnMut(&str, Bytes) -> Result<()>>;
 
 #[derive(Clone, Debug)]

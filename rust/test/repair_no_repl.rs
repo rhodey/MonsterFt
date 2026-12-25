@@ -50,7 +50,7 @@ impl Node {
         let ids = vec!["a".into(), "b".into(), "c".into()];
         let mut routes = BTreeMap::new();
         let mut receivers = BTreeMap::new();
-        for role in ["procA", "procB", "procC", "apply"] {
+        for role in ["procA", "procB", "apply"] {
             let (tx, rx) = mpsc::channel(64);
             routes.insert(role.to_owned(), tx);
             receivers.insert(role, rx);
@@ -312,7 +312,7 @@ async fn race(seq: i64, boundary: Boundary) {
     }
     node.hold_fence.set(true);
     node.rpc(append(seq, seq, None, true));
-    until(|| node.fences.borrow().len() == 3).await;
+    until(|| node.fences.borrow().len() == ProcRole::ALL.len()).await;
     for (_, meta) in node.fences.borrow().values() {
         assert_eq!(
             meta.repair_state,
@@ -328,11 +328,11 @@ async fn race(seq: i64, boundary: Boundary) {
     for role in ProcRole::ALL {
         let frame = node.fences.borrow().get(role.as_str()).unwrap().0.clone();
         node.gate.on_receive(frame, Some(role.as_str())).unwrap();
-        if role != ProcRole::C {
+        if role != ProcRole::B {
             tokio::task::yield_now().await;
             assert!(
                 node.gate.is_open(),
-                "Gate waits for the third durable fence completion"
+                "Gate waits for the second durable fence completion"
             );
         }
     }
@@ -349,7 +349,7 @@ async fn race(seq: i64, boundary: Boundary) {
                 |(role, error)| role.starts_with("proc") && error.code == Some(Code::RepairNoRepl)
             )
             .count(),
-        3
+        2
     );
     assert!(
         !node

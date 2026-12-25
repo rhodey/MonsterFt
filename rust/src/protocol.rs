@@ -615,7 +615,7 @@ pub fn membership(
     }
     if nodes
         .iter()
-        .any(|n| ["gate", "apply", "procA", "procB", "procC"].contains(&n.as_str()))
+        .any(|n| ["gate", "apply", "procA", "procB"].contains(&n.as_str()))
     {
         return Err(Error::new(
             Code::ArgumentIllegal,

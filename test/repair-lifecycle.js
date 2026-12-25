@@ -241,7 +241,7 @@ test('repair target inventories readable DB2 independently of unreadable DB1', a
     createApply(db, Buffer.alloc(16, 1))
     db.exec('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT); COMMIT')
     db.close()
-    for (const role of ['procA', 'procB', 'procC']) { fs.writeFileSync(paths[role], 'broken DB1') }
+    for (const role of ['procA', 'procB']) { fs.writeFileSync(paths[role], 'broken DB1') }
     const inventory = await target.inventory()
     t.ok(inventory.pageCount > 0)
     t.equal(inventory.hashes.byteLength, Math.ceil(inventory.pageCount / 8) * 16)
@@ -353,7 +353,7 @@ test('Gate repair marker prevents all database opens after a crash', async (t) =
     const failure = await gate.open().catch((error) => error)
     t.equal(failure.code, Err.REPAIR_OUTSIDE)
     t.ok(gate.repairNeeded)
-    t.deepEqual(requests, ['hello', 'hello', 'hello', 'hello'],
+    t.deepEqual(requests, ['hello', 'hello', 'hello'],
       'no owner can claim or open a partially installed pair')
   } finally { gate.stop(); fs.rmSync(directory, { recursive: true, force: true }) }
   t.end()
@@ -396,84 +396,6 @@ test('Gate fatal startup repair errors retain the reason for automatic repair', 
   t.ok(gate.repairNeeded)
   t.equal(gate._repairReason, error)
   t.notOk(gate.isOpen)
-  t.end()
-})
-
-test('Gate waits for all DB1 preparation notices before ordering completion', (t) => {
-  const requests = []
-  const inputs = []
-  const errors = []
-  let gate
-  gate = new Gate('a', ['a', 'b', 'c'], () => {}, (role, frame) => {
-    const message = wire.decodeFrame(frame)
-    requests.push({ role, message })
-    gate.onReceive(wire.encodeFrame({ type: 'ack', cid: message.cid, accepted: true }), role)
-  })
-  gate._open = true
-  gate._enqueue = (input) => inputs.push(input)
-  gate.on('error', (error) => errors.push(error))
-  const request = { type: 'repair_db1_prepare', cid: rpcId('db1-work'), session: session() }
-  const output = wire.encodePayload({ to: 'gate', message: request })
-  try {
-    gate._release(output, wire.checksum(output))
-    t.equal(requests.length, 3)
-    t.equal(inputs.length, 0, 'acceptance ACKs are not completion')
-    const notice = wire.encodeFrame({ type: 'repair_db1_prepare_result', cid: request.cid, session: request.session })
-    for (const role of ['procB', 'procA', 'procB']) { gate.onReceive(notice, role) }
-    t.equal(inputs.length, 0, 'a repeated notice cannot replace the third Proc')
-    gate.onReceive(notice, 'procC')
-    t.deepEqual(inputs, [{ type: 'repair_db1_prepare_finish', reply: {
-      cid: request.cid, session: request.session,
-    } }], 'the ordered input carries identity, not preparation data')
-    gate.onReceive(notice, 'procC')
-    t.equal(inputs.length, 1, 'duplicate completion does not run the job twice')
-    t.deepEqual(errors, [])
-    t.ok(gate.isOpen)
-  } finally { gate.stop() }
-  t.end()
-})
-
-test('Gate retires DB1 preparation when an accepted asynchronous completion was lost', async (t) => {
-  const inputs = []
-  let gate
-  gate = new Gate('a', ['a', 'b', 'c'], () => {}, (role, frame) => {
-    const decoded = wire.decodeFrame(frame)
-    const message = decoded.to === 'apply' ? decoded.message : decoded
-    gate.onReceive(wire.encodeFrame({ type: 'ack', cid: message.cid, accepted: true }), role)
-  })
-  gate._open = true
-  gate._enqueue = (input) => inputs.push(input)
-  const earlier = session()
-  const current = { ...session(), attempt: attemptId('new-attempt') }
-  const sessions = new Map([[rpcId('old-work'), earlier], [rpcId('new-work'), current]])
-  const complete = (role, cid) => gate.onReceive(wire.encodeFrame({
-    type: 'repair_db1_prepare_result', cid, session: sessions.get(cid),
-  }), role)
-  try {
-    for (const [cid, repairSession] of sessions) {
-      const output = wire.encodePayload({ to: 'gate', message: {
-        type: 'repair_db1_prepare', cid, session: repairSession,
-      } })
-      gate._release(output, wire.checksum(output))
-      complete('procA', cid)
-    }
-    t.equal(gate._db1PrepareWork.size, 2, 'partial completions retain only readiness tracking')
-    const release = wire.encodePayload({ to: 'apply', message: {
-      type: 'repair_db2_release', cid: rpcId('release-old'), session: earlier,
-    } })
-    gate._release(release, wire.checksum(release))
-    await pause(0)
-    t.deepEqual([...gate._db1PrepareWork.keys()], [rpcId('new-work')], 'release retires only matching work')
-    complete('procB', rpcId('old-work'))
-    complete('procC', rpcId('old-work'))
-    t.equal(inputs.filter((input) => input.type === 'repair_db1_prepare_finish').length, 0,
-      'late completions from the retired attempt cannot re-create a result')
-    complete('procB', rpcId('new-work'))
-    complete('procC', rpcId('new-work'))
-    t.equal(inputs.filter((input) => input.type === 'repair_db1_prepare_finish').length, 1)
-    t.equal(gate._db1PrepareWork.size, 0)
-    t.ok(gate.isOpen)
-  } finally { gate.stop() }
   t.end()
 })
 
@@ -698,7 +620,7 @@ test('Gate enforces blank-disk and existing-cluster FT_FIRST_EVER guards before 
     t.equal(blank.failure.code, Err.REPAIR_OUTSIDE)
     t.equal(blank.failure.message, 'blank disk requires online repair')
     t.ok(blank.repairNeeded)
-    t.deepEqual(blank.requests, ['hello', 'hello', 'hello', 'hello'])
+    t.deepEqual(blank.requests, ['hello', 'hello', 'hello'])
     t.deepEqual(fs.readdirSync(directory), [], 'blank-disk guard creates zero database files')
 
     // 2. All 4 files existing with FT_FIRST_EVER=1 fails loudly with MONSTER_ILLEGAL and no repair.
@@ -711,7 +633,7 @@ test('Gate enforces blank-disk and existing-cluster FT_FIRST_EVER guards before 
       t.equal(fullEnv.failure.code, Err.MONSTER_ILLEGAL)
       t.equal(fullEnv.failure.message, 'FT_FIRST_EVER=1 cannot be set when database files already exist')
       t.notOk(fullEnv.repairNeeded, 'existing cluster with FT_FIRST_EVER=1 does not request repair')
-      t.deepEqual(fullEnv.requests, ['hello', 'hello', 'hello', 'hello'])
+      t.deepEqual(fullEnv.requests, ['hello', 'hello', 'hello'])
     } finally {
       if (prev === undefined) { delete process.env.FT_FIRST_EVER } else { process.env.FT_FIRST_EVER = prev }
     }
@@ -736,7 +658,7 @@ test('partial empty or pristine files without FT_FIRST_EVER request online repai
       const gate = new Gate('a', ['a', 'b', 'c'], () => {}, localSend('gate'), { firstEver: false })
       gate.on('error', () => {})
       local.set('gate', gate)
-      for (const role of ['procA', 'procB', 'procC']) {
+      for (const role of ['procA', 'procB']) {
         const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], localSend(role), databasePath)
         proc.on('error', () => {})
         local.set(role, proc)
@@ -749,7 +671,7 @@ test('partial empty or pristine files without FT_FIRST_EVER request online repai
         return { failure, repairNeeded: gate.repairNeeded }
       } finally {
         await gate.close().catch(() => {})
-        for (const role of ['procA', 'procB', 'procC', 'apply']) {
+        for (const role of ['procA', 'procB', 'apply']) {
           try { await local.get(role).close() } catch { }
         }
       }
@@ -763,31 +685,31 @@ test('partial empty or pristine files without FT_FIRST_EVER request online repai
   t.equal(oneEmpty.failure.code, Err.REPAIR_CORRUPT, 'single 0-byte file promotes to REPAIR_CORRUPT')
   t.ok(oneEmpty.repairNeeded, 'single 0-byte file triggers online repair')
 
-  // 2. All 4 files as 0-byte files with firstEver: false.
-  const fourEmpty = await runCase((base) => {
+  // 2. All 3 files as 0-byte files with firstEver: false.
+  const allEmpty = await runCase((base) => {
     for (const file of Object.values(databasePaths(base))) { fs.writeFileSync(file, '') }
   })
-  t.equal(fourEmpty.failure.code, Err.REPAIR_CORRUPT, 'four 0-byte files promote to REPAIR_CORRUPT')
-  t.ok(fourEmpty.repairNeeded, 'four 0-byte files trigger online repair')
+  t.equal(allEmpty.failure.code, Err.REPAIR_CORRUPT, 'three 0-byte files promote to REPAIR_CORRUPT')
+  t.ok(allEmpty.repairNeeded, 'three 0-byte files trigger online repair')
 
-  // 3. Three pristine DB1s with missing DB2 and firstEver: false.
+  // 3. Two pristine DB1s with missing DB2 and firstEver: false.
   const missingApply = await runCase((base) => {
     const seed = Buffer.alloc(16, 7)
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const store = new ProtocolStore(role, base)
       store.open(seed, true)
       store.close()
     }
   })
-  t.equal(missingApply.failure.code, Err.REPAIR_CORRUPT, 'three pristine DB1s + missing DB2 promotes to REPAIR_CORRUPT')
-  t.ok(missingApply.repairNeeded, 'three pristine DB1s + missing DB2 triggers online repair')
+  t.equal(missingApply.failure.code, Err.REPAIR_CORRUPT, 'two pristine DB1s + missing DB2 promotes to REPAIR_CORRUPT')
+  t.ok(missingApply.repairNeeded, 'two pristine DB1s + missing DB2 triggers online repair')
 
-  // 4. All 4 initialized pristine files still open cleanly with firstEver: false.
+  // 4. All 3 initialized pristine files still open cleanly with firstEver: false.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-pristine-restart-'))
   try {
     const base = path.join(directory, 'node')
     const seed = Buffer.alloc(16, 8)
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const store = new ProtocolStore(role, base)
       store.open(seed, true)
       store.close()
@@ -796,7 +718,7 @@ test('partial empty or pristine files without FT_FIRST_EVER request online repai
     const store = new ProtocolStore('procA', base)
     store.open(seed, false)
     store.close()
-    t.pass('all 4 initialized pristine files reopen cleanly with firstEver: false')
+    t.pass('all 3 initialized pristine files reopen cleanly with firstEver: false')
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
 
   t.end()

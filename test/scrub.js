@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { unpack } from 'msgpackr'
 import { cluster, until, pause, roles } from './helper.js'
 import { readDatabase } from '../src/storage.js'
-import { readMeta } from '../src/utils.js'
+import { readMeta, updateMeta } from '../src/utils.js'
 import { decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
@@ -322,12 +322,14 @@ test('scrub resumes a simulated stale cycle beyond DB2 current page count and wr
     // changes protocol fixture state; it does not claim VACUUM support.
     for (const node of c.nodes.values()) {
       for (const role of roles) {
-        const db = new DatabaseSync(node[role].store.paths[role])
+        const db = new DatabaseSync(node[role].store.paths[role], { readBigInts: true })
         try {
           db.exec('PRAGMA synchronous=FULL')
-          db.prepare(`UPDATE monsterft_meta SET scrub_next_page=?,
-            scrub_cycle_end=?, scrub_page_count=? WHERE id=1`)
-            .run(pages + 1, pages + 2, pages + 2)
+          updateMeta(db, {
+            scrub_next_page: BigInt(pages + 1),
+            scrub_cycle_end: BigInt(pages + 2),
+            scrub_page_count: BigInt(pages + 2),
+          })
         } finally { db.close() }
       }
     }

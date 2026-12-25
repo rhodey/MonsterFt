@@ -5,17 +5,41 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
-import { SQLiteLog } from '../src/log.js'
-import { createApply, createMeta, claimGeneration, readApply } from '../src/utils.js'
-import { readDb1Image } from '../src/dbpage.js'
+import { SQLiteLog, computeElectionHash } from '../src/log.js'
+import { createApply, createMeta, claimGeneration, readApply, updateMeta } from '../src/utils.js'
 import { databasePaths } from '../src/storage.js'
-import { digestEntry } from '../src/utilm.js'
+import { entryHash } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import {
-  pinRepairImage, repairGroupDigest, createRepairGroupDigest, createDb1Digest,
+  pinRepairImage, repairGroupDigest, createRepairGroupDigest, openDb1LogWriter,
   openRepairWriter, repairPageFormat, repairMarkerPath, writeRepairMarker,
   readRepairMarker, removeRepairMarker, readPreservedElection, finalizeRepair,
 } from '../src/repair/repair-pages.js'
 import * as Err from '../src/error.js'
+
+function writeLogCopy(srcFilename, dstFilename) {
+  const src = new SQLiteLog(srcFilename)
+  src.open()
+  const writer = openDb1LogWriter(dstFilename)
+  try {
+    const rows = src.db.prepare(
+      'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log ORDER BY seq DESC',
+    ).all().map((r) => ({
+      seq: r.seq, term: r.term, prevHash: Buffer.from(r.prev_hash),
+      entry: Buffer.from(r.entry), entryHash: Buffer.from(r.entry_hash),
+    }))
+    if (rows.length > 0) { writer.writeBatch(rows) }
+    writer.finish()
+  } finally { writer.close(); src.close() }
+}
+
+function setElection(filename, term, votedFor) {
+  const db = new DatabaseSync(filename, { readBigInts: true })
+  try {
+    db.prepare('UPDATE raft_election SET current_term = ?, voted_for = ?, row_hash = ? WHERE id = 1')
+      .run(term, votedFor, computeElectionHash({ current_term: term, voted_for: votedFor }))
+  } finally { db.close() }
+}
 
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-repair-pages-'))
@@ -202,21 +226,24 @@ test('partial page repair handles growth and shrinking while rejecting incompati
   t.end()
 })
 
-test('DB1 streamed completion uses the existing canonical image digest', async (t) => {
+test('openDb1LogWriter streams descending raft_log rows into a fresh DB1', (t) => {
   const f = fixture()
   try {
-    f.seed()
-    const image = f.pin('donor', 'db1')
-    await image.prepare()
-    const expected = readDb1Image(image.db).digest
-    const digest = createDb1Digest(image.pageSize, image.pageCount)
-    for (let start = 1; start <= image.pageCount; start += 3) {
-      for (const page of image.pages(start, Math.min(3, image.pageCount - start + 1))) { digest.update(page) }
-    }
-    t.deepEqual(digest.digest(), expected)
-    await copy(image, f.filename('db1'))
-    const installed = f.pin('db1', 'db1')
-    t.deepEqual(readDb1Image(installed.db).digest, expected, 'canonical page-1 transfer verifies after commit/reopen')
+    const log = new SQLiteLog(f.filename('src-db1'))
+    log.open({ initialize: (db) => createMeta(db, Buffer.alloc(16, 1)) })
+    log.append({ term: 1n, entry: Buffer.alloc(0) })
+    log.append({ term: 1n, entry: Buffer.from('one') })
+    log.append({ term: 2n, entry: Buffer.from('two') })
+    log.close()
+    writeLogCopy(f.filename('src-db1'), f.filename('dst-db1'))
+    const installed = new SQLiteLog(f.filename('dst-db1'))
+    installed.open()
+    try {
+      t.equal(installed.seq, 2n)
+      t.equal(installed.term, 2n)
+      t.deepEqual(installed.get(1n).entry, Buffer.from('one'))
+      t.deepEqual(installed.get(2n).entry, Buffer.from('two'))
+    } finally { installed.close() }
   } finally { f.close() }
   t.end()
 })
@@ -259,16 +286,18 @@ test('repair writers skip the reserved lock page and omit an out-of-range maximu
   const f = fixture()
   try {
     f.seed('donor', { rows: 1, pageSize: 65536 })
-    const image = f.pin('donor', 'db1')
+    const image = f.pin('donor', 'db2')
     await image.prepare()
+    const expected = await image.inventory(8)
     const writer = openRepairWriter(f.filename('target'), image, { full: true })
     try {
       writer.write(image.pages(1, image.pageCount))
       writer.write([{ pgno: 0x40000000 / image.pageSize + 1, type: 0, canonical: Buffer.alloc(image.pageSize) }])
       writer.finish(image.pageCount)
     } finally { writer.close() }
-    const target = f.pin('target', 'db1')
-    t.deepEqual(readDb1Image(target.db).digest, readDb1Image(image.db).digest,
+    claim(f.filename('target'))
+    const target = f.pin('target', 'db2')
+    t.deepEqual(await target.inventory(8), expected,
       'the lock-byte page never reaches SQLite write handling')
     target.close()
     const maximum = openRepairWriter(f.filename('target'), image)
@@ -300,55 +329,54 @@ test('repair marker is durable outside database files and detects damaged conten
   t.end()
 })
 
-test('final repair validation checks all DB1 copies, DB2 groups and pairing before activation', async (t) => {
+test('final repair validation checks both DB1 copies, DB2 groups and pairing before activation', async (t) => {
   const f = fixture()
   const base = f.filename('node')
   const paths = databasePaths(base)
   try {
     const db2 = f.seed('donor')
+    const setupHash = entryHash(0n, 1n, ZERO_HASH, Buffer.alloc(0))
     const entry = pack({ type: 'repair_begin', target: 'target', attempt: attemptId('a') })
-    const boundary = { seq: 1n, hash: digestEntry(1n, entry) }
+    const boundaryHash = entryHash(1n, 1n, setupHash, entry)
+    const boundary = { seq: 1n, term: 1n, hash: boundaryHash }
     db2.prepare('UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?')
-      .run(digestEntry(1n, Buffer.alloc(0)), Buffer.alloc(16))
+      .run(setupHash, Buffer.alloc(16))
     boundary.receipt = readApply(db2)
     const log = new SQLiteLog(f.filename('db1'))
     log.open({ initialize: (db) => createMeta(db, Buffer.alloc(16, 1)) })
     log.append({ term: 1n, entry: Buffer.alloc(0) })
     log.append({ term: 1n, entry })
     log.election(1n, 'leader')
-    log.db.prepare('UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?')
-      .run(boundary.hash, boundary.receipt.entry_hash, boundary.receipt.local_digest)
+    updateMeta(log.db, {
+      applied_seq: 1n, applied_entry_hash: boundary.hash,
+      receipt_seq: 0n, receipt_entry_hash: boundary.receipt.entry_hash,
+      applied_local_digest: boundary.receipt.local_digest,
+    })
     log.close()
-    const db1 = f.pin('db1', 'db1')
-    const donated = { pageSize: db1.pageSize, pageCount: db1.pageCount, digest: readDb1Image(db1.db).digest }
     const data = f.pin()
     const manifest = { ...await data.inventory(8), groupPages: 8 }
     writeRepairMarker(base, { attempt: attemptId('a'), boundary })
-    for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
     await copy(data, paths.apply)
     const generation = Buffer.alloc(16, 42)
-    const wrong = { ...donated, digest: Buffer.alloc(16) }
-    const badDb1 = await finalizeRepair(base, { db1: wrong, db2: manifest, boundary, generation })
-      .then(() => null, (error) => error)
-    t.equal(badDb1?.code, Err.REPAIR_FAILED, 'a bad DB1 completion digest rejects installation')
     const damaged = new DatabaseSync(paths.apply)
     damaged.prepare('UPDATE items SET value=? WHERE id=0').run(Buffer.alloc(2500, 42))
     damaged.close()
-    const badDb2 = await finalizeRepair(base, { db1: donated, db2: manifest, boundary, generation })
+    const badDb2 = await finalizeRepair(base, { db2: manifest, boundary, generation })
       .then(() => null, (error) => error)
     t.equal(badDb2?.code, Err.REPAIR_FAILED, 'a bad DB2 group digest rejects installation with REPAIR_FAILED')
     t.equal(badDb2?.message, 'repair pages: DB2 donation group digest differs',
       'final verification rereads all installed DB2 groups')
     t.ok(readRepairMarker(base), 'failed verification keeps repair-in-progress durable')
-    for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
     await copy(data, paths.apply)
-    const result = await finalizeRepair(base, { db1: donated, db2: manifest, boundary, generation })
+    const result = await finalizeRepair(base, { db2: manifest, boundary, generation })
     t.deepEqual(result.generation, generation)
     t.deepEqual(result.receipt, boundary.receipt)
     t.ok(readRepairMarker(base), 'verification does not remove the activation marker')
     removeRepairMarker(base)
     t.equal(readRepairMarker(base), null)
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const db = new DatabaseSync(paths[role])
       try {
         t.deepEqual(Buffer.from(db.prepare('SELECT generation FROM monsterft_meta').get().generation), generation)
@@ -358,70 +386,65 @@ test('final repair validation checks all DB1 copies, DB2 groups and pairing befo
   t.end()
 })
 
-test('readPreservedElection enforces strict 2-of-3 local agreement and marker persistence, and finalizeRepair restores higher or same-term votes', async (t) => {
+test('readPreservedElection safely merges 2-Proc elections and finalizeRepair restores higher or conflicting votes', async (t) => {
   const f = fixture()
   const base = f.filename('node')
   const paths = databasePaths(base)
   try {
     const db2 = f.seed('donor')
+    const setupHash = entryHash(0n, 3n, ZERO_HASH, Buffer.alloc(0))
     const entry = pack({ type: 'repair_begin', target: 'target', attempt: attemptId('e') })
-    const boundary = { seq: 1n, hash: digestEntry(3n, entry) }
+    const boundaryHash = entryHash(1n, 3n, setupHash, entry)
+    const boundary = { seq: 1n, term: 3n, hash: boundaryHash }
     db2.prepare('UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?')
-      .run(digestEntry(3n, Buffer.alloc(0)), Buffer.alloc(16))
+      .run(setupHash, Buffer.alloc(16))
     boundary.receipt = readApply(db2)
 
-    // Build donated DB1 at (term = 3n, votedFor = 'leader').
     const log = new SQLiteLog(f.filename('db1'))
     log.open({ initialize: (db) => createMeta(db, Buffer.alloc(16, 1)) })
     log.append({ term: 3n, entry: Buffer.alloc(0) })
     log.append({ term: 3n, entry })
     log.election(3n, 'leader')
-    log.db.prepare('UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?')
-      .run(boundary.hash, boundary.receipt.entry_hash, boundary.receipt.local_digest)
+    updateMeta(log.db, {
+      applied_seq: 1n, applied_entry_hash: boundary.hash,
+      receipt_seq: 0n, receipt_entry_hash: boundary.receipt.entry_hash,
+      applied_local_digest: boundary.receipt.local_digest,
+    })
     log.close()
-    const db1 = f.pin('db1', 'db1')
-    const donated = { pageSize: db1.pageSize, pageCount: db1.pageCount, digest: readDb1Image(db1.db).digest }
     const data = f.pin()
     const manifest = { ...await data.inventory(8), groupPages: 8 }
 
-    // 1. Strict 2-of-3 local agreement: 2 DB1s at (4n, 'peer-e'), 3rd damaged -> preserves (4n, 'peer-e').
-    for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
-    for (const role of ['procA', 'procB']) {
-      const db = new DatabaseSync(paths[role])
-      db.prepare('UPDATE raft_election SET current_term = 4, voted_for = ? WHERE id = 1').run('peer-e')
-      db.close()
-    }
-    fs.writeFileSync(paths.procC, 'corrupt db1')
-    t.deepEqual(readPreservedElection(base), { term: 4n, votedFor: 'peer-e' },
-      '2 agreeing local DB1s preserve election even when 3rd DB1 is corrupt')
-
-    // 2. Only 1 readable DB1 (2 corrupt) -> returns null (never trusts 1-of-3).
+    // 1. Single surviving verified DB1 preserves its election when peer DB1 is corrupt.
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
+    setElection(paths.procA, 4n, 'peer-e')
     fs.writeFileSync(paths.procB, 'corrupt db1')
-    t.equal(readPreservedElection(base), null, '1-of-3 readable DB1 is not trusted')
+    t.deepEqual(readPreservedElection(base), { term: 4n, votedFor: 'peer-e' },
+      'verified surviving DB1 preserves election when the other DB1 is corrupt')
 
-    // 3. 3 readable DB1s that all disagree -> returns null.
-    for (const [index, role] of ['procA', 'procB', 'procC'].entries()) {
-      await copy(db1, paths[role])
-      const db = new DatabaseSync(paths[role])
-      db.prepare('UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1')
-        .run(BigInt(index + 4), `peer-${index}`)
-      db.close()
-    }
-    t.equal(readPreservedElection(base), null, '3 disagreeing DB1s return null')
+    // 2. Both DB1s unreadable -> returns null.
+    fs.writeFileSync(paths.procA, 'corrupt db1')
+    t.equal(readPreservedElection(base), null, 'two unreadable DB1s return null')
+
+    // 3. Same-term conflicting non-null votes -> bumps term + 1n with null vote.
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
+    setElection(paths.procA, 4n, 'peer-a')
+    setElection(paths.procB, 4n, 'peer-b')
+    t.deepEqual(readPreservedElection(base), { term: 5n, votedFor: null },
+      'same-term conflicting votes advance term so Raft cannot double-vote')
 
     // 4. Existing marker with election survives mid-install crash even after DB1s are overwritten.
     writeRepairMarker(base, { attempt: attemptId('e'), boundary, election: { term: 4n, votedFor: 'peer-e' } })
-    for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
     t.deepEqual(readPreservedElection(base), { term: 4n, votedFor: 'peer-e' },
       'marker preserves election across interrupted install retries')
 
-    // 5. finalizeRepair restores higher-term preserved election into all 3 DB1s identically.
+    // 5. finalizeRepair restores higher-term preserved election into both DB1s identically.
     await copy(data, paths.apply)
     const generation = Buffer.alloc(16, 43)
     await finalizeRepair(base, {
-      db1: donated, db2: manifest, boundary, generation, election: { term: 4n, votedFor: 'peer-e' },
+      db2: manifest, boundary, generation, election: { term: 4n, votedFor: 'peer-e' },
     })
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const db = new DatabaseSync(paths[role], { readBigInts: true })
       try {
         const row = db.prepare('SELECT current_term AS term, voted_for AS votedFor FROM raft_election WHERE id = 1').get()
@@ -430,28 +453,28 @@ test('readPreservedElection enforces strict 2-of-3 local agreement and marker pe
       } finally { db.close() }
     }
 
-    // 6. Lower local term does NOT roll back donated (3n, 'leader').
-    for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
+    // 6. Lower local term does NOT roll back donated (3n, null).
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
     await copy(data, paths.apply)
     await finalizeRepair(base, {
-      db1: donated, db2: manifest, boundary, generation, election: { term: 2n, votedFor: 'old-peer' },
+      db2: manifest, boundary, generation, election: { term: 2n, votedFor: 'old-peer' },
     })
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const db = new DatabaseSync(paths[role], { readBigInts: true })
       try {
         const row = db.prepare('SELECT current_term AS term, voted_for AS votedFor FROM raft_election WHERE id = 1').get()
-        t.deepEqual({ term: row.term, votedFor: row.votedFor }, { term: 3n, votedFor: 'leader' },
-          `${role}: lower local election does not roll back donated election`)
+        t.deepEqual({ term: row.term, votedFor: row.votedFor }, { term: 3n, votedFor: null },
+          `${role}: lower local election does not roll back boundary term`)
       } finally { db.close() }
     }
 
     // 7. Equal term with non-null local vote preserves local votedFor.
-    for (const role of ['procA', 'procB', 'procC']) { await copy(db1, paths[role]) }
+    for (const role of ['procA', 'procB']) { writeLogCopy(f.filename('db1'), paths[role]) }
     await copy(data, paths.apply)
     await finalizeRepair(base, {
-      db1: donated, db2: manifest, boundary, generation, election: { term: 3n, votedFor: 'peer-e' },
+      db2: manifest, boundary, generation, election: { term: 3n, votedFor: 'peer-e' },
     })
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const db = new DatabaseSync(paths[role], { readBigInts: true })
       try {
         const row = db.prepare('SELECT current_term AS term, voted_for AS votedFor FROM raft_election WHERE id = 1').get()

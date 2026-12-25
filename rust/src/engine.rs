@@ -364,6 +364,7 @@ pub struct Engine {
     pub(crate) scrub_page_count: i64,
     pub(crate) scrub_timer: Option<TimerId>,
     pub(crate) scrub_due: bool,
+    pub(crate) db1_scrub_cmd_events: u64,
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<u64>,
     pub(crate) fatal_error: Option<Error>,
@@ -425,7 +426,7 @@ impl Engine {
                         ));
                     }
                 };
-                let entry_hash = crate::storage::digest_entry(record.term, &record.entry);
+                let entry_hash = record.entry_hash;
                 Ok(PendingCommand {
                     seq,
                     entry_hash,
@@ -479,6 +480,7 @@ impl Engine {
             scrub_page_count: meta.scrub_page_count,
             scrub_timer: None,
             scrub_due: false,
+            db1_scrub_cmd_events: 0,
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,
@@ -529,7 +531,7 @@ impl Engine {
         if seq < 0 || seq > ctx.store.log.seq || seq < ctx.store.log.begin {
             return Ok(None);
         }
-        Ok(ctx.store.log.range(seq, seq, 1)?.into_iter().next())
+        ctx.store.log.get(seq)
     }
     pub fn followers(&self, now: u64) -> Vec<String> {
         if self.state != State::Leader {

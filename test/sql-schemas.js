@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite'
 import * as util from '../src/util.js'
 import * as sql from '../src/utils.js'
 import * as Err from '../src/error.js'
-import { digestEntry } from '../src/utilm.js'
+import { entryHash } from '../src/utilm.js'
+import { computeElectionHash } from '../src/log.js'
 import { readState, stateDigest, copyDb1Into } from '../src/storage.js'
 
 const max = 9_223_372_036_854_775_807n
@@ -12,19 +13,35 @@ const isCorrupt = (code) => (err) => err instanceof Err.ErrorWithCode && err.cod
 
 function database() {
   const db = new DatabaseSync(':memory:', { readBigInts: true })
+  const elecHash = computeElectionHash({ current_term: 0n, voted_for: null })
   db.exec(`
-    CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, term, entry);
-    CREATE TABLE raft_election (id INTEGER PRIMARY KEY, current_term, voted_for);
-    INSERT INTO raft_election VALUES (1, 0, NULL);
+    CREATE TABLE raft_log (
+      seq INTEGER PRIMARY KEY, term INTEGER NOT NULL,
+      prev_hash BLOB NOT NULL, entry BLOB NOT NULL, entry_hash BLOB NOT NULL
+    );
+    CREATE TABLE raft_election (
+      id INTEGER PRIMARY KEY, current_term INTEGER, voted_for TEXT, row_hash BLOB NOT NULL
+    );
   `)
+  db.prepare('INSERT INTO raft_election VALUES (1, 0, NULL, ?)').run(elecHash)
   sql.createMeta(db, seed)
   return db
+}
+
+function insertLog(db, seq, term, prevHash, entry) {
+  const buf = Buffer.from(entry)
+  const hash = entryHash(seq, term, prevHash, buf)
+  db.prepare('INSERT INTO raft_log VALUES (?, ?, ?, ?, ?)').run(seq, term, prevHash, buf, hash)
+  return hash
 }
 
 test('stored log schemas retain original objects, extra fields, and exact byte views', (t) => {
   const backing = Uint8Array.from([8, 9, 10, 11, 12])
   const entry = backing.subarray(1, 4)
-  const row = { seq: max, term: max, entry, extra: { retained: true } }
+  const row = {
+    seq: max, term: max, prev_hash: Buffer.alloc(16), entry, entry_hash: Buffer.alloc(16, 1),
+    extra: { retained: true },
+  }
   t.equal(util.validate(util.logSchemas.row, row, 'log', Err.LOG_CORRUPT), row)
   t.equal(row.entry, entry, 'validation preserves the exact SQLite byte view')
   t.equal(row.entry.buffer, backing.buffer, 'validation does not copy payloads')
@@ -39,6 +56,7 @@ test('stored log schemas retain original objects, extra fields, and exact byte v
   for (const fields of [
     { seq: -1n }, { seq: max + 1n }, { seq: 0 },
     { term: -1n }, { term: max + 1n }, { term: 0 },
+    { prev_hash: Buffer.alloc(8) }, { entry_hash: Buffer.alloc(8) },
     { entry: null }, { entry: 'payload' },
   ]) {
     t.throws(() => util.validate(util.logSchemas.row, { ...row, ...fields }, 'log', Err.LOG_CORRUPT),
@@ -79,16 +97,15 @@ test('replication cancellation permits initial metadata and preserves its fence 
     const db = database()
     try {
       const entry = Buffer.from('committed Apply')
-      const hash = digestEntry(1n, entry)
-      db.prepare('INSERT INTO raft_log VALUES (0, 1, ?)').run(entry)
-      db.prepare('INSERT INTO raft_log VALUES (1, 1, ?)').run(entry)
+      const h0 = insertLog(db, 0n, 1n, util.ZERO_HASH, entry)
+      const h1 = insertLog(db, 1n, 1n, h0, entry)
       if (seq === 1n) {
-        sql.copyApplyInto(db, { seq: 0n, entry_hash: hash, local_digest: Buffer.alloc(16) })
+        sql.copyApplyInto(db, { seq: 0n, entry_hash: h0, local_digest: Buffer.alloc(16) })
       }
-      db.prepare('UPDATE monsterft_meta SET repair_state=?').run(Err.REPAIR_NO_REPL)
+      sql.updateMeta(db, { repair_state: BigInt(Err.REPAIR_NO_REPL) })
       t.equal(sql.readMeta(db).repair_state, BigInt(Err.REPAIR_NO_REPL),
         `fence is valid before receipt ${seq}`)
-      const receipt = { seq, entry_hash: hash, local_digest: Buffer.alloc(16, Number(seq)) }
+      const receipt = { seq, entry_hash: seq === 0n ? h0 : h1, local_digest: Buffer.alloc(16, Number(seq)) }
       const meta = sql.reconcileReceipt(db, receipt)
       t.equal(meta.applied_seq, seq, 'completed Apply progress is imported')
       t.equal(meta.pending_cmd_seq, seq === 0n ? null : seq, 'pending CMD is preserved')
@@ -104,20 +121,18 @@ test('a cancellation fence retains receipt identity, gap and pending-CMD checks'
     const db = database()
     try {
       const entry = Buffer.from('committed Apply')
-      const hash = digestEntry(1n, entry)
-      db.prepare('INSERT INTO raft_log VALUES (0, 1, ?)').run(entry)
-      db.prepare('INSERT INTO raft_log VALUES (1, 1, ?)').run(entry)
-      sql.copyApplyInto(db, { seq: 0n, entry_hash: hash, local_digest: Buffer.alloc(16) })
+      const h0 = insertLog(db, 0n, 1n, util.ZERO_HASH, entry)
+      const h1 = insertLog(db, 1n, 1n, h0, entry)
+      sql.copyApplyInto(db, { seq: 0n, entry_hash: h0, local_digest: Buffer.alloc(16) })
       const repair = fault === 'no quorum' ? Err.REPAIR_NO_QUORUM :
         fault === 'outside' ? Err.REPAIR_OUTSIDE : Err.REPAIR_NO_REPL
-      db.prepare('UPDATE monsterft_meta SET repair_state=?').run(repair)
-      if (fault === 'pending') {
-        db.prepare('UPDATE monsterft_meta SET pending_cmd_seq=0, pending_local_digest=?')
-          .run(Buffer.alloc(16))
-      }
+      sql.updateMeta(db, {
+        repair_state: BigInt(repair),
+        ...(fault === 'pending' ? { pending_cmd_seq: 0n, pending_local_digest: Buffer.alloc(16) } : {}),
+      })
       if (fault === 'missing') { db.exec('DELETE FROM raft_log WHERE seq=1') }
       const receipt = { seq: fault === 'gap' ? 2n : 1n,
-        entry_hash: fault === 'hash' ? Buffer.alloc(16, 1) : hash, local_digest: Buffer.alloc(16, 2) }
+        entry_hash: fault === 'hash' ? Buffer.alloc(16, 1) : h1, local_digest: Buffer.alloc(16, 2) }
       const before = sql.readMeta(db)
       t.throws(() => sql.reconcileReceipt(db, receipt), isCorrupt(Err.MONSTER_CORRUPT), fault)
       t.deepEqual(sql.readMeta(db), before, `${fault} leaves checkpoint and fence unchanged`)
@@ -126,50 +141,50 @@ test('a cancellation fence retains receipt identity, gap and pending-CMD checks'
   t.end()
 })
 
-test('startup rows and checkpoint references retain their corruption classifications', (t) => {
+test('startup rows, row hashes, and checkpoint references retain their corruption classifications', (t) => {
   const db = database()
   try {
     const entry = Buffer.from('application payload')
-    const hash = digestEntry(7n, entry)
-    db.prepare('INSERT INTO raft_log VALUES (0, 7, ?)').run(entry)
-    db.exec("UPDATE raft_election SET current_term = 0, voted_for = 'former-member'")
+    const h0 = insertLog(db, 0n, 7n, util.ZERO_HASH, entry)
+    const validElecHash = computeElectionHash({ current_term: 0n, voted_for: 'former-member' })
+    db.prepare('UPDATE raft_election SET current_term = 0, voted_for = ?, row_hash = ?')
+      .run('former-member', validElecHash)
     t.deepEqual(readState(db).election, { term: 0n, votedFor: 'former-member' },
       'startup permits a lower election term and an unknown saved voter')
-    for (const mutation of ["current_term = -1", "voted_for = ''"]) {
-      db.exec(`UPDATE raft_election SET ${mutation}`)
-      t.throws(() => readState(db), isCorrupt(Err.LOG_CORRUPT), mutation)
-      db.exec('UPDATE raft_election SET current_term = 0, voted_for = NULL')
-    }
-    for (const mutation of ['term = -1', "entry = 'not a blob'"]) {
-      db.exec(`UPDATE raft_log SET ${mutation}`)
-      t.throws(() => readState(db), isCorrupt(Err.LOG_CORRUPT), 'startup rejects the damaged head')
-      t.throws(() => sql.verifyEntry(db, 0n, hash), isCorrupt(Err.LOG_CORRUPT),
-        'checkpoint verification classifies the damaged row as log corruption')
-      db.prepare('UPDATE raft_log SET term = 7, entry = ?').run(entry)
-    }
-    db.exec('UPDATE raft_log SET term = 8')
-    t.throws(() => sql.verifyEntry(db, 0n, hash), isCorrupt(Err.MONSTER_CORRUPT),
+    db.exec('UPDATE raft_election SET current_term = 5')
+    t.throws(() => readState(db), isCorrupt(Err.LOG_CORRUPT), 'election row_hash flip is caught')
+    db.prepare('UPDATE raft_election SET current_term = 0, voted_for = NULL, row_hash = ?')
+      .run(computeElectionHash({ current_term: 0n, voted_for: null }))
+    db.exec('UPDATE monsterft_meta SET scrub_cmd_count = 99')
+    t.throws(() => sql.readMeta(db), isCorrupt(Err.MONSTER_CORRUPT), 'meta row_hash flip is caught')
+    const hFlip = Buffer.from(h0)
+    db.prepare('UPDATE raft_log SET term = 8 WHERE seq = 0').run()
+    t.throws(() => sql.verifyEntry(db, 0n, hFlip), isCorrupt(Err.LOG_CORRUPT),
+      'tampered row fails entry_hash check as LOG_CORRUPT')
+    const h8 = entryHash(0n, 8n, util.ZERO_HASH, entry)
+    db.prepare('UPDATE raft_log SET entry_hash = ? WHERE seq = 0').run(h8)
+    t.throws(() => sql.verifyEntry(db, 0n, hFlip), isCorrupt(Err.MONSTER_CORRUPT),
       'valid row with a different checkpoint hash remains Monster corruption')
   } finally { db.close() }
   t.end()
 })
 
 test('donor copying validates interior rows while preserving the destination on rollback', (t) => {
-  for (const mutation of ['term = -1', "entry = 'not a blob'"]) {
+  for (const mutation of ['term = -1', "entry = 'not a blob'", "entry = X'ff'"]) {
     const donor = database()
     const target = database()
     try {
-      const insert = donor.prepare('INSERT INTO raft_log VALUES (?, 1, ?)')
-      for (let seq = 0n; seq < 3n; seq++) { insert.run(seq, Buffer.from(`entry ${seq}`)) }
-      target.prepare('INSERT INTO raft_log VALUES (0, 2, ?)').run(Buffer.from('original'))
+      let prev = util.ZERO_HASH
+      for (let seq = 0n; seq < 3n; seq++) {
+        prev = insertLog(donor, seq, 1n, prev, Buffer.from(`entry ${seq}`))
+      }
+      insertLog(target, 0n, 2n, util.ZERO_HASH, Buffer.from('original'))
       const before = stateDigest(readState(target))
       const donorDigest = stateDigest(readState(donor))
       donor.exec(`UPDATE raft_log SET ${mutation} WHERE seq = 1`)
-      t.deepEqual(stateDigest(readState(donor)), donorDigest,
-        'head-only capture remains valid when an interior row is damaged')
       target.exec('BEGIN IMMEDIATE')
       t.throws(() => copyDb1Into(target, donor, donorDigest), isCorrupt(Err.LOG_CORRUPT),
-        'donor iteration rejects the damaged interior row')
+        `donor iteration rejects damaged interior row (${mutation})`)
       target.exec('ROLLBACK')
       t.deepEqual(stateDigest(readState(target)), before, 'rollback preserves original target state')
     } finally { donor.close(); target.close() }

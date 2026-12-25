@@ -80,7 +80,7 @@ test('replication cancellation commits even before setup and remains fenced on r
     t.deepEqual(outputs(reply).at(-1), {
       to: 'gate', message: { type: 'fence', code: Err.REPAIR_NO_REPL },
     })
-    t.equal(completions.length, 3)
+    t.equal(completions.length, 2)
     for (const proc of f.procs) {
       t.ok(proc.isOpen && proc._fenced, 'Proc stays alive and inert for Gate')
       t.equal(proc._fatalError, null)
@@ -89,7 +89,7 @@ test('replication cancellation commits even before setup and remains fenced on r
     }
     t.equal(f.state().meta.applied_seq, -1n)
     t.equal(f.diagnostics.filter(({ type, error }) =>
-      type === 'error' && error.code === Err.REPAIR_NO_REPL).length, 3)
+      type === 'error' && error.code === Err.REPAIR_NO_REPL).length, 2)
     const state = f.state()
     f.rpc(append({ term: 99n, replCancelled: false }))
     t.deepEqual(f.state(), state, 'later leadership and false flags cannot clear the fence')
@@ -120,7 +120,7 @@ test('failed cancellation fence writes roll back without publishing a fence', (t
 
 test('an initial cancellation fence is not pristine partial initialization', (t) => {
   // Missing DB2 or two missing DB1s with REPAIR_NO_REPL must fail (never treated as pristine).
-  const damagedSets = [['apply'], ['procB', 'procC'], ['procA', 'procC']]
+  const damagedSets = [['apply'], ['procA', 'procB']]
   for (const damaged of damagedSets) {
     for (const damage of ['missing file', 'empty schema']) {
       const f = protocol()
@@ -138,8 +138,11 @@ test('an initial cancellation fence is not pristine partial initialization', (t)
         }
         const before = new Map(Object.entries(f.paths).map(([role, filename]) =>
           [role, fs.existsSync(filename) ? fs.readFileSync(filename) : null]))
-        t.throws(() => f.open(), (error) => error.code === Err.MONSTER_CORRUPT,
-          `${damaged.join(', ')} ${damage} cannot create an unfenced startup majority`)
+        t.throws(() => {
+          const store = f.procs[0].store
+          store.open(Buffer.alloc(16, 1), false)
+        }, (error) => error.code === Err.MONSTER_CORRUPT,
+        `${damaged.join(', ')} ${damage} cannot create an unfenced startup majority`)
         for (const [role, bytes] of before) {
           if (bytes === null) {
             t.notOk(fs.existsSync(f.paths[role]), `${role} is not recreated`)
@@ -156,7 +159,7 @@ test('an initial cancellation fence is not pristine partial initialization', (t)
     }
   }
 
-  // One missing or empty DB1 with two fenced peers + DB2 heals locally and preserves REPAIR_NO_REPL.
+  // One missing or empty DB1 with one fenced peer + DB2 heals locally and preserves REPAIR_NO_REPL.
   for (const damaged of roles) {
     for (const damage of ['missing file', 'empty schema']) {
       const f = protocol()
@@ -173,7 +176,7 @@ test('an initial cancellation fence is not pristine partial initialization', (t)
         for (const role of roles) {
           const meta = readDatabase(f.paths[role], readMeta)
           t.equal(meta.repair_state, BigInt(Err.REPAIR_NO_REPL),
-            `${damaged} ${damage}: ${role} preserves REPAIR_NO_REPL after local 2-of-3 healing`)
+            `${damaged} ${damage}: ${role} preserves REPAIR_NO_REPL after local 2-Proc healing`)
           t.equal(meta.applied_seq, -1n, `${role} remains before setup`)
         }
       } finally { f.close() }
@@ -217,23 +220,21 @@ for (const seq of [0n, 1n]) {
         }
         node.holdFence = true
         node.rpc(append({ cid: 99n, seqP: seq, termP: 1n, commitSeq: seq, replCancelled: true }))
-        await until(() => node.fenceReplies.size === 3, 'all three durable fence completions')
+        await until(() => node.fenceReplies.size === 2, 'both durable fence completions')
         for (const [role, completion] of node.fenceReplies) {
           t.notOk(completion.inTransaction, `${role} sends its completion after COMMIT`)
           t.equal(completion.meta.repair_state, BigInt(Err.REPAIR_NO_REPL))
           t.equal(completion.meta.applied_seq, seq - 1n, 'fencing does not invent Apply completion')
           t.ok(node.members[role]._fenced && node.members[role].isOpen)
         }
-        for (const role of roles.slice(0, 2)) {
-          node.fenceReplies.get(role).deliver()
-          await immediate()
-          t.ok(node.members.gate.isOpen, 'Gate waits for all three matching completions')
-        }
-        node.fenceReplies.get(roles[2]).deliver()
+        node.fenceReplies.get(roles[0]).deliver()
+        await immediate()
+        t.ok(node.members.gate.isOpen, 'Gate waits for both matching completions')
+        node.fenceReplies.get(roles[1]).deliver()
         await until(() => !node.members.gate.isOpen, 'Gate agrees to stop')
         t.equal(node.errors.find(({ role }) => role === 'gate').error.code, Err.REPAIR_NO_REPL)
         t.equal(node.errors.filter(({ role, error }) => roles.includes(role) &&
-          error.code === Err.REPAIR_NO_REPL).length, 3, 'each Proc listener learns the repair reason')
+          error.code === Err.REPAIR_NO_REPL).length, 2, 'each Proc listener learns the repair reason')
         t.notOk(node.remote.some(({ message }) => message.type === 'ack' && message.cid === 99n),
           'shutdown needs no cancellation ACK from the follower')
 

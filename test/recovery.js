@@ -36,8 +36,8 @@ for (const imports of [0, 1, 2, 3]) {
       try {
         t.equal(readApply(ro).seq, 0n, 'DB2 receipt remains uncommitted before SYNC agreement')
       } finally { ro.close() }
-      t.ok(roles.filter((role) => readMeta(members[role].db).applied_seq > 0n).length ===
-        imports, 'only selected imports reached DB1')
+      t.equal(roles.filter((role) => readMeta(members[role].db).applied_seq > 0n).length,
+        Math.min(imports, roles.length), 'only selected imports reached DB1')
       await Promise.all(c.gates().map((gate) => gate.close()))
       armed = false
       c.ids.forEach(c.makeNode)
@@ -76,7 +76,7 @@ test('delayed third Proc receipt import prevents Apply from starting the next co
       return run()
     },
     local({ id, from, to, frame, deliver }) {
-      if (!holdReply || id !== target || from !== 'gate' || to !== 'procC') { return }
+      if (!holdReply || id !== target || from !== 'gate' || to !== 'procB') { return }
       const msg = decodeFrame(frame)
       if (msg.type === 'apply_result' && decodeFrame(msg.frame).receipt.seq === slowSeq) {
         held = deliver
@@ -95,14 +95,14 @@ test('delayed third Proc receipt import prevents Apply from starting the next co
     await until(() => members.procA.engine.commitSeq >= second[0], 'second CMD committed behind slow Apply')
     holdReply = true
     releaseApply()
-    await until(() => held !== null, 'third receipt import is held')
-    t.ok(readMeta(members.procC.db).applied_seq < slowSeq, 'third Proc has not imported receipt one')
+    await until(() => held !== null, 'second receipt import is held')
+    t.ok(readMeta(members.procB.db).applied_seq < slowSeq, 'second Proc has not imported receipt one')
     t.equal(readApply(members.apply.db).seq, slowSeq, 'DB2 still holds receipt one')
     t.equal(c.calls.filter((call) => call.id === target && call.seq > 0n).length, 1,
-      'two Proc imports cannot authorize the next Apply execution')
+      'one Proc import cannot authorize the next Apply execution')
     const tick = members.procA.tickCount
     await pause(10)
-    t.equal(members.procA.tickCount, tick, 'Gate withholds later inputs until third completion')
+    t.equal(members.procA.tickCount, tick, 'Gate withholds later inputs until second completion')
     holdReply = false
     held()
     await c.settled()

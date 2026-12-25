@@ -286,7 +286,7 @@ test('forwarded responses validate complete tuples and settle only their correla
         to === 'gate' && ['ack', 'err'].includes(message.type)).length, 0)
       t.ok(f.proc.engine.requests.has(request.cid))
       t.deepEqual(f.diagnostics.slice(before).map(({ type, error }) => [type, error.code]),
-        Array.from({ length: 3 }, () => ['warn', Err.RPC_ILLEGAL]),
+        Array.from({ length: 2 }, () => ['warn', Err.RPC_ILLEGAL]),
         'malformed forwarded results warn on every Proc')
     }
     const before = f.diagnostics.length
@@ -296,7 +296,7 @@ test('forwarded responses validate complete tuples and settle only their correla
       to === 'gate' && ['ack', 'err'].includes(message.type)).length, 0)
     t.ok(f.proc.engine.requests.has(request.cid), 'a result count mismatch keeps the request pending')
     t.deepEqual(f.diagnostics.slice(before).map(({ type, error }) => [type, error.code]),
-      Array.from({ length: 3 }, () => ['warn', Err.RPC_ILLEGAL]),
+      Array.from({ length: 2 }, () => ['warn', Err.RPC_ILLEGAL]),
       'a count mismatch warns about the peer wire response')
     const result = outputs(f.rpc(valid)).find(({ to, message }) =>
       to === 'gate' && ['ack', 'err'].includes(message.type)).message
@@ -427,7 +427,7 @@ test('MonsterEngine constructor rejects missing, non-CMD, or invalid pending CMD
       iter: (seq) => (entries.has(seq) ? [entries.get(seq)] : [])[Symbol.iterator](),
     }
     const store = {
-      log,
+      log: { ...log, get: (seq) => entries.get(seq) ?? null },
       load: () => ({
         applied_seq: 2n,
         receipt_seq: 0n,

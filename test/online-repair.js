@@ -4,7 +4,8 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { cluster, until, roles } from './helper.js'
 import { readRepairMarker } from '../src/repair/repair-pages.js'
-import { databasePaths } from '../src/storage.js'
+import { ProtocolStore, databasePaths } from '../src/storage.js'
+import { computeElectionHash } from '../src/log.js'
 import { createApply } from '../src/utils.js'
 import * as Err from '../src/error.js'
 
@@ -106,10 +107,10 @@ test('lost installed notifications can elect a new leader and release every repa
     t.ok(followers.every((node) => roles.every((role) => node[role]._repair1.active === null)),
       'followers do not pin DB1 readers during online repair')
     const readers = [
-      ...roles.map((role) => c.nodes.get(leader.id)[role]._repair1.active.image),
+      ...roles.map((role) => c.nodes.get(leader.id)[role]._repair1.active),
       ...donors.map((node) => node.apply._repair.snapshot.image),
     ]
-    t.equal(readers.length, 5, 'leader holds three DB1 readers and each donor/verifier holds one DB2 reader')
+    t.equal(readers.length, 4, 'leader holds two DB1 readers and each donor/verifier holds one DB2 reader')
     t.ok(readers.every((image) => image.db.isOpen), 'repair readers remain open until completion is learned')
     await target.gate.open()
     t.equal(notifications, 1, 'the first installed request is lost before reaching the donor')
@@ -270,7 +271,7 @@ test('a five-member repair relays the winning follower pages when its leader dis
     const relayed = c.history.find(({ message }) => message.cid === fetches[0].message.cid && message.pages).message
     t.equal(relayed.pages.length, repairPages, 'one follower reply carries all 512 pages')
     const db1Read = c.history.find(({ from, message }) => from === targetId && message.type === 'repair_read_db1').message
-    t.equal(db1Read.count, repairPages, 'DB1 donation uses repairPages without the old 256-page cap')
+    t.ok(db1Read.maxEntries >= 1 && db1Read.maxBytes >= 1, 'DB1 donation uses logical log-slice bounds')
     await target.gate.open()
     await until(() => leaderNode.procA.engine.donor === null, 'repair activation')
     t.equal(target.apply.db.prepare('SELECT value FROM items').get().value[0], 42,
@@ -305,7 +306,7 @@ test('a five-member repair relays the winning follower pages when its leader dis
 })
 
 test('a 32-page group with 64 KiB SQLite pages is transferred in one RPC', async (t) => {
-  const c = cluster({ opts: { repairPages: 32, repairTimeout: 15_000, electionTimeout: 1_500 },
+  const c = cluster({ opts: { firstEver: false, repairPages: 32, repairTimeout: 15_000, electionTimeout: 1_500 },
     apply(id, db, buffer, term, seq) {
       if (seq === 0n) {
         db.exec(`CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB NOT NULL) STRICT;
@@ -318,10 +319,17 @@ test('a 32-page group with 64 KiB SQLite pages is transferred in one RPC', async
   })
   try {
     for (const id of c.ids) {
-      const db = new DatabaseSync(databasePaths(path.join(c.directory, id)).apply)
+      const base = path.join(c.directory, id)
+      const seed = Buffer.alloc(16, 7)
+      for (const role of roles) {
+        const store = new ProtocolStore(role, base)
+        store.open(seed, true)
+        store.close()
+      }
+      const db = new DatabaseSync(databasePaths(base).apply)
       try {
         db.exec('PRAGMA page_size=65536; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE')
-        createApply(db, Buffer.alloc(16, 7))
+        createApply(db, seed)
         db.exec('COMMIT')
       } finally { db.close() }
     }
@@ -401,7 +409,7 @@ test('retention can overtake repair and any resulting fence requires a fresh rep
   t.end()
 })
 
-test('online repair preserves a higher 2-of-3 local election across donation from a lower-term leader', async (t) => {
+test('online repair preserves a higher 2-Proc local election across donation from a lower-term leader', async (t) => {
   const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000, electionTimeout: 600 } })
   try {
     await c.open()
@@ -415,14 +423,12 @@ test('online repair preserves a higher 2-of-3 local election across donation fro
     await stopOwners(old)
     const paths = databasePaths(path.join(c.directory, id))
     const preservedTerm = leaderTerm + 1n
-    // Two agreeing DB1s hold a higher election vote while the third DB1 is damaged.
-    for (const role of ['procA', 'procB']) {
-      const db = new DatabaseSync(paths[role])
-      db.prepare('UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1')
-        .run(preservedTerm, 'other-peer')
-      db.close()
-    }
-    fs.writeFileSync(paths.procC, 'corrupt third DB1')
+    // One verified surviving DB1 holds a higher election vote while the other DB1 is damaged.
+    const db = new DatabaseSync(paths.procA)
+    db.prepare('UPDATE raft_election SET current_term = ?, voted_for = ?, row_hash = ? WHERE id = 1')
+      .run(preservedTerm, 'other-peer', computeElectionHash({ current_term: preservedTerm, voted_for: 'other-peer' }))
+    db.close()
+    fs.writeFileSync(paths.procB, 'corrupt second DB1')
     const context = await old.gate.prepareAutoRepair()
     const repaired = c.makeNode(id)
     await repaired.gate.repair(context)

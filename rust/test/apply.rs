@@ -629,10 +629,7 @@ async fn active_apply_transaction_blocks_generation_takeover_until_its_receipt_c
     let mut req2 = request(2, &[b"must not run"]);
     req2.tick_count = 4;
     assert_eq!(
-        old.execute(req2)
-            .await
-            .unwrap_err()
-            .code,
+        old.execute(req2).await.unwrap_err().code,
         Some(Code::GenerationDiff)
     );
     assert_eq!(*calls.borrow(), [0, 1]);

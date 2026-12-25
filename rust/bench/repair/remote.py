@@ -98,7 +98,7 @@ def ensure_clean_cluster(hosts, data_dir, clean_wal=False):
     """Pre-trial hygiene gate: kill stray bench processes, enforce 0 B WALs,
     and verify identical raft_log max seq & DB2 receipt_seq across all 3 hosts."""
     def check_host(h):
-        h.run("pkill -TERM -f 'monsterft-repair-bench (node|procA|procB|procC|apply|inspect)' || true", timeout=30)
+        h.run("pkill -TERM -f 'monsterft-repair-bench (node|procA|procB|apply|inspect)' || true", timeout=30)
         script = r"""
 import glob, json, os, sqlite3, sys
 data_dir, node_id, clean_wal = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
@@ -340,7 +340,7 @@ def summarize_repair(name, target_id, collected, inspect_by_id):
         print(f"    DB2 RPC RTT (ms)     : mean={r['mean_ms']:.2f} p50={r['p50_ms']:.2f} p95={r['p95_ms']:.2f} p99={r['p99_ms']:.2f} max={r['max_ms']:.2f}", flush=True)
         if w["count"] > 0:
             print(f"    DB2 target write (ms): mean={w['mean_ms']:.2f} p50={w['p50_ms']:.2f} p95={w['p95_ms']:.2f} p99={w['p99_ms']:.2f} max={w['max_ms']:.2f}", flush=True)
-    print(f"  Finalize + reopen      : {fin_s:8.2f} s (2nd inventory + db1_digest + open)", flush=True)
+    print(f"  Finalize + reopen      : {fin_s:8.2f} s (2nd inventory + open)", flush=True)
     print(f"  Peak donor db2-wal     : {peak_wal_mib:8.1f} MiB", flush=True)
     print(f"  Cancels / Warnings / Errs: cancels={t['repair_cancel_count']}, warns={len(t['warnings'])}, errs={len(t['errors'])}", flush=True)
     for nid, bundle in collected.items():

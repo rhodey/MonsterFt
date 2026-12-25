@@ -41,7 +41,7 @@ test('a failed second paired insert rolls back SYNC and releases no outputs', (t
     f.onSend = (proc, reply) => sent.push({ role: proc.role, reply })
     t.equal(f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: digest(1n, 'one') }), undefined,
       'failed input sends no completion')
-    t.equal(sent.length, 3, 'each Proc sends only its best-effort fatal ERR')
+    t.equal(sent.length, 2, 'each Proc sends only its best-effort fatal ERR')
     t.ok(sent.every(({ reply }) => reply.type === 'err' && reply.code === Err.SQLITE_ERROR),
       'neither the prior caller result nor replication is published')
     t.deepEqual(f.rows(), rows, 'the first insert is rolled back with the failed second insert')

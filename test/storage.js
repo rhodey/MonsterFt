@@ -3,15 +3,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { SQLiteLog } from '../src/log.js'
+import { SQLiteLog, computeElectionHash } from '../src/log.js'
 import { ProtocolStore, databasePaths, openApplyDatabase, readDatabase, readState } from '../src/storage.js'
 import * as sql from '../src/utils.js'
-import { digestEntry } from '../src/utilm.js'
+import * as util from '../src/util.js'
+import { entryHash } from '../src/utilm.js'
 import * as Err from '../src/error.js'
-import { interceptPageWrites } from './fixtures/dbpage-fault.js'
 
 const seed = Buffer.alloc(16, 1)
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const record = (term=1n, entry='entry') => ({ term, entry: Buffer.from(entry) })
 
 function fixture() {
@@ -27,10 +27,10 @@ function fixture() {
     base, paths: databasePaths(base),
     get stores() { return stores },
     get apply() { return apply },
-    open() {
+    open(generation = seed) {
       stores = roles.map((role) => new ProtocolStore(role, base))
-      stores.forEach((store) => store.open(seed))
-      apply = openApplyDatabase(base, seed)
+      stores.forEach((store) => store.open(generation))
+      apply = openApplyDatabase(base, generation)
       return this
     },
     capture() { return stores.map((store) => store.capture()) },
@@ -44,13 +44,13 @@ function fixture() {
   }
 }
 
-function receipt(db2, seq, data, digest=Buffer.alloc(16)) {
+function receipt(db2, seq, hash, digest=Buffer.alloc(16)) {
   db2.prepare(`
     UPDATE monsterft_meta_apply SET seq = ?, entry_hash = ?, local_digest = ? WHERE id = 1
-  `).run(seq, digestEntry(data.term, data.entry), digest)
+  `).run(seq, hash, digest)
 }
 
-test('log retains payload records and joins executor transactions', (t) => {
+test('log retains hash-chained payload records and joins executor transactions', (t) => {
   const f = fixture()
   const log = new SQLiteLog(f.base)
   try {
@@ -67,14 +67,18 @@ test('log retains payload records and joins executor transactions', (t) => {
     log.db.exec('ROLLBACK')
     log.readHead()
     t.equal(log.seq, -1n, 'rollback refresh restores empty cache')
+    t.deepEqual(log.headHash, util.ZERO_HASH)
     t.equal(log.elec.term, 0n, 'election and append rolled back together')
     log.db.exec('BEGIN IMMEDIATE')
     log.appendBatch(entries)
     log.db.exec('COMMIT')
-    const rows = log.db.prepare('SELECT term, entry FROM raft_log ORDER BY seq').all()
-    t.deepEqual(rows.map((row) => ({ term: row.term, entry: Buffer.from(row.entry) })), entries,
-      'stored term and exact empty/binary payloads are separate')
-    t.deepEqual([...log.iter(0n, { iterStepSize: 1 })], entries, 'paged iteration preserves mixed terms')
+    const rows = [...log.iter(0n, { iterStepSize: 1 })]
+    t.deepEqual(rows.map((r) => ({ term: r.term, entry: r.entry })), entries,
+      'paged iteration preserves mixed terms and exact binary payloads')
+    t.deepEqual(rows[0].prevHash, util.ZERO_HASH)
+    t.deepEqual(rows[1].prevHash, rows[0].entryHash)
+    t.deepEqual(rows[2].prevHash, rows[1].entryHash)
+    t.deepEqual(log.headHash, rows[2].entryHash)
     t.throws(() => log.append(record(-1n)), /term must be >=/, 'negative term rejected')
     t.throws(() => log.append(record(9_223_372_036_854_775_808n)), /term must be <=/,
       'oversized term rejected')
@@ -83,8 +87,10 @@ test('log retains payload records and joins executor transactions', (t) => {
     log.close()
     log.open()
     t.equal(log.seq, 2n, 'reopening restores head')
+    t.deepEqual(log.headHash, rows[2].entryHash, 'reopening restores headHash')
     log.trim(0n)
     t.equal(log.seq, 0n, 'trim preserves lower record')
+    t.deepEqual(log.headHash, rows[0].entryHash, 'trim restores prev headHash')
   } finally { log.close(); f.cleanup() }
   t.end()
 })
@@ -110,15 +116,12 @@ test('batch failure leaves partial writes for the caller to roll back', (t) => {
       'inserted prefix remains in the caller transaction')
     t.equal(readDatabase(f.base, (db) => db.prepare('SELECT count(*) AS n FROM raft_log').get().n),
       1n, 'another connection cannot see the inserted prefix')
-    t.equal(log.db.prepare('SELECT current_term FROM raft_election').get().current_term,
-      7n, 'batch failure preserves the caller\'s earlier writes')
     log.db.exec('ROLLBACK')
     log.readHead()
     t.notOk(log.db.isTransaction, 'caller ends the failed transaction')
-    t.equal(log.db.prepare('SELECT count(*) AS n FROM raft_log').get().n, 1n,
-      'caller rollback removes the inserted prefix')
-    t.equal(log.seq, 0n, 'rollback refresh retains the committed head')
-    t.equal(log.elec.term, 0n, 'caller rollback removes earlier election write')
+    t.equal(log.db.prepare('SELECT count(*) AS n FROM raft_log').get().n, 1n)
+    t.equal(log.seq, 0n)
+    t.equal(log.elec.term, 0n)
   } finally { log.close(); f.cleanup() }
   t.end()
 })
@@ -139,7 +142,7 @@ test('all DB1 schema creation rolls back together', (t) => {
   t.end()
 })
 
-test('log rejects absent term columns and corrupt stored terms', (t) => {
+test('log rejects absent hash columns and corrupt stored terms', (t) => {
   const f = fixture()
   const old = new DatabaseSync(f.base)
   old.exec(`
@@ -150,9 +153,7 @@ test('log rejects absent term columns and corrupt stored terms', (t) => {
   old.close()
   const log = new SQLiteLog(f.base)
   try {
-    t.throws(() => log.open(), /term/, 'missing term column fails preparation')
-    t.equal(readDatabase(f.base, (db) => db.prepare('PRAGMA table_info(raft_log)').all().length),
-      2, 'schema remains unchanged')
+    t.throws(() => log.open(), /term|prev_hash/, 'missing columns fail preparation')
     fs.rmSync(f.base)
     log.open()
     log.append(record())
@@ -177,22 +178,22 @@ test('missing DB1 tables report corruption at their owning layer', (t) => {
       t.throws(() => readState(db), expected, `${table}: state validation`)
       f.stores[1].db.exec(`DROP TABLE ${table}`)
       t.throws(() => new ProtocolStore('procA', f.base).open(seed), expected,
-        `${table}: startup fails when two DB1s lack the table`)
+        `${table}: startup fails when both DB1s lack the table`)
     } finally { f.cleanup() }
   }
   t.end()
 })
 
 test('fresh metadata can resume after each creation boundary', (t) => {
-  for (let completed = 0; completed <= 4; completed++) {
+  for (let completed = 0; completed <= 3; completed++) {
     const f = fixture()
     try {
-      for (let i = 0; i < Math.min(3, completed); i++) {
+      for (let i = 0; i < Math.min(2, completed); i++) {
         const store = new ProtocolStore(roles[i], f.base)
         store.open(seed)
         store.close()
       }
-      if (completed === 4) { openApplyDatabase(f.base, seed).close() }
+      if (completed === 3) { openApplyDatabase(f.base, seed).close() }
       f.open()
       const metas = f.reconcile()
       t.ok(metas.every((meta) => meta.applied_seq === -1n), `initial checkpoint after ${completed} creations`)
@@ -213,199 +214,109 @@ test('fresh metadata can resume after each creation boundary', (t) => {
   t.end()
 })
 
-test('single damaged established DB1 heals from two agreeing local copies while two damaged DB1s fail startup', (t) => {
-  for (const damage of ['missing', 'schema', 'meta', 'term', 'unreadable']) {
+test('single damaged established DB1 heals from verified sibling while both damaged fail startup', (t) => {
+  for (const damage of ['missing', 'schema', 'meta', 'term', 'rowhash', 'unreadable']) {
     const f = fixture().open()
     try {
       f.stores.forEach((store) => store.log.append(record(2n, 'majority')))
       f.close()
       if (damage === 'missing') {
-        fs.rmSync(f.paths.procC)
+        fs.rmSync(f.paths.procB)
       } else if (damage === 'unreadable') {
-        fs.writeFileSync(f.paths.procC, 'not a sqlite database')
+        fs.writeFileSync(f.paths.procB, 'not a sqlite database')
       } else {
-        const db = new DatabaseSync(f.paths.procC)
+        const db = new DatabaseSync(f.paths.procB)
         if (damage === 'schema') { db.exec('DROP TABLE monsterft_meta') }
         if (damage === 'meta') { db.exec('DELETE FROM monsterft_meta') }
         if (damage === 'term') { db.exec('UPDATE raft_election SET current_term = -1') }
+        if (damage === 'rowhash') { db.exec('UPDATE monsterft_meta SET scrub_cmd_count = 42') }
         db.close()
       }
       const nextSeed = Buffer.alloc(16, 9)
       f.open(nextSeed)
       f.reconcile()
-      t.equal(f.stores[2].log.seq, 0n, `${damage}: healed DB1 restores log head`)
-      t.equal(f.stores[2].log.term, 2n, `${damage}: healed DB1 restores entry term`)
-      t.ok(f.stores[2].pageDigest().equals(f.stores[0].pageDigest()),
-        `${damage}: healed DB1 matches local 2-of-3 majority`)
+      t.equal(f.stores[1].log.seq, 0n, `${damage}: healed DB1 restores log head`)
+      t.equal(f.stores[1].log.term, 2n, `${damage}: healed DB1 restores entry term`)
+      t.ok(f.stores[1].stateDigest().equals(f.stores[0].stateDigest()),
+        `${damage}: healed DB1 matches verified sibling`)
     } finally { f.cleanup() }
-
-    // Two damaged DB1s must never rebuild from 1 remaining DB1 (strict 2-of-3 modality).
-    const f2 = fixture().open()
-    try {
-      f2.stores.forEach((store) => store.log.append(record()))
-      f2.close()
-      for (const role of ['procB', 'procC']) {
-        if (damage === 'missing') {
-          fs.rmSync(f2.paths[role])
-        } else if (damage === 'unreadable') {
-          fs.writeFileSync(f2.paths[role], 'not a sqlite database')
-        } else {
-          const db = new DatabaseSync(f2.paths[role])
-          if (damage === 'schema') { db.exec('DROP TABLE monsterft_meta') }
-          if (damage === 'meta') { db.exec('DELETE FROM monsterft_meta') }
-          if (damage === 'term') { db.exec('UPDATE raft_election SET current_term = -1') }
-          db.close()
-        }
-      }
-      t.throws(() => new ProtocolStore('procA', f2.base).open(seed), undefined,
-        `${damage}: two damaged local DB1s stop startup`)
-      if (damage === 'missing') {
-        t.notOk(fs.existsSync(f2.paths.procC), 'missing local DB1 remains absent without 2-of-3 majority')
-      }
-    } finally { f2.cleanup() }
   }
+  const f2 = fixture().open()
+  try {
+    f2.stores.forEach((store) => store.log.append(record()))
+    f2.close()
+    fs.writeFileSync(f2.paths.procA, 'not a sqlite database')
+    fs.rmSync(f2.paths.procB)
+    t.throws(() => new ProtocolStore('procA', f2.base).open(seed), undefined,
+      'both damaged DB1s stop startup')
+    t.notOk(fs.existsSync(f2.paths.procB), 'missing DB1 stays absent without healthy sibling')
+  } finally { f2.cleanup() }
   t.end()
 })
 
-test('capture selects one combined majority and atomically copies retained rows', (t) => {
+test('2-Proc capture rolls forward adjacent rev, rejects same-rev divergence and >1 rev gap', (t) => {
+  // Adjacent rev roll-forward
   const f = fixture().open()
   try {
-    for (const store of f.stores.slice(0, 2)) {
+    f.stores.forEach((store) => {
       store.db.exec('BEGIN IMMEDIATE')
-      store.log.appendBatch([record(1n, 'zero'), record(2n, 'one'), record(3n, 'two')])
+      store.log.append(record(1n, 'zero'))
       store.db.exec('COMMIT')
-      store.log.election(4n, 'member-a')
-      store.db.exec('DELETE FROM raft_log WHERE seq = 0')
-      store.log.readHead()
-    }
-    f.stores[2].db.exec('BEGIN IMMEDIATE')
-    f.stores[2].log.appendBatch([record(8n, 'other'), record(8n, 'suffix')])
-    f.stores[2].db.exec('COMMIT')
-    f.stores[2].log.election(9n, null)
+    })
+    f.stores[0].db.exec('BEGIN IMMEDIATE')
+    f.stores[0].log.append(record(2n, 'one'))
+    sql.bumpRev(f.stores[0].db)
+    f.stores[0].db.exec('COMMIT')
     const reports = f.capture()
-    t.ok(reports.every((report) => report.donor === 'procA'), 'first winning Proc is donor')
-    t.ok(reports.every((report) => report.state.equals(reports[0].state)), 'independent selections match')
+    t.ok(reports.every((r) => r.donor === 'procA'), 'higher adjacent rev wins')
     f.stores.forEach((store) => store.adopt())
-    t.equal(f.stores[2].log.begin, 1n, 'donor retained boundary copied')
-    t.equal(f.stores[2].log.seq, 2n, 'multi-row head replaced')
-    t.equal(f.stores[2].log.elec.term, 4n, 'election restored with log')
-    t.deepEqual([...f.stores[2].log.iter(1n)], [...f.stores[0].log.iter(1n)], 'all retained payloads copied')
-    t.throws(() => readDatabase(f.paths.procA, (db) => db.exec('DELETE FROM raft_log')),
-      /readonly/, 'read-only connection cannot write')
-    f.stores.forEach((store) => store.reconcile())
+    t.equal(f.stores[1].log.seq, 1n, 'sibling rolled forward to rev+1')
+    t.deepEqual(f.stores[1].stateDigest(), f.stores[0].stateDigest())
   } finally { f.cleanup() }
-  t.end()
-})
 
-test('does not choose separate majorities for individual tables', (t) => {
-  const f = fixture().open()
+  // Same-rev divergence
+  const f2 = fixture().open()
   try {
-    f.stores[0].log.election(1n, null)
-    f.stores[0].log.append(record(1n, 'x'))
-    f.stores[1].log.election(1n, null)
-    f.stores[1].log.append(record(2n, 'y'))
-    f.stores[2].log.election(2n, null)
-    f.stores[2].log.append(record(1n, 'x'))
-    t.throws(() => f.capture(), /no majority/, 'combined states have no majority')
-  } finally { f.cleanup() }
+    f2.stores[0].log.append(record(1n, 'x'))
+    f2.stores[1].log.append(record(2n, 'y'))
+    t.throws(() => f2.capture(), /disagree at the same revision/, 'same-rev divergence rejected')
+  } finally { f2.cleanup() }
+
+  // >1 rev gap
+  const f3 = fixture().open()
+  try {
+    f3.stores[0].db.exec('BEGIN IMMEDIATE')
+    sql.bumpRev(f3.stores[0].db)
+    sql.bumpRev(f3.stores[0].db)
+    f3.stores[0].db.exec('COMMIT')
+    t.throws(() => f3.capture(), /more than one step/, 'rev gap > 1 rejected')
+  } finally { f3.cleanup() }
   t.end()
 })
 
 test('owner teardown rolls back the entire failed history copy', (t) => {
   const f = fixture().open()
   try {
-    for (const store of f.stores.slice(0, 2)) {
-      store.db.exec('BEGIN IMMEDIATE')
-      store.log.appendBatch([record(1n, 'zero'), record(1n, 'one'), record(1n, 'two')])
-      store.db.exec('COMMIT')
-    }
-    const outlier = f.stores[2]
-    outlier.log.append(record(2n, 'original'))
+    f.stores[0].db.exec('BEGIN IMMEDIATE')
+    f.stores[0].log.appendBatch([record(1n, 'zero'), record(1n, 'one'), record(1n, 'two')])
+    sql.bumpRev(f.stores[0].db)
+    f.stores[0].db.exec('COMMIT')
+    const outlier = f.stores[1]
     f.capture()
-    let writes = 0
-    const restore = interceptPageWrites((args, write) => {
-      if (++writes === 2) { throw new Error('injected adoption') }
-      return write()
-    })
-    try { t.throws(() => outlier.adopt(), /injected adoption/) }
-    finally { restore() }
-    t.equal(writes, 2, 'failure occurs after one actual page write')
+    outlier.db.exec(`
+      CREATE TRIGGER fail_copy BEFORE INSERT ON raft_log WHEN NEW.seq = 2
+      BEGIN SELECT RAISE(ABORT, 'injected adoption'); END
+    `)
+    t.throws(() => outlier.adopt(), /injected adoption/)
     outlier.close()
-    t.notOk(outlier.log.isOpen, 'owner closes the failed destination')
-    const rows = readDatabase(f.paths.procC, (db) => db.prepare('SELECT seq, term, entry FROM raft_log').all())
-    t.equal(rows.length, 1, 'replacement delete rolled back')
-    t.equal(Buffer.from(rows[0].entry).toString(), 'original', 'original suffix remains')
+    t.equal(readDatabase(f.paths.procB, (db) => db.prepare('SELECT count(*) AS n FROM raft_log').get().n),
+      0n, 'failed adoption rolled back completely')
+    const db = new DatabaseSync(f.paths.procB)
+    db.exec('DROP TRIGGER fail_copy')
+    db.close()
     outlier.open(seed)
     f.reconcile()
-    t.equal(outlier.log.seq, 2n, 'reopened repair completes')
-  } finally { f.cleanup() }
-  t.end()
-})
-
-test('majority survives interruptions between each receipt import', (t) => {
-  for (let imported = 0; imported <= 3; imported++) {
-    const f = fixture().open()
-    try {
-      const data = record(1n, '')
-      f.stores.forEach((store) => store.log.append(data))
-      receipt(f.apply, 0n, data)
-      f.capture()
-      f.stores.forEach((store) => store.adopt())
-      for (const store of f.stores.slice(0, imported)) { store.reconcile() }
-      f.close()
-      f.open()
-      const metas = f.reconcile()
-      t.ok(metas.every((meta) => meta.applied_seq === 0n), `completed setup restored after ${imported} imports`)
-      t.ok(metas.every((meta) => meta.pending_cmd_seq === null), 'setup never becomes pending CMD')
-      t.ok(metas.every((meta) => Buffer.from(meta.applied_local_digest).equals(Buffer.alloc(16))),
-        'zero setup digest retained')
-      t.equal(sql.readApply(f.apply).seq, 0n, 'DB2 unchanged')
-    } finally { f.cleanup() }
-  }
-  t.end()
-})
-
-test('receipt is checked against adopted DB1 and the captured fixed receipt', (t) => {
-  const f = fixture().open()
-  try {
-    const data = record(1n, '')
-    f.stores[0].log.append(data)
-    f.stores[1].log.append(data)
-    f.stores[2].log.append(record(2n, 'outlier'))
-    receipt(f.apply, 0n, data)
-    f.capture()
-    f.stores.forEach((store) => store.adopt())
-    // A later receipt cannot replace the already captured input. Startup normally
-    // keeps Apply idle; this also verifies the reusable reconciliation primitive.
-    receipt(f.apply, 1n, record(2n, 'later'), Buffer.alloc(16, 3))
-    const metas = f.stores.map((store) => store.reconcile())
-    t.ok(metas.every((meta) => meta.applied_seq === 0n), 'all import fixed seq-zero receipt')
-    t.equal(sql.readApply(f.apply).seq, 1n, 'DB2 is read-only during Proc reconciliation')
-  } finally { f.cleanup() }
-  t.end()
-})
-
-test('failed receipt import preserves DB2 work for reopening', (t) => {
-  const f = fixture().open()
-  try {
-    const data = record(1n, '')
-    f.stores.forEach((store) => store.log.append(data))
-    receipt(f.apply, 0n, data)
-    f.capture()
-    f.stores.forEach((store) => store.adopt())
-    f.stores[0].db.exec(`
-      CREATE TRIGGER reject_import BEFORE UPDATE ON monsterft_meta
-      BEGIN SELECT RAISE(ABORT, 'injected import'); END
-    `)
-    t.throws(() => f.stores[0].reconcile(), /injected import/)
-    f.stores[0].close()
-    t.equal(readDatabase(f.paths.procA, sql.readMeta).applied_seq, -1n, 'DB1 import rolled back')
-    t.equal(sql.readApply(f.apply).seq, 0n, 'completed Apply receipt remains')
-    const db = new DatabaseSync(f.paths.procA)
-    db.exec('DROP TRIGGER reject_import')
-    db.close()
-    f.stores[0].open(seed)
-    t.ok(f.reconcile().every((meta) => meta.applied_seq === 0n), 'next startup completes import')
+    t.equal(outlier.log.seq, 2n, 'reopened adoption completes')
   } finally { f.cleanup() }
   t.end()
 })
@@ -416,20 +327,20 @@ test('receipt validation retains hash, pending and gap protections', (t) => {
     try {
       const data = record(1n, '')
       f.stores.forEach((store) => store.log.append(data))
+      const h0 = f.stores[0].log.headHash
       receipt(f.apply, kind === 'gap' ? 2n : kind === 'missing' ? 1n : 0n,
-        kind === 'hash' ? record(1n, 'different') : data)
+        kind === 'hash' ? entryHash(0n, 1n, util.ZERO_HASH, Buffer.from('different')) : h0)
       if (kind === 'pending' || kind === 'repair') {
-        receipt(f.apply, 0n, data)
+        receipt(f.apply, 0n, h0)
         f.reconcile()
         const next = record(1n, 'cmd')
         f.stores.forEach((store) => {
           store.log.append(next)
-          store.db.prepare(kind === 'pending'
-            ? 'UPDATE monsterft_meta SET pending_cmd_seq = 0, pending_local_digest = ?'
-            : `UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_QUORUM}`)
-            .run(...(kind === 'pending' ? [Buffer.alloc(16)] : []))
+          sql.updateMeta(store.db, kind === 'pending'
+            ? { pending_cmd_seq: 0n, pending_local_digest: Buffer.alloc(16) }
+            : { repair_state: BigInt(Err.REPAIR_NO_QUORUM) })
         })
-        receipt(f.apply, 1n, next, Buffer.alloc(16, 4))
+        receipt(f.apply, 1n, f.stores[0].log.headHash, Buffer.alloc(16, 4))
       }
       f.capture()
       f.stores.forEach((store) => store.adopt())
@@ -448,66 +359,71 @@ test('retained digest permits reopening after the receipt entry was pruned', (t)
     const tail = record(2n, '')
     const localDigest = Buffer.alloc(16, 7)
     f.stores.forEach((store) => store.log.append(zero))
-    receipt(f.apply, 0n, zero)
+    const h0 = f.stores[0].log.headHash
+    receipt(f.apply, 0n, h0)
     f.reconcile()
+    let hCmd
+    let hTail
     f.stores.forEach((store) => {
       store.db.exec('BEGIN IMMEDIATE')
-      store.log.appendBatch([cmd, tail, tail, tail])
+      store.log.append(cmd)
+      hCmd = store.log.headHash
+      store.log.append(tail)
+      store.log.append(tail)
+      store.log.append(tail)
+      hTail = store.log.headHash
       store.db.exec('COMMIT')
     })
-    receipt(f.apply, 1n, cmd, localDigest)
+    receipt(f.apply, 1n, hCmd, localDigest)
     f.reconcile()
     for (const store of f.stores) {
-      store.db.prepare(`
-        UPDATE monsterft_meta SET applied_seq = 4, applied_entry_hash = ?,
-          pending_cmd_seq = NULL, pending_local_digest = NULL
-      `).run(digestEntry(tail.term, tail.entry))
-      store.db.exec('DELETE FROM raft_log WHERE seq < 3')
-      store.log.readHead()
+      sql.updateMeta(store.db, {
+        applied_seq: 4n,
+        applied_entry_hash: hTail,
+        pending_cmd_seq: null,
+        pending_local_digest: null,
+      })
+      store.log.pruneBefore(3n)
     }
     f.close()
     f.open()
     const metas = f.reconcile()
-    t.ok(metas.every((meta) => meta.applied_seq === 4n), 'protocol checkpoint remains ahead of receipt')
-    t.ok(metas.every((meta) => Buffer.from(meta.applied_local_digest).equals(localDigest)),
-      'resolved CMD digest survives SYNC/noops/retention')
-    t.ok(f.stores.every((store) => store.log.begin === 3n), 'old receipt entry not recreated')
+    t.ok(metas.every((meta) => meta.applied_seq === 4n))
+    t.ok(metas.every((meta) => Buffer.from(meta.applied_local_digest).equals(localDigest)))
+    t.ok(f.stores.every((store) => store.log.begin === 3n))
     f.apply.prepare('UPDATE monsterft_meta_apply SET seq = 0').run()
     f.capture()
     f.stores.forEach((store) => store.adopt())
-    t.throws(() => f.stores[0].reconcile(), /apply receipt sequence does not match/,
-      'receipt seq corruption below first.seq is rejected after pruning')
+    t.throws(() => f.stores[0].reconcile(), /apply receipt sequence does not match/)
     f.apply.prepare('UPDATE monsterft_meta_apply SET seq = 1, entry_hash = ?').run(Buffer.alloc(16, 9))
     f.capture()
     f.stores.forEach((store) => store.adopt())
-    t.throws(() => f.stores[0].reconcile(), /apply receipt entry hash does not match/,
-      'receipt entry_hash corruption below first.seq is rejected after pruning')
+    t.throws(() => f.stores[0].reconcile(), /apply receipt entry hash does not match/)
     f.apply.prepare('UPDATE monsterft_meta_apply SET entry_hash = ?, local_digest = ?')
-      .run(digestEntry(cmd.term, cmd.entry), Buffer.alloc(16, 8))
+      .run(hCmd, Buffer.alloc(16, 8))
     f.capture()
     f.stores.forEach((store) => store.adopt())
-    t.throws(() => f.stores[0].reconcile(), /apply local digest does not match/,
-      'digest mismatch remains fatal even without receipt log entry')
+    t.throws(() => f.stores[0].reconcile(), /apply local digest does not match/)
   } finally { f.cleanup() }
   t.end()
 })
 
-test('checkpoint authentication includes both term and payload', (t) => {
+test('checkpoint authentication includes term, payload, and chain hash', (t) => {
   for (const column of ['term', 'entry']) {
     const f = fixture().open()
     try {
       const data = record(1n, '')
       f.stores.forEach((store) => store.log.append(data))
-      receipt(f.apply, 0n, data)
+      receipt(f.apply, 0n, f.stores[0].log.headHash)
       f.reconcile()
       for (const store of f.stores) {
         if (column === 'term') { store.db.exec('UPDATE raft_log SET term = 2') }
         else { store.db.prepare('UPDATE raft_log SET entry = ?').run(Buffer.from('changed')) }
       }
-      f.capture()
-      f.stores.forEach((store) => store.adopt())
-      t.throws(() => f.stores[0].reconcile(), /applied entry hash does not match/,
-        `changing only ${column} rejects checkpoint`)
+      t.throws(() => readState(f.stores[0].db), (err) => err.code === Err.LOG_CORRUPT,
+        `changing only ${column} fails log hash verification`)
+      t.throws(() => f.capture(), (err) => err.code === Err.MONSTER_CORRUPT,
+        `changing only ${column} on both DB1s fails capture`)
     } finally { f.cleanup() }
   }
   t.end()

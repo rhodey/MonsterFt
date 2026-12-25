@@ -1,7 +1,7 @@
 //! Offline installation and the separate notification after normal activation.
 use super::{
     pages::{
-        self, Db1Manifest, Db2Manifest, ImageInfo, PageFormat, RepairImage, RepairPage,
+        self, Db1LogWriter, Db2Manifest, ImageInfo, PageFormat, RepairImage, RepairPage,
         RepairWriter,
     },
     types::*,
@@ -432,13 +432,8 @@ impl RepairTarget {
             }
             let status: RepairStatus = decode(reply)?;
             status.session.validate(true)?;
-            validate_info(&status.db1)?;
+            status.boundary.validate()?;
             validate_info(&status.db2.info)?;
-            status
-                .boundary
-                .receipt
-                .validate()
-                .map_err(|e| e.with_code(Code::RpcIllegal))?;
             let repair_pages = self.0.borrow().prepared.settings.repair_pages;
             let group_count =
                 u64::from(status.db2.info.page_count).div_ceil(u64::from(repair_pages));
@@ -446,7 +441,6 @@ impl RepairTarget {
                 || status.session.seq != Some(status.boundary.seq)
                 || status.session.hash != Some(status.boundary.hash)
                 || status.boundary.receipt.seq < 0
-                || !status.db1.page_size.is_power_of_two()
                 || !status.db2.info.page_size.is_power_of_two()
                 || status.db2.repair_pages != repair_pages
                 || status.db2.hashes.len() as u64 != group_count
@@ -456,6 +450,35 @@ impl RepairTarget {
             self.0.borrow_mut().session = Some(status.session.clone());
             return Ok(status);
         }
+    }
+    async fn read_db1(
+        &self,
+        session: &RepairSession,
+        to_seq: i64,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<LogReply> {
+        let reply: LogReply = decode(
+            self.request(
+                &session.leader,
+                "repair_read_db1",
+                vec![
+                    ("session", value(session)?),
+                    ("toSeq", to_seq.into()),
+                    ("maxEntries", max_entries.into()),
+                    ("maxBytes", max_bytes.into()),
+                ],
+                true,
+            )
+            .await?,
+        )?;
+        if !reply.session.same_session(session) {
+            return Err(failure(
+                Code::RpcIllegal,
+                "repair DB1 log reply session mismatch",
+            ));
+        }
+        Ok(reply)
     }
     async fn read(
         &self,
@@ -507,13 +530,9 @@ impl RepairTarget {
         )?;
         self.yield_work().await?;
         let paths = storage::database_paths(&settings.database_path)?;
-        let db1format = PageFormat {
-            page_size: status.db1.page_size,
-            auto_vacuum: status.db1.auto_vacuum,
-        };
-        let mut writers = Vec::new();
-        for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c] {
-            writers.push(RepairWriter::open(path, db1format, true)?);
+        let mut writers = Vec::with_capacity(storage::ProcRole::ALL.len());
+        for role in storage::ProcRole::ALL {
+            writers.push(Db1LogWriter::open(paths.proc(role))?);
             self.yield_work().await?;
         }
         let full = inventory.as_ref().is_none_or(|old| {
@@ -529,39 +548,61 @@ impl RepairTarget {
             full,
         )?;
         self.yield_work().await?;
-        let mut complete = None;
-        let mut start = 1u64;
-        while start <= u64::from(status.db1.page_count) {
+        let mut to_seq = status.boundary.seq;
+        let mut expected_hash = status.boundary.hash;
+        loop {
             self.check()?;
-            let count = settings
-                .repair_pages
-                .min(status.db1.page_count - start as u32 + 1);
             let reply = self
-                .read(
+                .read_db1(
                     &status.session,
-                    "repair_read_db1",
-                    vec![("start", start.into()), ("count", count.into())],
-                    start as u32,
-                    count,
+                    to_seq,
+                    settings.rpc_max,
+                    settings.rpc_max_bytes,
                 )
                 .await?;
-            for writer in &mut writers {
-                for page in &reply.pages {
-                    self.check()?;
-                    writer.write(std::slice::from_ref(page))?;
+            if reply.entries.is_empty() {
+                if reply.done {
+                    break;
                 }
+                return Err(failure(
+                    Code::RpcIllegal,
+                    "DB1 logical repair slice is empty before done",
+                ));
             }
-            if reply.complete.is_some() {
-                complete = reply.complete;
+            for entry in &reply.entries {
+                if entry.seq != to_seq {
+                    return Err(failure(Code::RpcIllegal, "DB1 logical repair sequence gap"));
+                }
+                let log_row = crate::log::LogRow {
+                    seq: entry.seq,
+                    term: entry.term,
+                    prev_hash: entry.prev_hash,
+                    entry: entry.entry.clone(),
+                    entry_hash: entry.entry_hash,
+                };
+                crate::log::verify_log_row(&log_row, Some(to_seq))
+                    .map_err(|e| e.with_code(Code::RpcIllegal))?;
+                if entry.entry_hash != expected_hash {
+                    return Err(failure(
+                        Code::RpcIllegal,
+                        "DB1 logical repair hash chain mismatch",
+                    ));
+                }
+                expected_hash = entry.prev_hash;
+                to_seq -= 1;
             }
-            start += u64::from(count);
+            for writer in &mut writers {
+                self.check()?;
+                writer.write_batch(&reply.entries)?;
+            }
+            if reply.done || to_seq < 0 {
+                break;
+            }
+            self.yield_work().await?;
         }
-        let complete = complete
-            .filter(|done| done.page_count == status.db1.page_count)
-            .ok_or_else(|| failure(Code::RpcIllegal, "DB1 repair completion is illegal"))?;
         for writer in &mut writers {
             self.check()?;
-            writer.finish(complete.page_count)?;
+            writer.finish()?;
             self.yield_work().await?;
         }
         let groups: Vec<u32> = if full {
@@ -600,11 +641,6 @@ impl RepairTarget {
         self.yield_work().await?;
         pages::finalize_repair_with_election(
             &settings.database_path,
-            &Db1Manifest {
-                page_size: status.db1.page_size,
-                page_count: complete.page_count,
-                digest: complete.digest,
-            },
             &Db2Manifest {
                 page_count: status.db2.info.page_count,
                 group_pages: settings.repair_pages,
@@ -662,18 +698,15 @@ struct LocalInventory {
 }
 
 #[derive(Deserialize)]
-struct Completion {
-    #[serde(rename = "pageCount")]
-    page_count: u32,
-    #[serde(deserialize_with = "crate::binary::hash")]
-    digest: [u8; 16],
+struct LogReply {
+    session: RepairSession,
+    entries: Vec<Db1LogEntry>,
+    done: bool,
 }
 #[derive(Deserialize)]
 struct PageReply {
     session: RepairSession,
     pages: Vec<RepairPage>,
-    #[serde(default)]
-    complete: Option<Completion>,
 }
 
 pub(crate) struct RepairInstalled {

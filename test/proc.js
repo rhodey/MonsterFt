@@ -13,20 +13,15 @@ import * as Err from '../src/error.js'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
 import { pack } from 'msgpackr'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const seed = Buffer.from('10111213202122233031323340414243', 'hex')
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const malformedPayload = Buffer.from([0xdb, 0, 0, 0, 10, 65])
 
 function assertOutputAgreement(t, completions) {
   const hashes = completions[0].outputs.map(wire.checksum)
-  t.deepEqual(completions[1].outputs, hashes.map((hash) => hash.subarray(0, 8)),
-    'B supplies exactly the first eight checksum bytes for each A output')
-  t.deepEqual(completions[2].outputs, hashes.map((hash) => hash.subarray(8)),
-    'C supplies exactly the last eight checksum bytes for each A output')
-  t.deepEqual(completions[1].outputs.map((part, i) =>
-    Buffer.concat([part, completions[2].outputs[i]])), hashes,
-  'combined contributions preserve the full 128-bit checksums')
+  t.deepEqual(completions[1].outputs, hashes,
+    'B supplies the full 128-bit checksum for each A output')
 }
 
 function fixture(opts={}) {
@@ -54,7 +49,7 @@ function fixture(opts={}) {
     },
     startup(last = 'reconcile') {
       for (const type of ['hello', 'open', 'capture', 'adopt', 'reconcile']) {
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < roles.length; i++) {
           const reply = this.request(i, type === 'hello' ? { type, seed } : { type })
           if (reply?.type !== 'ack') { throw new Error(`startup ${type}: ${JSON.stringify(reply)}`) }
         }
@@ -323,7 +318,6 @@ test('Proc startup reports agree and input completion carries matched output lis
   try {
     const selections = f.replies.map((replies) => replies.find((reply) => reply.selection).selection)
     t.deepEqual(selections[1], selections[0], 'B independently selects the same state')
-    t.deepEqual(selections[2], selections[0], 'C independently selects the same state')
     const start = f.procs.map((proc, i) => f.input(i, 'start'))
     t.ok(start.every((reply) => reply.type === 'ack' && reply.tickCount === 1n))
     assertOutputAgreement(t, start)
@@ -601,6 +595,7 @@ test('Proc does not publish or report repair when its fence transaction fails', 
   try {
     for (const proc of f.procs) proc.db.exec(`
       CREATE TRIGGER fail_fence BEFORE UPDATE OF repair_state ON monsterft_meta
+      WHEN NEW.repair_state != OLD.repair_state
       BEGIN SELECT RAISE(ABORT, 'failed fence'); END
     `)
     const sent = []
@@ -608,7 +603,7 @@ test('Proc does not publish or report repair when its fence transaction fails', 
     const badFence = repairDecision(f, Err.REPAIR_NO_QUORUM)
     t.equal(badFence, undefined)
     const errs = sent.filter((reply) => reply.type === 'err')
-    t.equal(errs.length, 3)
+    t.equal(errs.length, 2)
     t.ok(errs.every((reply) => reply.code === Err.SQLITE_ERROR))
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_NONE))
     t.equal(f.state().meta.applied_seq, 1n)
@@ -906,7 +901,7 @@ test('Proc watchdog is inactive during startup and only closes on Gate silence',
 })
 
 test('Proc rejects reserved local destination names and closes repair1 on fence', (t) => {
-  for (const reserved of ['procA', 'procB', 'procC', 'apply', 'gate']) {
+  for (const reserved of ['procA', 'procB', 'apply', 'gate']) {
     t.throws(
       () => new MonsterProc('procA', 'a', ['a', 'b', reserved], () => {}, '/tmp/monsterft-reserved-test'),
       (err) => err.code === Err.ARGUMENT_ILLEGAL,

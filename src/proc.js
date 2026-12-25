@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
 import * as Err from './error.js'
 import { isCid } from './util.js'
 import * as utilm from './utilm.js'
@@ -7,6 +8,8 @@ import { Executor } from './executor.js'
 import { ProcStartup } from './startup.js'
 import * as wire from './wire.js'
 import { RepairDb1 } from './repair/repair-db1.js'
+import { Db1Scrubber } from './repair/scrub-db1.js'
+import * as sql from './utils.js'
 import { WalCheckpointer } from './wal/checkpoint.js'
 
 class MonsterProc extends EventEmitter {
@@ -23,7 +26,7 @@ class MonsterProc extends EventEmitter {
     if (!nodes.includes(id) || new Set(nodes).size < 3) {
       throw new Err.ErrorWithCode('nodes must contain at least 3 ids including its id', Err.ARGUMENT_ILLEGAL)
     }
-    if (nodes.some((node) => ['procA', 'procB', 'procC', 'apply', 'gate'].includes(node))) {
+    if (nodes.some((node) => ['procA', 'procB', 'apply', 'gate'].includes(node))) {
       throw new Err.ErrorWithCode('node ids must not name local destinations', Err.ARGUMENT_ILLEGAL)
     }
     if (typeof localSend !== 'function') {
@@ -53,6 +56,90 @@ class MonsterProc extends EventEmitter {
     this._fatalError = null
     this._checkpointer = null
     this._repair1 = new RepairDb1(this)
+    this._db1Scrubber = null
+    this._db1ScrubTimer = null
+    this._db1ScrubRunning = false
+    this._db1ScrubCmdCount = 0n
+  }
+
+  _stopDb1Scrub() {
+    clearTimeout(this._db1ScrubTimer)
+    this._db1ScrubTimer = null
+    this._db1ScrubRunning = false
+    this._db1Scrubber?.close()
+    this._db1Scrubber = null
+  }
+
+  _scheduleDb1ScrubTimer() {
+    clearTimeout(this._db1ScrubTimer)
+    this._db1ScrubTimer = null
+    const scrub = this.engine?.scrub
+    if (this._stopped || this._fenced || this.engine?.draining ||
+        this.engine?.repairState !== Err.REPAIR_NONE ||
+        !scrub || !this._db1Scrubber || scrub.intervalMs === null) { return }
+    this._db1ScrubTimer = setTimeout(() => {
+      this._db1ScrubTimer = null
+      this._scheduleDb1ScrubStep()
+    }, scrub.intervalMs)
+  }
+
+  _noteDb1ScrubCmd() {
+    const scrub = this.engine?.scrub
+    if (!scrub || scrub.intervalCmd === null || !this._db1Scrubber) { return }
+    this._db1ScrubCmdCount++
+    if (this._db1ScrubCmdCount >= scrub.intervalCmd) {
+      this._scheduleDb1ScrubStep()
+    }
+  }
+
+  _scheduleDb1ScrubStep() {
+    const scrub = this.engine?.scrub
+    if (this._stopped || this._fenced || this.engine?.draining ||
+        this.engine?.repairState !== Err.REPAIR_NONE ||
+        !scrub || !this._db1Scrubber || this._db1ScrubRunning) { return }
+    const db2Pages = Math.max(1, this.engine.scrubPageCount || 1)
+    const db2Steps = Math.max(1, Math.ceil(db2Pages / scrub.pages))
+    const db1RowCount = (this.engine.appliedSeq >= 0n && this.log.begin >= 0n &&
+        this.engine.appliedSeq >= this.log.begin)
+      ? Number(this.engine.appliedSeq - this.log.begin + 1n)
+      : 0
+    const maxRows = Math.max(1, Math.min(this.engine.opts.rpcMax, Math.ceil(db1RowCount / db2Steps)))
+    const maxBytes = Math.min(this.engine.opts.rpcMaxBytes, Math.max(256 * 1024, scrub.pages * 4096))
+    this._db1ScrubCmdCount = 0n
+    this._db1ScrubRunning = true
+    const scrubber = this._db1Scrubber
+    setImmediate(() => {
+      if (this._stopped || this._fenced || scrubber.closed || this._db1Scrubber !== scrubber) {
+        this._db1ScrubRunning = false
+        return
+      }
+      try {
+        scrubber.step({ maxRows, maxBytes })
+        this._db1ScrubRunning = false
+        this._scheduleDb1ScrubTimer()
+      } catch (err) {
+        this._db1ScrubRunning = false
+        if (this._stopped || this._fenced || scrubber.closed) { return }
+        const wrapped = Err.wrapError(err)
+        const sqlBase = wrapped.sqlCode !== null ? (wrapped.sqlCode & 0xff) : null
+        if (sqlBase === 5 || sqlBase === 6) {
+          this._scheduleDb1ScrubTimer()
+          return
+        }
+        if (wrapped.code === Err.GENERATION_DIFF) {
+          this._stopDb1Scrub()
+          return
+        }
+        if (Err.isCorruptionError(wrapped)) {
+          const repairErr = Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
+          try { fs.writeFileSync(`${this.store.paths[this.role]}.corrupt`, '') } catch { }
+          this._sendBestEffort({ type: 'db1_scrub_error', error: wire.errorToWire(repairErr) })
+          this._fatal(repairErr)
+          return
+        }
+        this._fatal(wrapped)
+      }
+    })
   }
 
   get isOpen() { return this._startup === null && !this._stopped }
@@ -123,10 +210,7 @@ class MonsterProc extends EventEmitter {
     if (this.role === 'procA') {
       this._outputs.push(payload)
     } else {
-      const checksum = wire.checksum(payload)
-      const middle = checksum.length / 2
-      this._outputs.push(this.role === 'procB'
-        ? checksum.subarray(0, middle) : checksum.subarray(middle))
+      this._outputs.push(wire.checksum(payload))
     }
   }
 
@@ -144,6 +228,7 @@ class MonsterProc extends EventEmitter {
     this._localEvents = null
     this._checkpointer?.stopSync()
     this._checkpointer = null
+    this._stopDb1Scrub()
     const failures = []
     try { this._repair1.close() } catch (err) { failures.push(Err.wrapError(err)) }
     try {
@@ -178,6 +263,8 @@ class MonsterProc extends EventEmitter {
     this.engine.tickCount = message.tickCount
     this._outputs = []
     this._localEvents = []
+    this.store.dirty = false
+    this.log.dirty = false
     this.db.exec('BEGIN IMMEDIATE')
     this.store.checkGeneration()
     let repairError = null
@@ -193,7 +280,6 @@ class MonsterProc extends EventEmitter {
         case 'apply_result': this.engine.receiveApply(parsed.applyReply); break
         case 'apply_commit_result': this.engine.receiveApplyCommit(parsed.applyReply); break
         case 'apply_rollback_result': this.engine.receiveApplyRollback(parsed.applyReply); break
-        case 'repair_db1_prepare_finish': this.engine.receiveRepairDb1PrepareFinish(message.reply); break
         case 'repair_db2_pin_result': this.engine.receiveRepairDb2PinResult(parsed.repairReply); break
         case 'repair_db2_inventory_result': this.engine.receiveRepairDb2InventoryResult(parsed.repairReply); break
         case 'repair_db2_read_result': this.engine.receiveRepairDb2ReadResult(parsed.repairReply); break
@@ -209,6 +295,11 @@ class MonsterProc extends EventEmitter {
         this.output('gate', { type: 'fence', code: error.code })
       }
     })
+    if (this.store.dirty || this.log.dirty) {
+      sql.bumpRev(this.db)
+      this.store.dirty = false
+      this.log.dirty = false
+    }
     this.db.exec('COMMIT')
     if (!this.engine.fatalError) {
       this._checkpointer?.maybeFinishReset(this.db)
@@ -229,8 +320,9 @@ class MonsterProc extends EventEmitter {
       return
     }
     if (repairError !== null) {
-      // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
+      // Remain alive for Gate's two-Proc agreement and Supervisor cleanup.
       this._fenced = true
+      this._stopDb1Scrub()
       try { this.engine.stop() } catch (err) {
         localEvents.push({ type: 'error', error: Err.wrapError(err) })
       }
@@ -243,6 +335,12 @@ class MonsterProc extends EventEmitter {
         this._checkpointer = new WalCheckpointer(this.store.paths[this.role], {
           onError: (err) => this._fatal(err),
         })
+        if (this.engine.scrub !== null && this.engine.repairState === Err.REPAIR_NONE) {
+          this._db1Scrubber = new Db1Scrubber(this.store.paths[this.role], {
+            expectedGeneration: this.store._generation,
+          })
+          this._scheduleDb1ScrubTimer()
+        }
       }
     }
     this._armWatchdog()
@@ -274,10 +372,6 @@ class MonsterProc extends EventEmitter {
         return
       }
       if (this._stopped || this._fenced) { return }
-      if (message?.type === 'repair_db1_prepare' && this.isOpen) {
-        this._repair1.prepare(message)
-        return
-      }
       const parsed = utilm.parseProcRequest(message, this.id, this.nodes)
       if (this._startup !== null) {
         this._startup.receive(parsed)

@@ -5,14 +5,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { MonsterProc } from '../src/proc.js'
-import { databasePaths, openApplyDatabase, readDatabase } from '../src/storage.js'
-import { digestEntry } from '../src/utilm.js'
+import { ProtocolStore, databasePaths, openApplyDatabase, readDatabase, readState, stateDigest } from '../src/storage.js'
+import * as sql from '../src/utils.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
-import { interceptPageWrites } from './fixtures/dbpage-fault.js'
-import { readDb1Image } from '../src/dbpage.js'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const seed = Buffer.alloc(16, 1)
 const replacementSeed = Buffer.alloc(16, 2)
 
@@ -186,16 +184,17 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
   try {
     const group = f.group().open()
     const proc = group.procs[0]
-    proc.log.append({ term: 1n, entry: Buffer.from('minority history') })
+    group.procs[1].db.exec('BEGIN IMMEDIATE')
+    group.procs[1].log.append({ term: 1n, entry: Buffer.from('winner') })
+    sql.bumpRev(group.procs[1].db)
+    group.procs[1].db.exec('COMMIT')
+    proc.log.append({ term: 2n, entry: Buffer.from('minority history') })
     group.phase('capture')
-    let writes = 0
-    const restore = interceptPageWrites((args, write) => {
-      if (++writes === 2) { throw new Error('adoption rejected') }
-      return write()
-    })
-    try { t.equal(group.request(0, 'adopt')?.type, 'err', 'failed adoption sends best-effort ERR') }
-    finally { restore() }
-    t.equal(writes, 2, 'one page is written before the injected failure')
+    proc.db.exec(`
+      CREATE TRIGGER fail_adopt BEFORE INSERT ON raft_log
+      BEGIN SELECT RAISE(ABORT, 'adoption rejected'); END
+    `)
+    t.equal(group.request(0, 'adopt')?.type, 'err', 'failed adoption sends best-effort ERR')
     t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
       'Proc reports the failure and closes its database')
     t.ok(group.events[0][0].error.message.includes('adoption rejected'))
@@ -206,78 +205,34 @@ test('Proc cleanup rolls back failed adoption and allows a replacement to finish
         'minority history', 'partial donor replacement rolls back the removed log row')
       t.equal(db.prepare('SELECT current_term FROM raft_election').get().current_term,
         0n, 'partial donor replacement rolls back the removed election row')
+      db.exec('DROP TRIGGER fail_adopt')
     } finally { db.close() }
     const replacement = f.group(replacementSeed).open()
     for (const phase of ['capture', 'adopt', 'reconcile']) { replacement.phase(phase) }
-    t.ok(replacement.procs.every((owner) => owner.log.seq === -1n),
-      'new owners adopt the majority and complete startup')
+    t.ok(replacement.procs.every((owner) => owner.log.seq === 0n),
+      'new owners adopt the rev+1 winner and complete startup')
     t.ok(replacement.events.every((events) => events.length === 0),
       'replacement startup has no diagnostic or close events')
   } finally { f.cleanup() }
   t.end()
 })
 
-test('adoption readback rejects altered pages before commit and preserves recovery', (t) => {
-  for (const table of ['raft_election', 'monsterft_meta', 'raft_log']) {
-    const f = fixture()
-    let restore = () => {}
-    try {
-      const group = f.group().open()
-      const entryHash = digestEntry(1n, Buffer.alloc(0))
-      for (const [index, proc] of group.procs.entries()) {
-        proc.log.append({ term: 1n, entry: Buffer.alloc(0) })
-        proc.log.election(index === 0 ? 7n : 5n, 'b')
-        proc.db.prepare(`UPDATE monsterft_meta SET applied_seq = 0,
-          applied_entry_hash = ?, receipt_seq = 0, receipt_entry_hash = ?,
-          applied_local_digest = ?`).run(entryHash, entryHash, Buffer.alloc(16))
-      }
-      const db2 = new DatabaseSync(f.paths.apply)
-      try {
-        db2.prepare(`UPDATE monsterft_meta_apply SET seq = 0,
-          entry_hash = ?, local_digest = ?`).run(entryHash, Buffer.alloc(16))
-      } finally { db2.close() }
-      const snapshot = () => roles.map((role) =>
-        readDatabase(f.paths[role], (db) => readDb1Image(db).digest.toString('hex')))
-      const before = snapshot()
-      const pgno = Number(group.procs[1].db.prepare(
-        'SELECT rootpage FROM sqlite_schema WHERE name = ?').get(table).rootpage)
-      let injected = false
-      group.phase('capture')
-      restore = interceptPageWrites((args, write) => {
-        const index = args.findIndex((value) => ArrayBuffer.isView(value))
-        if (!injected && Number(args[0]) === pgno && index >= 0) {
-          injected = true
-          const page = Buffer.from(args[index])
-          const pointerEnd = 8 + 2 * page.readUInt16BE(3)
-          if (page[0] !== 13 || pointerEnd >= page.readUInt16BE(5)) {
-            throw new Error('fixture must leave unused bytes in a table leaf')
-          }
-          page[pointerEnd] ^= 1
-          args[index] = page
-        }
-        return write()
-      })
-      const response = group.request(0, 'adopt')
-      t.equal(response?.type, 'err', `${table}: failed copy cannot ACK adoption`)
-      t.equal(response?.code, Err.REPAIR_CORRUPT)
-      restore()
-      t.ok(injected, 'the copied page was changed')
-      t.deepEqual(group.events[0].map(({ type }) => type), ['error', 'close'],
-        `${table}: original failure precedes owner shutdown`)
-      t.equal(group.events[0][0].error.code, Err.REPAIR_CORRUPT,
-        `${table}: structurally valid wrong page fails verification`)
-      t.deepEqual(snapshot(), before, `${table}: rollback preserves every original page image`)
-      for (const proc of group.procs) { proc.close() }
-      const replacement = f.group(replacementSeed).open()
-      for (const phase of ['capture', 'adopt', 'reconcile']) { replacement.phase(phase) }
-      const after = snapshot()
-      t.ok(after.every((digest) => digest === after[0]),
-        `${table}: reopening still adopts the original majority`)
-      t.ok(replacement.procs.every((proc) => proc.log.elec.term === 5n), 'majority election preserved')
-      t.ok(replacement.events.every((events) => events.length === 0),
-        `${table}: replacement finishes without diagnostics`)
-    } finally { restore(); f.cleanup() }
-  }
+test('adoption uses pinned donor snapshot without reading later live mutations', (t) => {
+  const f = fixture()
+  try {
+    const group = f.group().open()
+    group.procs[1].db.exec('BEGIN IMMEDIATE')
+    group.procs[1].log.append({ term: 1n, entry: Buffer.from('winner') })
+    sql.bumpRev(group.procs[1].db)
+    group.procs[1].db.exec('COMMIT')
+    const winnerDigest = readDatabase(f.paths.procB, (db) => stateDigest(readState(db)))
+    group.phase('capture')
+    // Mutating the live donor after capture must not affect the pinned snapshot.
+    group.procs[1].db.exec("UPDATE raft_log SET entry = X'ff' WHERE seq = 0")
+    t.equal(group.request(0, 'adopt')?.type, 'ack', 'adoption reads the pinned pre-mutation snapshot')
+    t.deepEqual(readDatabase(f.paths.procA, (db) => stateDigest(readState(db))), winnerDigest,
+      'installed target matches the captured snapshot')
+  } finally { f.cleanup() }
   t.end()
 })
 
@@ -329,7 +284,11 @@ test('captured donor readers are released on adoption, cancellation, failure, an
     try {
       const group = f.group().open()
       const proc = group.procs[0]
-      proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+      group.procs[1].db.exec('BEGIN IMMEDIATE')
+      group.procs[1].log.append({ term: 1n, entry: Buffer.from('winner') })
+      sql.bumpRev(group.procs[1].db)
+      group.procs[1].db.exec('COMMIT')
+      proc.log.append({ term: 2n, entry: Buffer.from('minority') })
       const readers = []
       DatabaseSync.prototype.exec = function (sql) {
         if (sql === 'BEGIN') { readers.push(this) }
@@ -352,13 +311,11 @@ test('captured donor readers are released on adoption, cancellation, failure, an
         proc.close()
         t.notOk(replacement.isOpen, 'cancellation also releases the replacement reader')
       } else if (action === 'failed adopt') {
-        let writes = 0
-        restore = interceptPageWrites((args, write) => {
-          if (++writes === 2) { throw new Error('interrupted install') }
-          return write()
-        })
+        proc.db.exec(`
+          CREATE TRIGGER fail_adopt BEFORE INSERT ON raft_log
+          BEGIN SELECT RAISE(ABORT, 'interrupted install'); END
+        `)
         t.equal(group.request(0, 'adopt')?.type, 'err', 'failed installation sends best-effort ERR')
-        t.equal(writes, 2, 'the failure follows an actual page write')
       } else {
         t.equal(group.request(0, 'adopt').type, 'ack')
         t.ok(proc.log.isOpen, 'successful adoption keeps the recipient owner open')
@@ -399,7 +356,7 @@ test('matching copies retain no donor reader after capture', (t) => {
 
 test('partial capture failures release every reader already opened', (t) => {
   // 1. Non-corruption errors (SQLITE_BUSY) abort immediately at every reader and close all opened readers.
-  for (const failAt of [1, 2, 3, 4]) {
+  for (const failAt of [1, 2, 3]) {
     const f = fixture()
     const nativeExec = DatabaseSync.prototype.exec
     try {
@@ -428,8 +385,8 @@ test('partial capture failures release every reader already opened', (t) => {
     }
   }
 
-  // 2. Corruption errors on DB2 (reader 4) or two DB1 readers close all opened readers and report REPAIR_CORRUPT.
-  for (const failingReaders of [[1, 2], [2, 3], [4]]) {
+  // 2. Corruption errors on DB2 (reader 3) or both DB1 readers close all opened readers and report REPAIR_CORRUPT.
+  for (const failingReaders of [[1, 2], [3]]) {
     const f = fixture()
     const nativeExec = DatabaseSync.prototype.exec
     try {
@@ -465,7 +422,11 @@ test('donor reader close failure does not prevent recipient owner cleanup', (t) 
   try {
     const group = f.group().open()
     const proc = group.procs[0]
-    proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+    group.procs[1].db.exec('BEGIN IMMEDIATE')
+    group.procs[1].log.append({ term: 1n, entry: Buffer.from('winner') })
+    sql.bumpRev(group.procs[1].db)
+    group.procs[1].db.exec('COMMIT')
+    proc.log.append({ term: 2n, entry: Buffer.from('minority') })
     group.phase('capture')
     donorDb = proc.store._donorSnapshot.db
     const ownerDb = proc.db
@@ -500,7 +461,11 @@ test('capture cleanup failure releases the selected donor and every remaining re
   try {
     const group = f.group().open()
     const proc = group.procs[0]
-    proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+    group.procs[1].db.exec('BEGIN IMMEDIATE')
+    group.procs[1].log.append({ term: 1n, entry: Buffer.from('winner') })
+    sql.bumpRev(group.procs[1].db)
+    group.procs[1].db.exec('COMMIT')
+    proc.log.append({ term: 2n, entry: Buffer.from('minority') })
     const failure = new Err.ErrorWithCode('unselected reader close failed', Err.SQLITE_ERROR)
     const attempts = new Map()
     DatabaseSync.prototype.exec = function (sql) {
@@ -537,7 +502,11 @@ test('failed donor cleanup cannot replace an installation failure', (t) => {
   try {
     const group = f.group().open()
     const proc = group.procs[0]
-    proc.log.append({ term: 1n, entry: Buffer.from('minority') })
+    group.procs[1].db.exec('BEGIN IMMEDIATE')
+    group.procs[1].log.append({ term: 1n, entry: Buffer.from('winner') })
+    sql.bumpRev(group.procs[1].db)
+    group.procs[1].db.exec('COMMIT')
+    proc.log.append({ term: 2n, entry: Buffer.from('minority') })
     group.phase('capture')
     donorDb = proc.store._donorSnapshot.db
     const failure = new Err.ErrorWithCode('installation failed', Err.SQLITE_ERROR)
@@ -546,11 +515,14 @@ test('failed donor cleanup cannot replace an installation failure', (t) => {
       if (this === donorDb) { attempts++; throw new Error('donor cleanup failed') }
       return nativeClose.call(this)
     }
-    restore = interceptPageWrites(() => { throw failure })
+    proc.db.exec(`
+      CREATE TRIGGER fail_adopt BEFORE INSERT ON raft_log
+      BEGIN SELECT RAISE(ABORT, 'installation failed'); END
+    `)
     const response = group.request(0, 'adopt')
     t.equal(response?.type, 'err')
     t.equal(response?.code, Err.REPAIR_CORRUPT)
-    t.equal(group.events[0][0].error, failure, 'the original installation error reaches listeners')
+    t.ok(group.events[0][0].error.message.includes('installation failed'))
     t.equal(attempts, 1, 'donor cleanup is attempted only once')
     t.notOk(proc.log.isOpen, 'owner cleanup still completes')
     t.equal(proc.store._donorSnapshot, null)

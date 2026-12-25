@@ -124,9 +124,9 @@ pub async fn setup(
             }
             children.push(child);
         }
-        let children: [ChildSpec; 4] = children
+        let children: [ChildSpec; 3] = children
             .try_into()
-            .map_err(|_| error("expected four child roles"))?;
+            .map_err(|_| error("expected three child roles"))?;
         let remote = tcp_sender.clone();
         let statistics = shared.clone();
         let send: SendFrame = Box::new(move |to, frame| {
@@ -351,7 +351,7 @@ pub async fn setup(
             Ok(())
         })
         .cleanup(move || async move {
-            // Supervisor has already waited for all four child processes to exit.
+            // Supervisor has already waited for all three child processes to exit.
             let mut failure = None;
             for pump in pumps {
                 if let Err(error) = pump.await {

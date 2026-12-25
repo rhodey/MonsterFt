@@ -10,7 +10,7 @@ import * as Err from './error.js'
 // claim makes an old child process fail with GENERATION_DIFF on its next check.
 // This guards writes even if supervision leaves an old child process running;
 
-const ROLES = ['procA', 'procB', 'procC', 'apply']
+const ROLES = ['procA', 'procB', 'apply']
 const noop = () => {}
 const closed = () => new Err.ErrorWithCode('supervisor is stopped', Err.NODE_NOT_OPEN)
 const failure = (message) => new Err.ErrorWithCode(message, Err.SUPERVISOR_ERROR)

@@ -7,7 +7,7 @@ let starting = null
 process.on('message', (message) => {
   if (message.type === 'boot') {
     // Independent processes need not have identical JavaScript stack settings.
-    Error.stackTraceLimit = { procA: 4, procB: 12, procC: 30 }[message.role]
+    Error.stackTraceLimit = { procA: 4, procB: 12 }[message.role]
     starting = setTimeout(() => {
       starting = null
       component = new MonsterProc(message.role, message.id, message.nodes,

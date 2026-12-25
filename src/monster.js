@@ -27,7 +27,7 @@ class MonsterEngine extends RaftEngine {
       if (!record) { throw failure('pending CMD entry is missing', Err.MONSTER_CORRUPT) }
       pendingEntry = utilm.decodeEntry(record.entry)
       utilm.validateCmdEntry(this, pendingEntry, meta.pending_cmd_seq)
-      pendingEntryHash = utilm.digestEntry(record.term, record.entry)
+      pendingEntryHash = record.entryHash
     }
     this.repairState = Number(meta.repair_state)
     this.pendingCommand = meta.pending_cmd_seq === null ? null : {
@@ -75,17 +75,15 @@ class MonsterEngine extends RaftEngine {
     this.executor.clear()
   }
 
-  writeOne(query, args, context) {
+  updateMeta(patch, context = 'update meta') {
     try {
-      if (this.store.db.prepare(query).run(...args).changes !== 1n) {
-        throw failure('update count not one', Err.SQLITE_ERROR)
-      }
+      sql.updateMeta(this.store.db, patch)
+      this.store.dirty = true
     } catch (err) { throw Err.wrapError(err, Err.SQLITE_ERROR, `DB1 ${context} `) }
   }
 
   advanceApplied(seq, hash) {
-    this.writeOne(`UPDATE monsterft_meta SET applied_seq = ?, applied_entry_hash = ?
-      WHERE id = 1`, [seq, hash], 'advance applied')
+    this.updateMeta({ applied_seq: seq, applied_entry_hash: hash }, 'advance applied')
     this.appliedSeq = seq
   }
 
@@ -95,11 +93,9 @@ class MonsterEngine extends RaftEngine {
     if (this.appliedSeq - this.log.begin + 1n < this.keep.trigger) { return }
     try {
       // The checkpoint and this deletion commit in the same DB1 transaction.
-      this.store.db.prepare('DELETE FROM raft_log WHERE seq < ?')
-        .run(this.appliedSeq - this.keep.target + 1n)
-      this.log.readHead()
+      this.log.pruneBefore(this.appliedSeq - this.keep.target + 1n)
     } catch (err) {
-      const code = err instanceof Err.ErrorWithCode ? err.code : Err.SQLITE_ERROR
+      const code = err instanceof Err.ErrorWithCode && err.code !== null ? err.code : Err.SQLITE_ERROR
       throw Err.wrapError(err, code, 'DB1 retention ')
     }
   }
@@ -128,7 +124,7 @@ class MonsterEngine extends RaftEngine {
 
   fenceLeader() {
     this.rollbackApply(this.pendingCommand)
-    this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
+    this.updateMeta({ repair_state: BigInt(Err.REPAIR_OUTSIDE) }, 'write repair')
     this.repairState = Err.REPAIR_OUTSIDE
     this.follower()
     this.fatal(this.repairError())
@@ -136,7 +132,7 @@ class MonsterEngine extends RaftEngine {
 
   replicationCancelled() {
     this.rollbackApply(this.pendingCommand)
-    this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_NO_REPL} WHERE id = 1`, [], 'write repair')
+    this.updateMeta({ repair_state: BigInt(Err.REPAIR_NO_REPL) }, 'write repair')
     this.repairState = Err.REPAIR_NO_REPL
     this.fatal(this.repairError())
   }
@@ -216,9 +212,17 @@ class MonsterEngine extends RaftEngine {
   }
 
   writeCommandDecision(entry, seq, hash, repair) {
-    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL, pending_local_digest = NULL,
-      applied_seq = ?, applied_entry_hash = ?, repair_state = ?
-      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair, entry.cmdSeq], 'write CMD decision')
+    const current = sql.readMetaRaw(this.store.db)
+    if (current.pending_cmd_seq !== entry.cmdSeq) {
+      throw Err.wrapError(failure('update count not one', Err.SQLITE_ERROR), Err.SQLITE_ERROR, 'DB1 write CMD decision ')
+    }
+    this.updateMeta({
+      pending_cmd_seq: null,
+      pending_local_digest: null,
+      applied_seq: seq,
+      applied_entry_hash: hash,
+      repair_state: BigInt(repair),
+    }, 'write CMD decision')
   }
 
   applySync(entry, seq, hash) {
@@ -239,8 +243,7 @@ class MonsterEngine extends RaftEngine {
       if (!record) { throw failure('pending CMD entry is missing', Err.MONSTER_CORRUPT) }
       const cmdEntry = utilm.decodeEntry(record.entry)
       utilm.validateCmdEntry(this, cmdEntry, command.cmdSeq)
-      const cmdHash = utilm.digestEntry(record.term, record.entry)
-      this.execute(record, command.cmdSeq, cmdHash, cmdEntry, true)
+      this.execute(record, command.cmdSeq, record.entryHash, cmdEntry, true)
       return false
     }
     this.writeCommandDecision(entry, seq, hash, repair)
@@ -431,7 +434,7 @@ class MonsterEngine extends RaftEngine {
       const seq = this.appliedSeq + 1n
       const record = this.entry(seq)
       if (!record) { throw failure(`apply entry ${seq} not found`, Err.MONSTER_CORRUPT) }
-      const hash = utilm.digestEntry(record.term, record.entry)
+      const hash = record.entryHash
       if (record.entry.length === 0) {
         if (seq === 0n) {
           this.execute(record, seq, hash, null)
@@ -463,14 +466,17 @@ class MonsterEngine extends RaftEngine {
 
   recordApply(receipt, outcomes) {
     sql.copyApplyInto(this.store.db, receipt)
+    this.store.dirty = true
   }
 
   recordStagedApply(receipt, outcomes) {
     sql.recordStagedApply(this.store.db, receipt)
+    this.store.dirty = true
   }
 
   recordCommitReceipt(receipt) {
     sql.commitApplyReceipt(this.store.db, receipt)
+    this.store.dirty = true
   }
 
   receiveApply(reply) {
@@ -481,7 +487,7 @@ class MonsterEngine extends RaftEngine {
     if (reply.type === 'err') {
       const error = errorFromWire(reply.error ?? reply)
       if (!pending.scrub || error.code !== Err.REPAIR_OUTSIDE) { throw error }
-      this.writeOne(`UPDATE monsterft_meta SET repair_state = ${Err.REPAIR_OUTSIDE} WHERE id = 1`, [], 'write repair')
+      this.updateMeta({ repair_state: BigInt(Err.REPAIR_OUTSIDE) }, 'write repair')
       this.repairState = Err.REPAIR_OUTSIDE
       if (this.state === LEADER) { this.follower() }
       this.fatal(error)

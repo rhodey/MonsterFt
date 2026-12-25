@@ -132,7 +132,7 @@ test('no-quorum and dissenting-leader decisions never attach a queued command', 
           'a dissenting leader publishes its fence')
         t.equal(f.rows().length, 2, 'no decision or queued CMD is appended')
         t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE))
-        t.equal(errors(f).length, 3, 'each Proc reports its own repair error')
+        t.equal(errors(f).length, 2, 'each Proc reports its own repair error')
       } else {
         t.deepEqual(types(page(decided)), ['sync'])
         t.equal(unpack(page(decided).data[0].entry).quorum, false)

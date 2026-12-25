@@ -38,16 +38,14 @@ use tokio::{
 pub enum ChildRole {
     ProcA,
     ProcB,
-    ProcC,
     Apply,
 }
 impl ChildRole {
-    pub const ALL: [Self; 4] = [Self::ProcA, Self::ProcB, Self::ProcC, Self::Apply];
+    pub const ALL: [Self; 3] = [Self::ProcA, Self::ProcB, Self::Apply];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ProcA => "procA",
             Self::ProcB => "procB",
-            Self::ProcC => "procC",
             Self::Apply => "apply",
         }
     }
@@ -130,14 +128,14 @@ type CleanupHook = Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<()>>>;
 
 pub struct Setup {
     pub gate: Gate,
-    pub children: [ChildSpec; 4],
+    pub children: [ChildSpec; 3],
     ready: Option<ReadyHook>,
     failed: Option<LocalBoxFuture<'static, Result<()>>>,
     stop: Option<Box<dyn FnOnce() -> Result<()>>>,
     cleanup: Option<CleanupHook>,
 }
 impl Setup {
-    pub fn new(gate: Gate, children: [ChildSpec; 4]) -> Self {
+    pub fn new(gate: Gate, children: [ChildSpec; 3]) -> Self {
         Self {
             gate,
             children,

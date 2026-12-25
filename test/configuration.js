@@ -59,7 +59,7 @@ test('hello supplies repair settings before database opens with the same timing 
       return replies.get(cid)
     }
     try {
-      for (const role of ['procA', 'procB', 'procC']) {
+      for (const role of ['procA', 'procB']) {
         procs.push(new MonsterProc(role, 'a', ['a', 'b', 'c'], (_, frame) => {
           const reply = decodeFrame(frame)
           replies.set(reply.cid, reply)
@@ -69,8 +69,10 @@ test('hello supplies repair settings before database opens with the same timing 
         const hello = request(proc, 'hello')
         t.equal(hello.type, 'ack')
         t.equal(hello.appendTimeout, appendTimeout, 'hello supplies the public append deadline separately')
-        t.deepEqual(hello.repair, { databasePath, repairPages, repairTimeout, rpcTimeout, retryms },
-          `${proc.role}: hello contains resolved repair settings`)
+        t.deepEqual(hello.repair, {
+          databasePath, repairPages, repairTimeout, rpcTimeout, retryms,
+          rpcMax: 1024, rpcMaxBytes: 33_554_432,
+        }, `${proc.role}: hello contains resolved repair settings`)
         t.equal(proc.db, null, 'hello does not need a database connection')
         t.equal(proc.engine, null, 'hello does not need a Raft engine')
         return hello.repair

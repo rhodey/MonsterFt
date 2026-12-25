@@ -1236,10 +1236,7 @@ fn parse_request(frame: &[u8]) -> (Option<(u64, Option<i64>)>, Result<Request>) 
     let parsed = (|| -> Result<Request> {
         if local::kind(&value)? == "execute" {
             let ApplyRequest::Execute { execute } = local::decode_value(value)? else {
-                return Err(Error::new(
-                    Code::RpcIllegal,
-                    "Apply request is not execute",
-                ));
+                return Err(Error::new(Code::RpcIllegal, "Apply request is not execute"));
             };
             execute.validate()?;
             return Ok(Request::Execute(execute));

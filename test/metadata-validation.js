@@ -45,13 +45,17 @@ test('Apply receipts require 16-byte entry hashes and local digests', (t) => {
 test('stored repair states use only the shared repair error codes or zero', (t) => {
   const f = protocol().setup()
   try {
-    const update = f.proc.db.prepare('UPDATE monsterft_meta SET repair_state = ?')
+    const update = (state) => {
+      const row = sql.readMetaRaw(f.proc.db)
+      const rowHash = sql.computeMetaHash({ ...row, repair_state: state })
+      f.proc.db.prepare('UPDATE monsterft_meta SET repair_state = ?, row_hash = ?').run(state, rowHash)
+    }
     for (const state of [0n, 10_019n, 10_020n, 10_021n]) {
-      update.run(state)
+      update(state)
       t.equal(sql.readMeta(f.proc.db).repair_state, state, `${state}: accepted by SQLite and metadata validation`)
     }
     for (const state of [-1n, 1n, 2n, 3n, 5000n, 10_018n, 10_022n]) {
-      t.throws(() => update.run(state), /CHECK constraint failed/, `${state}: rejected by SQLite`)
+      t.throws(() => update(state), /CHECK constraint failed/, `${state}: rejected by SQLite`)
     }
   } finally { f.close() }
   t.end()
@@ -174,7 +178,7 @@ test('runtime receipt copy failures preserve completed setup and CMD for restart
         t.equal(sql.readApply(f.db2).seq, setup ? seq : 0n,
           setup ? 'completed setup receipt survives failed import' : 'staged CMD has not committed DB2 yet')
         f.stop()
-        for (const role of ['procA', 'procB', 'procC']) edit(f.paths[role], (db) => db.exec('DROP TRIGGER fail_import'))
+        for (const role of ['procA', 'procB']) edit(f.paths[role], (db) => db.exec('DROP TRIGGER fail_import'))
         f.reopen()
         t.equal(f.proc.engine.appliedSeq, setup ? seq : -1n + 1n)
         t.equal(f.proc.engine.pendingApply, null, 'reconciliation does not request execution again')
@@ -204,9 +208,8 @@ test('failed checkpoint and repair updates cannot publish a decision or clear pe
         }))
         const seq = stage === 'noop' ? 1n : 2n
         const result = f.rpc(append({ seqP: seq - 1n, termP: 1n, data: [data], commitSeq: seq }))
-        const finalResult = stage === 'sync'
-          ? f.completeCommit(messages(result, 'commit', 'apply')[0])
-          : result
+        const commit = stage === 'sync' ? messages(result, 'commit', 'apply')[0] : undefined
+        const finalResult = commit ? f.completeCommit(commit) : result
         t.equal(finalResult, undefined, `${stage}: failed input has no output`)
         t.deepEqual(f.state().meta, before, 'checkpoint, pending state and fence are atomic')
         t.equal(f.diagnostics.find(({ type }) => type === 'error').error.code, Err.SQLITE_ERROR)

@@ -738,11 +738,10 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
         );
         let out = status(&mut f);
         if agrees {
-            // a/b/d have established the DB2 vote. This controlled fixture leaves
-            // asynchronous DB1 preparation outstanding, so status remains pending.
-            assert_eq!(
-                rpc::field(&named(&out, "e", "ack")[0], "pending").and_then(Value::as_bool),
-                Some(true)
+            // a/b/d have established the DB2 vote and DB1 needs no async prepare step.
+            assert!(
+                rpc::field(&named(&out, "e", "ack")[0], "session").is_some()
+                    && rpc::field(&named(&out, "e", "ack")[0], "pending").is_none()
             );
         } else {
             assert_eq!(error(&out, "e").code, Some(Code::RepairFailed));
@@ -753,13 +752,12 @@ fn late_fifth_member_can_replace_failed_voter_without_fixed_quorum_membership() 
 #[test]
 fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repeats() {
     use monsterft::{
-        dbpage::{read_db1_image, write_db1_image},
         protocol::State,
         repair::types::PinInfo,
         rpc::RpcEnvelope,
         storage::{self, ProcRole},
     };
-    use rusqlite::{Connection, config::DbConfig};
+    use rusqlite::Connection;
 
     fn output_rpc(outputs: &Outputs, to: &str, kind: &str) -> Rpc {
         rmpv::ext::from_value::<RpcEnvelope>(named(outputs, to, kind).remove(0))
@@ -800,22 +798,15 @@ fn successive_donor_db1_replacements_do_not_revive_delayed_grants_when_term_repe
     fn replace(target: &mut Protocol, donor: &Protocol) {
         let source = donor.db(ProcRole::A);
         source.execute_batch("BEGIN").unwrap();
-        let image = read_db1_image(&source, "main").unwrap();
+        let digest = storage::state_digest(&storage::read_state(&source).unwrap()).unwrap();
         let paths = storage::database_paths(&target.base).unwrap();
         for role in ProcRole::ALL {
-            let installer = Connection::open_in_memory().unwrap();
-            installer
-                .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+            let db = Connection::open(paths.proc(role)).unwrap();
+            db.execute_batch("PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
                 .unwrap();
-            installer
-                .execute("ATTACH ? AS repair", [paths.proc(role).to_str().unwrap()])
-                .unwrap();
-            installer
-                .execute_batch("PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE")
-                .unwrap();
-            write_db1_image(&installer, &source, &image, "repair").unwrap();
-            installer.execute_batch("COMMIT").unwrap();
-            installer.close().unwrap();
+            storage::copy_db1_into(&db, &source, &digest).unwrap();
+            db.execute_batch("COMMIT").unwrap();
+            db.close().unwrap();
         }
         source.execute_batch("ROLLBACK").unwrap();
         target.reopen();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit macOS/Linux fault smoke for the four-child example2 deployment.
+"""Explicit macOS/Linux fault smoke for the three-child example2 deployment.
 
     python3 test/supervised_fault_smoke.py
     python3 test/supervised_fault_smoke.py --no-build --artifacts /tmp/mft-smoke
@@ -22,7 +22,7 @@ import tempfile
 import time
 import traceback
 
-ROLES = ("procA", "procB", "procC", "apply")
+ROLES = ("procA", "procB", "apply")
 
 
 def free_port_range():
@@ -141,11 +141,11 @@ class Smoke:
             current = self.children(node)
             if current != candidate:
                 candidate, since = current, time.monotonic()
-            return current if len(current) == 4 and time.monotonic() - since > .8 else None
+            return current if len(current) == 3 and time.monotonic() - since > .8 else None
 
         # Do not inspect retained databases while initial generation claims and
         # journal-mode configuration may still require SQLite's opening locks.
-        children = self.wait(f"node {node}: four stable owners", check)
+        children = self.wait(f"node {node}: three stable owners", check)
         self.wait(f"node {node}: initialized receipt", lambda: self.state(node))
         self.record("owners_ready", node=node, children=children, state=self.state(node))
         return children
@@ -163,7 +163,7 @@ class Smoke:
             if not alive and not reaped:
                 reaped = True
                 self.record("old_owners_reaped", node=node, pids=list(previous.values()))
-            return current if len(current) == 4 and not alive else None
+            return current if len(current) == 3 and not alive else None
 
         current = self.wait(f"node {node}: replacement", check)
         self.record("replacement_started", node=node, children=current)
@@ -235,8 +235,8 @@ class Smoke:
                    for node, s in after.items()), after
         def copies_agree(node):
             query = "SELECT applied_seq,hex(applied_entry_hash),repair_state,pending_cmd_seq,hex(applied_local_digest) FROM monsterft_meta"
-            copies = [self.query(node, suffix, query) for suffix in ("1a", "1b", "1c")]
-            return copies[0] == copies[1] == copies[2]
+            copies = [self.query(node, suffix, query) for suffix in ("1a", "1b")]
+            return copies[0] == copies[1]
 
         for node in ("2", "3"):
             self.wait(f"node {node}: committed DB1 agreement", lambda: copies_agree(node))

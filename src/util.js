@@ -6,6 +6,7 @@ import * as Err from './error.js'
 
 const { XXHash128 } = xxhash
 const HASH_BYTES = 16
+const ZERO_HASH = Buffer.alloc(HASH_BYTES)
 const MAX_INT = 9_223_372_036_854_775_807n
 const MAX_UINT64 = 18_446_744_073_709_551_615n
 
@@ -45,8 +46,17 @@ const schemas = {
 const logRecordSchema = z.looseObject({ term: schemas.term, entry: schemas.bytes })
 const logSchemas = {
   record: logRecordSchema,
-  row: logRecordSchema.extend({ seq: schemas.nonnegativeSeq }),
+  row: logRecordSchema.extend({
+    seq: schemas.nonnegativeSeq,
+    prev_hash: schemas.digest,
+    entry_hash: schemas.digest,
+  }),
   election: z.looseObject({ term: schemas.term, votedFor: schemas.id.nullable() }),
+  electionRow: z.looseObject({
+    current_term: schemas.term,
+    voted_for: schemas.id.nullable(),
+    row_hash: schemas.digest,
+  }),
 }
 
 const ack_err = z.looseObject({
@@ -151,6 +161,7 @@ const deleteSQLiteFiles = (databasePath) => {
     `${databasePath}-journal`,
     `${databasePath}-wal`,
     `${databasePath}-shm`,
+    `${databasePath}.corrupt`,
   ]
   try {
     for (const file of files) {
@@ -211,7 +222,7 @@ export {
   isRpc,
   schemas, logSchemas, raftSchemas, validate,
   normalizeRaftOptions, raftRetryMs, raftRpcTimeout,
-  HASH_BYTES, hash, hashParts,
+  HASH_BYTES, ZERO_HASH, hash, hashParts,
   oneShot, envFlag, envPositiveInt,
   createSQLiteDirectory,
   deleteSQLiteFiles,

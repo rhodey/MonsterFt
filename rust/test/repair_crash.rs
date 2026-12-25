@@ -41,18 +41,16 @@ fn seed(directory: &Path) {
         .unwrap();
     db.execute("INSERT INTO items VALUES(1,?)", [vec![42; 100 * 1024]])
         .unwrap();
+    let zero_hash = monsterft::log::entry_hash(0, 1, &monsterft::log::ZERO_HASH, &[]);
     db.execute(
         "UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?",
-        params![
-            storage::digest_entry(1, &[]).as_slice(),
-            [0u8; 16].as_slice()
-        ],
+        params![zero_hash.as_slice(), [0u8; 16].as_slice()],
     )
     .unwrap();
     db.execute_batch("COMMIT").unwrap();
     drop(db);
     let entry = b"repair boundary".to_vec();
-    let hash = storage::digest_entry(1, &entry);
+    let hash = monsterft::log::entry_hash(1, 1, &zero_hash, &entry);
     let mut log = SqliteLog::new(directory.join("donor-db1"), 2).unwrap();
     log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
     log.append(
@@ -65,40 +63,35 @@ fn seed(directory: &Path) {
     .unwrap();
     log.append(&LogEntry { term: 1, entry }, None).unwrap();
     log.election(1, Some("leader".into())).unwrap();
-    log.db()
-        .unwrap()
-        .execute(
-            "UPDATE monsterft_meta SET applied_seq=1,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?",
-            params![
-                hash.as_slice(),
-                storage::digest_entry(1, &[]).as_slice(),
-                [0u8; 16].as_slice()
-            ],
-        )
-        .unwrap();
+    storage::update_meta(log.db().unwrap(), |row| {
+        row.applied_seq = 1;
+        row.applied_entry_hash = Some(hash);
+        row.receipt_seq = 0;
+        row.receipt_entry_hash = Some(zero_hash);
+        row.applied_local_digest = Some([0u8; 16]);
+        Ok(())
+    })
+    .unwrap();
     log.close().unwrap();
 }
 struct Donation {
-    db1: RepairImage,
+    db1_path: std::path::PathBuf,
     db2: RepairImage,
-    one: Db1Manifest,
     two: Db2Manifest,
     boundary: RepairBoundary,
 }
 impl Donation {
     async fn open(directory: &Path) -> Self {
-        let db1 = RepairImage::pin(directory.join("donor-db1"), false).unwrap();
+        let db1_path = directory.join("donor-db1");
         let db2 = RepairImage::pin(directory.join("donor-db2"), true).unwrap();
         let inventory = db2.inventory(8, &active).await.unwrap();
+        let zero_hash = monsterft::log::entry_hash(0, 1, &monsterft::log::ZERO_HASH, &[]);
         let boundary = RepairBoundary {
+            term: 1,
             seq: 1,
-            hash: storage::digest_entry(1, b"repair boundary"),
+            hash: monsterft::log::entry_hash(1, 1, &zero_hash, b"repair boundary"),
             receipt: db2.with_db(storage::read_apply).unwrap(),
-        };
-        let one = Db1Manifest {
-            page_size: db1.info().page_size,
-            page_count: db1.info().page_count,
-            digest: db1_digest(&db1, &active).await.unwrap(),
+            scrub_meta: None,
         };
         let two = Db2Manifest {
             page_count: inventory.page_count,
@@ -106,9 +99,8 @@ impl Donation {
             hashes: inventory.hashes,
         };
         Self {
-            db1,
+            db1_path,
             db2,
-            one,
             two,
             boundary,
         }
@@ -117,17 +109,34 @@ impl Donation {
         let paths = storage::database_paths(base).unwrap();
         write_repair_marker(base, &"installation in progress").unwrap();
         signal("marker");
+        let rows: Vec<monsterft::repair::types::Db1LogEntry> =
+            storage::read_database(&self.db1_path, |db| {
+                let mut stmt = db.prepare(
+                    "SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log ORDER BY seq DESC",
+                )?;
+                let list = stmt
+                    .query_map([], monsterft::log::stored_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list
+                    .into_iter()
+                    .map(|r| monsterft::repair::types::Db1LogEntry {
+                        seq: r.seq,
+                        term: r.term,
+                        prev_hash: r.prev_hash,
+                        entry: r.entry,
+                        entry_hash: r.entry_hash,
+                    })
+                    .collect())
+            })
+            .unwrap();
         for (index, role) in ProcRole::ALL.into_iter().enumerate() {
-            let mut writer =
-                RepairWriter::open(paths.proc(role), self.db1.info().format(), true).unwrap();
-            writer
-                .write(&self.db1.pages(1, self.one.page_count).unwrap())
-                .unwrap();
+            let mut writer = Db1LogWriter::open(paths.proc(role)).unwrap();
+            writer.write_batch(&rows).unwrap();
             if index == 0 {
                 signal("db1_a_uncommitted");
             }
-            writer.finish(self.one.page_count).unwrap();
-            signal(["db1_a_commit", "db1_b_commit", "db1_c_commit"][index]);
+            writer.finish().unwrap();
+            signal(["db1_a_commit", "db1_b_commit"][index]);
         }
         let mut writer = RepairWriter::open(&paths.apply, self.db2.info().format(), true).unwrap();
         let mut start = 1;
@@ -144,18 +153,17 @@ impl Donation {
         let check = || {
             if phase.starts_with("generation_") {
                 let a = generation(&paths.proc_a, "monsterft_meta");
-                if a != [1; 16] {
-                    if generation(&paths.proc_b, "monsterft_meta") == [1; 16] {
-                        signal("generation_a");
-                    }
-                    if generation(&paths.apply, "monsterft_generation") == a {
-                        signal("generation_all");
-                    }
+                let b = generation(&paths.proc_b, "monsterft_meta");
+                if a != b {
+                    signal("generation_a");
+                }
+                if a == b && generation(&paths.apply, "monsterft_generation") == a {
+                    signal("generation_all");
                 }
             }
             Ok(())
         };
-        finalize_repair(base, &self.one, &self.two, &self.boundary, &check)
+        finalize_repair(base, &self.two, &self.boundary, &check)
             .await
             .unwrap();
         signal("validated");
@@ -248,7 +256,6 @@ fn killed_processes_leave_a_marker_until_the_complete_pair_is_validated() {
         "db1_a_uncommitted",
         "db1_a_commit",
         "db1_b_commit",
-        "db1_c_commit",
         "db2_uncommitted",
         "db2_commit",
         "generation_a",
@@ -309,13 +316,30 @@ async fn a_checksummed_bad_page_commits_then_fails_final_install_validation() {
     let base = directory.path().join("target");
     let paths = storage::database_paths(&base).unwrap();
     write_repair_marker(&base, &"installation in progress").unwrap();
+    let rows: Vec<monsterft::repair::types::Db1LogEntry> =
+        storage::read_database(&donation.db1_path, |db| {
+            let mut stmt = db.prepare(
+                "SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log ORDER BY seq DESC",
+            )?;
+            let list = stmt
+                .query_map([], monsterft::log::stored_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(list
+                .into_iter()
+                .map(|r| monsterft::repair::types::Db1LogEntry {
+                    seq: r.seq,
+                    term: r.term,
+                    prev_hash: r.prev_hash,
+                    entry: r.entry,
+                    entry_hash: r.entry_hash,
+                })
+                .collect())
+        })
+        .unwrap();
     for role in ProcRole::ALL {
-        let mut writer =
-            RepairWriter::open(paths.proc(role), donation.db1.info().format(), true).unwrap();
-        writer
-            .write(&donation.db1.pages(1, donation.one.page_count).unwrap())
-            .unwrap();
-        writer.finish(donation.one.page_count).unwrap();
+        let mut writer = Db1LogWriter::open(paths.proc(role)).unwrap();
+        writer.write_batch(&rows).unwrap();
+        writer.finish().unwrap();
     }
     let mut writer = RepairWriter::open(&paths.apply, donation.db2.info().format(), true).unwrap();
     let mut changed = false;
@@ -346,15 +370,9 @@ async fn a_checksummed_bad_page_commits_then_fails_final_install_validation() {
     assert!(changed);
     writer.finish(donation.two.page_count).unwrap();
     assert_integrity(&Connection::open(&paths.apply).unwrap());
-    let error = finalize_repair(
-        &base,
-        &donation.one,
-        &donation.two,
-        &donation.boundary,
-        &active,
-    )
-    .await
-    .unwrap_err();
+    let error = finalize_repair(&base, &donation.two, &donation.boundary, &active)
+        .await
+        .unwrap_err();
     assert_eq!(error.code, Some(Code::RepairFailed));
     assert_eq!(
         error.message,

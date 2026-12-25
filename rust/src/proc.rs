@@ -1,4 +1,4 @@
-//! One of the three independent protocol owners. No output escapes an uncommitted input.
+//! One of the two independent protocol owners. No output escapes an uncommitted input.
 use crate::{
     Value,
     diagnostics::{Diagnostics, StopHandle, panic_error},
@@ -7,15 +7,14 @@ use crate::{
     executor::Executor,
     local::{self, Input, LocalReply, OrderedInput, Received, SendFrame, StartupRequest},
     protocol,
-    repair::{RepairTask, db1::RepairDb1, types::RepairIdentity},
+    repair::{RepairTask, db1::RepairDb1, scrub_db1::Db1Scrubber},
     rpc::{Diagnostic, GateNotice, Output, OutputMessage},
     startup::{Startup, StartupAction},
-    storage::{ProcRole, ProtocolStore},
+    storage::{self, ProcRole, ProtocolStore, REPAIR_NONE},
     wal::{self, WalCheckpointer},
     wire,
 };
 use bytes::Bytes;
-use futures_util::future::LocalBoxFuture;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -58,7 +57,10 @@ pub struct Proc {
     close_error: Option<Error>,
     fatal_error: Option<Error>,
     repair1: RepairDb1,
-    preparation: Option<(RepairIdentity, LocalBoxFuture<'static, bool>)>,
+    db1_scrubber: Option<Db1Scrubber>,
+    db1_scrub_timer: Option<tokio::time::Instant>,
+    db1_scrub_pending: bool,
+    db1_scrub_cmd_count: u64,
     checkpointer: Option<WalCheckpointer>,
     checkpoint_failed: Option<tokio::sync::oneshot::Receiver<Error>>,
 }
@@ -119,10 +121,128 @@ impl Proc {
             close_error: None,
             fatal_error: None,
             repair1,
-            preparation: None,
+            db1_scrubber: None,
+            db1_scrub_timer: None,
+            db1_scrub_pending: false,
+            db1_scrub_cmd_count: 0,
             checkpointer: None,
             checkpoint_failed: None,
         })
+    }
+
+    fn stop_db1_scrub(&mut self) {
+        self.db1_scrub_timer = None;
+        self.db1_scrub_pending = false;
+        if let Some(mut scrubber) = self.db1_scrubber.take() {
+            scrubber.close();
+        }
+    }
+
+    fn schedule_db1_scrub_timer(&mut self) {
+        self.db1_scrub_timer = None;
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        if self.stopped
+            || self.fenced
+            || engine.draining
+            || engine.repair_state != REPAIR_NONE
+            || self.db1_scrubber.is_none()
+        {
+            return;
+        }
+        if let Some(scrub) = engine.opts.scrub
+            && scrub.interval_ms > 0
+        {
+            self.db1_scrub_timer =
+                Some(tokio::time::Instant::now() + Duration::from_millis(scrub.interval_ms));
+        }
+    }
+
+    fn note_db1_scrub_cmds(&mut self, count: u64) {
+        if count == 0 || self.db1_scrubber.is_none() {
+            return;
+        }
+        let Some(scrub) = self.engine.as_ref().and_then(|e| e.opts.scrub) else {
+            return;
+        };
+        if scrub.interval_cmd == 0 {
+            return;
+        }
+        self.db1_scrub_cmd_count = self.db1_scrub_cmd_count.saturating_add(count);
+        if self.db1_scrub_cmd_count >= scrub.interval_cmd {
+            self.db1_scrub_pending = true;
+        }
+    }
+
+    fn run_db1_scrub_step(&mut self) {
+        self.db1_scrub_pending = false;
+        self.db1_scrub_timer = None;
+        let Some(engine) = &self.engine else {
+            return;
+        };
+        if self.stopped || self.fenced || engine.draining || engine.repair_state != REPAIR_NONE {
+            return;
+        }
+        let Some(scrub) = engine.opts.scrub else {
+            return;
+        };
+        let db2_pages = engine.scrub_page_count.max(1) as u64;
+        let db2_steps = db2_pages.div_ceil(u64::from(scrub.pages)).max(1);
+        let db1_row_count = if engine.applied_seq >= 0
+            && self.store.log.begin >= 0
+            && engine.applied_seq >= self.store.log.begin
+        {
+            (engine.applied_seq - self.store.log.begin + 1) as u64
+        } else {
+            0
+        };
+        let max_rows = (db1_row_count.div_ceil(db2_steps) as usize).clamp(1, engine.opts.rpc_max);
+        let max_bytes = ((scrub.pages as usize).saturating_mul(4096).max(256 * 1024))
+            .min(engine.opts.rpc_max_bytes);
+        self.db1_scrub_cmd_count = 0;
+
+        let Some(scrubber) = self.db1_scrubber.as_mut() else {
+            return;
+        };
+        match scrubber.step(max_rows, max_bytes) {
+            Ok(_) => self.schedule_db1_scrub_timer(),
+            Err(err) => {
+                if self.stopped || self.fenced {
+                    return;
+                }
+                let sql_base = err.sql_code.map(|c| c & 0xff);
+                if matches!(sql_base, Some(5 | 6)) {
+                    self.schedule_db1_scrub_timer();
+                    return;
+                }
+                if err.code == Some(Code::GenerationDiff) {
+                    self.stop_db1_scrub();
+                    return;
+                }
+                if err.is_corruption() {
+                    let repair_err = err.with_code(Code::RepairCorrupt).without_stack();
+                    let hint = storage::corrupt_hint_path(self.store.paths.proc(self.role));
+                    let _ = std::fs::write(hint, []);
+                    let notice = Value::Map(vec![
+                        ("type".into(), "db1_scrub_error".into()),
+                        (
+                            "error".into(),
+                            wire::decode_payload(
+                                &wire::encode_payload(&repair_err).unwrap_or_default(),
+                            )
+                            .unwrap_or(Value::Nil),
+                        ),
+                    ]);
+                    if let Ok(frame) = wire::encode_frame(&notice) {
+                        let _ = (self.local_send)("gate", frame);
+                    }
+                    self.fatal(repair_err);
+                    return;
+                }
+                self.fatal(err);
+            }
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -156,7 +276,7 @@ impl Proc {
             engine.stop();
         }
         self.executor.clear();
-        self.preparation = None;
+        self.stop_db1_scrub();
         self.checkpoint_failed = None;
         if let Some(mut checkpointer) = self.checkpointer.take() {
             checkpointer.close();
@@ -566,18 +686,34 @@ impl Proc {
                 let payload = wire::encode_payload(output)?;
                 Ok(match self.role {
                     ProcRole::A => payload.into(),
-                    ProcRole::B => Bytes::copy_from_slice(&wire::checksum(&payload)[..8]),
-                    ProcRole::C => Bytes::copy_from_slice(&wire::checksum(&payload)[8..]),
+                    ProcRole::B => Bytes::copy_from_slice(&wire::checksum(&payload)),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if self.store.dirty || self.store.log.dirty {
+            self.store.bump_rev()?;
+        }
         self.store.db()?.prepare_cached("COMMIT")?.execute([])?;
         if fatal_error.is_none()
             && let Some(checkpointer) = &self.checkpointer
         {
             checkpointer.maybe_finish_reset(self.store.db()?)?;
         }
-        self.engine.as_mut().unwrap().after_commit(&self.repair1)?;
+        let generation = self.store.generation();
+        self.engine
+            .as_mut()
+            .unwrap()
+            .after_commit(&self.repair1, generation.as_ref())?;
+        let scrub_cmds = std::mem::take(&mut self.engine.as_mut().unwrap().db1_scrub_cmd_events);
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.draining || e.repair_state != REPAIR_NONE)
+        {
+            self.stop_db1_scrub();
+        } else {
+            self.note_db1_scrub_cmds(scrub_cmds);
+        }
         if let Some(error) = fatal_error {
             if repair_code.is_none() {
                 let error = if error.is_corruption() {
@@ -593,13 +729,13 @@ impl Proc {
                 self.fatal_with_reply(error, reply);
                 return Ok(());
             }
-            // Remain alive for Gate's three-Proc agreement and Supervisor cleanup.
+            // Remain alive for Gate's two-Proc agreement and Supervisor cleanup.
             self.fenced = true;
+            self.stop_db1_scrub();
             self.engine.as_mut().unwrap().stop();
             if let Err(close_error) = self.repair1.close() {
                 diagnostics.push(Diagnostic::Error(close_error));
             }
-            self.preparation = None;
             self.executor.clear();
             diagnostics.push(Diagnostic::Error(error));
         }
@@ -610,6 +746,13 @@ impl Proc {
                     WalCheckpointer::start(self.store.paths.proc(self.role), None)?;
                 self.checkpointer = Some(checkpointer);
                 self.checkpoint_failed = Some(checkpoint_failed);
+                if self.engine.as_ref().is_some_and(|e| e.opts.scrub.is_some()) {
+                    self.db1_scrubber = Some(Db1Scrubber::new(
+                        self.store.paths.proc(self.role),
+                        self.store.generation(),
+                    ));
+                    self.schedule_db1_scrub_timer();
+                }
             }
         }
         self.watchdog = Some(tokio::time::Instant::now() + self.options.local_timeout);
@@ -691,18 +834,6 @@ impl Proc {
             if self.fenced {
                 return Ok(());
             }
-            if kind == "repair_db1_prepare" && self.is_open() {
-                let identity: RepairIdentity = local::decode_value(value)?;
-                if identity.cid < 1 {
-                    return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
-                }
-                identity.session.validate(true)?;
-                let work = self.repair1.prepare(&identity.session);
-                let cid = identity.cid;
-                self.preparation = Some((identity, work));
-                self.send_reply(LocalReply::ack(cid));
-                return Ok(());
-            }
             self.input(local::decode_value(value)?)
         }));
         match processed {
@@ -748,7 +879,14 @@ impl Proc {
     pub async fn run(mut self, mut received: tokio::sync::mpsc::Receiver<Received>) -> Result<()> {
         let stop = self.stop.clone();
         loop {
+            if self.db1_scrub_pending && !self.stopped && !self.fenced {
+                self.run_db1_scrub_step();
+                if self.stopped {
+                    break;
+                }
+            }
             let deadline = self.watchdog;
+            let scrub_deadline = self.db1_scrub_timer;
             tokio::select! {
                 _=stop.stopped()=>{self.close()?;break;},
                 failed=async {
@@ -768,18 +906,9 @@ impl Proc {
                     None=>{self.close()?;break;},
                 },
                 _=async {match deadline {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>self.check_watchdog(tokio::time::Instant::now()),
-                ready=async {match &mut self.preparation {Some((_, work))=>work.await,None=>std::future::pending().await}}=>{
-                    let (identity, _) = self.preparation.take().expect("preparation completed");
-                    if ready {
-                        let message = Value::Map(vec![
-                            ("type".into(), "repair_db1_prepare_result".into()),
-                            ("cid".into(), identity.cid.into()),
-                            ("session".into(), wire::decode_payload(&wire::encode_payload(&identity.session)?)?),
-                        ]);
-                        if let Err(error) = wire::encode_frame(&message).and_then(|frame| (self.local_send)("gate", frame)) {
-                            self.fatal(error.with_code(Code::SendError));
-                        }
-                    }
+                _=async {match scrub_deadline {Some(deadline)=>tokio::time::sleep_until(deadline).await,None=>std::future::pending().await}}=>{
+                    self.db1_scrub_timer = None;
+                    self.run_db1_scrub_step();
                 },
             }
             if self.stopped {

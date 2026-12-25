@@ -2,7 +2,7 @@ import type { Buffer } from 'node:buffer'
 import type { ErrorWithCode } from './error.js'
 
 export type MaybePromise<T> = T | PromiseLike<T>
-export type ProcRole = 'procA' | 'procB' | 'procC'
+export type ProcRole = 'procA' | 'procB'
 export type LocalComponent = ProcRole | 'apply'
 
 /** Fulfilled return values are ignored; throws and promise rejections report failure. */

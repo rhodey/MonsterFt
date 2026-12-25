@@ -23,14 +23,14 @@ fn options() -> Options {
 #[test]
 fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> Result<()> {
     for (rows, code, message) in [
-        ("", Code::MonsterCorrupt, "applied entry is missing"),
+        (None, Code::MonsterCorrupt, "applied entry is missing"),
         (
-            "INSERT INTO raft_log VALUES(2,1,x'')",
+            Some((2, 1, monsterft::log::ZERO_HASH, vec![])),
             Code::MonsterCorrupt,
             "pending CMD entry is missing",
         ),
         (
-            "INSERT INTO raft_log VALUES(2,-1,x'')",
+            Some((2, -1, monsterft::log::ZERO_HASH, vec![])),
             Code::LogCorrupt,
             "stored log term must be >= 0",
         ),
@@ -38,12 +38,29 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         let dir = tempfile::tempdir()?;
         let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
         store.open(&[1; 16])?;
-        store.db()?.execute_batch(
-            "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
-                receipt_seq=1, receipt_entry_hash=zeroblob(16),
-                applied_local_digest=zeroblob(16), pending_cmd_seq=1, pending_local_digest=zeroblob(16)",
-        )?;
-        store.db()?.execute_batch(rows)?;
+        store.update_meta(|row| {
+            row.applied_seq = 2;
+            row.applied_entry_hash = Some([0; 16]);
+            row.receipt_seq = 1;
+            row.receipt_entry_hash = Some([0; 16]);
+            row.applied_local_digest = Some([0; 16]);
+            row.pending_cmd_seq = Some(1);
+            row.pending_local_digest = Some([0; 16]);
+            Ok(())
+        })?;
+        if let Some((seq, term, prev_hash, entry)) = rows {
+            let entry_hash = monsterft::log::entry_hash(seq, term, &prev_hash, &entry);
+            store.db()?.execute(
+                "INSERT INTO raft_log(seq,term,prev_hash,entry,entry_hash) VALUES(?,?,?,?,?)",
+                rusqlite::params![
+                    seq,
+                    term,
+                    prev_hash.as_slice(),
+                    entry.as_slice(),
+                    entry_hash.as_slice()
+                ],
+            )?;
+        }
         let error = Engine::new(
             "a".into(),
             vec!["a".into(), "b".into(), "c".into()],
@@ -80,17 +97,31 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         let dir = tempfile::tempdir()?;
         let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
         store.open(&[1; 16])?;
-        store.db()?.execute_batch(
-            "UPDATE monsterft_meta SET applied_seq=2, applied_entry_hash=zeroblob(16),
-                receipt_seq=1, receipt_entry_hash=zeroblob(16),
-                applied_local_digest=zeroblob(16), pending_cmd_seq=1,
-                pending_local_digest=zeroblob(16);
-             INSERT INTO raft_log VALUES(2,1,x'')",
+        store.update_meta(|row| {
+            row.applied_seq = 2;
+            row.applied_entry_hash = Some([0; 16]);
+            row.receipt_seq = 1;
+            row.receipt_entry_hash = Some([0; 16]);
+            row.applied_local_digest = Some([0; 16]);
+            row.pending_cmd_seq = Some(1);
+            row.pending_local_digest = Some([0; 16]);
+            Ok(())
+        })?;
+        let h2 = monsterft::log::entry_hash(2, 1, &monsterft::log::ZERO_HASH, &[]);
+        store.db()?.execute(
+            "INSERT INTO raft_log(seq,term,prev_hash,entry,entry_hash) VALUES(2,1,?,x'',?)",
+            rusqlite::params![monsterft::log::ZERO_HASH.as_slice(), h2.as_slice()],
         )?;
         let bytes = wire::encode_payload(&entry)?;
-        store
-            .db()?
-            .execute("INSERT INTO raft_log VALUES(1,1,?1)", [bytes.as_slice()])?;
+        let h1 = monsterft::log::entry_hash(1, 1, &monsterft::log::ZERO_HASH, &bytes);
+        store.db()?.execute(
+            "INSERT INTO raft_log(seq,term,prev_hash,entry,entry_hash) VALUES(1,1,?,?,?)",
+            rusqlite::params![
+                monsterft::log::ZERO_HASH.as_slice(),
+                bytes.as_slice(),
+                h1.as_slice()
+            ],
+        )?;
         let error = Engine::new(
             "a".into(),
             vec!["a".into(), "b".into(), "c".into()],
@@ -122,11 +153,9 @@ impl Node {
     fn new(base: &std::path::Path, id: &str, members: &[String], opts: Options) -> Result<Self> {
         let mut store = ProtocolStore::new(ProcRole::A, base, 128)?;
         store.open(&[1; 16])?;
-        for role in [ProcRole::B, ProcRole::C] {
-            let mut peer = ProtocolStore::new(role, base, 128)?;
-            peer.open(&[1; 16])?;
-            peer.close()?;
-        }
+        let mut peer = ProtocolStore::new(ProcRole::B, base, 128)?;
+        peer.open(&[1; 16])?;
+        peer.close()?;
         drop(storage::open_apply_database(base, &[1; 16])?);
         store.capture()?;
         store.adopt()?;
@@ -343,8 +372,7 @@ impl Cluster {
                 if node.executed.contains(&execute.seq) {
                     let meta = node.store.load()?;
                     assert!(
-                        meta.pending_cmd_seq == Some(execute.seq)
-                            && meta.receipt_seq < execute.seq,
+                        meta.pending_cmd_seq == Some(execute.seq) && meta.receipt_seq < execute.seq,
                         "only an uncommitted Crash A pending CMD may replay"
                     );
                 } else {
@@ -2074,6 +2102,7 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
 #[test]
 fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
     let base = monsterft::storage::Meta {
+        rev: 0,
         applied_seq: 0,
         applied_entry_hash: Some([1; 16]),
         receipt_seq: 0,
@@ -2362,8 +2391,8 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
         RepairTask,
         pages::ImageInfo,
         types::{
-            DecodedRepairInput, PinInfo, RepairIdentity, RepairMessage, RepairOptions,
-            RepairReport, RepairResult, RepairSession,
+            DecodedRepairInput, PinInfo, RepairMessage, RepairOptions, RepairReport, RepairResult,
+            RepairSession,
         },
     };
     let nodes: Vec<String> = ["a", "b", "c", "d", "e"]
@@ -2515,25 +2544,9 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
             _ => None,
         })
         .unwrap();
-    let db1_cid = committed
-        .iter()
-        .find_map(|out| match &out.message {
-            OutputMessage::Repair(val)
-                if out.to == "gate"
-                    && monsterft::rpc::field(val, "type").and_then(Value::as_str)
-                        == Some("repair_db1_prepare") =>
-            {
-                monsterft::rpc::field(val, "cid").and_then(Value::as_u64)
-            }
-            _ => None,
-        })
-        .unwrap();
-    // Pin and complete DB1 preparation on the test node's repair1 reader.
-    node.repair1.pin(session.clone())?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    assert!(rt.block_on(node.repair1.prepare(&session)));
+    // Pin DB1 snapshot on the test node's repair1 reader.
+    let gen_bytes = [1u8; 16];
+    node.repair1.pin(session.clone(), &gen_bytes)?;
     let info = ImageInfo {
         page_size: 4096,
         page_count: 2,
@@ -2581,14 +2594,6 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                     ("hashes".into(), Value::Binary(vec![9; 16])),
                 ])),
                 error: None,
-            },
-        },
-    )))?;
-    node.input(Task::Repair(RepairTask::Input(
-        DecodedRepairInput::RepairDb1PrepareFinish {
-            reply: RepairIdentity {
-                cid: db1_cid,
-                session: session.clone(),
             },
         },
     )))?;
@@ -2653,17 +2658,18 @@ fn repair_fetch_malformed_ack_fails_over_to_next_provider() -> Result<()> {
                 && monsterft::rpc::field(val, "type").and_then(Value::as_str) == Some("repair_fetch")
     )));
     assert!(!failover.iter().any(|out| out.to == "e"));
-    // DB1 reads requesting more pages than donor.pages / repair_pages are rejected with RpcIllegal.
-    let db1_oversized = node.input(Task::Receive {
+    // DB1 reads with out-of-range toSeq are rejected with RpcIllegal.
+    let db1_bad = node.input(Task::Receive {
         from: "e".into(),
         message: encode_msg(&RepairMessage::RepairReadDb1 {
             cid: 500,
-            session,
-            start: 1,
-            count: 3,
+            session: session.clone(),
+            to_seq: session.seq.unwrap() + 5,
+            max_entries: 10,
+            max_bytes: 1024,
         }),
     })?;
-    assert!(db1_oversized.iter().any(|out| matches!(
+    assert!(db1_bad.iter().any(|out| matches!(
         &out.message,
         OutputMessage::Cluster(env)
             if out.to == "e"

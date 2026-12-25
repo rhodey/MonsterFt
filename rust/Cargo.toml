@@ -58,14 +58,6 @@ name = "storage"
 path = "test/storage.rs"
 
 [[test]]
-name = "dbpage"
-path = "test/dbpage.rs"
-
-[[test]]
-name = "db1_pages"
-path = "test/db1_pages.rs"
-
-[[test]]
 name = "db2_pages"
 path = "test/db2_pages.rs"
 
@@ -80,6 +72,10 @@ path = "test/scrub_pages.rs"
 [[test]]
 name = "scrub_storage"
 path = "test/scrub_storage.rs"
+
+[[test]]
+name = "scrub_db1"
+path = "test/scrub_db1.rs"
 
 [[test]]
 name = "scrub"
@@ -162,10 +158,6 @@ name = "example2-procB"
 path = "example2/procB.rs"
 
 [[example]]
-name = "example2-procC"
-path = "example2/procC.rs"
-
-[[example]]
 name = "example2-apply"
 path = "example2/apply.rs"
 
@@ -180,10 +172,6 @@ path = "example3/procA.rs"
 [[example]]
 name = "example3-procB"
 path = "example3/procB.rs"
-
-[[example]]
-name = "example3-procC"
-path = "example3/procC.rs"
 
 [[example]]
 name = "example3-apply"

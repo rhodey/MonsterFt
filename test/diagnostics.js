@@ -43,11 +43,11 @@ for (const localDelay of [0, 2]) {
       }
       const heartbeatStart = c.history.length
       gate.onReceive(malformed)
-      await until(() => completed.length === 3 && warnings.length === 3, 'malformed input completion')
-      t.deepEqual(received.map(({ to }) => to), roles, 'all three Procs receive the remote input')
+      await until(() => completed.length === 2 && warnings.length === 2, 'malformed input completion')
+      t.deepEqual(received.map(({ to }) => to), roles, 'both Procs receive the remote input')
       t.ok(received.every(({ message }) => message.frame.equals(malformed)),
         'fanout preserves the exact remote bytes')
-      t.deepEqual(completed.map(({ from }) => from), roles, 'all three Procs acknowledge the input')
+      t.deepEqual(completed.map(({ from }) => from), roles, 'both Procs acknowledge the input')
       t.ok(completed.every(({ from, message }) => message.tickCount ===
         received.find(({ to }) => to === from).message.tickCount), 'completion advances the ordered input')
       t.deepEqual(warnings.map(({ role, error }) => [role, error.code]),

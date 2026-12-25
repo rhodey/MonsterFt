@@ -1,5 +1,5 @@
 //! Donor coordination and deterministic repair continuations.
-use super::{db1::RepairDb1, pages::ImageInfo, types::*};
+use super::{db1::RepairDb1, types::*};
 use crate::{
     Value,
     engine::{AppendKind, Context, Engine, Replication, Task},
@@ -85,12 +85,10 @@ pub(crate) struct LocalRepair {
     session: RepairSession,
     pub blocked: bool,
     info: Option<PinInfo>,
-    db1: Option<ImageInfo>,
     report: Option<RepairReport>,
     failed: bool,
     pin_cid: Option<u64>,
     inventory_cid: Option<u64>,
-    prepare_cid: Option<u64>,
     timer: Option<TimerId>,
 }
 #[derive(Clone, Debug)]
@@ -249,9 +247,15 @@ impl Engine {
         );
         self.repair_send(ctx, &to, message)
     }
-    pub(crate) fn after_commit(&mut self, repair1: &RepairDb1) -> Result<()> {
-        if let Some(session) = self.repair.pin_after_commit.take() {
-            repair1.pin(session)?;
+    pub(crate) fn after_commit(
+        &mut self,
+        repair1: &RepairDb1,
+        generation: Option<&crate::storage::Digest>,
+    ) -> Result<()> {
+        if let Some(session) = self.repair.pin_after_commit.take()
+            && let Some(generation) = generation
+        {
+            repair1.pin(session, generation)?;
         }
         Ok(())
     }
@@ -335,7 +339,6 @@ impl Engine {
         }
         let receipt = self.repair.last_receipt.clone();
         let pin_cid = self.next_local_cid();
-        let prepare_cid = (session.leader == self.id).then(|| self.next_local_cid());
         let timer = if session.leader != self.id {
             Some(ctx.executor.after(
                 self.opts.repair.timeout,
@@ -349,12 +352,10 @@ impl Engine {
             session: session.clone(),
             blocked: true,
             info: None,
-            db1: None,
             report: None,
             failed: false,
             pin_cid: Some(pin_cid),
             inventory_cid: None,
-            prepare_cid,
             timer,
         });
         if session.leader == self.id {
@@ -369,9 +370,15 @@ impl Engine {
             donor.session = session.clone();
             donor.phase = Phase::Pinning;
             donor.boundary = Some(RepairBoundary {
+                term,
                 seq,
                 hash,
                 receipt: receipt.clone(),
+                scrub_meta: Some(ScrubMeta {
+                    next_page: self.scrub_next_page as u32,
+                    cycle_end: self.scrub_cycle_end as u32,
+                    cmd_count: self.scrub_cmd_count,
+                }),
             });
         }
         self.repair_output(
@@ -379,22 +386,11 @@ impl Engine {
             "apply",
             &RepairApplyRequest::RepairDb2Pin {
                 cid: pin_cid,
-                session: session.clone(),
+                session,
                 receipt,
                 pages,
             },
         )?;
-        if let Some(cid) = prepare_cid {
-            self.repair_output(
-                ctx,
-                "gate",
-                &fields([
-                    ("type", "repair_db1_prepare".into()),
-                    ("cid", cid.into()),
-                    ("session", value(&session)?),
-                ]),
-            )?;
-        }
         Ok(())
     }
     pub(crate) fn repair_task(&mut self, ctx: &mut Context<'_>, task: RepairTask) -> Result<()> {
@@ -526,28 +522,6 @@ impl Engine {
                             error: None,
                         })?,
                     )
-                }
-            }
-            DecodedRepairInput::RepairDb1PrepareFinish { reply } => {
-                let Some(local) = self.repair.local.as_mut().filter(|l| {
-                    l.prepare_cid == Some(reply.cid) && l.session.same_session(&reply.session)
-                }) else {
-                    return Ok(());
-                };
-                local.prepare_cid = None;
-                match ctx.repair1.finish_prepare().ok_or_else(|| {
-                    Error::new(Code::MonsterIllegal, "DB1 preparation result is missing")
-                })? {
-                    Ok(info) => {
-                        local.db1 = Some(info);
-                        self.choose_db2_groups(ctx)
-                    }
-                    Err(error) => {
-                        if error.is_corruption() {
-                            return Err(error);
-                        }
-                        self.local_repair_failed(ctx, error, true)
-                    }
                 }
             }
             DecodedRepairInput::RepairDb2ReadResult { reply } => {
@@ -778,15 +752,6 @@ impl Engine {
                 return Ok(());
             }
         }
-        if self
-            .repair
-            .local
-            .as_ref()
-            .and_then(|l| l.db1.as_ref())
-            .is_none()
-        {
-            return Ok(());
-        }
         let context = context_key(reference);
         let info = reference.info;
         let donor = self.repair.donor.as_mut().unwrap();
@@ -877,9 +842,9 @@ impl Engine {
                 session: session.clone(),
                 repair_pages: pages,
             })?;
-            let hash = crate::storage::digest_entry(self.term, &payload);
             let seq =
                 self.append_entries(ctx, vec![payload], AppendKind::RepairBegin { session })?;
+            let hash = ctx.store.log.head_hash;
             if let Some(donor) = self.repair.donor.as_mut() {
                 donor.session.seq = Some(seq);
                 donor.session.hash = Some(hash);
@@ -1543,7 +1508,6 @@ impl Engine {
                 let status = RepairStatus {
                     session: donor.session.clone(),
                     boundary: donor.boundary.clone().unwrap(),
-                    db1: self.repair.local.as_ref().and_then(|l| l.db1).unwrap(),
                     db2: donor.db2.clone().unwrap(),
                 };
                 self.repair_ack(ctx, from, cid, value(&status)?)
@@ -1660,20 +1624,19 @@ impl Engine {
             RepairMessage::RepairReadDb1 {
                 cid,
                 session,
-                start,
-                count,
+                to_seq,
+                max_entries,
+                max_bytes,
             } => {
                 let donor = self.require_donor(from, &session)?;
                 if donor.phase != Phase::Ready {
                     return Err(failed("repair image is not ready"));
                 }
-                if count > donor.pages || count > self.opts.repair.pages {
-                    return Err(Error::new(
-                        Code::RpcIllegal,
-                        "DB1 repair group is too large",
-                    ));
-                }
-                let result = ctx.repair1.read(&session, start, count)?;
+                let max_entries = max_entries.min(self.opts.rpc_max);
+                let max_bytes = max_bytes.min(self.opts.rpc_max_bytes);
+                let result = ctx
+                    .repair1
+                    .read_log(&session, to_seq, max_entries, max_bytes)?;
                 let mut result = value(&result)?;
                 add(&mut result, "session", value(&session)?);
                 self.repair_ack(ctx, from, cid, result)

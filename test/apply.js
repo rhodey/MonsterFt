@@ -9,7 +9,8 @@ import { pack } from 'msgpackr'
 import { MonsterApply } from '../src/apply.js'
 import { ProtocolStore } from '../src/storage.js'
 import { readApply } from '../src/utils.js'
-import { digestCmd, digestEntry, outcomesPublic } from '../src/utilm.js'
+import { digestCmd, entryHash, outcomesPublic } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
@@ -26,7 +27,7 @@ const deferred = () => {
 function fixture(apply) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monster-apply-'))
   const base = path.join(dir, 'node')
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     const store = new ProtocolStore(role, base)
     store.open(seed)
     store.close()
@@ -56,19 +57,19 @@ function fixture(apply) {
     },
     execute(seq, items, extra={}) {
       return request({
-        type: 'execute', term: 3n, seq, entryHash: digestEntry(3n, buf(`${seq}`)),
+        type: 'execute', term: 3n, seq, entryHash: entryHash(seq, 3n, ZERO_HASH, buf(`${seq}`)),
         tickCount: ++tick, items,
         matchIndex: seq === 0n ? null : [-1n, 0n, seq - 1n], ...extra,
       })
     },
     commit(seq) {
       return request({
-        type: 'commit', tickCount: ++tick, seq, entryHash: digestEntry(3n, buf(`${seq}`)),
+        type: 'commit', tickCount: ++tick, seq, entryHash: entryHash(seq, 3n, ZERO_HASH, buf(`${seq}`)),
       })
     },
     rollback(seq) {
       return request({
-        type: 'rollback', tickCount: ++tick, seq, entryHash: digestEntry(3n, buf(`${seq}`)),
+        type: 'rollback', tickCount: ++tick, seq, entryHash: entryHash(seq, 3n, ZERO_HASH, buf(`${seq}`)),
       })
     },
     async close(failed = false) {
@@ -108,7 +109,7 @@ test('Apply commits setup and CMD receipts without hashing receipt writes', asyn
     const setup = await f.execute(0n, null)
     t.equal(setup.type, 'ack')
     t.deepEqual(setup.receipt.local_digest, Buffer.alloc(16), 'setup uses zero digest')
-    t.deepEqual(setup.receipt.entry_hash, digestEntry(3n, buf('0')), 'setup keeps requested entry hash')
+    t.deepEqual(setup.receipt.entry_hash, entryHash(0n, 3n, ZERO_HASH, buf('0')), 'setup keeps requested entry hash')
     t.deepEqual(calls[0], { data: null, term: 3n, seq: 0n, index: 0, matchIndex: null },
       'setup callback arguments remain unchanged')
     const result = await f.execute(5n, [buf('7'), buf('9')], { tickCount: 7n })
@@ -716,7 +717,7 @@ test('Apply preserves the correct receipt on either side of COMMIT failure', asy
       if (committed) {
         const duplicate = await receive({
           type: 'execute', cid: rpcId('duplicate'), tickCount: 1n, term: 3n, seq: 1n,
-          entryHash: digestEntry(3n, buf('1')), items: [buf('work')], matchIndex: [0n],
+          entryHash: entryHash(1n, 3n, ZERO_HASH, buf('1')), items: [buf('work')], matchIndex: [0n],
         })
         t.equal(duplicate?.type, 'err', 'duplicate execution returns ERR')
         t.equal(duplicate?.code, Err.MONSTER_ILLEGAL)

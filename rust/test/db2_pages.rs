@@ -154,7 +154,12 @@ impl Member {
             }
             Some(items)
         };
-        let entry_hash = storage::digest_entry(7, format!("entry:{seq}").as_bytes());
+        let entry_hash = monsterft::log::entry_hash(
+            seq,
+            7,
+            &monsterft::log::ZERO_HASH,
+            format!("entry:{seq}").as_bytes(),
+        );
         let completion = self
             .apply
             .as_mut()

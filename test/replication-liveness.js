@@ -12,7 +12,7 @@ function fixture(id = 'a', nodes = ['a', 'b', 'c']) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-liveness-'))
   const base = path.join(directory, id)
   const replies = []
-  const procs = ['procA', 'procB', 'procC'].map((role) => {
+  const procs = ['procA', 'procB'].map((role) => {
     const proc = new MonsterProc(role, id, nodes, (to, frame) => {
       replies.push(wire.decodeFrame(frame))
     }, base, { electionTimeout: 150, appendTimeout: 1000, localTimeout: 10_000, scrubPages: 0 })

@@ -1,11 +1,12 @@
 import crypto from 'node:crypto'
 import * as Err from '../error.js'
 import * as wire from '../wire.js'
-import { raftSchemas, MAX_UINT64 } from '../util.js'
+import { raftSchemas, MAX_UINT64, ZERO_HASH } from '../util.js'
+import { entryHash } from '../utilm.js'
 import * as utilr from './utilr.js'
-import { databasePaths } from '../storage.js'
+import { PROCS, databasePaths } from '../storage.js'
 import {
-  pinRepairImage, openRepairWriter,
+  pinRepairImage, openRepairWriter, openDb1LogWriter,
   writeRepairMarker, removeRepairMarker, readPreservedElection, finalizeRepair,
 } from './repair-pages.js'
 
@@ -201,17 +202,17 @@ class RepairTarget {
       if (reply.pending === true) { await this.wait(); continue }
       const parsed = utilr.repairStatusSchema.safeParse(reply)
       if (!parsed.success) { throw error('repair status is illegal', Err.RPC_ILLEGAL) }
-      const { session, boundary, db1, db2 } = reply
+      const { session, boundary, db2 } = reply
       if (session.target !== this.gate.id || session.attempt !== this.attempt ||
           session.leader !== admission.leader || session.term !== admission.term ||
           boundary.seq !== session.seq || !same(boundary.hash, session.hash) ||
-          (db1.pageSize & (db1.pageSize - 1)) !== 0 || (db2.pageSize & (db2.pageSize - 1)) !== 0 ||
+          (db2.pageSize & (db2.pageSize - 1)) !== 0 ||
           db2.repairPages !== this.settings.repairPages ||
           utilr.hashCount(db2.hashes) !== Math.ceil(db2.pageCount / db2.repairPages)) {
         throw error('repair status is illegal', Err.RPC_ILLEGAL)
       }
       this.session = session
-      return { session, boundary, db1, db2 }
+      return { session, boundary, db2 }
     }
   }
 
@@ -226,15 +227,30 @@ class RepairTarget {
     return reply
   }
 
+  async readLog(toSeq) {
+    const reply = await this.request(this.session.leader, 'repair_read_db1', {
+      session: this.session,
+      toSeq,
+      maxEntries: this.settings.rpcMax,
+      maxBytes: this.settings.rpcMaxBytes,
+    })
+    if (!utilr.sameSession(reply.session, this.session) ||
+        typeof reply.done !== 'boolean' ||
+        !Array.isArray(reply.entries)) {
+      throw error('repair DB1 log response is illegal', Err.RPC_ILLEGAL)
+    }
+    return reply
+  }
+
   async install(inventory, status) {
-    const { db1, db2, boundary } = status
+    const { db2, boundary } = status
     this.checkActive()
     const election = readPreservedElection(this.settings.databasePath)
     writeRepairMarker(this.settings.databasePath, { session: this.session, boundary, election })
     const paths = databasePaths(this.settings.databasePath)
     const options = { checkActive: this.checkActive }
-    const db1Writers = ['procA', 'procB', 'procC'].map((role) => {
-      const writer = openRepairWriter(paths[role], db1, { full: true, ...options })
+    const db1Writers = PROCS.map((role) => {
+      const writer = openDb1LogWriter(paths[role], options)
       this.writers.push(writer)
       return writer
     })
@@ -242,18 +258,52 @@ class RepairTarget {
       inventory.autoVacuum !== db2.autoVacuum
     const db2Writer = openRepairWriter(paths.apply, db2, { full, ...options })
     this.writers.push(db2Writer)
-    let db1Complete = null
-    for (let start = 1; start <= db1.pageCount; start += this.settings.repairPages) {
+    let toSeq = boundary.seq
+    let expectedHash = Buffer.from(boundary.hash)
+    let receivedBoundary = false
+    while (true) {
       this.checkActive()
-      const count = Math.min(this.settings.repairPages, db1.pageCount - start + 1)
-      const reply = await this.read('repair_read_db1', { start, count }, start, count)
-      for (const writer of db1Writers) { writer.write(reply.pages) }
-      if (reply.complete !== undefined) { db1Complete = reply.complete }
+      const reply = await this.readLog(toSeq)
+      if (reply.entries.length === 0) {
+        if (!receivedBoundary || !reply.done) {
+          throw error('DB1 repair log ended prematurely', Err.RPC_ILLEGAL)
+        }
+        break
+      }
+      let expectedSeq = toSeq
+      const batch = []
+      for (const raw of reply.entries) {
+        const parsed = utilr.db1LogEntrySchema.safeParse(raw)
+        if (!parsed.success) { throw error('DB1 repair log entry is illegal', Err.RPC_ILLEGAL) }
+        const row = parsed.data
+        const prevHash = Buffer.from(row.prevHash)
+        const entry = Buffer.from(row.entry)
+        const storedHash = Buffer.from(row.entryHash)
+        if (row.seq !== expectedSeq) {
+          throw error('DB1 repair log sequence gap', Err.RPC_ILLEGAL)
+        }
+        if (row.seq === 0n && !prevHash.equals(ZERO_HASH)) {
+          throw error('DB1 repair genesis prev_hash must be zero', Err.RPC_ILLEGAL)
+        }
+        if (!entryHash(row.seq, row.term, prevHash, entry).equals(storedHash)) {
+          throw error('DB1 repair log entry hash mismatch', Err.RPC_ILLEGAL)
+        }
+        if (!storedHash.equals(expectedHash)) {
+          throw error('DB1 repair log hash chain mismatch', Err.RPC_ILLEGAL)
+        }
+        batch.push({ seq: row.seq, term: row.term, prevHash, entry, entryHash: storedHash })
+        receivedBoundary = true
+        expectedSeq = row.seq - 1n
+        expectedHash = prevHash
+      }
+      for (const writer of db1Writers) { writer.writeBatch(batch) }
+      if (reply.done || expectedSeq < 0n) { break }
+      toSeq = expectedSeq
     }
-    if (db1Complete?.pageCount !== db1.pageCount || db1Complete.digest?.byteLength !== 16) {
-      throw error('DB1 repair completion is illegal', Err.RPC_ILLEGAL)
+    if (!receivedBoundary) {
+      throw error('DB1 repair boundary entry was not received', Err.RPC_ILLEGAL)
     }
-    for (const writer of db1Writers) { writer.finish(db1Complete.pageCount) }
+    for (const writer of db1Writers) { writer.finish() }
     const groupCount = utilr.hashCount(db2.hashes)
     const oldCount = full ? 0 : utilr.hashCount(inventory.hashes)
     const groups = []
@@ -271,7 +321,7 @@ class RepairTarget {
     db2Writer.finish(db2.pageCount)
     this.writers.length = 0
     await finalizeRepair(this.settings.databasePath, {
-      db1: { ...db1, ...db1Complete }, db2: { ...db2, groupPages: db2.repairPages }, boundary, election,
+      db2: { ...db2, groupPages: db2.repairPages }, boundary, election,
     }, options)
     this.checkActive()
     this.close()

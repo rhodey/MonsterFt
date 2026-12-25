@@ -16,6 +16,8 @@ fn target(timeout: u64) -> (RepairTarget, mpsc::Receiver<Outgoing>) {
                 repair_timeout: timeout,
                 rpc_timeout: 10,
                 retryms: 2,
+                rpc_max: 1024,
+                rpc_max_bytes: 32 * 1024 * 1024,
             },
             deadline: Instant::now() + Duration::from_millis(timeout),
         },
@@ -244,6 +246,7 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
                     ..admission.clone()
                 },
                 boundary: RepairBoundary {
+                    term: 1,
                     seq: 10,
                     hash: [9; 16],
                     receipt: storage::Receipt {
@@ -251,11 +254,7 @@ async fn status_rejects_zero_page_count_negative_receipt_and_bad_groups() {
                         entry_hash: Some([1; 16]),
                         local_digest: Some([2; 16]),
                     },
-                },
-                db1: ImageInfo {
-                    page_size: 4096,
-                    page_count: 2,
-                    auto_vacuum: 0,
+                    scrub_meta: None,
                 },
                 db2: Db2Info {
                     info: ImageInfo {

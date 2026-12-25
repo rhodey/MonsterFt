@@ -9,7 +9,8 @@ import { RepairDb2 } from '../src/repair/repair-db2.js'
 import * as utilr from '../src/repair/utilr.js'
 import { ProtocolStore, databasePaths } from '../src/storage.js'
 import { createApply, readApply } from '../src/utils.js'
-import { EMPTY_PATCHSET_HASH, digestCmd, digestEntry } from '../src/utilm.js'
+import { EMPTY_PATCHSET_HASH, digestCmd, entryHash } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import { pinRepairImage, repairGroupDigest } from '../src/repair/repair-pages.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -18,13 +19,13 @@ const seed = Buffer.alloc(16, 7)
 const turn = () => new Promise((resolve) => setImmediate(resolve))
 const session = (attempt='first') => ({
   target: 'target', attempt: attemptId(attempt), leader: 'node', term: 3n, seq: 2n,
-  hash: digestEntry(3n, Buffer.from(attempt)),
+  hash: entryHash(2n, 3n, ZERO_HASH, Buffer.from(attempt)),
 })
 
 function fixture(callback, { pageSize=4096 }={}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-apply-repair-'))
   const base = path.join(directory, 'node')
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     const store = new ProtocolStore(role, base)
     store.open(seed)
     store.close()
@@ -67,12 +68,12 @@ function fixture(callback, { pageSize=4096 }={}) {
     },
     execute(seq, items, extra={}) {
       return send({ type: 'execute', term: 3n, seq, tickCount: ++tick,
-        entryHash: digestEntry(3n, Buffer.from(String(seq))), items,
+        entryHash: entryHash(seq, 3n, ZERO_HASH, Buffer.from(String(seq))), items,
         matchIndex: seq === 0n ? null : [seq - 1n, seq - 1n, seq - 1n], ...extra })
     },
     commit(seq) {
       return send({ type: 'commit', tickCount: ++tick, seq,
-        entryHash: digestEntry(3n, Buffer.from(String(seq))) })
+        entryHash: entryHash(seq, 3n, ZERO_HASH, Buffer.from(String(seq))) })
     },
     pin(identity=session(), extra={}) {
       return send({ type: 'repair_db2_pin', session: identity,

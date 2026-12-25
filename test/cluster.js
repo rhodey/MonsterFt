@@ -220,73 +220,67 @@ test('cluster dissenting follower warns before its repair fence closes it', asyn
   t.end()
 })
 
-for (const committed of [1, 2]) {
-  test(`cluster reconciles interruption after ${committed} Proc commits`, async (t) => {
-    let target = null
-    let interrupt = false
-    let reopening = false
-    let adoptedSeq = null
-    const c = cluster({
-      local({ id, from, to, frame, members }) {
-        if (id !== target || from !== 'gate' || !roles.includes(to)) { return }
-        const input = decodeFrame(frame)
-        if (reopening && to === 'procA' && input.type === 'reconcile') {
-          adoptedSeq = members.procA.log.seq
-        }
-        if (interrupt && input.type === 'append' &&
-            roles.indexOf(to) >= committed) {
-          return false
-        }
-      },
-    })
-    try {
-      await c.open()
-      const original = c.leader()
-      target = original.id
-      const members = c.nodes.get(target)
-      await original.append(Buffer.from('baseline'))
-      await c.settled()
-      const before = members.procA.log.seq
-      const historyBegin = c.history.length
-      interrupt = true
-      const pending = original.append(Buffer.from('interrupted')).catch((err) => err)
-      await until(() => members.procA.log.seq > before, 'first interrupted commit')
-      const replicated = c.history.slice(historyBegin).filter(({ from }) => from === target)
-        .flatMap(({ message }) => message.data ?? [])
-        .filter((record) => record.entry.length)
-        .map((record) => decodePayload(record.entry))
-        .filter((entry) => entry.type === 'cmd' && entry.items.some((item) =>
-          item.toString() === 'interrupted'))
-      t.deepEqual(replicated, [], 'partial local commits release no interrupted CMD replication')
-      await original.close()
-      t.equal((await pending).code, Err.NODE_NOT_OPEN)
-      const states = roles.map((role, index) => readDatabase(`${c.directory}/${target}1${'abc'[index]}`, readState))
-      t.equal(states[0].head.seq, before + 1n)
-      t.equal(states[committed].head.seq, before, 'unprocessed Proc retains entire old state')
-      t.ok(stateDigest(states[committed === 1 ? 1 : 0]).equals(
-        stateDigest(states[committed === 1 ? 2 : 1])), 'interrupted input leaves a majority')
-      interrupt = false
-      await until(() => c.leader([target]), 'leader after interruption')
-      reopening = true
-      const reopened = c.makeNode(target)
-      await reopened.gate.open()
-      t.equal(adoptedSeq, before + (committed === 2 ? 1n : 0n),
-        'startup adopts the durable local majority before cluster reconciliation')
-      // Two local DB1 commits retain the CMD at startup, but cannot commit it
-      // across the cluster. The replacement leader never received that CMD.
-      await until(() => [...c.nodes.values()].every((node) =>
-        node.apply.db.prepare('SELECT count(*) AS n FROM items').get().n === 1n),
-      'recovered application state')
-      await c.settled()
-      checkCopies(t, reopened)
-      t.equal(c.calls.filter((call) => call.seq > 0n && call.buffer.toString() === 'interrupted').length,
-        0, 'a local majority without cluster commitment cannot authorize Apply')
-      t.equal(c.calls.filter((call) => call.seq > 0n && call.buffer.toString() === 'baseline').length,
-        3, 'previous completed work is not reapplied')
-      await reopened.gate.awaitLeader(true)
-      t.equal((await reopened.gate.append(Buffer.from('continued')))[1], 'continued')
-      t.equal(c.errors.length, 0)
-    } finally { await c.close() }
-    t.end()
+test('cluster reconciles interruption after 1 of 2 Proc commits', async (t) => {
+  let target = null
+  let interrupt = false
+  let reopening = false
+  let adoptedSeq = null
+  const c = cluster({
+    local({ id, from, to, frame, members }) {
+      if (id !== target || from !== 'gate' || !roles.includes(to)) { return }
+      const input = decodeFrame(frame)
+      if (reopening && to === 'procA' && input.type === 'reconcile') {
+        adoptedSeq = members.procA.log.seq
+      }
+      if (interrupt && input.type === 'append' && to !== 'procA') {
+        return false
+      }
+    },
   })
-}
+  try {
+    await c.open()
+    const original = c.leader()
+    target = original.id
+    const members = c.nodes.get(target)
+    await original.append(Buffer.from('baseline'))
+    await c.settled()
+    const before = members.procA.log.seq
+    const historyBegin = c.history.length
+    interrupt = true
+    const pending = original.append(Buffer.from('interrupted')).catch((err) => err)
+    await until(() => members.procA.log.seq > before, 'first interrupted commit')
+    const replicated = c.history.slice(historyBegin).filter(({ from }) => from === target)
+      .flatMap(({ message }) => message.data ?? [])
+      .filter((record) => record.entry.length)
+      .map((record) => decodePayload(record.entry))
+      .filter((entry) => entry.type === 'cmd' && entry.items.some((item) =>
+        item.toString() === 'interrupted'))
+    t.deepEqual(replicated, [], 'partial local commits release no interrupted CMD replication')
+    await original.close()
+    t.equal((await pending).code, Err.NODE_NOT_OPEN)
+    const states = roles.map((role, index) => readDatabase(`${c.directory}/${target}1${'ab'[index]}`, readState))
+    t.equal(states[0].head.seq, before + 1n)
+    t.equal(states[1].head.seq, before, 'unprocessed Proc retains entire old state')
+    t.equal(states[0].meta.rev, states[1].meta.rev + 1n, 'interrupted input advances procA rev by 1')
+    interrupt = false
+    await until(() => c.leader([target]), 'leader after interruption')
+    reopening = true
+    const reopened = c.makeNode(target)
+    await reopened.gate.open()
+    t.equal(adoptedSeq, before + 1n,
+      'startup rolls forward to the verified rev+1 DB1 before cluster reconciliation')
+    await until(() => [...c.nodes.values()].every((node) =>
+      node.apply.db.prepare('SELECT count(*) AS n FROM items').get().n === 1n),
+    'recovered application state')
+    await c.settled()
+    checkCopies(t, reopened)
+    t.equal(c.calls.filter((call) => call.seq > 0n && call.buffer.toString() === 'interrupted').length,
+      0, 'a local roll-forward without cluster commitment cannot authorize Apply')
+    t.equal(c.calls.filter((call) => call.seq > 0n && call.buffer.toString() === 'baseline').length,
+      3, 'previous completed work is not reapplied')
+    await reopened.gate.awaitLeader(true)
+    t.equal((await reopened.gate.append(Buffer.from('continued')))[1], 'continued')
+    t.equal(c.errors.length, 0)
+  } finally { await c.close() }
+  t.end()
+})

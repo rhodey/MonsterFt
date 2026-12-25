@@ -95,10 +95,7 @@ test('candidate votes become sorted followers only when the final state is leade
       'leadership, sorted voters, and the election no-op appear in one final snapshot')
     t.equal(outputs(elected).at(-1).message.type, 'change')
     const hashes = completions.get('procA').outputs.map(checksum)
-    for (const role of ['procB', 'procC']) {
-      const expected = hashes.map((hash) => role === 'procB' ? hash.subarray(0, 8) : hash.subarray(8))
-      t.deepEqual(completions.get(role).outputs, expected, `${role} agrees on its half of every checksum`)
-    }
+    t.deepEqual(completions.get('procB').outputs, hashes, 'procB agrees on every full checksum')
     const steppedDown = f.rpc({ type: 'vote_request', term: term + 1n, termP: -1n, seqP: -1n }, 'e')
     t.deepEqual(messages(steppedDown, 'change', 'gate').map(({ status }) =>
       [status.state, status.followers]), [['follower', []]], 'stepping down clears public followers')
@@ -433,7 +430,7 @@ test('a committed repair decision publishes its outputs and remains inert until 
       seqP: 1n, termP: 1n, data: [record(1n, decision)], commitSeq: 2n,
     }))
     t.equal(reply.type, 'ack', 'repair has a normal final completion')
-    t.equal(completions.length, 3, 'all three owners publish their completions')
+    t.equal(completions.length, 2, 'both owners publish their completions')
     t.equal(messages(reply, 'ack', 'b').length, 1, 'the replication ACK is preserved')
     t.equal(messages(reply, 'sync', 'gate').length, 1, 'the committed SYNC event is preserved')
     t.equal(messages(reply, 'rollback', 'apply').length, 1, 'dissenting SYNC rolls back staged DB2 tx')
@@ -442,9 +439,9 @@ test('a committed repair decision publishes its outputs and remains inert until 
     t.equal(f.state().meta.applied_seq, 2n, 'the repair decision remains applied')
     t.equal(f.state().meta.pending_cmd_seq, null, 'the decision clears the pending command')
     t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced && proc._fatalError === null),
-      'all three owners remain alive and inert after committing the decision')
+      'both owners remain alive and inert after committing the decision')
     t.equal(f.diagnostics.filter(({ type, error }) =>
-      type === 'error' && error.code === Err.REPAIR_OUTSIDE).length, 3)
+      type === 'error' && error.code === Err.REPAIR_OUTSIDE).length, 2)
   } finally { f.close() }
   t.end()
 })

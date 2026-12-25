@@ -45,6 +45,8 @@ impl Startup {
                 rpc_timeout: (options.election_timeout / 10) * 3
                     + ((options.election_timeout % 10) * 3).div_ceil(10),
                 retryms: options.election_timeout.div_ceil(10).max(2),
+                rpc_max: options.rpc_max,
+                rpc_max_bytes: options.rpc_max_bytes,
             },
         }
     }
@@ -98,7 +100,7 @@ impl Startup {
             }
             (StartupRequest::Reconcile { .. }, Step::Adopted) => {
                 store.reconcile()?;
-                let state = store.page_digest()?;
+                let state = store.state_digest()?;
                 self.step = Step::Reconciled;
                 Ok(StartupAction::ConstructEngine(state))
             }

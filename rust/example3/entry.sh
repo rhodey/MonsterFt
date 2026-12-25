@@ -6,7 +6,6 @@ cargo build --locked \
   --example example3-entry \
   --example example3-procA \
   --example example3-procB \
-  --example example3-procC \
   --example example3-apply \
   --example example3-server || exit $?
 

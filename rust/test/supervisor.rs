@@ -110,7 +110,6 @@ fn setup(
             let target = match to {
                 "procA" => &paths.proc_a,
                 "procB" => &paths.proc_b,
-                "procC" => &paths.proc_c,
                 _ => &paths.apply,
             };
             std::fs::write(target, b"created").unwrap();
@@ -188,12 +187,7 @@ fn setup(
                 outputs.push(if to == "procA" {
                     Bytes::from(payload)
                 } else {
-                    let hash = wire::checksum(&payload);
-                    Bytes::copy_from_slice(if to == "procB" {
-                        &hash[..8]
-                    } else {
-                        &hash[8..]
-                    })
+                    Bytes::copy_from_slice(&wire::checksum(&payload))
                 });
             }
             if let Some(code) = logs.fence.get() {
@@ -204,12 +198,7 @@ fn setup(
                 outputs.push(if to == "procA" {
                     Bytes::from(payload)
                 } else {
-                    let hash = wire::checksum(&payload);
-                    Bytes::copy_from_slice(if to == "procB" {
-                        &hash[..8]
-                    } else {
-                        &hash[8..]
-                    })
+                    Bytes::copy_from_slice(&wire::checksum(&payload))
                 });
             }
             LocalReply::Ack {
@@ -252,7 +241,7 @@ fn setup(
         }
         let receiver = send_to.borrow().as_ref().unwrap().clone();
         let message = (wire::encode_frame(&reply)?, Some(to.to_owned()));
-        if logs.fence.get().is_some() && to == "procC" && field(&value, "tickCount").is_some() {
+        if logs.fence.get().is_some() && to == "procB" && field(&value, "tickCount").is_some() {
             assert!(logs.held_fence.borrow_mut().replace(message).is_none());
             return Ok(());
         }
@@ -366,7 +355,7 @@ fn forced_and_graceful_close_reap_four_compiled_children_and_retain_first_result
             let task = tokio::task::spawn_local(runner.run());
             supervisor.open().await?;
             assert!(supervisor.gate().unwrap().is_open());
-            assert_eq!(record.children.borrow().len(), 4);
+            assert_eq!(record.children.borrow().len(), 3);
             supervisor.close(graceful).await?;
             supervisor.close(!graceful).await?;
             assert!(supervisor.is_stopped());
@@ -380,7 +369,7 @@ fn forced_and_graceful_close_reap_four_compiled_children_and_retain_first_result
                 .iter()
                 .filter(|r| r.ends_with("/close"))
                 .count();
-            assert_eq!(closes, if graceful { 4 } else { 0 });
+            assert_eq!(closes, if graceful { 3 } else { 0 });
             assert!(supervisor.open().await.is_err());
             task.await.unwrap();
         }
@@ -518,7 +507,7 @@ fn repair_agreement_stops_supervision_only_after_the_third_completion() {
                 assert!(record.gate_errors.borrow().is_empty());
                 assert_eq!(record.stops.get(), 0);
                 assert_eq!(record.cleanups.get(), 0);
-                assert_eq!(record.children.borrow().len(), 4);
+                assert_eq!(record.children.borrow().len(), 3);
                 assert!(record.children.borrow().values().all(|c| !c.has_exited()));
 
                 let completion = record.held_fence.borrow_mut().take().unwrap();
@@ -531,7 +520,7 @@ fn repair_agreement_stops_supervision_only_after_the_third_completion() {
                 assert_eq!(record.gate_errors.borrow().len(), 1);
                 assert_eq!(record.gate_errors.borrow()[0].code, Some(code));
                 assert_eq!(record.stops.get(), 1);
-                assert_eq!(record.live_children_at_stop.get(), 4);
+                assert_eq!(record.live_children_at_stop.get(), 3);
                 assert!(record.children.borrow().values().all(|c| c.has_exited()));
                 assert!(
                     record
@@ -714,7 +703,7 @@ fn spawn_failure_retries_with_fresh_setup() {
                     copy.borrow_mut().push(record.clone());
                     let mut setup = setup(record, false, false, false)?;
                     if first {
-                        setup.children[2] = ChildSpec::new("/nonexistent/monsterft-test-program");
+                        setup.children[1] = ChildSpec::new("/nonexistent/monsterft-test-program");
                     }
                     Ok(setup)
                 }
@@ -728,7 +717,7 @@ fn spawn_failure_retries_with_fresh_setup() {
         supervisor.open().await?;
         assert_eq!(records.borrow().len(), 2);
         assert_eq!(records.borrow()[0].cleanups.get(), 1);
-        assert!(errors.borrow().iter().any(|e|e.code==Some(Code::SupervisorError)&&e.message.contains("procC spawn")));
+        assert!(errors.borrow().iter().any(|e|e.code==Some(Code::SupervisorError)&&e.message.contains("procB spawn")));
         supervisor.close(false).await?;
         task.await.unwrap();
         Ok(())
@@ -838,7 +827,7 @@ fn drain_waits_for_delayed_coordinated_close_after_gate_stops() {
                 .iter()
                 .filter(|r| r.ends_with("/close"))
                 .count(),
-            4
+            3
         );
         task.await.unwrap();
         Ok(())
@@ -974,6 +963,8 @@ fn before_repair_veto_runs_after_reaping_and_cleanup_and_stops_restarts() {
             repair_timeout: 500,
             rpc_timeout: 20,
             retryms: 2,
+            rpc_max: 1024,
+            rpc_max_bytes: 32 * 1024 * 1024,
         });
         let callbacks = Rc::new(Cell::new(0));
         let calls = callbacks.clone();
@@ -1131,6 +1122,8 @@ fn repair_setup_publishes_gate_skips_transport_error_forwarding_and_before_repai
                         repair_timeout: 500,
                         rpc_timeout: 20,
                         retryms: 2,
+                        rpc_max: 1024,
+                        rpc_max_bytes: 32 * 1024 * 1024,
                     });
                     *record.before_repair.borrow_mut() = Some(Rc::new(move |_| {
                         let n = call_count.get();
@@ -1277,6 +1270,8 @@ fn supervisor_retries_single_proc_runtime_repair_corrupt_locally_once_before_onl
             repair_timeout: 5_000,
             rpc_timeout: 450,
             retryms: 50,
+            rpc_max: 1024,
+            rpc_max_bytes: 32 * 1024 * 1024,
         });
         let callbacks = Rc::new(Cell::new(0usize));
         let cb = callbacks.clone();
@@ -1317,6 +1312,8 @@ fn supervisor_retries_single_proc_runtime_repair_corrupt_locally_once_before_onl
             repair_timeout: 5_000,
             rpc_timeout: 450,
             retryms: 50,
+            rpc_max: 1024,
+            rpc_max_bytes: 32 * 1024 * 1024,
         });
         let callbacks = Rc::new(Cell::new(0usize));
         let cb = callbacks.clone();
@@ -1353,6 +1350,8 @@ fn supervisor_drains_late_repair_corrupt_when_child_exit_beats_ipc() {
             repair_timeout: 5_000,
             rpc_timeout: 450,
             retryms: 50,
+            rpc_max: 1024,
+            rpc_max_bytes: 32 * 1024 * 1024,
         });
         let callbacks = Rc::new(Cell::new(0usize));
         let cb = callbacks.clone();
@@ -1391,6 +1390,8 @@ fn supervisor_clears_first_ever_after_initial_open() {
             repair_timeout: 5_000,
             rpc_timeout: 450,
             retryms: 50,
+            rpc_max: 1024,
+            rpc_max_bytes: 32 * 1024 * 1024,
         });
         let copy = record.clone();
         let (supervisor, runner) = Supervisor::new(

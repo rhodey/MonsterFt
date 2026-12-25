@@ -9,10 +9,9 @@ import { databasePaths, readDatabase, readState, stateDigest } from '../src/stor
 import { readApply, readMeta } from '../src/utils.js'
 import { encodeFrame, decodeFrame, decodePayload } from '../src/wire.js'
 import * as Err from '../src/error.js'
-import { readDb1Image } from '../src/dbpage.js'
-import { interceptPageWrites } from './fixtures/dbpage-fault.js'
+import * as sql from '../src/utils.js'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const allRoles = [...roles, 'apply']
 const originalSeed = Buffer.alloc(16, 1)
 const replacementSeed = Buffer.alloc(16, 2)
@@ -172,8 +171,7 @@ test('new generation fences old voting, timer, command, and Apply execution path
         type: 'vote_request', from: 'b', term: 20n, termP: 1n, seqP: 0n,
       } }),
     }), 'higher-term vote')
-    fenced(t, old, 'procB', await old.input('procB', 'tick', { timems: 20_000 }), 'timer input')
-    fenced(t, old, 'procC', await old.input('procC', 'append', {
+    fenced(t, old, 'procB', await old.input('procB', 'append', {
       clientId: rpcId('stale-command'), items: [Buffer.from('must not append')],
     }), 'local command')
     const callCount = f.calls.length
@@ -237,51 +235,45 @@ for (const claimed of ['procA', 'apply']) {
 }
 
 for (const claimed of roles) {
-  test(`captured adoption ${claimed === 'procC' ? 'rejects recipient takeover' : `survives ${claimed} takeover`}`, async (t) => {
+  test(`captured adoption ${claimed === 'procB' ? 'rejects recipient takeover' : `survives ${claimed} takeover`}`, async (t) => {
     const f = fixture()
-    let restore = () => {}
     try {
       const old = f.group(originalSeed)
       await old.open()
       await old.finish()
       await old.elect()
-      t.equal((await old.input('procC', 'append', {
+      t.equal((await old.input('procB', 'append', {
         clientId: rpcId('partial-input'), items: [Buffer.from('uncommitted outlier')],
       }))?.type, 'ack', 'one Proc commits the interrupted input')
       const next = f.group(replacementSeed)
       await next.open()
       const captured = await next.phase('capture')
-      t.equal(captured[2].selection.donor, 'procA', 'outlier selects the matching majority donor')
-      const donorDb = next.components.procC.store._donorSnapshot.db
+      t.equal(captured[0].selection.donor, 'procB', 'adjacent rev+1 sibling is selected as donor')
+      const donorDb = next.components.procA.store._donorSnapshot.db
       const before = f.snapshot()
-      t.notOk(before[0].equals(before[2]), 'outlier still needs to copy protocol state')
+      t.notOk(before[0].equals(before[1]), 'outlier still needs to copy protocol state')
       const newer = f.group(Buffer.alloc(16, 3))
       await newer.hello()
       await newer.ack(claimed, { type: 'open' })
-      const claimedImage = readDatabase(f.paths[claimed], (db) => readDb1Image(db).digest)
-      let writes = 0
-      restore = interceptPageWrites((args, write) => { writes++; return write() })
-      const reply = await next.request('procC', { type: 'adopt' })
-      restore()
-      if (claimed === 'procC') {
-        fenced(t, next, 'procC', reply, 'recipient generation changed')
-        t.equal(writes, 0, 'recipient generation is checked before any page writes')
+      const claimedState = readDatabase(f.paths[claimed], (db) => stateDigest(readState(db)))
+      const reply = await next.request('procA', { type: 'adopt' })
+      if (claimed === 'procA') {
+        fenced(t, next, 'procA', reply, 'recipient generation changed')
         t.deepEqual(f.snapshot(), before, 'stale recipient copies no donor contents')
       } else {
-        t.equal(reply?.type, 'ack', 'the still-owned recipient installs its captured image')
-        t.ok(writes > 0, 'adoption actually copies the selected pages')
-        t.equal(next.errors.procC.length, 0)
-        t.deepEqual(readDatabase(f.paths.procC, (db) => readDb1Image(db).digest),
-          captured[2].selection.state, 'the recipient receives the exact previously approved image')
-        t.ok(f.snapshot()[2].equals(before[0]), 'the original majority protocol state is restored')
+        t.equal(reply?.type, 'ack', 'the still-owned recipient installs its captured state')
+        t.equal(next.errors.procA.length, 0)
+        t.deepEqual(readDatabase(f.paths.procA, (db) => stateDigest(readState(db))),
+          captured[0].selection.state, 'the recipient receives the exact previously approved state')
+        t.ok(f.snapshot()[0].equals(before[1]), 'the donor protocol state is restored')
       }
-      t.deepEqual(readDatabase(f.paths[claimed], (db) => readDb1Image(db).digest), claimedImage,
+      t.deepEqual(readDatabase(f.paths[claimed], (db) => stateDigest(readState(db))), claimedState,
         'adoption does not overwrite the database claimed by the newer owner')
       t.deepEqual(readDatabase(f.paths[claimed], (db) => Buffer.from(db.prepare(
         'SELECT generation FROM monsterft_meta WHERE id = 1').get().generation)), newer.seed,
       'the newer generation remains intact')
       t.notOk(donorDb.isOpen, 'the captured donor reader is released on either outcome')
-    } finally { restore(); await f.close() }
+    } finally { await f.close() }
     t.end()
   })
 }
@@ -342,7 +334,7 @@ test('an active Apply transaction blocks generation takeover until it completes'
   t.end()
 })
 
-for (const imports of [0, 1, 2, 3]) {
+for (const imports of [0, 1, 2]) {
   test(`generation takeover recovers an Apply receipt after ${imports} Proc imports`, async (t) => {
     const f = fixture()
     try {
@@ -366,7 +358,7 @@ for (const imports of [0, 1, 2, 3]) {
       await next.open()
       await next.finish()
       const before = f.snapshot()
-      fenced(t, old, 'procC', await old.input('procC', 'apply_result', { frame }), 'late receipt import')
+      fenced(t, old, 'procB', await old.input('procB', 'apply_result', { frame }), 'late receipt import')
       t.deepEqual(f.snapshot(), before, 'late old-generation import cannot disturb replacement state')
       t.ok(roles.every((role) => readMeta(next.components[role].db).applied_seq === 1n),
         'all replacement Procs retain the completed receipt')

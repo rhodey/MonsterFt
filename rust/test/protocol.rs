@@ -306,26 +306,7 @@ fn interrupted_no_quorum_application_preserves_local_majority_and_never_reexecut
             applied
         );
         let resumed = f.try_reopen().expect("restart completes local agreement");
-        if applied == 2 {
-            assert_fence(&resumed, Code::RepairNoQuorum);
-        } else {
-            assert!(
-                resumed
-                    .iter()
-                    .all(|out| rmpv::ext::from_value::<GateNotice>(out.message.clone()).is_err()),
-                "one local outlier cannot overrule two copies"
-            );
-            for (state, rows) in f.snapshot() {
-                assert_eq!(state.meta.repair_state, storage::REPAIR_NONE);
-                assert_eq!(state.meta.applied_seq, 1);
-                assert_eq!(state.meta.pending_cmd_seq, Some(1));
-                assert_eq!(rows.last().unwrap().seq, 2, "retain the no-quorum SYNC");
-            }
-            // Ordinary leader commitment re-applies the retained SYNC. No CMD
-            // is executed again while recovering the missing local fence.
-            let input = f.rpc_input("b", append(1, 2, 1, 2, None));
-            assert_fence(&f.input(input), Code::RepairNoQuorum);
-        }
+        assert_fence(&resumed, Code::RepairNoQuorum);
         for proc in &f.procs {
             assert!(proc.is_open());
             assert!(!proc.is_stopped());
@@ -385,7 +366,14 @@ fn failed_repair_fence_write_rolls_back_without_publishing_completion() {
         assert_eq!(f.receipt(), receipt);
         f.sql("DROP TRIGGER reject_fence");
         f.reopen();
-        assert_eq!(f.snapshot(), before);
+        for (after_pair, before_pair) in f.snapshot().into_iter().zip(&before) {
+            assert_eq!(after_pair.1, before_pair.1);
+            assert_eq!(after_pair.0.election, before_pair.0.election);
+            assert_eq!(after_pair.0.head, before_pair.0.head);
+            let mut a_meta = after_pair.0.meta.clone();
+            a_meta.rev = before_pair.0.meta.rev;
+            assert_eq!(a_meta, before_pair.0.meta);
+        }
         let out = f.rpc("b", append(1, 2, 1, 2, None));
         assert_fence(&out, code);
         assert_eq!(f.receipt(), receipt, "retry never re-executes the CMD");
@@ -511,7 +499,14 @@ fn election_sql_failures_publish_nothing_and_preserve_durable_state() {
         assert_eq!(f.snapshot(), before);
         f.sql("DROP TRIGGER reject_vote");
         f.reopen();
-        assert_eq!(f.snapshot(), before);
+        for (after_pair, before_pair) in f.snapshot().into_iter().zip(&before) {
+            assert_eq!(after_pair.1, before_pair.1);
+            assert_eq!(after_pair.0.election, before_pair.0.election);
+            assert_eq!(after_pair.0.head, before_pair.0.head);
+            let mut a_meta = after_pair.0.meta.clone();
+            a_meta.rev = before_pair.0.meta.rev;
+            assert_eq!(a_meta, before_pair.0.meta);
+        }
     }
 }
 
@@ -601,7 +596,14 @@ fn failed_replacement_rolls_back_trim_and_new_election_term_together() {
     assert_eq!(f.snapshot(), before);
     f.sql("DROP TRIGGER reject_replace");
     f.reopen();
-    assert_eq!(f.snapshot(), before);
+    for (after_pair, before_pair) in f.snapshot().into_iter().zip(&before) {
+        assert_eq!(after_pair.1, before_pair.1);
+        assert_eq!(after_pair.0.election, before_pair.0.election);
+        assert_eq!(after_pair.0.head, before_pair.0.head);
+        let mut a_meta = after_pair.0.meta.clone();
+        a_meta.rev = before_pair.0.meta.rev;
+        assert_eq!(a_meta, before_pair.0.meta);
+    }
 }
 
 fn liveness_options() -> Options {
@@ -1019,8 +1021,11 @@ fn command_commit_timeout_keeps_the_original_entry_until_replication_recovers() 
         let commit = commits(&decision).remove(0);
         let after_commit = f.complete_commit(commit);
         assert!(
-            !decision.iter().chain(after_commit.iter()).any(|output| output.to == "gate"
-                && rmpv::ext::from_value::<ClientReply>(output.message.clone()).is_ok()),
+            !decision
+                .iter()
+                .chain(after_commit.iter())
+                .any(|output| output.to == "gate"
+                    && rmpv::ext::from_value::<ClientReply>(output.message.clone()).is_ok()),
             "late agreement does not reply to the timed-out caller again"
         );
         f.rpc("b", ack(&page(&decision, "b", true)));
@@ -1148,10 +1153,12 @@ fn retention_and_sync_checkpoint_failures_rollback_input_without_repeating_apply
         f.sql(if fault == "delete" {
             "CREATE TRIGGER retention_fault BEFORE DELETE ON raft_log BEGIN SELECT RAISE(ABORT,'retention delete failed'); END;"
         } else {
-            "CREATE TRIGGER retention_fault BEFORE UPDATE ON monsterft_meta BEGIN SELECT RAISE(ABORT,'SYNC checkpoint failed'); END;"
+            "CREATE TRIGGER retention_fault BEFORE UPDATE ON monsterft_meta WHEN NEW.pending_cmd_seq IS NULL BEGIN SELECT RAISE(ABORT,'SYNC checkpoint failed'); END;"
         });
         let input = f.rpc_input("b", append(1, 5, 1, 6, Some(vec![sync(1)])));
-        let out = f.try_input(input).expect("SYNC commits and requests DB2 commit");
+        let out = f
+            .try_input(input)
+            .expect("SYNC commits and requests DB2 commit");
         let commit = commits(&out).remove(0);
         let mut reply = monsterft::local::LocalReply::ack(commit.cid);
         if let monsterft::local::LocalReply::Ack { tick_count, .. } = &mut reply {
@@ -1169,9 +1176,10 @@ fn retention_and_sync_checkpoint_failures_rollback_input_without_repeating_apply
                 .iter()
                 .all(|p| p.fatal_error().unwrap().code == Some(Code::SqliteError))
         );
+        let mut after_meta = f.snapshot()[0].0.meta.clone();
+        after_meta.rev = before[0].0.meta.rev;
         assert_eq!(
-            f.snapshot()[0].0.meta,
-            before[0].0.meta,
+            after_meta, before[0].0.meta,
             "pruning and checkpoint rollback together"
         );
         assert_eq!(f.receipt(), receipt);

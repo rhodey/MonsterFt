@@ -188,18 +188,10 @@ Delivers agreed outputs to their local or remote destinations.
   a framing change. Destination and request identity must remain covered by
   output agreement; preserve the current forwarding of exact agreed bytes.
 
-## `_receiveRepairDb1Prepare`
-
-Accepts completion of local DB1 snapshot preparation and schedules the agreed
-protocol continuation once all three Procs are ready.
-
-### findings
-
-no findings
-
 ## `_runInput`
 
-Coordinates three-Proc execution and output agreement for one input.
+Coordinates two-Proc execution and output agreement (`procA` payload vs full
+16-byte `procB` checksum) for one input.
 
 ### findings
 
@@ -233,8 +225,8 @@ no findings
 
 ## `_receiveLocal`
 
-Handles local request replies and asynchronous repair completions from Procs
-and Apply.
+Handles local request replies, `db1_scrub_error` corruption notices, and
+asynchronous repair completions from Procs and Apply.
 
 ### findings
 

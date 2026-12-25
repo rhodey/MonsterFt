@@ -35,7 +35,7 @@ for (const phase of ['cmd', 'sync']) {
       const result = f.tick(f.proc.executor.timers.get(waiter.timer).due)
       const warnings = f.diagnostics.filter(({ type, error }) => type === 'warn' &&
         error.code === Err.APPEND_TIMEOUT && error.message === 'quorum append timeout')
-      t.deepEqual(warnings.map(({ role }) => role), ['procA', 'procB', 'procC'],
+      t.deepEqual(warnings.map(({ role }) => role), ['procA', 'procB'],
         'each local Proc reports the failed quorum append')
       t.ok(f.procs.every((proc) => proc.engine.state === 'leader'),
         'the timed out scrub append retains leadership')

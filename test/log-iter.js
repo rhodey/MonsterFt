@@ -23,7 +23,7 @@ test('iterate all entries and from an offset', (t) => {
   log.db.exec('COMMIT')
   let found = collect(log.iter(0n))
   t.equal(found.length, 3, 'all entries returned')
-  found.forEach((entry, idx) => t.deepEqual(entry, entries[idx], `entry ${idx} matches`))
+  found.forEach((entry, idx) => t.deepEqual({ term: entry.term, entry: entry.entry }, entries[idx], `entry ${idx} matches`))
 
   found = collect(log.iter(1n))
   t.deepEqual(strings(found), ['x', 'longer'], 'offset entries returned')

@@ -2,13 +2,14 @@
 use crate::{
     engine::*,
     error::{Code, Error, Result},
-    protocol::{ApplyCompletion, ApplyTx, Entry, Event, Execute, Hash, Outcome, State, command_bytes},
+    protocol::{
+        ApplyCompletion, ApplyTx, Entry, Event, Execute, Hash, Outcome, State, command_bytes,
+    },
     rpc::{ApplyRequest, ClientReply, Output, OutputMessage, Rpc},
     storage::{self, REPAIR_NO_QUORUM, REPAIR_NO_REPL, REPAIR_NONE, REPAIR_OUTSIDE},
     wire,
 };
 use bytes::Bytes;
-use rusqlite::{Params, params};
 use std::collections::BTreeMap;
 
 impl Engine {
@@ -33,39 +34,19 @@ impl Engine {
             ctx.executor.clear();
         }
     }
-    pub(crate) fn write_one(
-        &self,
-        ctx: &Context<'_>,
-        sql: &str,
-        args: impl Params,
-        context: &str,
-    ) -> Result<()> {
-        let count = ctx
-            .store
-            .db()?
-            .prepare_cached(sql)?
-            .execute(args)
-            .map_err(|e| Error::from(e).context(format!("DB1 {context} ")))?;
-        if count != 1 {
-            return Err(Error::new(
-                Code::SqliteError,
-                format!("DB1 {context} update count not one"),
-            ));
-        }
-        Ok(())
-    }
     pub(crate) fn advance_applied(
         &mut self,
         ctx: &mut Context<'_>,
         seq: i64,
         hash: Hash,
     ) -> Result<()> {
-        self.write_one(
-            ctx,
-            "UPDATE monsterft_meta SET applied_seq=?, applied_entry_hash=? WHERE id=1",
-            params![seq, hash.as_slice()],
-            "advance applied",
-        )?;
+        ctx.store
+            .update_meta(|row| {
+                row.applied_seq = seq;
+                row.applied_entry_hash = Some(hash);
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 advance applied "))?;
         self.applied_seq = seq;
         Ok(())
     }
@@ -83,10 +64,8 @@ impl Engine {
             return Ok(());
         }
         ctx.store
-            .db()?
-            .prepare_cached("DELETE FROM raft_log WHERE seq < ?")?
-            .execute([self.applied_seq - keep.target + 1])?;
-        ctx.store.log.read_head()?;
+            .log
+            .prune_before(self.applied_seq - keep.target + 1)?;
         Ok(())
     }
     pub(crate) fn start(&mut self, ctx: &mut Context<'_>, page_count: u32) -> Result<()> {
@@ -126,12 +105,12 @@ impl Engine {
             self.rollback_apply(ctx, &mut command);
             self.pending_command = Some(command);
         }
-        self.write_one(
-            ctx,
-            "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
-            [REPAIR_NO_REPL],
-            "write repair",
-        )?;
+        ctx.store
+            .update_meta(|row| {
+                row.repair_state = REPAIR_NO_REPL;
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 write repair "))?;
         self.repair_state = REPAIR_NO_REPL;
         self.fatal(ctx, self.repair_error(None));
         Ok(())
@@ -141,12 +120,12 @@ impl Engine {
             self.rollback_apply(ctx, &mut command);
             self.pending_command = Some(command);
         }
-        self.write_one(
-            ctx,
-            "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
-            [REPAIR_OUTSIDE],
-            "write repair",
-        )?;
+        ctx.store
+            .update_meta(|row| {
+                row.repair_state = REPAIR_OUTSIDE;
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 write repair "))?;
         self.repair_state = REPAIR_OUTSIDE;
         self.follower(ctx, None, true)?;
         self.fatal(ctx, self.repair_error(None));
@@ -370,13 +349,13 @@ impl Engine {
                 return Ok(false);
             }
             // Crash A: DB2 rolled back while pending CMD awaited SYNC; replay and verify before committing.
-            let record = self.entry(ctx, cmd_seq)?.ok_or_else(|| {
-                Error::new(Code::MonsterCorrupt, "pending CMD entry is missing")
-            })?;
+            let record = self
+                .entry(ctx, cmd_seq)?
+                .ok_or_else(|| Error::new(Code::MonsterCorrupt, "pending CMD entry is missing"))?;
             let cmd_entry: Entry = wire::decode_payload(&record.entry)
                 .map_err(|e| e.with_code(Code::MonsterCorrupt))?;
             cmd_entry.validate(&self.nodes, self.quorum, cmd_seq)?;
-            let cmd_hash = storage::digest_entry(record.term, &record.entry);
+            let cmd_hash = record.entry_hash;
             self.execute(ctx, record.term, cmd_seq, cmd_hash, Some(cmd_entry), true)?;
             return Ok(false);
         }
@@ -776,7 +755,7 @@ impl Engine {
             let record = self.entry(ctx, seq)?.ok_or_else(|| {
                 Error::new(Code::MonsterCorrupt, format!("apply entry {seq} not found"))
             })?;
-            let hash = storage::digest_entry(record.term, &record.entry);
+            let hash = record.entry_hash;
             if record.entry.is_empty() {
                 if seq == 0 {
                     return self.execute(ctx, record.term, seq, hash, None, false);
@@ -850,12 +829,12 @@ impl Engine {
         if pending.scrub.is_none() || error.code != Some(Code::RepairOutside) {
             return Err(error);
         }
-        self.write_one(
-            ctx,
-            "UPDATE monsterft_meta SET repair_state=? WHERE id=1",
-            [REPAIR_OUTSIDE],
-            "write repair",
-        )?;
+        ctx.store
+            .update_meta(|row| {
+                row.repair_state = REPAIR_OUTSIDE;
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 write repair "))?;
         self.repair_state = REPAIR_OUTSIDE;
         if self.state == State::Leader {
             self.follower(ctx, None, true)?;
@@ -998,6 +977,9 @@ impl Engine {
                     },
                 },
             );
+            if !is_internal {
+                self.db1_scrub_cmd_events = self.db1_scrub_cmd_events.saturating_add(1);
+            }
             self.announce_outcome(ctx);
         }
         self.prune(ctx)?;

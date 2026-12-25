@@ -54,7 +54,8 @@ no findings
 
 ## `output`
 
-Records the active input's outgoing message or verification checksum for Gate.
+Records the active input's outgoing message (`procA`) or full 16-byte checksum
+(`procB`) for Gate.
 
 ### findings
 
@@ -71,7 +72,8 @@ no findings
 ## `_input`
 
 Applies an ordered protocol input, validating sequence and monotonic clock
-bounds, and publishes committed DB1 results.
+bounds, bumps `monsterft_meta.rev` when DB1 changed, and publishes committed
+DB1 results.
 
 ### findings
 
@@ -79,9 +81,11 @@ no findings
 
 ## `onReceive`
 
-Handles Gate’s startup, runtime, repair preparation, and shutdown requests.
-Startup SQLite locks remain ordinary failures eligible for restart; they do
-not request database repair.
+Handles Gate’s startup, runtime, and shutdown requests, and manages background
+`Db1Scrubber` lifecycle (writing a `.corrupt` hint and notifying Gate with
+`db1_scrub_error` on interior corruption so restart heals locally). Startup
+SQLite locks remain ordinary failures eligible for restart; they do not request
+database repair.
 
 ### findings
 

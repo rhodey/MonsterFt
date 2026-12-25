@@ -70,9 +70,10 @@ Hashes a complete DB2 repair group.
 
 no findings
 
-## `createDb1Digest`
+## `openDb1LogWriter`
 
-Creates a digest for the complete canonical DB1 donation image.
+Streams verified descending `raft_log` batches into a fresh DB1 SQLite file,
+restoring `synchronous = FULL` and syncing the file and directory on finish.
 
 ### findings
 
@@ -120,15 +121,9 @@ no findings
 
 ## `readPreservedElection`
 
-Reads preserved local election state from a repair marker or agreeing DB1 copies.
-
-### findings
-
-no findings
-
-## `db1Digest`
-
-Hashes the complete canonical DB1 image with cancellation support.
+Reads preserved local election state from a repair marker or surviving DB1
+copies, advancing `term` with a null vote on same-term conflicting non-null
+votes.
 
 ### findings
 
@@ -145,12 +140,12 @@ no findings
 
 ## `finalizeRepair`
 
-Validates committed DB1 and DB2 images, assigns a fresh local generation,
-restores preserved election state, and checks compatibility.
+Reconciles DB1 election/metadata (`rev = 0` and fresh `row_hash`), validates
+DB2 groups and receipt compatibility, and assigns a fresh local generation.
 
 ### findings
 
-- **Accepted: final validation rereads all installed DB1 and DB2 pages.**
+- **Accepted: final validation rereads all installed DB2 pages.**
   Partial DB2 repair reduces writes and transfer size, not the scope of final
-  validation. Every attempt still copies full DB1.
+  validation. Every attempt still downloads the retained DB1 log chain.
 

@@ -236,7 +236,7 @@ const tcpOptions: TcpClusterOptions = {
 }
 const tcp = new TcpCluster('a', peers, tcpOptions)
 const udxOptions: UdxRouterOptions = { directory: '/tmp', maxFrameBytes: 1024 }
-const udx = new UdxRouter(['procA', 'procB', 'procC', 'apply'], udxOptions)
+const udx = new UdxRouter(['procA', 'procB', 'apply'], udxOptions)
 for (const transport of [tcp, udx]) {
   expect<Promise<void>>(transport.open())
   expect<boolean>(transport.isOpen)
@@ -268,7 +268,6 @@ const setup = (): SupervisorSetup<bigint> => ({
   children: {
     procA: { file: new URL('./procA.js', import.meta.url), args: ['a'] as const },
     procB: { file: './procB.js' },
-    procC: { file: './procC.js' },
     apply: { file: './apply.js' },
   },
   ready(children) {
@@ -296,7 +295,7 @@ expect<Promise<void>>(supervisor.drainCmd())
 // @ts-expect-error Graceful close takes a boolean.
 supervisor.close({ graceful: true })
 // @ts-expect-error Every setup must include an Apply child.
-const incomplete: SupervisorSetup = { gate, children: { procA: { file: 'a.js' }, procB: { file: 'b.js' }, procC: { file: 'c.js' } } }
+const incomplete: SupervisorSetup = { gate, children: { procA: { file: 'a.js' }, procB: { file: 'b.js' } } }
 
 const onConnectionError: FrameErrorHandler = (error, connection) => {
   expect<Error>(error)

@@ -11,7 +11,9 @@ import {
   RAFT_ILLEGAL,
   SQLITE_ERROR,
 } from '../src/error.js'
-import { SQLiteLog } from '../src/log.js'
+import { SQLiteLog, computeElectionHash } from '../src/log.js'
+import { entryHash } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import { logFixture, toBuf, toEntry } from './fixtures/log.js'
 
 const MAX_SEQ = 9_223_372_036_854_775_807n
@@ -233,14 +235,14 @@ test('fresh election state is durable before any vote or append', (t) => {
 
 test('stored election fields are validated on open', (t) => {
   const cases = [
-    ['negative-term', -2n, null, /stored election term is corrupt/],
-    ['null-term', null, null, /stored election term is corrupt/],
-    ['text-term', '4', null, /stored election term is corrupt/],
-    ['real-term', 1.5, null, /stored election term is corrupt/],
-    ['oversized-term', Number(MAX_SEQ) * 2, null, /stored election term is corrupt/],
-    ['empty-vote', 4n, '', /stored election votedFor is corrupt/],
-    ['integer-vote', 4n, 2n, /stored election votedFor is corrupt/],
-    ['blob-vote', 4n, Buffer.from('2'), /stored election votedFor is corrupt/],
+    ['negative-term', -2n, null, /stored election current_term is corrupt/],
+    ['null-term', null, null, /stored election current_term is corrupt/],
+    ['text-term', '4', null, /stored election current_term is corrupt/],
+    ['real-term', 1.5, null, /stored election current_term is corrupt/],
+    ['oversized-term', Number(MAX_SEQ) * 2, null, /stored election current_term is corrupt/],
+    ['empty-vote', 4n, '', /stored election voted_for is corrupt/],
+    ['integer-vote', 4n, 2n, /stored election voted_for is corrupt/],
+    ['blob-vote', 4n, Buffer.from('2'), /stored election voted_for is corrupt/],
   ]
   for (const [name, term, votedFor, message] of cases) {
     const { create, file } = logFixture(t, `02-election-${name}`)
@@ -250,9 +252,9 @@ test('stored election fields are validated on open', (t) => {
     // Remove affinities and constraints to exercise restoration checks.
     seed.db.exec(`
       DROP TABLE raft_election;
-      CREATE TABLE raft_election (id INTEGER PRIMARY KEY, current_term, voted_for);
+      CREATE TABLE raft_election (id INTEGER PRIMARY KEY, current_term, voted_for, row_hash);
     `)
-    seed.db.prepare('INSERT INTO raft_election VALUES (1, ?, ?)').run(term, votedFor)
+    seed.db.prepare('INSERT INTO raft_election VALUES (1, ?, ?, ?)').run(term, votedFor, Buffer.alloc(16))
     seed.close()
 
     const log = create()
@@ -265,7 +267,8 @@ test('stored election fields are validated on open', (t) => {
 
     const db = new DatabaseSync(file)
     try {
-      db.prepare('UPDATE raft_election SET current_term = 4, voted_for = NULL').run()
+      db.prepare('UPDATE raft_election SET current_term = 4, voted_for = NULL, row_hash = ?')
+        .run(computeElectionHash({ current_term: 4n, voted_for: null }))
     } finally {
       db.close()
     }
@@ -387,7 +390,7 @@ test('append batch requires a caller transaction before writing', (t) => {
   t.equal(log.seq, 0n, 'rejection preserves the cached sequence')
   t.equal(log.term, 2n, 'rejection preserves the cached term')
   t.equal(log.head, seed.entry, 'rejection preserves the cached head')
-  t.deepEqual([...log.iter()], [seed], 'rejection preserves stored history')
+  t.deepEqual([...log.iter()].map(({ term, entry }) => ({ term, entry })), [seed], 'rejection preserves stored history')
   t.end()
 })
 
@@ -413,7 +416,9 @@ test('empty payloads can be appended after reading and from zero-byte views', (t
   t.deepEqual(rows.map((row) => row.term), [2n, 2n, 3n, 3n], 'both append paths preserve terms')
   t.ok(rows.every((row) => row.type === 'blob' && row.size === 0n),
     'all empty payloads bind as zero-length BLOBs rather than NULL')
-  t.deepEqual([...target.iter()], [readback, readback, view, view],
+  t.deepEqual(
+    [...target.iter()].map(({ term, entry }) => ({ term, entry })),
+    [readback, readback, view, view].map(({ term, entry }) => ({ term, entry })),
     'readback records and external zero-byte views remain readable')
   t.end()
 })
@@ -542,7 +547,7 @@ test('append prevalidates every record before writing', (t) => {
   }
   t.equal(writes, 0, 'invalid records reach neither transaction setup nor inserts')
   t.equal(log.seq, 0n, 'invalid records leave the cached sequence unchanged')
-  t.deepEqual([...log.iter()], [seed], 'invalid records leave stored history unchanged')
+  t.deepEqual([...log.iter()].map(({ term, entry }) => ({ term, entry })), [seed], 'invalid records leave stored history unchanged')
   t.end()
 })
 
@@ -565,11 +570,11 @@ test('stored invalid entry terms and payloads report log corruption', (t) => {
     // Remove affinities and constraints to exercise restoration checks.
     log.db.exec(`
       DROP TABLE raft_log;
-      CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, term, entry);
+      CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, term, prev_hash, entry, entry_hash);
     `)
-    const insert = log.db.prepare('INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)')
-    insert.run(0n, term, entry)
-    insert.run(1n, 1n, Buffer.from('valid'))
+    const insert = log.db.prepare('INSERT INTO raft_log (seq, term, prev_hash, entry, entry_hash) VALUES (?, ?, ?, ?, ?)')
+    insert.run(0n, term, ZERO_HASH, entry, Buffer.alloc(16))
+    insert.run(1n, 1n, ZERO_HASH, Buffer.from('valid'), entryHash(1n, 1n, ZERO_HASH, Buffer.from('valid')))
     log.close()
     log.open()
 
@@ -591,7 +596,8 @@ test('stored invalid sequences report log corruption', (t) => {
   seed.del()
   seed.open()
   seed.db.prepare(
-    'INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)').run(-2n, 0n, Buffer.from('invalid'))
+    'INSERT INTO raft_log (seq, term, prev_hash, entry, entry_hash) VALUES (?, ?, ?, ?, ?)').run(
+      -2n, 0n, ZERO_HASH, Buffer.from('invalid'), Buffer.alloc(16))
   seed.close()
 
   const log = create()
@@ -783,7 +789,9 @@ test('sizes detects gaps, readHead stays atomic on bad begin, and iter reports L
   t.throws(() => log.sizes(1n, 10), (err) => err.code === LOG_CORRUPT, 'sizes detects missing start seq')
 
   // Corrupt begin row leaves prior cached head untouched if readHead throws.
-  log.db.exec('DELETE FROM raft_log; INSERT INTO raft_log(seq, term, entry) VALUES (-5, 1, zeroblob(1)), (9, 2, zeroblob(2))')
+  log.db.exec('DELETE FROM raft_log')
+  log.db.prepare('INSERT INTO raft_log(seq, term, prev_hash, entry, entry_hash) VALUES (-5, 1, ?, zeroblob(1), ?), (9, 2, ?, zeroblob(2), ?)')
+    .run(ZERO_HASH, Buffer.alloc(16), ZERO_HASH, Buffer.alloc(16))
   const prevSeq = log.seq
   const prevTerm = log.term
   t.throws(() => log.readHead(), (err) => err.code === LOG_CORRUPT, 'corrupt begin throws LOG_CORRUPT')

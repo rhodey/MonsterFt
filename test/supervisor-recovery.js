@@ -181,7 +181,7 @@ test('Supervisor restarts temporarily locked members without entering online rep
   t.end()
 })
 
-test('Supervisor restarts four owners and imports a committed Apply receipt without replay', async (t) => {
+test('Supervisor restarts three owners and imports a committed Apply receipt without replay', async (t) => {
   let target = null
   let held = null
   const c = await processCluster({
@@ -198,7 +198,7 @@ test('Supervisor restarts four owners and imports a committed Apply receipt with
   try {
     await c.open()
     const processes = [...c.runs.values()].flatMap((runs) => [...runs[0].children.values()])
-    t.equal(new Set(processes.map((child) => child.pid)).size, 12, 'each owner has its own process')
+    t.equal(new Set(processes.map((child) => child.pid)).size, 9, 'each owner has its own process')
     t.ok(processes.every((child) => child.pid !== process.pid))
     target = c.ids.find((id) => id !== c.leader().id)
     const supervisor = c.supervisors.get(target)
@@ -302,7 +302,7 @@ test('Supervisor repairs a corrupted marker and resumes normal replication', asy
       'automatic repair after corrupted marker', 10_000)
     await c.settled()
     t.equal(callbacks, 1, 'one failed startup leads to one repair attempt')
-    t.deepEqual(requests.get(failed), Array(4).fill('hello'), 'the damaged marker blocks every database open')
+    t.deepEqual(requests.get(failed), Array(3).fill('hello'), 'the damaged marker blocks every database open')
     t.notEqual(supervisor.gate, failed.gate, 'repair runs on a fresh Gate')
     t.equal(c.runs.get(target).length, 3, 'original, blocked startup, and repaired startup are the only runs')
     t.equal(readRepairMarker(base), null, 'real installation and validation remove the replacement marker')
@@ -364,14 +364,14 @@ test('Supervisor kills hung Apply, rolls back its transaction, and resumes commi
   t.end()
 })
 
-test('supervised repair waits for all three durable fences before terminating owners', async (t) => {
+test('supervised repair waits for both durable fences before terminating owners', async (t) => {
   let target = null
   let delayed = null
   let heldFence = false
   const completions = []
   const c = await processCluster({
     send({ id, to, frame, deliver }) {
-      if (id !== target || to !== 'procC') { return }
+      if (id !== target || to !== 'procB') { return }
       const message = decodeFrame(frame)
       if (message.tickCount === undefined) { return }
       delayed = { cid: message.cid, deliver }
@@ -415,16 +415,16 @@ test('supervised repair waits for all three durable fences before terminating ow
     fs.writeFileSync(`${base}.reject`, '')
     const result = await c.leader().append(Buffer.from('repair'))
     t.equal(result[1], 'repair', 'the healthy quorum still returns its accepted result')
-    await until(() => heldFence && ['procA', 'procB'].every((role) =>
-      diagnostics(base).some((item) => item.role === role && item.code === Err.REPAIR_OUTSIDE)),
-    'two fenced Procs wait for the third input')
+    await until(() => heldFence &&
+      diagnostics(base).some((item) => item.role === 'procA' && item.code === Err.REPAIR_OUTSIDE),
+    'one fenced Proc waits for the second input')
     t.deepEqual(roles.map((role) =>
       read(`${base}1${role.at(-1).toLowerCase()}`, readMeta).repair_state),
-    [BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_NONE)],
-    'the third Proc has not installed its fence yet')
+    [BigInt(Err.REPAIR_OUTSIDE), BigInt(Err.REPAIR_NONE)],
+    'the second Proc has not installed its fence yet')
     t.ok([...run.children.values()].every((child) =>
       child.exitCode === null && child.signalCode === null), 'repair notifications leave all owners alive')
-    t.ok(run.gate.isOpen, 'Gate has not stopped after only two completions')
+    t.ok(run.gate.isOpen, 'Gate has not stopped after only one completion')
     t.equal(stopped, null, 'Supervisor has not begun teardown')
     t.equal(c.runs.get(target).length, 1, 'no replacement races the remaining Proc')
     const completionId = delayed.cid
@@ -433,10 +433,10 @@ test('supervised repair waits for all three durable fences before terminating ow
     last.deliver()
     await until(() => stopped, 'Gate signals the agreed repair shutdown')
     await stopped
-    t.deepEqual(shutdownState, Array(3).fill(BigInt(Err.REPAIR_OUTSIDE)),
-      'all three fences are durable before Gate requests teardown')
+    t.deepEqual(shutdownState, Array(2).fill(BigInt(Err.REPAIR_OUTSIDE)),
+      'both fences are durable before Gate requests teardown')
     t.deepEqual(completions.filter(({ message }) => message.cid === completionId)
-      .map(({ role }) => role).sort(), [...roles], 'Gate received all three completions')
+      .map(({ role }) => role).sort(), [...roles], 'Gate received both completions')
     const final = completions.find(({ role, message }) => role === 'procA' &&
       message.outputs.some((output) => {
         const envelope = decodePayload(output)
@@ -525,7 +525,7 @@ test('supervised no-quorum shutdown preserves fences when online repair is decli
       t.equal(runs.length, 1, `${id}: declining repair prevents replacement`)
       for (const run of runs) {
         t.deepEqual(shutdowns.find((shutdown) => shutdown.run === run)?.states,
-          Array(3).fill(BigInt(Err.REPAIR_NO_QUORUM)), `${id}: teardown observes three durable fences`)
+          Array(2).fill(BigInt(Err.REPAIR_NO_QUORUM)), `${id}: teardown observes two durable fences`)
         t.ok([...run.children.values()].every((child) =>
           child.exitCode !== null || child.signalCode !== null), `${id}: all owners are reaped`)
         const completion = completions.find((item) => item.run === run && item.role === 'procA' &&
@@ -535,7 +535,7 @@ test('supervised no-quorum shutdown preserves fences when online repair is decli
           }))
         t.ok(completion, `${id}: owners publish their fence completion`)
         t.deepEqual(completions.filter((item) => item.run === run && item.message.cid === completion.message.cid)
-          .map(({ role }) => role).sort(), [...roles], `${id}: all three completions authorize shutdown`)
+          .map(({ role }) => role).sort(), [...roles], `${id}: both completions authorize shutdown`)
       }
       t.ok(completions.some(({ id: sender, role, message }) => sender === id && role === 'procA' &&
         message.outputs.some((output) => {

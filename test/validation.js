@@ -131,10 +131,6 @@ test('repair local requests and typed results have separate validation from clus
   const session = { target: 'b', leader: 'a', attempt: attemptId('attempt'), term: 1n, seq: 2n, hash: Buffer.alloc(16) }
   const identity = { cid: rpcId('repair-work'), session }
   const receipt = { seq: 1n, entry_hash: Buffer.alloc(16), local_digest: Buffer.alloc(16) }
-  const prepare = { type: 'repair_db1_prepare', ...identity }
-  const prepared = { type: 'repair_db1_prepare_result', ...identity }
-  t.equal(utilr.validateRepairProcRequest(prepare), prepare)
-  t.equal(utilr.validateRepairProcResult(prepared), prepared)
   for (const request of [
     { type: 'repair_db2_pin', ...identity, receipt, pages: 64 },
     { type: 'repair_db2_inventory', ...identity },
@@ -150,7 +146,6 @@ test('repair local requests and typed results have separate validation from clus
   } }
   t.equal(utilr.validateRepairInventoryResult(inventory), inventory)
   const results = [
-    input('repair_db1_prepare_finish', { reply: identity }),
     input('repair_db2_pin_result', { frame: wire.encodeFrame({
       type: 'ack', ...identity, receipt, pageCount: 1, pageSize: 4096, autoVacuum: 0,
     }) }),
@@ -162,7 +157,6 @@ test('repair local requests and typed results have separate validation from clus
   ]
   for (const result of results) {
     t.equal(utilm.parseProcRequest(result, 'a', nodes).message, result)
-    if (result.type === 'repair_db1_prepare_finish') { continue }
     const errorFrame = wire.encodeFrame(result.type === 'repair_db2_inventory_result'
       ? { type: 'repair_db2_inventory_result', reply: { ...identity, error: { message: 'operation failed', code: Err.SQLITE_ERROR } } }
       : { type: 'err', ...identity, message: 'operation failed', code: Err.SQLITE_ERROR })
@@ -244,13 +238,13 @@ test('one type selects ordered input validation and ignores unrelated extension 
 
 test('every ordered request requires its tick-correlated Proc output completion', (t) => {
   for (const request of orderedRequests()) {
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       const reply = { type: 'ack', cid: request.cid, tickCount: request.tickCount, outputs: [] }
       t.equal(utilm.validateLocalAckErr(reply, request, role), reply,
         `${request.type}/${role}: accepts a matching empty completion`)
       for (const changed of [
         { tickCount: undefined }, { tickCount: 2 }, { tickCount: -1n }, { outputs: undefined },
-        { outputs: role === 'procA' ? [new Uint8Array(8)] : [Buffer.alloc(16)] },
+        { outputs: [new Uint8Array(16)] },
       ]) {
         t.throws(() => utilm.validateLocalAckErr({ ...reply, ...changed }, request, role),
           isError(Err.RPC_ILLEGAL), `${request.type}/${role}: rejects malformed completion fields`)
@@ -333,23 +327,21 @@ test('Apply validation retains setup, command, and byte-view contracts', (t) => 
   t.end()
 })
 
-test('Proc completion validation requires checksum halves without changing their bytes', (t) => {
+test('Proc completion validation requires full checksum on procB without changing its bytes', (t) => {
   const request = input('tick')
-  for (const role of ['procB', 'procC']) {
-    const part = Buffer.from('0123456789abcdef', 'hex')
-    const reply = { type: 'ack', cid: request.cid, tickCount: request.tickCount,
-      outputs: [part], extra: true }
-    const bytes = wire.encodePayload(reply)
-    t.equal(utilm.validateLocalAckErr(reply, request, role), reply)
-    t.equal(reply.outputs[0], part, `${role}: validation retains the original checksum half`)
-    t.deepEqual(wire.encodePayload(reply), bytes, 'validation leaves completion encoding unchanged')
-    t.doesNotThrow(() => utilm.validateLocalAckErr({ ...reply, outputs: [] }, request, role),
-      'empty output lists remain valid')
-    for (const value of [undefined, null, 'checksum', new Uint8Array(8),
-      Buffer.alloc(0), Buffer.alloc(7), Buffer.alloc(9), Buffer.alloc(16)]) {
-      t.throws(() => utilm.validateLocalAckErr({ ...reply, outputs: [value] }, request, role),
-        isError(Err.RPC_ILLEGAL), `${role}: only eight-byte Buffer contributions are accepted`)
-    }
+  const part = Buffer.from('0123456789abcdef0123456789abcdef', 'hex')
+  const reply = { type: 'ack', cid: request.cid, tickCount: request.tickCount,
+    outputs: [part], extra: true }
+  const bytes = wire.encodePayload(reply)
+  t.equal(utilm.validateLocalAckErr(reply, request, 'procB'), reply)
+  t.equal(reply.outputs[0], part, 'procB: validation retains the original checksum')
+  t.deepEqual(wire.encodePayload(reply), bytes, 'validation leaves completion encoding unchanged')
+  t.doesNotThrow(() => utilm.validateLocalAckErr({ ...reply, outputs: [] }, request, 'procB'),
+    'empty output lists remain valid')
+  for (const value of [undefined, null, 'checksum', new Uint8Array(16),
+    Buffer.alloc(0), Buffer.alloc(7), Buffer.alloc(8), Buffer.alloc(15), Buffer.alloc(17)]) {
+    t.throws(() => utilm.validateLocalAckErr({ ...reply, outputs: [value] }, request, 'procB'),
+      isError(Err.RPC_ILLEGAL), 'procB: only 16-byte Buffer checksums are accepted')
   }
   const payload = wire.encodePayload({ to: 'b', message: { type: 'append' } })
   const a = { type: 'ack', cid: request.cid, tickCount: request.tickCount, outputs: [payload] }
@@ -432,7 +424,6 @@ test('Monster message and entry validation preserves contextual checks', (t) => 
   for (const fn of [
     utilr.validateRepairMessage,
     utilr.validateRepairApplyRequest,
-    utilr.validateRepairProcRequest,
   ]) {
     t.throws(() => fn({ type: 'toString' }), isError(Err.RPC_ILLEGAL))
     t.throws(() => fn({ type: 'constructor' }), isError(Err.RPC_ILLEGAL))

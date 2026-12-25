@@ -1,10 +1,22 @@
 import { DatabaseSync } from 'node:sqlite'
 import * as Err from './error.js'
 import * as util from './util.js'
+import * as wire from './wire.js'
+import { entryHash } from './utilm.js'
 
 const MAX_SEQ = 9_223_372_036_854_775_807n
 // node:sqlite can bind zero-byte ArrayBuffer views as NULL instead of an empty BLOB.
 const EMPTY_ENTRY = Buffer.alloc(0)
+const ELECTION_DOMAIN = Buffer.from('monsterft:election:v1\0')
+
+const asBuffer = (value) => Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+
+function computeElectionHash(row) {
+  return util.hashParts(
+    ELECTION_DOMAIN,
+    wire.encodePayload([row.current_term, row.voted_for]),
+  )
+}
 
 const defaults = {
   // fetch records in batches of N when iterating
@@ -32,9 +44,11 @@ class SQLiteLog {
     this.term = null
     this._prevTerm = null
     this.head = null
+    this.headHash = util.ZERO_HASH
     this.seq = null
     this.begin = null
     this.elec = { term: null, votedFor: null }
+    this.dirty = false
     this._open = false
   }
 
@@ -89,8 +103,16 @@ class SQLiteLog {
     if (expected !== undefined && row.seq !== expected) {
       throw new Err.ErrorWithCode(`seq ${row.seq} !== ${expected}`, Err.LOG_CORRUPT)
     }
-    const entry = Buffer.from(row.entry.buffer, row.entry.byteOffset, row.entry.byteLength)
-    return { term: row.term, entry }
+    const prevHash = asBuffer(row.prev_hash)
+    const entry = asBuffer(row.entry)
+    const storedHash = asBuffer(row.entry_hash)
+    if (row.seq === 0n && !prevHash.equals(util.ZERO_HASH)) {
+      throw new Err.ErrorWithCode('stored genesis prev_hash must be zero', Err.LOG_CORRUPT)
+    }
+    if (!entryHash(row.seq, row.term, prevHash, entry).equals(storedHash)) {
+      throw new Err.ErrorWithCode(`stored log hash mismatch at seq ${row.seq}`, Err.LOG_CORRUPT)
+    }
+    return { seq: row.seq, term: row.term, prevHash, entry, entryHash: storedHash }
   }
 
   sizes(seq, limit) {
@@ -121,19 +143,24 @@ class SQLiteLog {
     let seq = -1n
     let term = -1n
     let head = null
+    let headHash = util.ZERO_HASH
 
     if (row !== undefined) {
       const data = this._entryFromRow(row)
       seq = row.seq
       term = data.term
       head = data.entry
+      headHash = data.entryHash
     }
 
     const election = this._statements.electionGet.get()
     if (election === undefined) {
       throw new Err.ErrorWithCode('election row is missing', Err.LOG_CORRUPT)
     }
-    util.validate(util.logSchemas.election, election, 'stored election', Err.LOG_CORRUPT)
+    util.validate(util.logSchemas.electionRow, election, 'stored election', Err.LOG_CORRUPT)
+    if (!computeElectionHash(election).equals(asBuffer(election.row_hash))) {
+      throw new Err.ErrorWithCode('stored election row_hash mismatch', Err.LOG_CORRUPT)
+    }
 
     const begin = this._statements.begin.get()
     let beginSeq = -1n
@@ -146,9 +173,29 @@ class SQLiteLog {
     this.term = term
     this._prevTerm = -1n
     this.head = head
+    this.headHash = headHash
     this.begin = beginSeq
-    this.elec.term = election.term
-    this.elec.votedFor = election.votedFor
+    this.elec.term = election.current_term
+    this.elec.votedFor = election.voted_for
+  }
+
+  get(seq) {
+    try {
+      this._assertOpen()
+      if (typeof seq !== 'bigint') {
+        throw new Err.ErrorWithCode('seq must be bigint', Err.RAFT_ILLEGAL)
+      }
+      if (seq < 0n || seq > this.seq || seq < this.begin) {
+        return null
+      }
+      const row = this._statements.get.get(seq)
+      if (row === undefined) {
+        return null
+      }
+      return this._entryFromRow(row, seq)
+    } catch (err) {
+      throw this._wrapError(err, 'get')
+    }
   }
 
   termAt(seq) {
@@ -166,12 +213,11 @@ class SQLiteLog {
       if (this._prevTerm >= 0n && seq === this.seq - 1n) {
         return this._prevTerm
       }
-      const row = this._statements.termAt.get(seq)
+      const row = this._statements.get.get(seq)
       if (row === undefined) {
         return null
       }
-      util.validate(util.schemas.nonnegativeSeq, row.term, 'stored log term', Err.LOG_CORRUPT)
-      return row.term
+      return this._entryFromRow(row, seq).term
     } catch (err) {
       throw this._wrapError(err, 'termAt')
     }
@@ -218,9 +264,11 @@ class SQLiteLog {
       this._assertOpen()
       this._validateElection(currentTerm, votedFor)
 
-      this._statements.electionUpsert.run(currentTerm, votedFor)
+      const rowHash = computeElectionHash({ current_term: currentTerm, voted_for: votedFor })
+      this._statements.electionUpsert.run(currentTerm, votedFor, rowHash)
       this.elec.term = currentTerm
       this.elec.votedFor = votedFor
+      this.dirty = true
       return [currentTerm, votedFor]
     } catch (err) {
       throw this._wrapError(err, 'election')
@@ -235,8 +283,22 @@ class SQLiteLog {
 
       this._statements.trim.run(seq)
       this.readHead()
+      this.dirty = true
     } catch (err) {
       throw this._wrapError(err, 'trim')
+    }
+  }
+
+  pruneBefore(minSeq) {
+    try {
+      this._assertOpen()
+      this._validateSeq(minSeq)
+      if (this.begin < 0n || this.begin >= minSeq) { return }
+      this._statements.pruneBefore.run(minSeq)
+      this.readHead()
+      this.dirty = true
+    } catch (err) {
+      throw this._wrapError(err, 'pruneBefore')
     }
   }
 
@@ -253,12 +315,17 @@ class SQLiteLog {
       }
 
       const { term, entry: head } = data
-      this._statements.insert.run(seq, term, head.length ? head : EMPTY_ENTRY)
+      const prevHash = this.seq < 0n ? util.ZERO_HASH : this.headHash
+      const entryBuf = head.length ? head : EMPTY_ENTRY
+      const hash = entryHash(seq, term, prevHash, entryBuf)
+      this._statements.insert.run(seq, term, prevHash, entryBuf, hash)
       this._prevTerm = this.seq >= 0n ? this.term : -1n
       this.term = term
       this.head = head
+      this.headHash = hash
       this.seq = seq
       if (this.begin < 0n) { this.begin = seq }
+      this.dirty = true
       return seq
     } catch (err) {
       throw this._wrapError(err, 'append')
@@ -293,8 +360,13 @@ class SQLiteLog {
       if (!this.db.isTransaction) {
         throw new Err.ErrorWithCode('appendBatch requires a transaction', Err.RAFT_ILLEGAL)
       }
+      let prevHash = this.seq < 0n ? util.ZERO_HASH : this.headHash
       data.forEach(({ term, entry }, idx) => {
-        this._statements.insert.run(seq + BigInt(idx), term, entry.length ? entry : EMPTY_ENTRY)
+        const entrySeq = seq + BigInt(idx)
+        const entryBuf = entry.length ? entry : EMPTY_ENTRY
+        const hash = entryHash(entrySeq, term, prevHash, entryBuf)
+        this._statements.insert.run(entrySeq, term, prevHash, entryBuf, hash)
+        prevHash = hash
       })
 
       this._prevTerm = data.length >= 2
@@ -302,8 +374,10 @@ class SQLiteLog {
         : (this.seq >= 0n ? this.term : -1n)
       this.term = term
       this.head = head
+      this.headHash = prevHash
       this.seq = end
       if (this.begin < 0n) { this.begin = seq }
+      this.dirty = true
       return seq
     } catch (err) {
       throw this._wrapError(err, 'appendBatch')
@@ -324,10 +398,12 @@ class SQLiteLog {
     this.term = null
     this._prevTerm = null
     this.head = null
+    this.headHash = util.ZERO_HASH
     this.seq = null
     this.begin = null
     this.elec.term = null
     this.elec.votedFor = null
+    this.dirty = false
     this._open = false
   }
 
@@ -355,23 +431,28 @@ class SQLiteLog {
 
       const schema = db.prepare('SELECT name, type FROM sqlite_schema').all()
       if (schema.length === 0) {
+        const initElectionHash = computeElectionHash({ current_term: 0n, voted_for: null })
         db.exec(`
           BEGIN IMMEDIATE;
           CREATE TABLE raft_log (
             seq INTEGER PRIMARY KEY,
             term INTEGER NOT NULL,
-            entry BLOB NOT NULL
+            prev_hash BLOB NOT NULL CHECK (length(prev_hash) = ${util.HASH_BYTES}),
+            entry BLOB NOT NULL,
+            entry_hash BLOB NOT NULL CHECK (length(entry_hash) = ${util.HASH_BYTES})
           ) STRICT;
 
           CREATE TABLE raft_election (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             current_term INTEGER NOT NULL,
-            voted_for TEXT CHECK (voted_for IS NULL OR voted_for <> '')
+            voted_for TEXT CHECK (voted_for IS NULL OR voted_for <> ''),
+            row_hash BLOB NOT NULL CHECK (length(row_hash) = ${util.HASH_BYTES})
           ) STRICT;
-
-          INSERT INTO raft_election (id, current_term, voted_for)
-          VALUES (1, 0, NULL);
         `)
+        db.prepare(`
+          INSERT INTO raft_election (id, current_term, voted_for, row_hash)
+          VALUES (1, 0, NULL, ?)
+        `).run(initElectionHash)
         if (initialize !== null) { initialize(db) }
         db.exec('COMMIT')
       } else {
@@ -384,12 +465,12 @@ class SQLiteLog {
 
       this.db = db
       this._statements = {
-        insert: db.prepare('INSERT INTO raft_log (seq, term, entry) VALUES (?, ?, ?)'),
-        head: db.prepare('SELECT seq, term, entry FROM raft_log ORDER BY seq DESC LIMIT 1'),
+        insert: db.prepare('INSERT INTO raft_log (seq, term, prev_hash, entry, entry_hash) VALUES (?, ?, ?, ?, ?)'),
+        head: db.prepare('SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log ORDER BY seq DESC LIMIT 1'),
         begin: db.prepare('SELECT seq FROM raft_log ORDER BY seq LIMIT 1'),
-        termAt: db.prepare('SELECT term FROM raft_log WHERE seq = ?'),
+        get: db.prepare('SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log WHERE seq = ?'),
         range: db.prepare(`
-          SELECT seq, term, entry FROM raft_log
+          SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log
           WHERE seq >= ? AND seq <= ?
           ORDER BY seq
           LIMIT ?
@@ -401,15 +482,17 @@ class SQLiteLog {
           LIMIT ?
         `),
         trim: db.prepare('DELETE FROM raft_log WHERE seq > ?'),
+        pruneBefore: db.prepare('DELETE FROM raft_log WHERE seq < ?'),
         electionGet: db.prepare(`
-          SELECT current_term AS term, voted_for AS votedFor
+          SELECT current_term, voted_for, row_hash
           FROM raft_election WHERE id = 1
         `),
         electionUpsert: db.prepare(`
-          INSERT INTO raft_election (id, current_term, voted_for) VALUES (1, ?, ?)
+          INSERT INTO raft_election (id, current_term, voted_for, row_hash) VALUES (1, ?, ?, ?)
           ON CONFLICT (id) DO UPDATE SET
             current_term = excluded.current_term,
-            voted_for = excluded.voted_for
+            voted_for = excluded.voted_for,
+            row_hash = excluded.row_hash
         `),
       }
       this.readHead()
@@ -420,10 +503,12 @@ class SQLiteLog {
       this.term = null
       this._prevTerm = null
       this.head = null
+      this.headHash = util.ZERO_HASH
       this.seq = null
       this.begin = null
       this.elec.term = null
       this.elec.votedFor = null
+      this.dirty = false
       this._open = false
       if (db) {
         try { db.close() } catch (_) {}
@@ -433,4 +518,4 @@ class SQLiteLog {
   }
 }
 
-export { SQLiteLog }
+export { SQLiteLog, computeElectionHash }

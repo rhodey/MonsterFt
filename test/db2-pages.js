@@ -8,7 +8,8 @@ import { MonsterApply } from '../src/apply.js'
 import { ProtocolStore, databasePaths } from '../src/storage.js'
 import { readApply } from '../src/utils.js'
 import { readDb2Image } from '../src/dbpage.js'
-import { digestEntry } from '../src/utilm.js'
+import { entryHash } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import { hash } from '../src/util.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -66,7 +67,7 @@ function member(base, id) {
       if (apply) { await apply.close() }
       const seed = hash(Buffer.from(`generation:${id}:${generations.length}`))
       generations.push(seed)
-      for (const role of ['procA', 'procB', 'procC']) {
+      for (const role of ['procA', 'procB']) {
         const store = new ProtocolStore(role, base)
         try { store.open(seed) } finally { store.close() }
       }
@@ -81,14 +82,14 @@ function member(base, id) {
     async execute(seq, index=0) {
       const items = seq === 0n ? null : [Buffer.from(JSON.stringify({ index }))]
       if (items && index % 5 === 0) { items.push(Buffer.from(JSON.stringify({ index, fail: true }))) }
-      const entryHash = digestEntry(7n, Buffer.from(`entry:${seq}`))
+      const eh = entryHash(seq, 7n, ZERO_HASH, Buffer.from(`entry:${seq}`))
       const reply = await request({
         type: 'execute', term: 7n, seq, tickCount: ++tick,
-        entryHash, items,
+        entryHash: eh, items,
         matchIndex: seq === 0n ? null : [0n, 0n, seq - 1n],
       })
       if (seq > 0n) {
-        await request({ type: 'commit', tickCount: ++tick, seq, entryHash })
+        await request({ type: 'commit', tickCount: ++tick, seq, entryHash: eh })
       }
       return reply
     },

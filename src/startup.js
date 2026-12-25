@@ -13,6 +13,7 @@ class ProcStartup {
     this.opts = util.normalizeRaftOptions(opts)
     this.repairSettings = {
       databasePath, ...utilr.normalizeRepairOptions(this.opts),
+      rpcMax: this.opts.rpcMax, rpcMaxBytes: this.opts.rpcMaxBytes,
       rpcTimeout: util.raftRpcTimeout(this.opts.electionTimeout), retryms: util.raftRetryMs(this.opts.electionTimeout),
     }
     this.seed = null
@@ -45,7 +46,7 @@ class ProcStartup {
       proc._ack(message)
     } else if (message.type === 'reconcile' && this.step === 'adopted') {
       proc.store.reconcile()
-      const state = proc.store.pageDigest()
+      const state = proc.store.stateDigest()
       proc.engine = new RepairEngine(proc, this.opts)
       this.step = 'reconciled'
       proc._ack(message, { state })

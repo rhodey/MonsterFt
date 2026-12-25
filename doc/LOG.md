@@ -4,6 +4,14 @@ Function notes for [src/log.js](../src/log.js), in source
 order. Trivial helpers are omitted, and nested callbacks are covered with their
 enclosing function.
 
+## `computeElectionHash`
+
+Computes the domain-separated hash for the singleton `raft_election` row.
+
+### findings
+
+no findings
+
 ## `constructor`
 
 Prepares a file-backed log from the supplied configuration.
@@ -47,7 +55,24 @@ no findings
 
 ## `_entryFromRow`
 
-Validates and returns a stored log record for the expected sequence.
+Validates a stored log record's schema, `prev_hash`, and `entry_hash` for the
+expected sequence.
+
+### findings
+
+no findings
+
+## `get`
+
+Returns a verified stored log record for the requested sequence, or `null`.
+
+### findings
+
+no findings
+
+## `pruneBefore`
+
+Deletes log rows strictly before `minSeq` and updates `begin`.
 
 ### findings
 
@@ -63,7 +88,8 @@ no findings
 
 ## `readHead`
 
-Restores the cached head, retained boundary, and election state from storage.
+Restores the cached head, `headHash`, retained boundary, and verified election
+row from storage.
 
 ### findings
 
@@ -85,7 +111,7 @@ the head captured when iteration was requested.
 
 ## `election`
 
-Persists the election term and vote.
+Persists the election term, vote, and `row_hash`, marking the log dirty.
 
 ### findings
 
@@ -101,7 +127,8 @@ no findings
 
 ## `append`
 
-Appends one log record and returns its sequence.
+Appends one hash-chained log record, updates `headHash`, marks the log dirty,
+and returns its sequence.
 
 ### findings
 

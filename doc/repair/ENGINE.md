@@ -140,17 +140,10 @@ Accepts the requested DB2 inventory and supplies its repair vote.
 
 no findings
 
-## `requestRepairDb1Prepare`
+## `readRepairDb1`
 
-Requests preparation of the leader's local DB1 donation image.
-
-### findings
-
-no findings
-
-## `receiveRepairDb1PrepareFinish`
-
-Accepts DB1 preparation and makes the donation image available to repair selection.
+Serves a bounded descending slice of verified `raft_log` rows from the pinned
+donor snapshot.
 
 ### findings
 

@@ -12,7 +12,7 @@ import * as wire from '../src/wire.js'
 import { isInputType } from '../src/utilm.js'
 import { until, pause } from './helper.js'
 
-const roles = ['procA', 'procB', 'procC', 'apply']
+const roles = ['procA', 'procB', 'apply']
 const idle = new URL('./fixtures/supervisor-idle.js', import.meta.url)
 const deferred = () => {
   let resolve
@@ -22,8 +22,7 @@ const deferred = () => {
 }
 const exited = (child) => child.exitCode !== null || child.signalCode !== null
 const completionOutputs = (role, outputs) => role === 'procA' ? outputs
-  : outputs.map((output) => wire.checksum(output).subarray(role === 'procB' ? 0 : 8,
-    role === 'procB' ? 8 : 16))
+  : outputs.map((output) => wire.checksum(output))
 
 function harness(options = {}) {
   const runs = []
@@ -139,7 +138,7 @@ test('Supervisor validates options without starting children', (t) => {
   t.end()
 })
 
-test('Supervisor launches four children with a transport-independent Gate and force-closes', async (t) => {
+test('Supervisor launches three children with a transport-independent Gate and force-closes', async (t) => {
   const h = harness()
   try {
     t.equal(h.supervisor.gate, null)
@@ -153,7 +152,7 @@ test('Supervisor launches four children with a transport-independent Gate and fo
     t.ok(run.children instanceof Map)
     t.deepEqual([...run.children.keys()], roles)
     const children = [...run.children.values()]
-    t.equal(new Set(children.map((child) => child.pid)).size, 4)
+    t.equal(new Set(children.map((child) => child.pid)).size, 3)
     t.ok(children.every((child) => child.pid !== process.pid && !exited(child)))
     t.deepEqual(await run.gate.append(Buffer.from('one')), [1n, 'one'],
       'synchronous host-supplied localSend works without sockets')
@@ -202,7 +201,7 @@ test('Supervisor graceful close keeps transports and owners alive until Gate clo
     t.ok(h.supervisor.isStopped, 'graceful close disables retries immediately')
     t.notOk(run.gate.isOpen, 'graceful close stops command admission immediately')
     t.equal(h.supervisor.close(), closing, 'later forceful close shares the chosen operation')
-    await until(() => held.length === 4, 'all owner close requests')
+    await until(() => held.length === 3, 'all owner close requests')
     t.equal(run.stopped, 0, 'transport remains available for owner replies')
     t.equal(run.cleaned, 0)
     t.ok([...run.children.values()].every((child) => !exited(child)),
@@ -282,7 +281,7 @@ test('Supervisor graceful close preserves owner errors and timeouts after forced
       } else { t.match(error.message, /apply close timeout/) }
       t.equal(h.supervisor.close(false), closing, `${fault}: failed close is cached`)
       t.equal(await h.supervisor.close(true).catch((err) => err), error)
-      t.equal(run.requests.filter(({ message }) => message.type === 'close').length, 4,
+      t.equal(run.requests.filter(({ message }) => message.type === 'close').length, 3,
         `${fault}: close requests are not retried`)
       t.equal(run.cleaned, 1)
       t.equal(run.gateClosed, 0)
@@ -328,7 +327,7 @@ test('Supervisor graceful close cancels startup in factory, readiness, hello and
       t.equal((await opening).code, Err.NODE_NOT_OPEN, `${phase}: initial open is cancelled`)
       const run = h.runs[0]
       const closed = run.requests.filter(({ message }) => message.type === 'close').map(({ to }) => to)
-      t.deepEqual(closed.sort(), phase === 'hello' ? roles.slice(0, 3).sort()
+      t.deepEqual(closed.sort(), phase === 'hello' ? roles.slice(0, 2).sort()
         : phase === 'open' ? [...roles].sort() : [], `${phase}: only acknowledged owners close`)
       t.equal(run.stopped, 1)
       t.equal(run.cleaned, 1)
@@ -482,7 +481,7 @@ test('real startup database failures reach Gate over IPC before coordinated owne
     const directory = fs.mkdtempSync('/tmp/monsterft-startup-ipc-')
     const base = path.join(directory, 'a')
     const paths = databasePaths(base)
-    if (fault === 'DB1') { fs.writeFileSync(paths.procC, 'unreadable database') }
+    if (fault === 'DB1') { fs.writeFileSync(paths.procA, 'unreadable database'); fs.writeFileSync(paths.procB, 'unreadable database') }
     let children
     let ownersAliveAtStop = false
     let cleaned = false
@@ -712,7 +711,7 @@ test('Supervisor repairs on a fresh transport before launching replacement owner
         } })
         return true
       }
-      if (run.number === 0 && message.type === 'open' && to === 'procC') {
+      if (run.number === 0 && message.type === 'open' && to === 'procB') {
         reply(to, { type: 'err', cid: message.cid,
           message: 'DB1 cannot open', code: Err.REPAIR_CORRUPT })
         return true
@@ -1122,7 +1121,7 @@ test('Supervisor cleanup failure prevents replacement and is never retried', asy
   })
   try {
     await h.supervisor.open()
-    h.runs[0].children.get('procC').kill('SIGKILL')
+    h.runs[0].children.get('procB').kill('SIGKILL')
     await until(() => h.runs[0].cleaned > 0, 'failing transport cleanup')
     await pause(30)
     t.equal(h.runs.length, 1, 'failed cleanup prohibits automatic replacement')
@@ -1206,7 +1205,7 @@ test('Supervisor never retries failed owner termination or replaces an unconfirm
     owner = run.children.get('procA')
     kill = owner.kill.bind(owner)
     owner.kill = () => { attempts += 1; throw failure }
-    run.children.get('procC').kill('SIGKILL')
+    run.children.get('procB').kill('SIGKILL')
     await until(() => h.supervisor.isStopped, 'terminal owner cleanup failure')
     t.notOk(exited(owner), 'failed termination leaves ownership unconfirmed')
     t.ok([...run.children.values()].filter((child) => child !== owner).every(exited),
@@ -1245,8 +1244,8 @@ test('Supervisor explicit drain coordinates Gate close before reaping children',
     await draining
     t.notOk(run.requests.some(({ message }) => message.type === 'append'),
       'neither command reaches the local owners')
-    t.equal(run.requests.filter(({ message }) => message.type === 'drain').length, 3)
-    t.equal(run.requests.filter(({ message }) => message.type === 'close').length, 4)
+    t.equal(run.requests.filter(({ message }) => message.type === 'drain').length, 2)
+    t.equal(run.requests.filter(({ message }) => message.type === 'close').length, 3)
     t.equal(run.gateClosed, 1)
     t.ok(run.exitedAtCleanup)
     t.equal(h.closes, 1)
@@ -1269,7 +1268,7 @@ test('Supervisor draining from an open listener rejects appends from later liste
       'a later listener sees draining in the same event emission')
     await draining
     t.notOk(h.runs[0].requests.some(({ message }) => message.type === 'append'))
-    t.equal(h.runs[0].requests.filter(({ message }) => message.type === 'drain').length, 3)
+    t.equal(h.runs[0].requests.filter(({ message }) => message.type === 'drain').length, 2)
     t.equal(h.closes, 1)
   } finally { await h.supervisor.close() }
   t.end()
@@ -1364,7 +1363,7 @@ test('Supervisor retries invalid setup, handles drain/close ordering, avoids dup
       await h.supervisor.open()
       const run = h.runs[0]
       const draining = h.supervisor.drainCmd()
-      await until(() => held.length === 3, 'drain in flight')
+      await until(() => held.length === 2, 'drain in flight')
       const graceful = h.supervisor.close(true)
       await pause(15)
       t.equal(run.cleaned, 0, 'close(true) waits for pending drain')
@@ -1390,7 +1389,7 @@ test('Supervisor retries invalid setup, handles drain/close ordering, avoids dup
       await h.supervisor.open()
       const run = h.runs[0]
       const draining = h.supervisor.drainCmd().catch((err) => err)
-      await until(() => held.length === 3, 'drain in flight for forced preempt')
+      await until(() => held.length === 2, 'drain in flight for forced preempt')
       await h.supervisor.close(false)
       t.equal((await draining).code, Err.NODE_NOT_OPEN, 'close(false) preempts pending drain')
       t.equal(run.cleaned, 1)

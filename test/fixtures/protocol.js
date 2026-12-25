@@ -8,7 +8,7 @@ import { encodeFrame, decodeFrame, decodePayload } from '../../src/wire.js'
 import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../../src/utilm.js'
 import { rpcId } from './rpc-id.js'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const seed = Buffer.alloc(16, 1)
 const record = (term=1n, entry='') => ({ term, entry: Buffer.from(entry) })
 const cmd = (items=[Buffer.from('item')], matchIndex=[0n, 0n, 0n]) =>

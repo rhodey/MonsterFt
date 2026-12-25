@@ -45,6 +45,8 @@ pub struct RepairSettings {
     pub repair_timeout: u64,
     pub rpc_timeout: u64,
     pub retryms: u64,
+    pub rpc_max: usize,
+    pub rpc_max_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,8 +105,31 @@ pub fn is_attempt(attempt: &str) -> bool {
     attempt.len() >= 32
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrubMeta {
+    pub next_page: u32,
+    pub cycle_end: u32,
+    pub cmd_count: i64,
+}
+impl ScrubMeta {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=0xffff_fffe).contains(&self.next_page)
+            || self.cycle_end > 0xffff_fffe
+            || self.cmd_count < 0
+            || (self.cycle_end == 0 && self.next_page != 1)
+            || (self.cycle_end > 0 && self.next_page > self.cycle_end)
+        {
+            return Err(Error::new(Code::RpcIllegal, "repair scrubMeta is illegal"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepairBoundary {
+    pub term: i64,
     pub seq: i64,
     #[serde(
         serialize_with = "serde_bytes::serialize",
@@ -112,6 +137,51 @@ pub struct RepairBoundary {
     )]
     pub hash: Hash,
     pub receipt: Receipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_meta: Option<ScrubMeta>,
+}
+impl RepairBoundary {
+    pub fn validate(&self) -> Result<()> {
+        if self.term < 0 || self.seq < 0 || self.receipt.seq < 0 {
+            return Err(Error::new(Code::RpcIllegal, "repair boundary is illegal"));
+        }
+        self.receipt
+            .validate()
+            .map_err(|e| e.with_code(Code::RpcIllegal))?;
+        if let Some(scrub_meta) = &self.scrub_meta {
+            scrub_meta.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Db1LogEntry {
+    pub seq: i64,
+    pub term: i64,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub prev_hash: Hash,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::vec"
+    )]
+    pub entry: Vec<u8>,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub entry_hash: Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Db1LogSlice {
+    pub entries: Vec<Db1LogEntry>,
+    pub done: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepairReport {
@@ -140,7 +210,6 @@ pub struct Db2Info {
 pub struct RepairStatus {
     pub session: RepairSession,
     pub boundary: RepairBoundary,
-    pub db1: ImageInfo,
     pub db2: Db2Info,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -305,7 +374,6 @@ fn decode_repair_apply_frame(frame: &[u8], kind: RepairKind) -> Result<RepairRes
 
 #[derive(Clone, Debug)]
 pub enum DecodedRepairInput {
-    RepairDb1PrepareFinish { reply: RepairIdentity },
     RepairDb2PinResult { reply: RepairResult },
     RepairDb2InventoryResult { reply: RepairResult },
     RepairDb2ReadResult { reply: RepairResult },
@@ -315,9 +383,6 @@ pub enum DecodedRepairInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RepairInput {
-    RepairDb1PrepareFinish {
-        reply: RepairIdentity,
-    },
     RepairDb2PinResult {
         #[serde(deserialize_with = "crate::binary::bytes")]
         frame: bytes::Bytes,
@@ -338,15 +403,6 @@ pub enum RepairInput {
 impl RepairInput {
     pub fn decode(&self) -> Result<DecodedRepairInput> {
         match self {
-            Self::RepairDb1PrepareFinish { reply } => {
-                if reply.cid < 1 {
-                    return Err(Error::new(Code::RpcIllegal, "repair CID is illegal"));
-                }
-                reply.session.validate(true)?;
-                Ok(DecodedRepairInput::RepairDb1PrepareFinish {
-                    reply: reply.clone(),
-                })
-            }
             Self::RepairDb2PinResult { frame } => Ok(DecodedRepairInput::RepairDb2PinResult {
                 reply: decode_repair_apply_frame(frame, RepairKind::Pin)?,
             }),
@@ -442,11 +498,13 @@ pub enum RepairMessage {
         attempt: String,
         term: i64,
     },
+    #[serde(rename_all = "camelCase")]
     RepairReadDb1 {
         cid: u64,
         session: RepairSession,
-        start: u32,
-        count: u32,
+        to_seq: i64,
+        max_entries: usize,
+        max_bytes: usize,
     },
     RepairReadDb2 {
         cid: u64,
@@ -530,12 +588,13 @@ impl RepairMessage {
             }
             Self::RepairReadDb1 {
                 session,
-                start,
-                count,
+                to_seq,
+                max_entries,
+                max_bytes,
                 ..
             } => {
                 session.validate(true)?;
-                if !page(*start) || !page(*count) {
+                if *to_seq < 0 || *max_entries == 0 || *max_bytes == 0 {
                     return Err(bad());
                 }
             }

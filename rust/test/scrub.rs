@@ -140,9 +140,9 @@ impl Driver {
                         let digest = reply.receipt.local_digest.unwrap();
                         queue.extend(
                             self.f.input(Input::ApplyResult {
-                                frame: wire::encode_frame(&monsterft::local::LocalReply::completion(
-                                    reply,
-                                ))
+                                frame: wire::encode_frame(
+                                    &monsterft::local::LocalReply::completion(reply),
+                                )
                                 .unwrap(),
                             }),
                         );
@@ -454,12 +454,16 @@ fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
     });
     driver.elect();
     let pages = page_count(&driver.f);
-    driver.f.sql(&format!(
-        "UPDATE monsterft_meta SET scrub_next_page={},scrub_cycle_end={},scrub_page_count={}",
-        pages + 1,
-        pages + 2,
-        pages + 2
-    ));
+    for role in ProcRole::ALL {
+        let db = driver.f.db(role);
+        storage::update_meta(&db, |row| {
+            row.scrub_next_page = i64::from(pages + 1);
+            row.scrub_cycle_end = i64::from(pages + 2);
+            row.scrub_page_count = i64::from(pages + 2);
+            Ok(())
+        })
+        .unwrap();
+    }
     driver.f.reopen();
     assert_eq!(
         storage::read_meta(&driver.f.db(ProcRole::A))

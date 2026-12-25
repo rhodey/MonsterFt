@@ -14,7 +14,7 @@ import * as Err from '../src/error.js'
 
 const seed = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
 const nextSeed = Buffer.alloc(16, 9)
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const tables = { procA: 'monsterft_meta', apply: 'monsterft_generation' }
 
 function fixture() {

@@ -8,9 +8,8 @@ import * as wire from '../src/wire.js'
 import * as utilm from '../src/utilm.js'
 const { isInputType } = utilm
 
-const procs = ['procA', 'procB', 'procC']
-const contribution = (role, payload) => wire.checksum(payload).subarray(
-  role === 'procB' ? 0 : 8, role === 'procB' ? 8 : 16)
+const procs = ['procA', 'procB']
+const contribution = (_role, payload) => wire.checksum(payload)
 const frame = (payload) => wire.framePayload(payload, wire.checksum(payload))
 const immediate = () => new Promise((resolve) => setImmediate(resolve))
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -82,7 +81,7 @@ const fence = (code = Err.REPAIR_NO_QUORUM) => wire.encodePayload({
   to: 'gate', message: { type: 'fence', code },
 })
 
-test('Gate releases preserved outputs then stops on three matching repair completions', async (t) => {
+test('Gate releases preserved outputs then stops on two matching repair completions', async (t) => {
   for (const code of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
     for (const order of [procs, [...procs].reverse()]) {
       const pending = new Map()
@@ -118,14 +117,12 @@ test('Gate releases preserved outputs then stops on three matching repair comple
         h.complete(order[0], { ...first.message, cid: rpcId('old-input') }, first.outputs)
         await immediate()
         t.deepEqual(events, [], 'stale fence completion does not count')
-        for (const role of order.slice(0, 2)) {
-          pending.get(role).complete()
-          pending.get(role).complete()
-          await immediate()
-          t.ok(h.gate.isOpen, 'one or two replies, including duplicates, cannot stop Gate')
-          t.deepEqual(events, [], 'ordinary outputs wait for all three too')
-        }
-        pending.get(order[2]).complete()
+        pending.get(order[0]).complete()
+        pending.get(order[0]).complete()
+        await immediate()
+        t.ok(h.gate.isOpen, 'one reply, including duplicates, cannot stop Gate')
+        t.deepEqual(events, [], 'ordinary outputs wait for both Procs too')
+        pending.get(order[1]).complete()
         const result = await work
         t.equal(result.code, code)
         t.equal(result.message, 'original command repair error', 'preceding client result is preserved')
@@ -133,12 +130,12 @@ test('Gate releases preserved outputs then stops on three matching repair comple
         t.equal(stopped.code, code, 'queued work fails with the agreed repair reason')
         t.deepEqual(events, ['remote', 'commit', 'shutdown'], 'fence follows preserved outputs in order')
         t.deepEqual(h.errors, [stopped], 'one agreed shutdown notification reaches Supervisor')
-        t.equal(h.requests.filter(({ message }) => message.type === 'append').length, 3,
+        t.equal(h.requests.filter(({ message }) => message.type === 'append').length, 2,
           'queued work never reaches the Procs')
         t.notOk(h.requests.some(({ message }) => message.type === 'close'),
           'the agreed stop does not require a local close acknowledgement')
         await h.gate.close()
-        t.equal(h.requests.filter(({ message }) => message.type === 'close').length, 4,
+        t.equal(h.requests.filter(({ message }) => message.type === 'close').length, 3,
           'explicit cleanup remains available after the fence')
       } finally { await h.gate.close() }
     }
@@ -173,7 +170,7 @@ test('Gate checks fence agreement before release and validates its code when rou
   t.end()
 })
 
-test('Gate rejects fenced startup through its ordinary three-Proc completion path', async (t) => {
+test('Gate rejects fenced startup through its ordinary two-Proc completion path', async (t) => {
   for (const code of [Err.REPAIR_NO_QUORUM, Err.REPAIR_OUTSIDE]) {
     const h = harness({ outputs: (message) => message.type === 'start' ? [fence(code)] : [] })
     try {
@@ -181,28 +178,26 @@ test('Gate rejects fenced startup through its ordinary three-Proc completion pat
       t.equal(err.code, code, 'startup returns the persisted repair reason')
       t.notOk(h.gate.isOpen)
       t.deepEqual(h.errors, [err])
-      t.equal(h.requests.filter(({ message }) => message.type === 'start').length, 3)
+      t.equal(h.requests.filter(({ message }) => message.type === 'start').length, 2)
       t.equal(h.gate._requests.size, 0, 'startup leaves no pending requests')
     } finally { await h.gate.close() }
   }
   t.end()
 })
 
-test('Gate retains its normal timeout when fewer than three fence completions arrive', async (t) => {
-  for (const count of [1, 2]) {
-    const h = harness({ opts: { localTimeout: 30 }, local({ to, message, complete }) {
-      if (message.type !== 'append') { return false }
-      if (procs.indexOf(to) < count) { complete(to, message, [fence()]) }
-      return true
-    } })
-    try {
-      await h.gate.open()
-      const err = await h.gate.append(Buffer.from('one')).catch((err) => err)
-      t.equal(err.code, Err.LOCAL_TIMEOUT, `${count} replies: missing completion is an ordinary timeout`)
-      t.deepEqual(h.errors, [err])
-      t.equal(h.sent.length, 0)
-    } finally { await h.gate.close() }
-  }
+test('Gate retains its normal timeout when fewer than two fence completions arrive', async (t) => {
+  const h = harness({ opts: { localTimeout: 30 }, local({ to, message, complete }) {
+    if (message.type !== 'append') { return false }
+    if (to === 'procA') { complete(to, message, [fence()]) }
+    return true
+  } })
+  try {
+    await h.gate.open()
+    const err = await h.gate.append(Buffer.from('one')).catch((err) => err)
+    t.equal(err.code, Err.LOCAL_TIMEOUT, '1 reply: missing completion is an ordinary timeout')
+    t.deepEqual(h.errors, [err])
+    t.equal(h.sent.length, 0)
+  } finally { await h.gate.close() }
   t.end()
 })
 
@@ -216,7 +211,7 @@ test('a remote fence-shaped frame cannot directly shut down Gate', async (t) => 
     await immediate()
     t.ok(h.gate.isOpen)
     t.deepEqual(h.errors, [])
-    t.equal(h.requests.filter(({ message }) => message.type === 'cluster_message').length, 3,
+    t.equal(h.requests.filter(({ message }) => message.type === 'cluster_message').length, 2,
       'remote input is delegated to the Procs rather than treated as local agreement')
   } finally { await h.gate.close() }
   t.end()
@@ -237,7 +232,7 @@ test('Gate defaults Apply timeout to twice Proc appendTimeout and permits an ove
 
 test('Gate requires local agreement on appendTimeout before opening databases', async (t) => {
   const h = harness({ local({ to, message, reply }) {
-    if (to !== 'procC' || message.type !== 'hello') { return false }
+    if (to !== 'procB' || message.type !== 'hello') { return false }
     reply(to, { type: 'ack', cid: message.cid, appendTimeout: 2_000 })
     return true
   } })
@@ -301,9 +296,9 @@ test('Gate opens database owners one at a time before capture', async (t) => {
   release()
   await opening
   t.deepEqual(h.requests.filter((r) => r.message.type === 'open').map((r) => r.to),
-    ['procA', 'procB', 'procC', 'apply'], 'all owners finish opening in fixed order')
-  t.equal(h.requests.filter((r) => r.message.type === 'capture').length, 3,
-    'all three Procs then independently capture the stable files')
+    ['procA', 'procB', 'apply'], 'all owners finish opening in fixed order')
+  t.equal(h.requests.filter((r) => r.message.type === 'capture').length, 2,
+    'both Procs then independently capture the stable files')
   await h.gate.close()
   t.end()
 })
@@ -327,7 +322,7 @@ test('Gate finishes each capture before opening the next Proc reader', async (t)
       t.deepEqual(captures.map(({ to }) => to), procs.slice(0, index + 1),
         'later readers wait for the current capture to finish')
       t.notOk(h.requests.some(({ message }) => message.type === 'adopt'),
-        'adoption waits for all three independent selections')
+        'adoption waits for both independent selections')
       captures[index].release()
     }
     await opening
@@ -400,7 +395,7 @@ test('Gate correlates later client results independently of input RPC calls', as
     one.catch(() => {})
     await immediate()
     t.notEqual(first.clientId, first.cid, 'public operation and input RPC have different IDs')
-    t.equal(h.gate._requests.size, 0, 'all three Procs completed the first input')
+    t.equal(h.gate._requests.size, 0, 'both Procs completed the first input')
     t.ok(h.gate._clients.has(first.clientId), 'the public operation is still pending')
     const two = h.gate.append(Buffer.from('two'))
     t.deepEqual(await Promise.all([one, two]), [[3n, 'one'], [3n, 'two']],
@@ -417,7 +412,7 @@ test('Gate append deadline includes its input queue while timed-out work keeps t
     appendTimeout: 30,
     outputs: (input) => input.type === 'append' ? [client(input)] : [],
     local({ to, message, complete }) {
-      if (to !== 'procC' || message.type !== 'cluster_message') { return false }
+      if (to !== 'procB' || message.type !== 'cluster_message') { return false }
       release = () => complete(to, message)
       return true
     },
@@ -428,7 +423,7 @@ test('Gate append deadline includes its input queue while timed-out work keeps t
       from: 'b', type: 'vote_request', term: 1n, termP: -1n, seqP: -1n,
     } }))
     await immediate()
-    t.equal(typeof release, 'function', 'an earlier input is held at the three-Proc barrier')
+    t.equal(typeof release, 'function', 'an earlier input is held at the two-Proc barrier')
     const bytes = Buffer.from('original')
     const items = [bytes]
     const error = await h.gate.appendBatch(items).catch((err) => err)
@@ -446,7 +441,7 @@ test('Gate append deadline includes its input queue while timed-out work keeps t
     release()
     await immediate()
     const dispatched = h.requests.filter(({ message }) => message.type === 'append')
-    t.equal(dispatched.length, 3, 'the retained append executes once on each Proc')
+    t.equal(dispatched.length, 2, 'the retained append executes once on each Proc')
     t.ok(dispatched.every(({ message }) => message.items.length === 1 &&
       message.items[0].equals(Buffer.from('original'))),
     'the queued command still executes after its caller timed out')
@@ -481,8 +476,8 @@ test('Gate duplicate client IDs reject the new call without replacing or queuing
     await immediate()
     t.equal(h.gate._clients.size, 1, 'the original caller remains pending')
     t.deepEqual(h.requests.filter(({ message }) => message.type === 'append')
-      .map(({ message }) => message.items[0].toString()), ['first', 'first', 'first'],
-    'only the original call reaches the three Procs')
+      .map(({ message }) => message.items[0].toString()), ['first', 'first'],
+    'only the original call reaches the two Procs')
     for (const complete of completions) { complete() }
     t.deepEqual(await first, [3n, 'first'], 'the original caller still receives its result')
     t.equal(h.gate._clients.size, 0)
@@ -549,45 +544,44 @@ test('Gate duplicate Apply request CIDs from agreed outputs remain fatal', async
 
 test('Gate repeated open waits for the same startup result', async (t) => {
   for (const finish of ['complete', 'timeout', 'close']) {
-    let releaseC
+    let releaseB
     const h = harness({
       local({ to, message, complete }) {
-        if (to !== 'procC' || message.type !== 'start') { return false }
-        releaseC = () => complete(to, message)
+        if (to !== 'procB' || message.type !== 'start') { return false }
+        releaseB = () => complete(to, message)
         return true
       },
     })
     try {
       const opening = h.gate.open().then(() => null, (err) => err)
       await immediate()
-      t.equal(typeof releaseC, 'function', `${finish}: final startup completion is held`)
+      t.equal(typeof releaseB, 'function', `${finish}: final startup completion is held`)
       let settled = false
       const repeated = h.gate.open().then(() => null, (err) => err)
         .then((result) => { settled = true; return result })
       await immediate()
       t.notOk(settled, `${finish}: repeated open remains pending`)
-      if (finish === 'complete') { releaseC() }
+      if (finish === 'complete') { releaseB() }
       if (finish === 'close') { await h.gate.close() }
       const [first, second] = await Promise.all([opening, repeated])
       if (finish === 'complete') {
-        t.equal(first, null, 'startup succeeds after all three complete')
+        t.equal(first, null, 'startup succeeds after both complete')
         await h.gate.open()
       } else {
         t.equal(first.code, finish === 'timeout' ? Err.LOCAL_TIMEOUT : Err.NODE_NOT_OPEN)
       }
       t.equal(second, first, `${finish}: both callers receive the same result`)
-      t.equal(h.requests.filter((r) => r.message.type === 'open').length, 4,
+      t.equal(h.requests.filter((r) => r.message.type === 'open').length, 3,
         `${finish}: owners are opened only once`)
     } finally { await h.gate.close() }
   }
   t.end()
 })
 
-test('Gate holds every output until all three complete in any arrival order', async (t) => {
+test('Gate holds every output until both complete in any arrival order', async (t) => {
   const orders = [
-    ['procA', 'procB', 'procC'], ['procA', 'procC', 'procB'],
-    ['procB', 'procA', 'procC'], ['procB', 'procC', 'procA'],
-    ['procC', 'procA', 'procB'], ['procC', 'procB', 'procA'],
+    ['procA', 'procB'],
+    ['procB', 'procA'],
   ]
   for (const delayed of [false, true]) {
     for (const order of orders) {
@@ -625,7 +619,7 @@ test('Gate holds every output until all three complete in any arrival order', as
           if (delayed) { setImmediate(completions.get(order[i])) }
           else { completions.get(order[i])() }
           await immediate()
-          if (i === 2) { break }
+          if (i === 1) { break }
           t.equal(h.sent.length, 0, `${order.join('/')}: remote output waits`)
           t.notOk(h.requests.some(({ message }) => message.type === 'execute'), 'Apply request waits')
           t.equal(changes, 0, 'events wait')
@@ -639,12 +633,11 @@ test('Gate holds every output until all three complete in any arrival order', as
         const apply = h.requests.find(({ message }) => message.type === 'execute')
         for (const [sent, payload] of [[h.sent[0].frame, outputs[0]], [apply.frame, outputs[1]]]) {
           t.equal(sent.length, payload.length + 16, 'frame retains a 16-byte checksum header')
-          t.deepEqual(sent.subarray(0, 8), contribution('procB', payload), 'prefix comes from B')
-          t.deepEqual(sent.subarray(8, 16), contribution('procC', payload), 'suffix comes from C')
+          t.deepEqual(sent.subarray(0, 16), contribution('procB', payload), 'checksum comes from B')
           t.deepEqual(wire.verifyFrame(sent), payload, 'receiver verifies exact original payload bytes')
         }
-        t.equal(h.requests.filter(({ message }) => message.type === 'cluster_message').length, 3,
-          'next input fans out after all three complete')
+        t.equal(h.requests.filter(({ message }) => message.type === 'cluster_message').length, 2,
+          'next input fans out after both complete')
         t.deepEqual(h.errors, [])
       } finally { await h.gate.close() }
     }
@@ -675,7 +668,7 @@ test('Gate shares one stable input frame across synchronous and delayed fanout',
       t.equal(inputs.length, 3, 'startup and both commands complete')
       for (const input of inputs) {
         const fanout = saved.filter(({ message }) => message.cid === input.message.cid)
-        t.equal(fanout.length, 3, 'every Proc receives the input')
+        t.equal(fanout.length, 2, 'every Proc receives the input')
         t.ok(fanout.every(({ frame }) => frame === input.frame),
           'all Procs receive the same encoded Buffer')
         t.ok(fanout.every(({ frame, bytes }) => frame.equals(bytes)),
@@ -729,7 +722,7 @@ test('Gate does not rehash output bytes damaged after agreement', async (t) => {
       await h.gate.append(Buffer.from('work'))
       const frames = destination === 'apply' ? applyFrames : h.sent.map(({ frame }) => frame)
       t.equal(frames.length, 1, `${destination}: one frame reaches the receiving boundary`)
-      t.deepEqual(frames[0].subarray(0, 16), wire.checksum(original), 'original B/C checksum is retained')
+      t.deepEqual(frames[0].subarray(0, 16), wire.checksum(original), 'original B checksum is retained')
       t.notDeepEqual(frames[0].subarray(16), original, 'fault changed the agreed payload')
       t.throws(() => wire.verifyFrame(frames[0]), (err) => err.code === Err.FRAME_CORRUPT,
         'receiver rejects damage instead of accepting a recomputed checksum')
@@ -738,7 +731,7 @@ test('Gate does not rehash output bytes damaged after agreement', async (t) => {
   t.end()
 })
 
-test('Gate waits for A before comparing the independent checksum halves', async (t) => {
+test('Gate waits for A before comparing the independent checksum', async (t) => {
   let releaseA
   const h = harness({
     local({ to, message, reply, complete }) {
@@ -746,7 +739,7 @@ test('Gate waits for A before comparing the independent checksum halves', async 
       if (to === 'procA') { releaseA = () => complete(to, message, [client(message)]) }
       else {
         reply(to, { type: 'ack', cid: message.cid, tickCount: message.tickCount,
-          outputs: [Buffer.alloc(8, to === 'procB' ? 1 : 2)] })
+          outputs: [Buffer.alloc(16, 1)] })
       }
       return true
     },
@@ -755,7 +748,7 @@ test('Gate waits for A before comparing the independent checksum halves', async 
     await h.gate.open()
     const pending = h.gate.append(Buffer.from('bad')).catch((err) => err)
     await immediate()
-    t.deepEqual(h.errors, [], 'different halves alone cannot be compared')
+    t.deepEqual(h.errors, [], 'checksum alone cannot be compared before A arrives')
     t.ok(h.gate.isOpen)
     releaseA()
     t.equal((await pending).code, Err.LOCAL_DISAGREE)
@@ -804,7 +797,7 @@ test('Gate assigns monotonic timestamps and counts every ordered input', async (
     t.deepEqual(a.map((r) => r.message.timems), [0, 50, 150])
     for (const input of a) {
       t.equal(h.requests.filter((r) => r.message.cid === input.message.cid &&
-        r.message.timems === input.message.timems).length, 3, 'fanout shares timestamp')
+        r.message.timems === input.message.timems).length, 2, 'fanout shares timestamp')
     }
   } finally {
     process.hrtime.bigint = hrtime
@@ -854,13 +847,13 @@ test('Gate fails fatally on monotonic clock regression or upper-bit timems corru
 })
 
 test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
-  let releaseC
+  let releaseB
   const h = harness({
     opts: { tickInterval: 2 },
     outputs: (input) => input.type === 'append' ? [client(input)] : [],
     local({ to, message, complete }) {
-      if (to !== 'procC' || message.type !== 'append') { return false }
-      releaseC = () => complete(to, message, [client(message)])
+      if (to !== 'procB' || message.type !== 'append') { return false }
+      releaseB = () => complete(to, message, [client(message)])
       return true
     },
   })
@@ -870,7 +863,7 @@ test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
   t.equal(h.gate._queue.filter((work) => work.input.type === 'tick').length, 1,
     'only one clock input waits')
   const sentBefore = Number((process.hrtime.bigint() - h.gate._clockStart) / 1_000_000n)
-  releaseC()
+  releaseB()
   await pending
   await immediate()
   const tick = h.requests.find((r) => r.to === 'procA' && r.message.type === 'tick')
@@ -879,13 +872,13 @@ test('Gate coalesces ticks while a Proc completion is delayed', async (t) => {
   t.end()
 })
 
-test('Gate Apply watchdog expires while a later input waits for a third Proc', async (t) => {
+test('Gate Apply watchdog expires while a later input waits for a second Proc', async (t) => {
   const execute = wire.encodePayload({ to: 'apply', message: execution(rpcId('apply-timeout')) })
   const h = harness({
     opts: { applyTimeout: 30 },
     outputs: (input) => input.type === 'append' ? [execute] : [],
     local({ to, message }) {
-      return message.type === 'execute' || (to === 'procC' && message.type === 'cluster_message')
+      return message.type === 'execute' || (to === 'procB' && message.type === 'cluster_message')
     },
   })
   try {
@@ -894,8 +887,8 @@ test('Gate Apply watchdog expires while a later input waits for a third Proc', a
     await immediate()
     h.gate.onReceive(wire.encodeFrame({ to: 'a', message: { type: 'append' } }))
     await immediate()
-    t.ok(h.requests.some(({ to, message }) => to === 'procC' && message.type === 'cluster_message'),
-      'a later input is waiting for its third completion')
+    t.ok(h.requests.some(({ to, message }) => to === 'procB' && message.type === 'cluster_message'),
+      'a later input is waiting for its second completion')
     t.equal((await pending).code, Err.APPLY_TIMEOUT)
     t.equal(h.errors[0].code, Err.APPLY_TIMEOUT, 'native watchdog runs independently of barrier')
     const request = h.requests.find((r) => r.message.type === 'execute')
@@ -925,7 +918,7 @@ test('Gate cancels Apply timeout when reply arrives before queued delivery', asy
         }] })
         return true
       }
-      if (to === 'procC' && message.type === 'cluster_message') {
+      if (to === 'procB' && message.type === 'cluster_message') {
         releaseC = () => complete(to, message)
         return true
       }
@@ -1023,7 +1016,7 @@ test('Gate rejects corrupt or malformed local replies and closes pending public 
     t.notOk(h.requests.some((r) => r.message.type === 'close'), 'fatal path sends no close requests')
     await h.gate.close()
     t.ok(closed, 'explicit close waits for owner completion')
-    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4)
+    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3)
   }
   t.end()
 })
@@ -1092,7 +1085,7 @@ test('Gate drops corrupt remote frames without cancelling pending commands', asy
     h.gate.onReceive(good)
     await immediate()
     const delivered = h.requests.filter(({ message }) => message.type === 'cluster_message')
-    t.equal(delivered.length, 3, 'a subsequent valid frame reaches all Procs')
+    t.equal(delivered.length, 2, 'a subsequent valid frame reaches all Procs')
     t.ok(delivered.every(({ message }) => message.frame.equals(good)), 'valid frame bytes are preserved')
   } finally { await h.gate.close() }
   t.end()
@@ -1142,7 +1135,7 @@ test('Gate close waits observe successful cleanup across lifecycle states', asyn
   let release
   const h = harness({
     local({ to, message, reply }) {
-      if (to !== 'procC' || message.type !== 'close') { return false }
+      if (to !== 'procB' || message.type !== 'close') { return false }
       release = () => reply(to, { type: 'ack', cid: message.cid })
       return true
     },
@@ -1165,7 +1158,7 @@ test('Gate close waits observe successful cleanup across lifecycle states', asyn
     t.equal(typeof release, 'function', 'one owner has not acknowledged close')
     t.equal(resolved, 0, 'all close waits survive stopping Gate until cleanup succeeds')
     t.equal(h.gate._eventWaiters.size, 0, 'close waits are not shutdown cancellations')
-    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4,
+    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3,
       'only explicit close sends requests')
     h.gate.stop()
     t.equal(h.gate.close(), closing, 'stop during cleanup preserves the existing close attempt')
@@ -1247,7 +1240,7 @@ test('Gate close waits reject permanently after owner errors or timeouts', async
     }
     t.equal(matches, 0, 'failed cleanup rejects without invoking a close condition')
     t.equal(closes, 0, `${failure}: unsuccessful cleanup emits no close`)
-    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4,
+    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3,
       `${failure}: waiting does not retry cleanup`)
     failing = false
     t.equal(h.gate.close(), closing, 'later calls retain the failed attempt')
@@ -1255,7 +1248,7 @@ test('Gate close waits reject permanently after owner errors or timeouts', async
     lateReply()
     await immediate()
     t.equal(closes, 0, 'a late ACK cannot turn failed cleanup into success')
-    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4,
+    t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3,
       'recovering transport does not trigger another close request')
     t.equal(h.gate.listenerCount('close'), 1, `${failure}: only the persistent listener remains`)
     t.equal(h.gate._closeWaiters.size, 0, 'failed close waiters are removed')
@@ -1369,7 +1362,7 @@ test('Gate rejects differing startup selections before adoption', async (t) => {
     local({ to, message, reply }) {
       if (message.type !== 'capture') { return false }
       reply(to, { type: 'ack', cid: message.cid, selection: {
-        state: Buffer.alloc(16, to === 'procC' ? 1 : 0), receipt: Buffer.alloc(16), donor: 'procA',
+        state: Buffer.alloc(16, to === 'procB' ? 1 : 0), receipt: Buffer.alloc(16), donor: 'procA',
       } })
       return true
     },
@@ -1379,17 +1372,17 @@ test('Gate rejects differing startup selections before adoption', async (t) => {
   t.equal(h.requests.filter((r) => r.message.type === 'close').length, 0,
     'failed open leaves owner cleanup to the caller')
   await h.gate.close()
-  t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4,
+  t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3,
     'explicit close still coordinates all owners after failed open')
   t.end()
 })
 
-test('Gate requires matching complete DB1 images after receipt reconciliation', async (t) => {
+test('Gate requires matching complete DB1 states after receipt reconciliation', async (t) => {
   for (const malformed of [false, true]) {
     const h = harness({ local({ to, message, reply }) {
       if (message.type !== 'reconcile') { return false }
       reply(to, { type: 'ack', cid: message.cid,
-        state: to === 'procC' ? Buffer.alloc(malformed ? 15 : 16, 1) : Buffer.alloc(16),
+        state: to === 'procB' ? Buffer.alloc(malformed ? 15 : 16, 1) : Buffer.alloc(16),
       })
       return true
     } })
@@ -1451,7 +1444,7 @@ test('Gate registers synchronous close before hello continuation resumes', async
   const opening = h.gate.open().catch((err) => err)
   await h.gate.close()
   t.equal((await opening).code, Err.NODE_NOT_OPEN)
-  t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4)
+  t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3)
   t.notOk(h.requests.some((r) => r.message.type === 'open'), 'closed Gate does not start DB work')
   t.end()
 })
@@ -1491,7 +1484,7 @@ test('Gate drain closes owners after agreed drain result and rejects new command
   await draining
   t.notOk(h.gate.isOpen)
   t.equal(h.gate._clients.size, 0, 'successful drain removes its pending client')
-  t.equal(h.requests.filter((r) => r.message.type === 'close').length, 4)
+  t.equal(h.requests.filter((r) => r.message.type === 'close').length, 3)
   t.deepEqual(events, ['change', 'close'])
   t.end()
 })
@@ -1596,7 +1589,7 @@ test('Gate reports close listener failures without repeating shutdown', async (t
     await h.gate.close()
     t.deepEqual(events, ['close', 'error'], 'the listener failure follows the close that triggered it')
     t.equal(later, 1, 'later close listeners still run exactly once')
-    t.equal(h.requests.filter(({ message }) => message.type === 'close').length, 4,
+    t.equal(h.requests.filter(({ message }) => message.type === 'close').length, 3,
       'reentrant close does not repeat owner shutdown')
   } finally { await h.gate.close() }
   t.end()
@@ -1693,50 +1686,48 @@ test('both awaitLeader modes observe leader and commit changes without applied p
 })
 
 test('Gate malformed checksum contribution cannot satisfy an input', async (t) => {
-  for (const role of ['procB', 'procC']) {
-    const cases = [undefined, null, 'checksum', ...[0, 7, 9, 16, 32].map((size) => Buffer.alloc(size))]
-    for (const value of cases) {
-      const h = harness({
-        local({ to, message, reply }) {
-          if (to !== role || message.type !== 'append') { return false }
-          reply(to, { type: 'ack', cid: message.cid, tickCount: message.tickCount, outputs: [value] })
-          return true
-        },
-      })
-      try {
-        await assert.rejects(h.gate.drainCmd(), { code: Err.NODE_NOT_OPEN })
-        await h.gate.open()
-        await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.RPC_ILLEGAL })
-        t.equal(h.errors[0].code, Err.RPC_ILLEGAL,
-          `${role}: invalid contribution ${Buffer.isBuffer(value) ? value.length : String(value)} is rejected`)
-        t.equal(h.sent.length, 0)
-      } finally { await h.gate.close() }
-    }
+  const cases = [undefined, null, 'checksum', ...[0, 7, 8, 9, 15, 17, 32].map((size) => Buffer.alloc(size))]
+  for (const value of cases) {
+    const h = harness({
+      local({ to, message, reply }) {
+        if (to !== 'procB' || message.type !== 'append') { return false }
+        reply(to, { type: 'ack', cid: message.cid, tickCount: message.tickCount, outputs: [value] })
+        return true
+      },
+    })
+    try {
+      await assert.rejects(h.gate.drainCmd(), { code: Err.NODE_NOT_OPEN })
+      await h.gate.open()
+      await assert.rejects(h.gate.append(Buffer.alloc(0)), { code: Err.RPC_ILLEGAL })
+      t.equal(h.errors[0].code, Err.RPC_ILLEGAL,
+        `procB: invalid contribution ${Buffer.isBuffer(value) ? value.length : String(value)} is rejected`)
+      t.equal(h.sent.length, 0)
+    } finally { await h.gate.close() }
   }
   t.end()
 })
 
-test('Gate does not release A/C outputs after synchronous A/B disagreement', async (t) => {
+test('Gate does not release A output after synchronous A/B disagreement', async (t) => {
   const output = wire.encodePayload({ to: 'b', message: { type: 'append' } })
   const h = harness({
     local({ to, message, complete, reply }) {
       if (message.type !== 'append') { return false }
       if (to === 'procB') {
-        reply(to, { type: 'ack', cid: message.cid, tickCount: message.tickCount, outputs: [Buffer.alloc(8)] })
+        reply(to, { type: 'ack', cid: message.cid, tickCount: message.tickCount, outputs: [Buffer.alloc(16)] })
       } else { complete(to, message, [output]) }
       return true
     },
   })
   await h.gate.open()
   await assert.rejects(h.gate.append(Buffer.from('work')), { code: Err.LOCAL_DISAGREE })
-  t.equal(h.sent.length, 0, 'first disagreement prevents later matching evidence from releasing outputs')
+  t.equal(h.sent.length, 0, 'first disagreement prevents releasing outputs')
   await h.gate.close()
   t.end()
 })
 
 test('Gate checks every output before releasing a matching prefix of the list', async (t) => {
-  for (const mode of ['A payload', 'B half', 'C half', 'swapped halves', 'output order',
-    'procA count', 'procB count', 'procC count']) {
+  for (const mode of ['A payload', 'B checksum', 'output order',
+    'procA count', 'procB count']) {
     const h = harness({
       local({ to, message, reply }) {
         if (message.type !== 'append') { return false }
@@ -1746,15 +1737,13 @@ test('Gate checks every output before releasing a matching prefix of the list', 
           wire.encodePayload({ to: 'gate', message: { type: 'change', status: status() } }),
           client(message),
         ]
-        let contributions = to === 'procA' ? outputs
+        const contributions = to === 'procA' ? outputs
           : outputs.map((payload) => contribution(to, payload))
         if (mode === 'A payload' && to === 'procA') {
           contributions[3] = client(message, [[0, 'different']])
-        } else if ((mode === 'B half' && to === 'procB') || (mode === 'C half' && to === 'procC')) {
+        } else if (mode === 'B checksum' && to === 'procB') {
           contributions[3][0] ^= 1
-        } else if (mode === 'swapped halves' && to !== 'procA') {
-          contributions = outputs.map((payload) => contribution(to === 'procB' ? 'procC' : 'procB', payload))
-        } else if (mode === 'output order' && to === 'procC') {
+        } else if (mode === 'output order' && to === 'procB') {
           [contributions[2], contributions[3]] = [contributions[3], contributions[2]]
         } else if (mode === `${to} count`) {
           contributions.pop()
@@ -1991,35 +1980,6 @@ test('Gate valid command errors and rejected outcomes remain nonfatal', async (t
     t.ok(h.gate.isOpen, 'valid rejected outcomes leave Gate running')
     t.deepEqual(h.errors, [], 'command failures do not emit Gate errors')
     t.deepEqual(await h.gate.append(Buffer.from('next')), [3n, 'next'])
-  } finally { await h.gate.close() }
-  t.end()
-})
-
-test('Gate rejects repair_db1_prepare_result whose session disagrees with the requested session', async (t) => {
-  const cid = '1'.repeat(32)
-  const session = {
-    target: 'c', attempt: '2'.repeat(32), leader: 'a', term: 1n, seq: 1n, hash: Buffer.alloc(16, 3),
-  }
-  const wrongSession = { ...session, term: 2n }
-  let dispatched = false
-  const h = harness({
-    outputs(input) {
-      if (input.type === 'append' && !dispatched) {
-        dispatched = true
-        return [wire.encodePayload({ to: 'gate', message: { type: 'repair_db1_prepare', cid, session } })]
-      }
-      return []
-    },
-  })
-  try {
-    await h.gate.open()
-    const pending = h.gate.append(Buffer.from('trigger')).catch((err) => err)
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    h.gate.onReceive(wire.encodeFrame({
-      type: 'repair_db1_prepare_result', cid, session: wrongSession,
-    }), 'procA')
-    const failure = await pending
-    t.equal(failure.code, Err.LOCAL_DISAGREE, 'session mismatch on repair_db1_prepare_result fatals with LOCAL_DISAGREE')
   } finally { await h.gate.close() }
   t.end()
 })

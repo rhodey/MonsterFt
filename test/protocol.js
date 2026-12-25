@@ -91,7 +91,7 @@ for (const forwarded of [false, true]) {
       t.equal(relevant[0][1].stack, 'original dissenting leader trace')
       t.equal(relevant[1][0], 'error')
       t.equal(relevant[1][1].code, Err.REPAIR_OUTSIDE)
-      for (const suffix of ['a', 'b', 'c']) {
+      for (const suffix of ['a', 'b']) {
         const db = new DatabaseSync(`${c.directory}/${dissenter}1${suffix}`, { readOnly: true, readBigInts: true })
         try {
           const meta = readMeta(db)
@@ -181,7 +181,7 @@ test('delayed Proc receipt import holds the next Apply request until all three c
   const held = deferred()
   let slow = null
   let firstSeq = null
-  let resumeProcC = null
+  let resumeProcB = null
   const c = cluster({
     async apply(id, db, data, term, seq) {
       if (seq === 0n) { db.exec(schema); return null }
@@ -190,10 +190,10 @@ test('delayed Proc receipt import holds the next Apply request until all three c
       return data.toString()
     },
     local({ id, from, to, frame, deliver }) {
-      if (id !== slow || from !== 'gate' || to !== 'procC' || firstSeq === null) { return }
+      if (id !== slow || from !== 'gate' || to !== 'procB' || firstSeq === null) { return }
       const message = decodeFrame(frame)
       if (message.type === 'apply_result' && decodeFrame(message.frame)?.receipt?.seq === firstSeq) {
-        resumeProcC = deliver
+        resumeProcB = deliver
         return false
       }
     },
@@ -207,21 +207,19 @@ test('delayed Proc receipt import holds the next Apply request until all three c
     const node = c.nodes.get(slow)
     await until(() => node.procA.engine.commitSeq >= secondSeq, 'slow follower retains both commands')
     held.resolve()
-    await until(() => resumeProcC !== null, 'ProcC first receipt import is delayed')
-    t.equal(node.procC.engine.pendingApply.seq, firstSeq)
-    t.equal(node.procC.engine.appliedSeq, firstSeq - 1n)
+    await until(() => resumeProcB !== null, 'ProcB first receipt import is delayed')
+    t.equal(node.procB.engine.pendingApply.seq, firstSeq)
+    t.equal(node.procB.engine.appliedSeq, firstSeq - 1n)
     t.equal(node.procA.engine.pendingCommand.cmdSeq, firstSeq)
-    t.equal(node.procB.engine.pendingCommand.cmdSeq, firstSeq)
     const ro = new DatabaseSync(`${c.directory}/${slow}2`, { readOnly: true, readBigInts: true })
     try {
       t.equal(readApply(ro).seq, 0n, 'external reader cannot see uncommitted receipt')
       t.deepEqual(writes(ro), [], 'external reader cannot see uncommitted write')
     } finally { ro.close() }
-    resumeProcC()
-    resumeProcC = null
-    await c.settled()
+    resumeProcB()
+    resumeProcB = null
     await until(() => roles.every((role) => node[role].engine.appliedSeq >= secondSeq),
-      'third Proc imports the fixed receipt and catches up')
+      'second Proc imports the fixed receipt and catches up')
     for (const role of roles) {
       t.equal(readMeta(node[role].db).pending_cmd_seq, null)
       t.deepEqual(Buffer.from(readMeta(node[role].db).applied_local_digest),
@@ -232,7 +230,7 @@ test('delayed Proc receipt import holds the next Apply request until all three c
     t.equal(c.errors.length, 0)
   } finally {
     held.resolve()
-    if (resumeProcC !== null) { resumeProcC() }
+    if (resumeProcB !== null) { resumeProcB() }
     await c.close()
   }
   t.end()
@@ -271,7 +269,7 @@ test('drain waits for pending Apply and SYNC but does not start the next command
       t.equal(readApply(db).seq, firstSeq)
       t.deepEqual(writes(db), ['one'], 'only the already-started command executes')
     } finally { db.close() }
-    for (const suffix of ['a', 'b', 'c']) {
+    for (const suffix of ['a', 'b']) {
       const db1 = new DatabaseSync(`${c.directory}/${slow}1${suffix}`, { readOnly: true, readBigInts: true })
       try { t.equal(readMeta(db1).pending_cmd_seq, null, 'drain waits for the command decision') }
       finally { db1.close() }

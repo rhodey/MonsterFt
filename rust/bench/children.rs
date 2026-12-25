@@ -86,7 +86,6 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
         let proc_role = match role {
             "procA" => ProcRole::A,
             "procB" => ProcRole::B,
-            "procC" => ProcRole::C,
             _ => return Err(error("invalid owner role")),
         };
         let mut options = Options::default();

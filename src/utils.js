@@ -1,19 +1,24 @@
 import { z } from 'zod'
 import * as Err from './error.js'
 import * as util from './util.js'
-import { digestEntry } from './utilm.js'
+import * as wire from './wire.js'
+import { entryHash } from './utilm.js'
 import { createGeneration, readGeneration } from './generation.js'
+
+const META_DOMAIN = Buffer.from('monsterft:meta:v1\0')
 
 const generationSchema = z.custom((value) => value instanceof Uint8Array &&
   value.byteLength === 16 && value.some((byte) => byte !== 0))
 const metaFields = z.looseObject({
   generation: generationSchema,
+  rev: util.schemas.nonnegativeSeq,
   pending_cmd_seq: util.schemas.nonnegativeSeq.nullable(),
   pending_local_digest: util.schemas.digest.nullable(),
   scrub_next_page: z.bigint().min(1n).max(0xfffffffen),
   scrub_cycle_end: z.bigint().min(0n).max(0xfffffffen),
   scrub_cmd_count: util.schemas.nonnegativeSeq,
   scrub_page_count: z.bigint().min(0n).max(0xfffffffen),
+  row_hash: util.schemas.digest,
 })
 const initialMetaSchema = metaFields.extend({
   applied_seq: z.literal(-1n),
@@ -42,6 +47,30 @@ const appliedReceiptSchema = z.looseObject({
 const asBuffer = (value) =>
   Buffer.from(value.buffer, value.byteOffset, value.byteLength)
 
+const optBuf = (value) => value === null || value === undefined ? null : asBuffer(value)
+
+function computeMetaHash(row) {
+  return util.hashParts(
+    META_DOMAIN,
+    wire.encodePayload([
+      asBuffer(row.generation),
+      row.rev,
+      row.applied_seq,
+      optBuf(row.applied_entry_hash),
+      row.receipt_seq,
+      optBuf(row.receipt_entry_hash),
+      row.repair_state,
+      row.pending_cmd_seq ?? null,
+      optBuf(row.pending_local_digest),
+      optBuf(row.applied_local_digest),
+      row.scrub_next_page,
+      row.scrub_cycle_end,
+      row.scrub_cmd_count,
+      row.scrub_page_count,
+    ]),
+  )
+}
+
 const corrupt = (message) => {
   throw new Err.ErrorWithCode(message, Err.MONSTER_CORRUPT)
 }
@@ -67,16 +96,35 @@ function claimGeneration(db, table, generation) {
   if (!db.isTransaction) {
     throw new Err.ErrorWithCode('generation claim requires a transaction', Err.MONSTER_ILLEGAL)
   }
+  if (table === 'monsterft_meta') {
+    const row = readMetaRaw(db)
+    const next = { ...row, generation: asBuffer(generation) }
+    const rowHash = computeMetaHash(next)
+    if (db.prepare('UPDATE monsterft_meta SET generation = ?, row_hash = ? WHERE id = 1')
+      .run(generation, rowHash).changes !== 1n) {
+      corrupt(`${table} row is missing`)
+    }
+    return
+  }
   if (db.prepare(`UPDATE ${table} SET generation = ? WHERE id = 1`).run(generation).changes !== 1n) {
     corrupt(`${table} row is missing`)
   }
 }
 
 function verifyEntry(db1, seq, hash, name='applied') {
-  const row = db1.prepare('SELECT term, entry FROM raft_log WHERE seq = ?').get(seq)
+  const row = db1.prepare('SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log WHERE seq = ?').get(seq)
   if (row === undefined) { corrupt(`${name} log entry not found`) }
-  util.validate(util.logSchemas.record, row, 'stored log', Err.LOG_CORRUPT)
-  if (!asBuffer(hash).equals(digestEntry(row.term, row.entry))) {
+  util.validate(util.logSchemas.row, row, 'stored log', Err.LOG_CORRUPT)
+  const prevHash = asBuffer(row.prev_hash)
+  const entry = asBuffer(row.entry)
+  const storedHash = asBuffer(row.entry_hash)
+  if (row.seq === 0n && !prevHash.equals(util.ZERO_HASH)) {
+    throw new Err.ErrorWithCode('stored genesis prev_hash must be zero', Err.LOG_CORRUPT)
+  }
+  if (!entryHash(row.seq, row.term, prevHash, entry).equals(storedHash)) {
+    throw new Err.ErrorWithCode(`stored log hash mismatch at seq ${row.seq}`, Err.LOG_CORRUPT)
+  }
+  if (!asBuffer(hash).equals(storedHash)) {
     corrupt(`${name} entry hash does not match`)
   }
 }
@@ -110,6 +158,7 @@ function createMeta(db1, generation) {
     CREATE TABLE monsterft_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       generation BLOB NOT NULL CHECK (length(generation) = 16),
+      rev INTEGER NOT NULL CHECK (rev >= 0),
       applied_seq INTEGER NOT NULL,
       applied_entry_hash BLOB,
       receipt_seq INTEGER NOT NULL,
@@ -122,6 +171,7 @@ function createMeta(db1, generation) {
       scrub_cycle_end INTEGER NOT NULL CHECK (scrub_cycle_end BETWEEN 0 AND 4294967294),
       scrub_cmd_count INTEGER NOT NULL CHECK (scrub_cmd_count >= 0),
       scrub_page_count INTEGER NOT NULL CHECK (scrub_page_count BETWEEN 0 AND 4294967294),
+      row_hash BLOB NOT NULL CHECK (length(row_hash) = ${util.HASH_BYTES}),
       CHECK (
         (applied_seq = -1 AND applied_entry_hash IS NULL AND
          receipt_seq = -1 AND receipt_entry_hash IS NULL AND
@@ -141,13 +191,30 @@ function createMeta(db1, generation) {
              (scrub_cycle_end > 0 AND scrub_next_page <= scrub_cycle_end))
     ) STRICT;
   `)
+  const initRow = {
+    generation,
+    rev: 0n,
+    applied_seq: -1n,
+    applied_entry_hash: null,
+    receipt_seq: -1n,
+    receipt_entry_hash: null,
+    repair_state: BigInt(Err.REPAIR_NONE),
+    pending_cmd_seq: null,
+    pending_local_digest: null,
+    applied_local_digest: null,
+    scrub_next_page: 1n,
+    scrub_cycle_end: 0n,
+    scrub_cmd_count: 0n,
+    scrub_page_count: 0n,
+  }
+  const rowHash = computeMetaHash(initRow)
   db1.prepare(`
     INSERT INTO monsterft_meta
-      (id, generation, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
+      (id, generation, rev, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
        repair_state, pending_cmd_seq, pending_local_digest, applied_local_digest, scrub_next_page,
-       scrub_cycle_end, scrub_cmd_count, scrub_page_count)
-    VALUES (1, ?, -1, NULL, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, NULL, 1, 0, 0, 0)
-  `).run(generation)
+       scrub_cycle_end, scrub_cmd_count, scrub_page_count, row_hash)
+    VALUES (1, ?, 0, -1, NULL, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, NULL, 1, 0, 0, 0, ?)
+  `).run(generation, rowHash)
 }
 
 function readApply(db2) {
@@ -166,15 +233,15 @@ function readApply(db2) {
   return validateReceipt(receipt)
 }
 
-function readMeta(db1) {
+function readMetaRaw(db1) {
   const table = db1.prepare(`
     SELECT type FROM sqlite_schema WHERE name = 'monsterft_meta'
   `).get()
   if (table?.type !== 'table') { corrupt('meta table is missing') }
   const rows = db1.prepare(`
-    SELECT id, generation, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
+    SELECT id, generation, rev, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
            repair_state, pending_cmd_seq, pending_local_digest, applied_local_digest, scrub_next_page,
-           scrub_cycle_end, scrub_cmd_count, scrub_page_count
+           scrub_cycle_end, scrub_cmd_count, scrub_page_count, row_hash
     FROM monsterft_meta
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
@@ -182,7 +249,10 @@ function readMeta(db1) {
   }
   const schema = rows[0].applied_seq === -1n ? initialMetaSchema : appliedMetaSchema
   util.validate(schema, rows[0], 'DB1 meta', Err.MONSTER_CORRUPT)
-  const { generation, ...meta } = rows[0]
+  const meta = rows[0]
+  if (!computeMetaHash(meta).equals(asBuffer(meta.row_hash))) {
+    corrupt('meta row_hash mismatch')
+  }
   if (meta.applied_seq >= 0n && meta.receipt_seq > meta.applied_seq) {
     corrupt('receipt sequence exceeds applied sequence')
   }
@@ -200,32 +270,68 @@ function readMeta(db1) {
   return meta
 }
 
-function copyApplyInto(db1, receipt) {
+function readMeta(db1) {
+  const { id, generation, row_hash, ...meta } = readMetaRaw(db1)
+  return meta
+}
+
+function writeMetaRow(db1, row) {
+  const rowHash = computeMetaHash(row)
+  const result = db1.prepare(`
+    UPDATE monsterft_meta
+    SET generation = ?, rev = ?, applied_seq = ?, applied_entry_hash = ?,
+        receipt_seq = ?, receipt_entry_hash = ?,
+        repair_state = ?, pending_cmd_seq = ?, pending_local_digest = ?, applied_local_digest = ?,
+        scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?, scrub_page_count = ?,
+        row_hash = ?
+    WHERE id = 1
+  `).run(
+    row.generation, row.rev, row.applied_seq, row.applied_entry_hash,
+    row.receipt_seq, row.receipt_entry_hash,
+    row.repair_state, row.pending_cmd_seq, row.pending_local_digest, row.applied_local_digest,
+    row.scrub_next_page, row.scrub_cycle_end, row.scrub_cmd_count, row.scrub_page_count,
+    rowHash,
+  )
+  if (result.changes !== 1n) {
+    throw new Err.ErrorWithCode('update count not one', Err.SQLITE_ERROR)
+  }
+  return rowHash
+}
+
+function updateMeta(db1, patch) {
+  const current = readMetaRaw(db1)
+  const next = { ...current, ...patch }
+  return writeMetaRow(db1, next)
+}
+
+function bumpRev(db1) {
+  const current = readMetaRaw(db1)
+  return writeMetaRow(db1, { ...current, rev: current.rev + 1n })
+}
+
+function copyApplyInto(db1, receipt, bump = false) {
   validateReceipt(receipt)
   if (receipt.seq < 0n) {
     corrupt('apply receipt sequence is corrupt')
   }
   try {
-    const result = db1.prepare(`
-      UPDATE monsterft_meta
-      SET applied_seq = ?, applied_entry_hash = ?,
-          receipt_seq = ?, receipt_entry_hash = ?,
-          pending_cmd_seq = ?, pending_local_digest = ?, applied_local_digest = ?
-      WHERE id = 1 AND applied_seq = ? AND pending_cmd_seq IS NULL
-        AND repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_REPL})
-    `).run(
-      receipt.seq,
-      receipt.entry_hash,
-      receipt.seq,
-      receipt.entry_hash,
-      receipt.seq === 0n ? null : receipt.seq,
-      receipt.seq === 0n ? null : receipt.local_digest,
-      receipt.local_digest,
-      receipt.seq - 1n,
-    )
-    if (result.changes !== 1n) {
+    const current = readMetaRaw(db1)
+    const okRepair = current.repair_state === BigInt(Err.REPAIR_NONE) ||
+      current.repair_state === BigInt(Err.REPAIR_NO_REPL)
+    if (current.applied_seq !== receipt.seq - 1n || current.pending_cmd_seq !== null || !okRepair) {
       throw new Err.ErrorWithCode('update count not one', Err.SQLITE_ERROR)
     }
+    writeMetaRow(db1, {
+      ...current,
+      rev: bump ? current.rev + 1n : current.rev,
+      applied_seq: receipt.seq,
+      applied_entry_hash: receipt.entry_hash,
+      receipt_seq: receipt.seq,
+      receipt_entry_hash: receipt.entry_hash,
+      pending_cmd_seq: receipt.seq === 0n ? null : receipt.seq,
+      pending_local_digest: receipt.seq === 0n ? null : receipt.local_digest,
+      applied_local_digest: receipt.local_digest,
+    })
   } catch (err) {
     throw Err.wrapError(err, Err.SQLITE_ERROR, 'DB1 copy apply ')
   }
@@ -237,48 +343,43 @@ function recordStagedApply(db1, receipt) {
     corrupt('staged apply receipt sequence is corrupt')
   }
   try {
-    const result = db1.prepare(`
-      UPDATE monsterft_meta
-      SET applied_seq = ?, applied_entry_hash = ?,
-          pending_cmd_seq = ?, pending_local_digest = ?
-      WHERE id = 1 AND applied_seq = ? AND pending_cmd_seq IS NULL
-        AND repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_REPL})
-    `).run(
-      receipt.seq,
-      receipt.entry_hash,
-      receipt.seq,
-      receipt.local_digest,
-      receipt.seq - 1n,
-    )
-    if (result.changes !== 1n) {
+    const current = readMetaRaw(db1)
+    const okRepair = current.repair_state === BigInt(Err.REPAIR_NONE) ||
+      current.repair_state === BigInt(Err.REPAIR_NO_REPL)
+    if (current.applied_seq !== receipt.seq - 1n || current.pending_cmd_seq !== null || !okRepair) {
       throw new Err.ErrorWithCode('update count not one', Err.SQLITE_ERROR)
     }
+    writeMetaRow(db1, {
+      ...current,
+      applied_seq: receipt.seq,
+      applied_entry_hash: receipt.entry_hash,
+      pending_cmd_seq: receipt.seq,
+      pending_local_digest: receipt.local_digest,
+    })
   } catch (err) {
     throw Err.wrapError(err, Err.SQLITE_ERROR, 'DB1 record staged apply ')
   }
 }
 
-function commitApplyReceipt(db1, receipt) {
+function commitApplyReceipt(db1, receipt, bump = false) {
   validateReceipt(receipt)
   if (receipt.seq <= 0n) {
     corrupt('committed apply receipt sequence is corrupt')
   }
   try {
-    const result = db1.prepare(`
-      UPDATE monsterft_meta
-      SET receipt_seq = ?, receipt_entry_hash = ?, applied_local_digest = ?
-      WHERE id = 1 AND pending_cmd_seq = ? AND receipt_seq < ?
-        AND repair_state IN (${Err.REPAIR_NONE}, ${Err.REPAIR_NO_REPL})
-    `).run(
-      receipt.seq,
-      receipt.entry_hash,
-      receipt.local_digest,
-      receipt.seq,
-      receipt.seq,
-    )
-    if (result.changes !== 1n) {
+    const current = readMetaRaw(db1)
+    const okRepair = current.repair_state === BigInt(Err.REPAIR_NONE) ||
+      current.repair_state === BigInt(Err.REPAIR_NO_REPL)
+    if (current.pending_cmd_seq !== receipt.seq || current.receipt_seq >= receipt.seq || !okRepair) {
       throw new Err.ErrorWithCode('update count not one', Err.SQLITE_ERROR)
     }
+    writeMetaRow(db1, {
+      ...current,
+      rev: bump ? current.rev + 1n : current.rev,
+      receipt_seq: receipt.seq,
+      receipt_entry_hash: receipt.entry_hash,
+      applied_local_digest: receipt.local_digest,
+    })
   } catch (err) {
     throw Err.wrapError(err, Err.SQLITE_ERROR, 'DB1 commit apply receipt ')
   }
@@ -303,7 +404,7 @@ function reconcileReceipt(db1, receipt) {
       corrupt('apply receipt is ahead of DB1 checkpoint while a repair fence is set')
     }
     verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')
-    copyApplyInto(db1, receipt)
+    copyApplyInto(db1, receipt, true)
     return readMeta(db1)
   }
   if (receipt.seq === -1n) {
@@ -323,7 +424,7 @@ function reconcileReceipt(db1, receipt) {
       corrupt('apply local digest does not match pending CMD digest')
     }
     verifyEntry(db1, receipt.seq, receipt.entry_hash, 'apply')
-    commitApplyReceipt(db1, receipt)
+    commitApplyReceipt(db1, receipt, true)
     return readMeta(db1)
   }
   if (receipt.seq !== meta.receipt_seq) {
@@ -345,9 +446,18 @@ function reconcileReceipt(db1, receipt) {
       }
     } else {
       // Crash A: DB2 rolled back while pending CMD awaited SYNC; ensure log entry exists for replay.
-      const row = db1.prepare('SELECT term, entry FROM raft_log WHERE seq = ?').get(meta.pending_cmd_seq)
+      const row = db1.prepare('SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log WHERE seq = ?').get(meta.pending_cmd_seq)
       if (row === undefined) { corrupt('pending command log entry not found') }
-      util.validate(util.logSchemas.record, row, 'stored log', Err.LOG_CORRUPT)
+      util.validate(util.logSchemas.row, row, 'stored log', Err.LOG_CORRUPT)
+      const prevHash = asBuffer(row.prev_hash)
+      const entry = asBuffer(row.entry)
+      const storedHash = asBuffer(row.entry_hash)
+      if (row.seq === 0n && !prevHash.equals(util.ZERO_HASH)) {
+        throw new Err.ErrorWithCode('stored genesis prev_hash must be zero', Err.LOG_CORRUPT)
+      }
+      if (!entryHash(row.seq, row.term, prevHash, entry).equals(storedHash)) {
+        throw new Err.ErrorWithCode(`stored log hash mismatch at seq ${row.seq}`, Err.LOG_CORRUPT)
+      }
     }
   }
   const first = db1.prepare('SELECT seq FROM raft_log ORDER BY seq LIMIT 1').get()
@@ -363,7 +473,8 @@ function reconcile(db1, db2) {
 }
 
 export {
-  claimGeneration, checkGeneration,
-  readMeta, readApply, verifyEntry, copyApplyInto, recordStagedApply, commitApplyReceipt,
+  claimGeneration, checkGeneration, computeMetaHash,
+  readMeta, readMetaRaw, writeMetaRow, updateMeta, bumpRev,
+  readApply, verifyEntry, copyApplyInto, recordStagedApply, commitApplyReceipt,
   createMeta, createApply, validateReceipt, reconcileReceipt, reconcile,
 }

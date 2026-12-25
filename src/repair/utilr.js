@@ -35,7 +35,23 @@ const attemptSchema = z.object({
 const sessionSchema = attemptSchema.extend({ seq: schemas.nonnegativeSeq, hash: schemas.digest })
 const request = z.looseObject({ cid: schemas.cid })
 const sessionRequest = request.extend({ session: sessionSchema })
-const readRequest = sessionRequest.extend({ start: page, count: page })
+const scrubMetaSchema = z.object({
+  nextPage: page,
+  cycleEnd: z.number().int().min(0).max(0xfffffffe),
+  cmdCount: schemas.nonnegativeSeq,
+})
+const db1LogEntrySchema = z.object({
+  seq: schemas.nonnegativeSeq,
+  term: schemas.term,
+  prevHash: schemas.digest,
+  entry: schemas.bytes,
+  entryHash: schemas.digest,
+})
+const readRequest = sessionRequest.extend({
+  toSeq: schemas.nonnegativeSeq,
+  maxEntries: z.number().int().min(1),
+  maxBytes: z.number().int().min(1),
+})
 const groupRequest = sessionRequest.extend({ group: z.number().int().min(0) })
 const receiptSchema = z.object({
   seq: schemas.nonnegativeSeq, entry_hash: schemas.digest, local_digest: schemas.digest,
@@ -76,9 +92,6 @@ const localApplyRequests = {
   repair_db2_read: groupRequest,
   repair_db2_release: releaseRequest,
 }
-const localProcRequests = {
-  repair_db1_prepare: sessionRequest,
-}
 const resultReply = (identity, result) => z.union([
   identity.extend({ result, error: z.undefined().optional() }),
   identity.extend({ result: z.undefined().optional(), error: errorSchema }),
@@ -94,9 +107,10 @@ const repairStatusSchema = z.looseObject({
   boundary: z.looseObject({
     seq: schemas.nonnegativeSeq,
     hash: schemas.digest,
+    term: schemas.term,
     receipt: receiptSchema,
+    scrubMeta: scrubMetaSchema,
   }),
-  db1: format,
   db2: format.extend({
     repairPages: page,
     hashes: hashesSchema,
@@ -109,13 +123,11 @@ const repairReplySchemas = {
   repair_db2_release_result: resultReply(releaseRequest, z.object({})),
 }
 const repairInputSchemas = {
-  repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
   repair_db2_pin_result: z.object({ frame: schemas.buffer }),
   repair_db2_inventory_result: z.object({ frame: schemas.buffer }),
   repair_db2_read_result: z.object({ frame: schemas.buffer }),
   repair_db2_release_result: z.object({ frame: schemas.buffer }),
 }
-const procResultSchema = sessionRequest.extend({ type: z.literal('repair_db1_prepare_result') })
 const inventoryResultSchema = z.object({
   type: z.literal('repair_db2_inventory_result'),
   reply: inventoryResult,
@@ -170,14 +182,6 @@ const validateRepairApplyRequest = (message) => {
   if (!schema) { throw new Err.ErrorWithCode('unknown Apply repair request', Err.RPC_ILLEGAL) }
   return validate(schema, message, type)
 }
-const validateRepairProcRequest = (message) => {
-  const type = message?.type
-  const schema = typeof type === 'string' && Object.hasOwn(localProcRequests, type) ? localProcRequests[type] : null
-  if (!schema) { throw new Err.ErrorWithCode('unknown Proc repair request', Err.RPC_ILLEGAL) }
-  return validate(schema, message, type)
-}
-const validateRepairProcResult = (message) =>
-  validate(procResultSchema, message, 'DB1 repair preparation result')
 const validateRepairInventoryResult = (message) =>
   validate(inventoryResultSchema, message, 'DB2 repair inventory result')
 function parseRepairApplyReply(type, message) {
@@ -212,6 +216,7 @@ export {
   attemptKey, sameAttempt, sameSession,
   hashesSchema, hashCount, hashSlice, hashHexAt, hashEqualsAt, hashesEqual, copyHash,
   validateRepairMessage, validateRepairBegin, sessionSchema, reportSchema,
-  validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
-  validateRepairInventoryResult, parseRepairApplyReply, repairInputSchemas, repairPagesSchema, repairStatusSchema,
+  validateRepairApplyRequest,
+  validateRepairInventoryResult, parseRepairApplyReply, repairInputSchemas,
+  repairPagesSchema, repairStatusSchema, db1LogEntrySchema, scrubMetaSchema,
 }

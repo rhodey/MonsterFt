@@ -76,7 +76,7 @@ impl Cluster {
             let base = path.join(id);
             let mut locals = BTreeMap::new();
             let mut receivers = BTreeMap::new();
-            for role in ["procA", "procB", "procC", "apply"] {
+            for role in ["procA", "procB", "apply"] {
                 let (tx, rx) = mpsc::channel(64);
                 locals.insert(role.to_owned(), tx);
                 receivers.insert(role.to_owned(), rx);
@@ -287,7 +287,7 @@ async fn default_scrub_runs_through_gate_and_apply_without_calling_the_applicati
         for id in ["1", "2", "3"] {
             let db = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
             assert_eq!(db.query_row("SELECT n FROM counter", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-            for role in ["a", "b", "c"] {
+            for role in ["a", "b"] {
                 let db = Connection::open(dir.path().join(format!("{id}1{role}"))).unwrap();
                 let bytes: Vec<u8> = db.query_row("SELECT entry FROM raft_log WHERE seq=1", [], |row| row.get(0)).unwrap();
                 assert!(matches!(monsterft::wire::decode_payload::<monsterft::protocol::Entry>(&bytes).unwrap(),
@@ -384,7 +384,7 @@ async fn actual_scrub_hash_disagreement_uses_the_existing_repair_fences() {
                 };
                 for gate in &cluster.gates {
                     if !gate.is_open() {
-                        for role in ["a", "b", "c"] {
+                        for role in ["a", "b"] {
                             let db =
                                 Connection::open(dir.path().join(format!("{}1{role}", gate.id())))
                                     .unwrap();
@@ -437,7 +437,7 @@ async fn no_quorum_stops_gates_with_three_durable_fences_and_live_owners() {
             .await
             .unwrap();
             for gate in cluster.gates.iter().filter(|gate| !gate.is_open()) {
-                for role in ["a", "b", "c"] {
+                for role in ["a", "b"] {
                     let db =
                         Connection::open(dir.path().join(format!("{}1{role}", gate.id()))).unwrap();
                     let meta = storage::read_meta(&db).unwrap();
@@ -578,9 +578,10 @@ async fn committed_receipt_recovers_after_ack_loss_and_partial_proc_import() {
                             let db2 = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
                             let db2_seq = storage::read_apply(&db2).unwrap().seq;
                             db2_seq > 0
-                                && ["a", "b", "c"].iter().all(|role| {
-                                    let db = Connection::open(dir.path().join(format!("{id}1{role}")))
-                                        .unwrap();
+                                && ["a", "b"].iter().all(|role| {
+                                    let db =
+                                        Connection::open(dir.path().join(format!("{id}1{role}")))
+                                            .unwrap();
                                     let receipt_seq: i64 = db
                                         .query_row(
                                             "SELECT receipt_seq FROM monsterft_meta",

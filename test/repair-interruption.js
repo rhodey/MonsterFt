@@ -52,18 +52,18 @@ test('startup with one unreadable DB1 heals locally without entering online repa
     const reopened = c.makeNode(id)
     await reopened.gate.open()
     t.equal(callbacks, 0, 'single unreadable DB1 heals locally without online repair')
-    t.notOk(reopened.gate.repairNeeded, 'local 2-of-3 healing clears startup cleanly')
+    t.notOk(reopened.gate.repairNeeded, 'local 2-Proc healing clears startup cleanly')
     await appendOnLeader(c, Buffer.from('after local DB1 heal'))
     await c.settled()
     t.equal(reopened.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
       'locally healed node resumes ordinary replication and Apply')
-    t.ok(roles.every((role) => reopened[role].isOpen), 'all three DB1 owners open after local healing')
+    t.ok(roles.every((role) => reopened[role].isOpen), 'both DB1 owners open after local healing')
   } catch (error) { diagnose(t, c, error) }
   finally { await c.close() }
   t.end()
 })
 
-for (const damaged of [['procB', 'procC'], ['apply']]) {
+for (const damaged of [['procA', 'procB'], ['apply']]) {
   test(`startup with unreadable ${damaged[0] === 'apply' ? 'DB2' : 'two DB1s'} enters repair and rejoins`, async (t) => {
     let callbacks = 0
     const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000,
@@ -105,7 +105,7 @@ for (const damaged of [['procB', 'procC'], ['apply']]) {
       await c.settled()
       t.equal(target.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
         'the repaired target resumes ordinary replication and Apply')
-      t.ok(roles.every((role) => target[role].isOpen), 'all three replacement DB1 owners open')
+      t.ok(roles.every((role) => target[role].isOpen), 'both replacement DB1 owners open')
     } catch (error) { diagnose(t, c, error) }
     finally { await c.close() }
     t.end()

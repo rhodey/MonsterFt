@@ -104,7 +104,7 @@ impl Harness {
     }
     async fn start_requests(&mut self) -> Vec<(String, OrderedInput)> {
         let mut starts = Vec::new();
-        while starts.len() < 3 {
+        while starts.len() < PROCS.len() {
             let (to, frame) = self.local.recv().await.unwrap();
             let value: Value = wire::decode_frame(&frame).unwrap();
             let fields = value.as_map().unwrap();
@@ -153,7 +153,7 @@ impl Harness {
     }
     async fn next_input(&mut self) -> Vec<(String, OrderedInput)> {
         let mut result = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..PROCS.len() {
             let (to, frame) = self.local.recv().await.unwrap();
             result.push((to, wire::decode_frame(&frame).unwrap()));
         }
@@ -166,7 +166,7 @@ impl Harness {
     }
     async fn close(&mut self) {
         let closing = self.gate.close();
-        for _ in 0..4 {
+        for _ in 0..monsterft::local::COMPONENTS.len() {
             let (to, frame) = self.local.recv().await.unwrap();
             let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
             assert!(matches!(
@@ -184,7 +184,7 @@ impl Harness {
     }
     async fn reconcile_requests(&mut self) -> Vec<(String, u64)> {
         let mut requests = Vec::new();
-        while requests.len() < 3 {
+        while requests.len() < PROCS.len() {
             let (to, frame) = self.local.recv().await.unwrap();
             let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
             if matches!(request, monsterft::local::StartupRequest::Reconcile { .. }) {
@@ -301,7 +301,7 @@ async fn reconciled_page_disagreement_blocks_apply_ready_and_protocol_start() {
                     h.gate
                         .on_receive(wire::encode_frame(&reply).unwrap(), Some(to))
                         .unwrap();
-                    if index < 2 {
+                    if index < 1 {
                         tokio::task::yield_now().await;
                         assert!(!h.gate.is_stopped());
                         assert!(h.local.try_recv().is_err());
@@ -310,7 +310,7 @@ async fn reconciled_page_disagreement_blocks_apply_ready_and_protocol_start() {
                 assert_eq!(opening.await.unwrap_err().code, Some(Code::LocalDisagree));
                 assert_eq!(
                     h.errors.recv().await.unwrap().message,
-                    "reconciled DB1 pages disagree"
+                    "reconciled DB1 states disagree"
                 );
                 assert!(h.local.try_recv().is_err(), "no Apply ready or Proc start");
                 assert!(h.remote.try_recv().is_err());
@@ -381,6 +381,7 @@ async fn retained_donor_adoption_reaches_the_barrier_before_a_changed_owner_is_r
             for store in &mut stores {
                 if store.role != outlier {
                     store.log.election(5, Some("b".into())).unwrap();
+                    store.bump_rev().unwrap();
                 }
                 store.close().unwrap();
             }
@@ -437,31 +438,26 @@ async fn retained_donor_adoption_reaches_the_barrier_before_a_changed_owner_is_r
             assert!(h.local.try_recv().is_err());
             assert!(h.remote.try_recv().is_err());
             assert_eq!(*calls.borrow(), 0);
-            let expected = procs[outlier.index()].store.page_digest().unwrap();
+            let expected = procs[outlier.index()].store.state_digest().unwrap();
             for proc in &mut procs {
                 let state = storage::read_state(proc.store.db().unwrap()).unwrap();
                 assert_eq!(state.election.term, if proc.role == changed { 6 } else { 5 });
-                assert_eq!(proc.store.page_digest().unwrap() == expected, proc.role != changed);
+                assert_eq!(proc.store.state_digest().unwrap() == expected, proc.role != changed);
                 proc.close().unwrap();
             }
             apply.close().unwrap();
             h.close().await;
             driver.abort();
 
-            // A new startup still has the original two matching images.
+            // With 2 Procs, a fresh startup sees same-rev disagreement and refuses to guess.
             let mut stores: Vec<_> = ProcRole::ALL.into_iter().map(|role| {
                 let mut store = ProtocolStore::new(role, &base, 1024).unwrap();
                 store.open(&[2; 16]).unwrap();
                 store
             }).collect();
             let apply = storage::open_apply_database(&base, &[2; 16]).unwrap();
-            for store in &mut stores { store.capture().unwrap(); }
-            for store in &mut stores { store.adopt().unwrap(); }
-            for store in &mut stores { store.reconcile().unwrap(); }
-            let expected = stores[0].page_digest().unwrap();
             for store in &mut stores {
-                assert_eq!(store.page_digest().unwrap(), expected);
-                assert_eq!(storage::read_state(store.db().unwrap()).unwrap().election.term, 5);
+                assert_eq!(store.capture().unwrap_err().code, Some(Code::MonsterCorrupt));
                 store.close().unwrap();
             }
             apply.close().unwrap();
@@ -487,8 +483,7 @@ fn outputs(payloads: &[Bytes], role: &str) -> Vec<Bytes> {
         .iter()
         .map(|payload| match role {
             "procA" => payload.clone(),
-            "procB" => Bytes::copy_from_slice(&wire::checksum(payload)[..8]),
-            "procC" => Bytes::copy_from_slice(&wire::checksum(payload)[8..]),
+            "procB" => Bytes::copy_from_slice(&wire::checksum(payload)),
             _ => panic!("unknown role"),
         })
         .collect()
@@ -557,7 +552,7 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
                     let mut stale = input.clone();
                     stale.cid = 999_999;
                     h.complete(to, &stale, outputs(&payloads, to));
-                    for (to, input) in &requests[..2] {
+                    for (to, input) in &requests[..1] {
                         h.complete(to, input, outputs(&payloads, to));
                         h.complete(to, input, outputs(&payloads, to));
                         tokio::task::yield_now().await;
@@ -566,7 +561,7 @@ async fn repair_shutdown_waits_for_three_completions_and_preserves_outputs() {
                         assert!(h.errors.try_recv().is_err());
                         assert!(observed.borrow().is_empty());
                     }
-                    let (to, input) = &requests[2];
+                    let (to, input) = &requests[1];
                     h.complete(to, input, outputs(&payloads, to));
                     assert_eq!(work.await.unwrap_err(), expected);
                     assert_eq!(queued.await.unwrap_err().code, Some(code));
@@ -658,7 +653,7 @@ async fn repair_code_agreement_precedes_release_and_validation_occurs_when_routi
 async fn incomplete_repair_agreement_uses_normal_input_timeout() {
     LocalSet::new()
         .run_until(async {
-            for count in [1, 2] {
+            for count in [0, 1] {
                 let mut h = Harness::with_options(GateOptions {
                     local_timeout: Duration::from_millis(30),
                     tick_interval: Duration::from_secs(3600),
@@ -724,7 +719,7 @@ async fn full_output_list_agreement_precedes_any_release() {
             let payloads = vec![payload.clone(), payload];
             for (to, input) in requests {
                 let mut reported = outputs(&payloads, &to);
-                if to == "procC" {
+                if to == "procB" {
                     let mut corrupted = reported[1].to_vec();
                     corrupted[0] ^= 1;
                     reported[1] = corrupted.into();
@@ -755,14 +750,14 @@ async fn third_completion_gates_outputs_and_the_next_input() {
             h.trigger();
             let requests = h.next_input().await;
             let payload = Bytes::from(wire::encode_payload(&remote_value()).unwrap());
-            for (to, input) in &requests[..2] {
+            for (to, input) in &requests[..1] {
                 h.complete(to, input, outputs(std::slice::from_ref(&payload), to));
             }
             h.trigger();
             tokio::task::yield_now().await;
             assert!(h.remote.try_recv().is_err());
             assert!(h.local.try_recv().is_err());
-            let (to, input) = &requests[2];
+            let (to, input) = &requests[1];
             h.complete(to, input, outputs(std::slice::from_ref(&payload), to));
             let (to, frame) = h.remote.recv().await.unwrap();
             assert_eq!(to, "b");
@@ -890,7 +885,7 @@ async fn input_timeout_stops_gate_without_automatic_close() {
             h.open().await;
             h.trigger();
             let requests = h.next_input().await;
-            for (to, input) in &requests[..2] {
+            for (to, input) in &requests[..1] {
                 h.complete(to, input, vec![]);
             }
             assert_eq!(
@@ -915,7 +910,7 @@ async fn explicit_close_failure_preserves_details_and_is_not_retried() {
             let wait = h.gate.await_event(EventKind::Close, |_| Ok(true));
             let closing = h.gate.close();
             let expected = Error::new(Code::FsError, "database owner close failed");
-            for index in 0..4 {
+            for index in 0..monsterft::local::COMPONENTS.len() {
                 let (to, frame) = h.local.recv().await.unwrap();
                 let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
                 let reply = if index == 0 {
@@ -975,7 +970,7 @@ async fn dropped_drain_waiter_does_not_cancel_shutdown_or_skip_final_outputs() {
                 h.complete(&to, &input, outputs(&payloads, &to));
             }
             assert_eq!(h.remote.recv().await.unwrap().0, "b");
-            for _ in 0..4 {
+            for _ in 0..monsterft::local::COMPONENTS.len() {
                 let (to, frame) = h.local.recv().await.unwrap();
                 let request: monsterft::local::StartupRequest = wire::decode_frame(&frame).unwrap();
                 assert!(matches!(
@@ -1657,7 +1652,7 @@ async fn repair_marker_blocks_database_open_and_before_repair_controls_the_next_
                 });
                 let driver = h.start();
                 let opening = h.gate.open();
-                for _ in 0..4 {
+                for _ in 0..monsterft::local::COMPONENTS.len() {
                     let (to, frame) = h.local.recv().await.unwrap();
                     let request: monsterft::local::StartupRequest =
                         wire::decode_frame(&frame).unwrap();
@@ -1671,6 +1666,8 @@ async fn repair_marker_blocks_database_open_and_before_repair_controls_the_next_
                             repair_timeout: if enabled { 600_000 } else { 0 },
                             rpc_timeout: 450,
                             retryms: 150,
+                            rpc_max: 1024,
+                            rpc_max_bytes: 32 * 1024 * 1024,
                         });
                     }
                     h.gate
@@ -1705,67 +1702,27 @@ fn repair_session() -> monsterft::repair::types::RepairSession {
         hash: Some([2; 16]),
     }
 }
-fn typed_value(kind: &str, item: &impl serde::Serialize) -> Value {
-    let Value::Map(mut fields) =
-        wire::decode_payload(&wire::encode_payload(item).unwrap()).unwrap()
-    else {
-        panic!("expected map")
-    };
-    fields.push(("type".into(), kind.into()));
-    Value::Map(fields)
-}
-
 #[tokio::test(flavor = "current_thread")]
-async fn db1_prepare_uses_three_notices_then_an_ordinary_ordered_completion() {
-    use monsterft::repair::types::{RepairIdentity, RepairInput};
+async fn db1_scrub_error_from_proc_stops_gate_as_local_repair_candidate() {
     LocalSet::new()
         .run_until(async {
             let mut h = Harness::new();
             let driver = h.start();
             h.open().await;
-            let identity = RepairIdentity {
-                cid: 202,
-                session: repair_session(),
-            };
-            let message = typed_value("repair_db1_prepare", &identity);
-            let payload: Bytes = wire::encode_payload(&Output {
-                to: "gate".into(),
-                message: OutputMessage::Repair(message),
-            })
-            .unwrap()
-            .into();
-            h.trigger();
-            for (to, input) in h.next_input().await {
-                h.complete(&to, &input, outputs(std::slice::from_ref(&payload), &to));
-            }
-            for _ in 0..3 {
-                let (to, frame) = h.local.recv().await.unwrap();
-                let request: RepairIdentity = wire::decode_frame(&frame).unwrap();
-                assert_eq!(request.cid, identity.cid);
-                h.gate
-                    .on_receive(
-                        wire::encode_frame(&LocalReply::ack(request.cid)).unwrap(),
-                        Some(&to),
-                    )
-                    .unwrap();
-            }
-            let notice =
-                wire::encode_frame(&typed_value("repair_db1_prepare_result", &identity)).unwrap();
-            for role in &PROCS[..2] {
-                h.gate.on_receive(notice.clone(), Some(role)).unwrap();
-            }
-            tokio::task::yield_now().await;
-            assert!(h.local.try_recv().is_err());
-            h.gate.on_receive(notice, Some(PROCS[2])).unwrap();
-            for (to, input) in h.next_input().await {
-                let Input::Repair(RepairInput::RepairDb1PrepareFinish { reply }) = &input.input
-                else {
-                    panic!("expected ordered preparation completion")
-                };
-                assert_eq!(reply.cid, identity.cid);
-                assert!(reply.session.same_session(&identity.session));
-                h.complete(&to, &input, vec![]);
-            }
+            let error = Error::new(Code::RepairCorrupt, "DB1 scrub hash mismatch");
+            let notice = Value::Map(vec![
+                ("type".into(), "db1_scrub_error".into()),
+                (
+                    "error".into(),
+                    wire::decode_payload(&wire::encode_payload(&error).unwrap()).unwrap(),
+                ),
+            ]);
+            h.gate
+                .on_receive(wire::encode_frame(&notice).unwrap(), Some("procB"))
+                .unwrap();
+            let stopped = h.gate.wait_stopped().await;
+            assert_eq!(stopped.code, Some(Code::RepairCorrupt));
+            assert!(h.gate.repair_needed());
             h.close().await;
             driver.abort();
         })
@@ -1839,8 +1796,7 @@ async fn db2_inventory_acceptance_is_not_its_ordered_result() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_session() {
-    use monsterft::repair::types::RepairSession;
+async fn gate_ignores_pre_open_local_frames_and_rejects_bad_db1_scrub_error() {
     LocalSet::new()
         .run_until(async {
             let mut h = Harness::new();
@@ -1853,50 +1809,19 @@ async fn gate_ignores_pre_open_local_frames_and_rejects_mismatched_db1_prepare_s
             assert!(!h.gate.is_stopped());
 
             h.open().await;
-            let cid = 210u64;
-            let session = repair_session();
-            let wrong_session = RepairSession {
-                term: session.term + 1,
-                ..session.clone()
-            };
-            let prepare_out: Bytes = wire::encode_payload(&Output {
-                to: "gate".into(),
-                message: OutputMessage::Repair(Value::Map(vec![
-                    ("type".into(), "repair_db1_prepare".into()),
-                    ("cid".into(), cid.into()),
-                    (
-                        "session".into(),
-                        wire::decode_payload(&wire::encode_payload(&session).unwrap()).unwrap(),
-                    ),
-                ])),
-            })
-            .unwrap()
-            .into();
-            h.trigger();
-            for (to, input) in h.next_input().await {
-                h.complete(
-                    &to,
-                    &input,
-                    outputs(std::slice::from_ref(&prepare_out), &to),
-                );
-            }
-            for _ in 0..3 {
-                let (to, _frame) = h.local.recv().await.unwrap();
-                assert!(to.starts_with("proc"));
-            }
-            let bad_result = Value::Map(vec![
-                ("type".into(), "repair_db1_prepare_result".into()),
-                ("cid".into(), cid.into()),
+            let bad_error = Error::new(Code::SqliteError, "wrong code");
+            let bad_notice = Value::Map(vec![
+                ("type".into(), "db1_scrub_error".into()),
                 (
-                    "session".into(),
-                    wire::decode_payload(&wire::encode_payload(&wrong_session).unwrap()).unwrap(),
+                    "error".into(),
+                    wire::decode_payload(&wire::encode_payload(&bad_error).unwrap()).unwrap(),
                 ),
             ]);
             h.gate
-                .on_receive(wire::encode_frame(&bad_result).unwrap(), Some("procA"))
+                .on_receive(wire::encode_frame(&bad_notice).unwrap(), Some("procA"))
                 .unwrap();
             let stopped = h.gate.wait_stopped().await;
-            assert_eq!(stopped.code, Some(Code::LocalDisagree));
+            assert_eq!(stopped.code, Some(Code::RpcIllegal));
             h.close().await;
             driver.abort();
         })
@@ -1939,7 +1864,7 @@ async fn mailbox_capacity_evicts_pre_open_cluster_messages_for_start_and_rejects
             let driver2 = h2.start();
             let open = h2.gate.open();
             let mut hello_cids = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..monsterft::local::COMPONENTS.len() {
                 let (to, frame) = h2.local.recv().await.unwrap();
                 let req: StartupRequest = wire::decode_frame(&frame).unwrap();
                 hello_cids.push((to, req.cid()));
@@ -2666,6 +2591,8 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
                 repair_timeout: 5_000,
                 rpc_timeout: 450,
                 retryms: 50,
+                rpc_max: 1024,
+                rpc_max_bytes: 32 * 1024 * 1024,
             };
 
             let run_startup = |options: GateOptions| {
@@ -2690,7 +2617,7 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
                     let responder = tokio::task::spawn_local({
                         let gate = gate.clone();
                         async move {
-                            while requests.len() < 4 {
+                            while requests.len() < monsterft::local::COMPONENTS.len() {
                                 let Some((to, frame)) = local_rx.recv().await else {
                                     break;
                                 };
@@ -2754,13 +2681,13 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
                 assert_eq!(err.code, Some(Code::RepairOutside));
                 assert_eq!(err.message, "blank disk requires online repair");
                 assert!(repair_needed);
-                assert_eq!(requests, vec!["hello", "hello", "hello", "hello"]);
+                assert_eq!(requests, vec!["hello", "hello", "hello"]);
                 assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
             }
 
-            // 3. All 4 files present with FT_FIRST_EVER=1 fails loudly with MonsterIllegal and no repair.
+            // 3. All 3 files present with FT_FIRST_EVER=1 fails loudly with MonsterIllegal and no repair.
             let paths = monsterft::storage::database_paths(&base).unwrap();
-            for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+            for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
                 std::fs::write(path, b"existing").unwrap();
             }
             {
@@ -2779,7 +2706,7 @@ async fn ft_first_ever_env_and_blank_disk_guards() {
                     "FT_FIRST_EVER=1 cannot be set when database files already exist"
                 );
                 assert!(!repair_needed);
-                assert_eq!(requests, vec!["hello", "hello", "hello", "hello"]);
+                assert_eq!(requests, vec!["hello", "hello", "hello"]);
             }
             let (err, repair_needed, _) = run_startup(GateOptions {
                 first_ever: Some(true),
@@ -2813,7 +2740,7 @@ async fn partial_empty_files_without_first_ever_request_repair() {
                 let base = temp.path().join("node");
                 let paths = monsterft::storage::database_paths(&base).unwrap();
                 if all_four {
-                    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+                    for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
                         std::fs::write(path, b"").unwrap();
                     }
                 } else {

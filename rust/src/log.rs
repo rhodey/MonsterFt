@@ -7,6 +7,38 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
 };
+use xxhash_rust::xxh3::Xxh3;
+
+pub const ZERO_HASH: [u8; 16] = [0u8; 16];
+const ENTRY_DOMAIN: &[u8] = b"monsterft:entry:v1\0";
+const ELECTION_DOMAIN: &[u8] = b"monsterft:election:v1\0";
+
+pub fn hash_parts(domain: &[u8], payload: &[u8]) -> [u8; 16] {
+    let mut hash = Xxh3::new();
+    hash.update(domain);
+    hash.update(payload);
+    hash.digest128().to_be_bytes()
+}
+
+pub fn entry_hash(seq: i64, term: i64, prev_hash: &[u8; 16], entry: &[u8]) -> [u8; 16] {
+    let payload = crate::wire::encode_payload(&rmpv::Value::Array(vec![
+        seq.into(),
+        term.into(),
+        rmpv::Value::Binary(prev_hash.to_vec()),
+        rmpv::Value::Binary(entry.to_vec()),
+    ]))
+    .expect("entry_hash payload encoding cannot fail");
+    hash_parts(ENTRY_DOMAIN, &payload)
+}
+
+pub fn compute_election_hash(term: i64, voted_for: Option<&str>) -> [u8; 16] {
+    let payload = crate::wire::encode_payload(&rmpv::Value::Array(vec![
+        term.into(),
+        voted_for.map_or(rmpv::Value::Nil, Into::into),
+    ]))
+    .expect("election hash payload encoding cannot fail");
+    hash_parts(ELECTION_DOMAIN, &payload)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -24,9 +56,19 @@ pub struct LogRow {
     pub term: i64,
     #[serde(
         serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub prev_hash: [u8; 16],
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
         deserialize_with = "crate::binary::vec"
     )]
     pub entry: Vec<u8>,
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "crate::binary::hash"
+    )]
+    pub entry_hash: [u8; 16],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +82,10 @@ pub struct SqliteLog {
     pub seq: i64,
     pub term: i64,
     pub head: Option<Vec<u8>>,
+    pub head_hash: [u8; 16],
     pub begin: i64,
     pub election: Election,
+    pub dirty: bool,
     prev_term: i64,
     iter_step: usize,
     connection: Option<Connection>,
@@ -65,12 +109,48 @@ pub(crate) fn validate_election(election: &Election, code: Code) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogRow> {
+fn hash_from_blob(bytes: Vec<u8>, name: &str) -> Result<[u8; 16]> {
+    bytes
+        .try_into()
+        .map_err(|_| Error::new(Code::LogCorrupt, format!("{name} must be 16 bytes")))
+}
+
+pub fn stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogRow> {
+    let seq: i64 = row.get(0)?;
+    let term: i64 = row.get(1)?;
+    let prev_bytes: Vec<u8> = row.get(2)?;
+    let entry: Vec<u8> = row.get(3)?;
+    let entry_bytes: Vec<u8> = row.get(4)?;
+    let prev_hash: [u8; 16] = prev_bytes.try_into().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(2, "prev_hash".into(), rusqlite::types::Type::Blob)
+    })?;
+    let entry_hash: [u8; 16] = entry_bytes.try_into().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(4, "entry_hash".into(), rusqlite::types::Type::Blob)
+    })?;
     Ok(LogRow {
-        seq: row.get(0)?,
-        term: row.get(1)?,
-        entry: row.get(2)?,
+        seq,
+        term,
+        prev_hash,
+        entry,
+        entry_hash,
     })
+}
+
+pub fn verify_log_row(row: &LogRow, expected: Option<i64>) -> Result<()> {
+    validate_row(row, expected)?;
+    if row.seq == 0 && row.prev_hash != ZERO_HASH {
+        return Err(Error::new(
+            Code::LogCorrupt,
+            "stored genesis prev_hash must be zero",
+        ));
+    }
+    if entry_hash(row.seq, row.term, &row.prev_hash, &row.entry) != row.entry_hash {
+        return Err(Error::new(
+            Code::LogCorrupt,
+            format!("stored log hash mismatch at seq {}", row.seq),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_row(row: &LogRow, expected: Option<i64>) -> Result<()> {
@@ -118,11 +198,13 @@ impl SqliteLog {
             seq: -1,
             term: -1,
             head: None,
+            head_hash: ZERO_HASH,
             begin: -1,
             election: Election {
                 term: 0,
                 voted_for: None,
             },
+            dirty: false,
             prev_term: -1,
             iter_step,
             connection: None,
@@ -152,13 +234,27 @@ impl SqliteLog {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let schema = crate::storage::schema(&db)?;
         if schema.is_empty() {
-            db.execute_batch("BEGIN IMMEDIATE;
-                CREATE TABLE raft_log (seq INTEGER PRIMARY KEY, term INTEGER NOT NULL, entry BLOB NOT NULL) STRICT;
-                CREATE TABLE raft_election (
-                    id INTEGER PRIMARY KEY CHECK(id=1), current_term INTEGER NOT NULL,
-                    voted_for TEXT CHECK(voted_for IS NULL OR voted_for <> '')
+            let init_hash = compute_election_hash(0, None);
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE raft_log (
+                    seq INTEGER PRIMARY KEY,
+                    term INTEGER NOT NULL,
+                    prev_hash BLOB NOT NULL CHECK(length(prev_hash)=16),
+                    entry BLOB NOT NULL,
+                    entry_hash BLOB NOT NULL CHECK(length(entry_hash)=16)
                 ) STRICT;
-                INSERT INTO raft_election(id,current_term,voted_for) VALUES(1,0,NULL);")?;
+                CREATE TABLE raft_election (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    current_term INTEGER NOT NULL,
+                    voted_for TEXT CHECK(voted_for IS NULL OR voted_for <> ''),
+                    row_hash BLOB NOT NULL CHECK(length(row_hash)=16)
+                ) STRICT;",
+            )?;
+            db.execute(
+                "INSERT INTO raft_election(id,current_term,voted_for,row_hash) VALUES(1,0,NULL,?)",
+                [init_hash.as_slice()],
+            )?;
             initialize(&db)?;
             db.execute_batch("COMMIT")?;
         } else {
@@ -183,25 +279,37 @@ impl SqliteLog {
     pub fn read_head(&mut self) -> Result<()> {
         let db = self.db()?;
         let head = db
-            .prepare_cached("SELECT seq,term,entry FROM raft_log ORDER BY seq DESC LIMIT 1")?
+            .prepare_cached(
+                "SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log ORDER BY seq DESC LIMIT 1",
+            )?
             .query_row([], stored_row)
             .optional()
             .map_err(|e| row_error(e, Code::LogCorrupt, "stored log head"))?;
         if let Some(row) = &head {
-            validate_row(row, None)?;
+            verify_log_row(row, None)?;
         }
-        let election = db
-            .prepare_cached("SELECT current_term,voted_for FROM raft_election WHERE id=1")?
+        let (election, row_hash_bytes) = db
+            .prepare_cached("SELECT current_term,voted_for,row_hash FROM raft_election WHERE id=1")?
             .query_row([], |r| {
-                Ok(Election {
-                    term: r.get(0)?,
-                    voted_for: r.get(1)?,
-                })
+                Ok((
+                    Election {
+                        term: r.get(0)?,
+                        voted_for: r.get(1)?,
+                    },
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
             })
             .optional()
             .map_err(|e| row_error(e, Code::LogCorrupt, "stored election"))?
             .ok_or_else(|| Error::new(Code::LogCorrupt, "election row is missing"))?;
         validate_election(&election, Code::LogCorrupt)?;
+        let stored_hash = hash_from_blob(row_hash_bytes, "stored election row_hash")?;
+        if compute_election_hash(election.term, election.voted_for.as_deref()) != stored_hash {
+            return Err(Error::new(
+                Code::LogCorrupt,
+                "stored election row_hash mismatch",
+            ));
+        }
         let begin: Option<i64> = db
             .prepare_cached("SELECT seq FROM raft_log ORDER BY seq LIMIT 1")?
             .query_row([], |r| r.get(0))
@@ -213,10 +321,29 @@ impl SqliteLog {
         self.seq = head.as_ref().map_or(-1, |row| row.seq);
         self.term = head.as_ref().map_or(-1, |row| row.term);
         self.prev_term = -1;
+        self.head_hash = head.as_ref().map_or(ZERO_HASH, |row| row.entry_hash);
         self.head = head.map(|row| row.entry);
         self.begin = begin.unwrap_or(-1);
         self.election = election;
         Ok(())
+    }
+
+    pub fn get(&self, seq: i64) -> Result<Option<LogRow>> {
+        self.db()?;
+        valid_nonnegative(seq, "seq", Code::RaftIllegal)?;
+        if seq > self.seq || seq < self.begin {
+            return Ok(None);
+        }
+        let row = self
+            .db()?
+            .prepare_cached("SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log WHERE seq=?")?
+            .query_row([seq], stored_row)
+            .optional()
+            .map_err(|e| row_error(e, Code::LogCorrupt, "stored log row"))?;
+        if let Some(row) = &row {
+            verify_log_row(row, Some(seq))?;
+        }
+        Ok(row)
     }
 
     pub fn term_at(&self, seq: i64) -> Result<Option<i64>> {
@@ -230,16 +357,7 @@ impl SqliteLog {
         if self.prev_term >= 0 && seq == self.seq - 1 {
             return Ok(Some(self.prev_term));
         }
-        let term = self
-            .db()?
-            .prepare_cached("SELECT term FROM raft_log WHERE seq=?")?
-            .query_row([seq], |r| r.get::<_, i64>(0))
-            .optional()
-            .map_err(|e| row_error(e, Code::LogCorrupt, "stored log term"))?;
-        if let Some(term) = term {
-            valid_nonnegative(term, "stored log term", Code::LogCorrupt)?;
-        }
-        Ok(term)
+        Ok(self.get(seq)?.map(|row| row.term))
     }
 
     pub fn sizes(&self, from: i64, limit: usize) -> Result<Vec<usize>> {
@@ -279,7 +397,7 @@ impl SqliteLog {
             return Err(Error::new(Code::RaftIllegal, "limit must be int > 0"));
         }
         let mut statement = self.db()?.prepare_cached(
-            "SELECT seq,term,entry FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            "SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log WHERE seq>=? AND seq<=? ORDER BY seq LIMIT ?",
         )?;
         let rows = statement.query_map(params![from, through, limit as i64], stored_row)?;
         let mut result = Vec::new();
@@ -288,7 +406,7 @@ impl SqliteLog {
             let expected = from
                 .checked_add(offset as i64)
                 .ok_or_else(|| Error::new(Code::LogCorrupt, "stored log sequence overflow"))?;
-            validate_row(&row, Some(expected))?;
+            verify_log_row(&row, Some(expected))?;
             result.push(row);
         }
         Ok(result)
@@ -308,9 +426,11 @@ impl SqliteLog {
     pub fn election(&mut self, term: i64, voted_for: Option<String>) -> Result<()> {
         let election = Election { term, voted_for };
         validate_election(&election, Code::RaftIllegal)?;
-        self.db()?.prepare_cached("INSERT INTO raft_election(id,current_term,voted_for) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET current_term=excluded.current_term,voted_for=excluded.voted_for")?
-            .execute(params![election.term, election.voted_for])?;
+        let row_hash = compute_election_hash(election.term, election.voted_for.as_deref());
+        self.db()?.prepare_cached("INSERT INTO raft_election(id,current_term,voted_for,row_hash) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET current_term=excluded.current_term,voted_for=excluded.voted_for,row_hash=excluded.row_hash")?
+            .execute(params![election.term, election.voted_for, row_hash.as_slice()])?;
         self.election = election;
+        self.dirty = true;
         Ok(())
     }
 
@@ -325,7 +445,21 @@ impl SqliteLog {
         self.db()?
             .prepare_cached("DELETE FROM raft_log WHERE seq > ?")?
             .execute([seq])?;
+        self.dirty = true;
         self.read_head()
+    }
+
+    pub fn prune_before(&mut self, min_seq: i64) -> Result<usize> {
+        self.db()?;
+        let deleted = self
+            .db()?
+            .prepare_cached("DELETE FROM raft_log WHERE seq < ?")?
+            .execute([min_seq])?;
+        if deleted > 0 {
+            self.dirty = true;
+            self.read_head()?;
+        }
+        Ok(deleted)
     }
 
     pub fn append(&mut self, data: &LogEntry, seq: Option<i64>) -> Result<i64> {
@@ -342,16 +476,28 @@ impl SqliteLog {
                 format!("next {next} !== {seq}"),
             ));
         }
+        let prev_hash = if seq == 0 { ZERO_HASH } else { self.head_hash };
+        let h = entry_hash(seq, data.term, &prev_hash, &data.entry);
         self.db()?
-            .prepare_cached("INSERT INTO raft_log(seq,term,entry) VALUES(?,?,?)")?
-            .execute(params![seq, data.term, data.entry])?;
+            .prepare_cached(
+                "INSERT INTO raft_log(seq,term,prev_hash,entry,entry_hash) VALUES(?,?,?,?,?)",
+            )?
+            .execute(params![
+                seq,
+                data.term,
+                prev_hash.as_slice(),
+                data.entry,
+                h.as_slice()
+            ])?;
         self.prev_term = if self.seq >= 0 { self.term } else { -1 };
         self.seq = seq;
         self.term = data.term;
         self.head = Some(data.entry.clone());
+        self.head_hash = h;
         if self.begin < 0 {
             self.begin = seq;
         }
+        self.dirty = true;
         Ok(seq)
     }
 
@@ -388,11 +534,22 @@ impl SqliteLog {
                 "appendBatch requires a transaction",
             ));
         }
+        let mut prev_hash = if seq == 0 { ZERO_HASH } else { self.head_hash };
         {
-            let mut statement =
-                db.prepare_cached("INSERT INTO raft_log(seq,term,entry) VALUES(?,?,?)")?;
+            let mut statement = db.prepare_cached(
+                "INSERT INTO raft_log(seq,term,prev_hash,entry,entry_hash) VALUES(?,?,?,?,?)",
+            )?;
             for (offset, entry) in data.iter().enumerate() {
-                statement.execute(params![seq + offset as i64, entry.term, entry.entry])?;
+                let row_seq = seq + offset as i64;
+                let h = entry_hash(row_seq, entry.term, &prev_hash, &entry.entry);
+                statement.execute(params![
+                    row_seq,
+                    entry.term,
+                    prev_hash.as_slice(),
+                    entry.entry,
+                    h.as_slice()
+                ])?;
+                prev_hash = h;
             }
         }
         let last = data.last().expect("nonempty checked above");
@@ -406,9 +563,11 @@ impl SqliteLog {
         self.seq = end;
         self.term = last.term;
         self.head = Some(last.entry.clone());
+        self.head_hash = prev_hash;
         if self.begin < 0 {
             self.begin = seq;
         }
+        self.dirty = true;
         Ok(seq)
     }
 
@@ -417,11 +576,13 @@ impl SqliteLog {
         self.term = -1;
         self.prev_term = -1;
         self.head = None;
+        self.head_hash = ZERO_HASH;
         self.begin = -1;
         self.election = Election {
             term: 0,
             voted_for: None,
         };
+        self.dirty = false;
     }
 
     pub fn close(&mut self) -> Result<()> {
@@ -444,7 +605,7 @@ impl SqliteLog {
         if self.is_open() {
             return Err(Error::new(Code::LogOpen, "log is open"));
         }
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal", "-shm", ".corrupt"] {
             let mut path = self.path.as_os_str().to_owned();
             path.push(suffix);
             match std::fs::remove_file(PathBuf::from(path)) {

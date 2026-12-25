@@ -12,15 +12,17 @@ Components own their state on current-thread Tokio loops; listeners need neither
 `Send` nor `Sync`. `example1/` uses owner threads; `example2/` and `example3/`
 use four children with Gate and Supervisor in the parent.
 
-- `gate` orders inputs, supplies a shared protocol clock, checks three-Proc
+- `gate` orders inputs, supplies a shared protocol clock, checks two-Proc
   agreement, and exposes command results and events.
 - `proc` owns one DB1 copy. `engine`, `raft`, `monster`, and `executor` run the
-  synchronous protocol; `startup`, `storage`, `log`, `generation`, and `dbpage`
-  handle durable state, generation guards, and local reconciliation.
+  synchronous protocol; `startup`, `storage`, `log`, `generation`, and
+  `repair/scrub_db1` handle durable state, generation guards, logical local
+  reconciliation, and background DB1 scrubbing.
 - `apply` owns normal DB2 writes and its scrub/repair snapshot reads. Application
   callbacks may be sync or async; changes commit with their receipt.
-- `repair/` contains committed scrub scheduling, donor coordination, DB1/DB2
-  readers, and target installation.
+- `repair/` contains committed DB2 scrub scheduling, background local DB1
+  scrubbing, donor coordination, logical DB1 / physical DB2 readers, and target
+  installation.
 - `supervisor` cleans up and reaps old owners before restart or an approved repair
   attempt. A lifetime pipe signals parent loss; blocked children still need
   termination. The protocol handles command replay.
@@ -32,15 +34,24 @@ use four children with Gate and Supervisor in the parent.
 ## Rules to preserve
 
 - Each Proc processes an ordered input, continuations, and timers in one guarded
-  DB1 transaction, committing before publication. A supplies payloads; B/C supply
-  complementary checksum halves. Gate verifies the entire output list before
-  releasing it or dispatching the next input.
+  DB1 transaction, bumping `monsterft_meta.rev` and committing before
+  publication. A supplies payloads; B supplies the full 16-byte checksum. Gate
+  verifies the entire output list before releasing it or dispatching the next
+  input.
 - Keep time, randomness, iteration, encoding, and application execution
   deterministic. Preserve checked sequence arithmetic and captured event values;
   compare final state once per input for `change`.
-- DB1 reconciliation uses each Proc's independent page selection and captured
-  donor snapshot. Preserve canonical DBPAGE views, generation guards, WAL/FULL,
-  and receipt recovery without replaying already committed application work.
+- DB1 reconciliation uses `raft_log` hash chaining (`prev_hash`, `entry_hash`),
+  metadata row hashes (`raft_election.row_hash`, `monsterft_meta.row_hash`),
+  monotonic `monsterft_meta.rev`, and logical 2-Proc selection (same-`rev`
+  match, adjacent `|revA - revB| == 1` roll-forward, or single-survivor atomic
+  heal). Preserve generation guards, WAL/FULL, and receipt recovery without
+  replaying already committed application work.
+- Background local DB1 scrubbing (`Db1Scrubber`) uses a dedicated read-only
+  connection with `busy_timeout = 0` and `PRAGMA shrink_memory` (no
+  `PRAGMA integrity_check`, no new user config options). On corruption it writes
+  a `.corrupt` hint file, sends `db1_scrub_error` to Gate, and triggers full
+  logical verification on restart so a single corrupt DB1 heals locally.
 - Keep one unresolved CMD at a time. Pair SYNC with the next queued CMD as separate
   log entries in one append transaction; apply SYNC first and preserve drain,
   retention, and repair fences.
@@ -50,7 +61,7 @@ use four children with Gate and Supervisor in the parent.
   Patchsets are hashed, never applied; local backtraces stay out of digests.
 - Repair fences commit before notification. Procs report repair errors and remain
   inert with watchdogs and cleanup available; Gate coordinates shutdown after
-  all three agree. Startup or runtime storage corruption (`LOG_CORRUPT`,
+  both agree. Startup or runtime storage corruption (`LOG_CORRUPT`,
   `MONSTER_CORRUPT`, `FS_ERROR`, corruption-class `SQLITE_ERROR`, and non-busy/
   locked startup `SQLITE_ERROR`, including donor self-read corruption) promotes
   to `REPAIR_CORRUPT` without a stored fence; startup BUSY/LOCKED errors use
