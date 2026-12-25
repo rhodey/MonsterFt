@@ -70,7 +70,7 @@ function createNode(id) {
   local.set('gate', gate)
 
   const databasePath = `/tmp/node${id}.db`
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     local.set(role, new MonsterProc(
       role, id, nodeIds, localSend(role), databasePath,
     ))
@@ -96,10 +96,10 @@ console.log('count =', value)
 ```
 
 What's going on here is important and also easy to miss: this is a 3 node
-Raft cluster but every node is made up of a "gate", three protocol engines,
-and one "apply" worker. Gate has this rule: ProcA sends message bodies,
-ProcB sends 1/2 their hash, ProcC sends the other half. The three protocol
-engines per node turn "strong leader" Raft into "strong correct leader".
+Raft cluster but every node is made up of a "gate", two protocol engines,
+and one "apply" worker. Gate has this rule: ProcA sends message bodies and
+ProcB sends their full hash. The two protocol engines per node turn
+"strong leader" Raft into "strong correct leader".
 
 `send(to, frame)` and `localSend(to, frame)` allow MonsterFt to be fully
 transport-agnostic. send must be ordered but is allowed to be lossy. localSend
