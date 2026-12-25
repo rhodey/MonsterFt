@@ -109,7 +109,6 @@ pub struct Meta {
     pub applied_local_digest: Option<Digest>,
     pub scrub_next_page: i64,
     pub scrub_cycle_end: i64,
-    pub scrub_cmd_count: i64,
     pub scrub_page_count: i64,
 }
 
@@ -139,7 +138,6 @@ impl Meta {
             || self.rev < 0
             || !(1..=0xffff_fffe).contains(&self.scrub_next_page)
             || !(0..=0xffff_fffe).contains(&self.scrub_cycle_end)
-            || self.scrub_cmd_count < 0
             || !(0..=0xffff_fffe).contains(&self.scrub_page_count)
         {
             return Err(corrupt("DB1 meta is illegal"));
@@ -180,7 +178,6 @@ pub struct MetaRow {
     pub applied_local_digest: Option<Digest>,
     pub scrub_next_page: i64,
     pub scrub_cycle_end: i64,
-    pub scrub_cmd_count: i64,
     pub scrub_page_count: i64,
 }
 
@@ -198,7 +195,6 @@ impl MetaRow {
             applied_local_digest: self.applied_local_digest,
             scrub_next_page: self.scrub_next_page,
             scrub_cycle_end: self.scrub_cycle_end,
-            scrub_cmd_count: self.scrub_cmd_count,
             scrub_page_count: self.scrub_page_count,
         }
     }
@@ -217,7 +213,6 @@ impl MetaRow {
             applied_local_digest: meta.applied_local_digest,
             scrub_next_page: meta.scrub_next_page,
             scrub_cycle_end: meta.scrub_cycle_end,
-            scrub_cmd_count: meta.scrub_cmd_count,
             scrub_page_count: meta.scrub_page_count,
         }
     }
@@ -237,7 +232,6 @@ pub fn compute_meta_hash(row: &MetaRow) -> Digest {
         binary(row.applied_local_digest),
         row.scrub_next_page.into(),
         row.scrub_cycle_end.into(),
-        row.scrub_cmd_count.into(),
         row.scrub_page_count.into(),
     ]))
     .expect("meta row hash payload encoding cannot fail");
@@ -453,7 +447,7 @@ pub fn read_meta_raw(db: &Connection) -> Result<MetaRow> {
     let mut statement = db.prepare_cached(
         "SELECT id,generation,rev,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,
          repair_state,pending_cmd_seq,pending_local_digest,applied_local_digest,
-         scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count,row_hash
+         scrub_next_page,scrub_cycle_end,scrub_page_count,row_hash
          FROM monsterft_meta",
     )?;
     let mut rows = statement.query([])?;
@@ -476,8 +470,7 @@ pub fn read_meta_raw(db: &Connection) -> Result<MetaRow> {
             row.get::<_, i64>(11)?,
             row.get::<_, i64>(12)?,
             row.get::<_, i64>(13)?,
-            row.get::<_, i64>(14)?,
-            row.get::<_, Vec<u8>>(15)?,
+            row.get::<_, Vec<u8>>(14)?,
         ))
     })()
     .map_err(|e| row_error(e, Code::MonsterCorrupt, "DB1 meta"))?;
@@ -486,7 +479,7 @@ pub fn read_meta_raw(db: &Connection) -> Result<MetaRow> {
     }
     let generation = stored_generation(fields.1, "DB1")?;
     let stored_hash: Digest = fields
-        .15
+        .14
         .try_into()
         .map_err(|_| corrupt("meta row_hash is illegal"))?;
     let meta_row = MetaRow {
@@ -502,8 +495,7 @@ pub fn read_meta_raw(db: &Connection) -> Result<MetaRow> {
         applied_local_digest: digest_column(fields.10, "applied local digest")?,
         scrub_next_page: fields.11,
         scrub_cycle_end: fields.12,
-        scrub_cmd_count: fields.13,
-        scrub_page_count: fields.14,
+        scrub_page_count: fields.13,
     };
     if compute_meta_hash(&meta_row) != stored_hash {
         return Err(corrupt("meta row_hash mismatch"));
@@ -525,7 +517,7 @@ pub fn write_meta_row(db: &Connection, row: &MetaRow) -> Result<Digest> {
              generation=?,rev=?,applied_seq=?,applied_entry_hash=?,
              receipt_seq=?,receipt_entry_hash=?,repair_state=?,
              pending_cmd_seq=?,pending_local_digest=?,applied_local_digest=?,
-             scrub_next_page=?,scrub_cycle_end=?,scrub_cmd_count=?,scrub_page_count=?,
+             scrub_next_page=?,scrub_cycle_end=?,scrub_page_count=?,
              row_hash=? WHERE id=1",
         )?
         .execute(params![
@@ -541,7 +533,6 @@ pub fn write_meta_row(db: &Connection, row: &MetaRow) -> Result<Digest> {
             row.applied_local_digest.as_ref().map(|h| h.as_slice()),
             row.scrub_next_page,
             row.scrub_cycle_end,
-            row.scrub_cmd_count,
             row.scrub_page_count,
             row_hash.as_slice(),
         ])?;
@@ -850,7 +841,6 @@ pub fn state_digest(state: &State) -> Result<Digest> {
         binary(state.meta.applied_local_digest),
         state.meta.scrub_next_page.into(),
         state.meta.scrub_cycle_end.into(),
-        state.meta.scrub_cmd_count.into(),
         state.meta.scrub_page_count.into(),
         state.begin.into(),
         head,
@@ -927,7 +917,6 @@ fn inspect_locals(paths: &DatabasePaths, first_ever: bool) -> Result<LocalCheck>
                 && state.meta.repair_state == REPAIR_NONE
                 && state.meta.scrub_next_page == 1
                 && state.meta.scrub_cycle_end == 0
-                && state.meta.scrub_cmd_count == 0
                 && state.meta.scrub_page_count == 0
                 && tables
                     .iter()
@@ -1026,7 +1015,6 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
         repair_state INTEGER NOT NULL CHECK(repair_state IN(0,10019,10020,10021)), pending_cmd_seq INTEGER, pending_local_digest BLOB, applied_local_digest BLOB,
         scrub_next_page INTEGER NOT NULL CHECK(scrub_next_page BETWEEN 1 AND 4294967294),
         scrub_cycle_end INTEGER NOT NULL CHECK(scrub_cycle_end BETWEEN 0 AND 4294967294),
-        scrub_cmd_count INTEGER NOT NULL CHECK(scrub_cmd_count>=0),
         scrub_page_count INTEGER NOT NULL CHECK(scrub_page_count BETWEEN 0 AND 4294967294),
         row_hash BLOB NOT NULL CHECK(length(row_hash)=16),
         CHECK((applied_seq=-1 AND applied_entry_hash IS NULL AND receipt_seq=-1 AND receipt_entry_hash IS NULL AND applied_local_digest IS NULL) OR
@@ -1051,12 +1039,11 @@ pub fn create_meta(db: &Connection, generation: &Digest) -> Result<()> {
         applied_local_digest: None,
         scrub_next_page: 1,
         scrub_cycle_end: 0,
-        scrub_cmd_count: 0,
         scrub_page_count: 0,
     };
     let row_hash = compute_meta_hash(&init);
     db.execute(
-        "INSERT INTO monsterft_meta(id,generation,rev,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,repair_state,pending_cmd_seq,pending_local_digest,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_cmd_count,scrub_page_count,row_hash) VALUES(1,?,0,-1,NULL,-1,NULL,0,NULL,NULL,NULL,1,0,0,0,?)",
+        "INSERT INTO monsterft_meta(id,generation,rev,applied_seq,applied_entry_hash,receipt_seq,receipt_entry_hash,repair_state,pending_cmd_seq,pending_local_digest,applied_local_digest,scrub_next_page,scrub_cycle_end,scrub_page_count,row_hash) VALUES(1,?,0,-1,NULL,-1,NULL,0,NULL,NULL,NULL,1,0,0,?)",
         params![generation.as_slice(), row_hash.as_slice()],
     )?;
     Ok(())
@@ -1483,9 +1470,9 @@ pub fn copy_db1_into(db: &Connection, donor: &Connection, donor_digest: &Digest)
 }
 
 impl ProtocolStore {
-    pub fn new(role: ProcRole, base: impl AsRef<Path>, iter_step: usize) -> Result<Self> {
+    pub fn new(role: ProcRole, base: impl AsRef<Path>) -> Result<Self> {
         let paths = database_paths(base)?;
-        let log = SqliteLog::new(paths.proc(role), iter_step)?;
+        let log = SqliteLog::new(paths.proc(role))?;
         Ok(Self {
             role,
             paths,

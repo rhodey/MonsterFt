@@ -36,7 +36,6 @@ class RepairEngine extends MonsterEngine {
     this.scrub = utilr.normalizeScrubOptions(this.opts)
     this.scrubNextPage = Number(meta.scrub_next_page)
     this.scrubCycleEnd = Number(meta.scrub_cycle_end)
-    this.scrubCmdCount = meta.scrub_cmd_count
     this.scrubPageCount = Number(meta.scrub_page_count)
     this.scrubTimer = null
     this.scrubDue = false
@@ -78,8 +77,8 @@ class RepairEngine extends MonsterEngine {
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
     this.scrubDue = false
-    if (this.state === LEADER && !this.draining && this.scrub && this.scrub.intervalMs !== null) {
-      this.scrubTimer = this.executor.after(this.scrub.intervalMs, () => {
+    if (this.state === LEADER && !this.draining && this.scrub) {
+      this.scrubTimer = this.executor.after(this.scrub.interval, () => {
         this.scrubTimer = null
         this.scrubDue = true
         this.pumpLeader()
@@ -95,10 +94,7 @@ class RepairEngine extends MonsterEngine {
       this.nextRepair = null
       return { items: [], repairComplete: next }
     }
-    // decide() can append the next CMD together with a not-yet-applied SYNC.
-    const count = this.scrubCmdCount + (completing && !completing.scrub && !completing.repairComplete ? 1n : 0n)
-    if (this.scrub && !completing?.scrub && (this.scrubDue ||
-        (this.scrub.intervalCmd !== null && count >= this.scrub.intervalCmd))) {
+    if (this.scrub && !completing?.scrub && this.scrubDue) {
       const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
       const start = this.scrubNextPage
       if (cycleEnd < start) {
@@ -117,14 +113,11 @@ class RepairEngine extends MonsterEngine {
     if (current.pending_cmd_seq !== entry.cmdSeq) {
       throw Err.wrapError(failure('update count not one', Err.SQLITE_ERROR), Err.SQLITE_ERROR, 'DB1 write CMD decision ')
     }
-    if (repair === Err.REPAIR_NONE) {
-      if (command.scrub) {
-        const next = command.scrub.start + command.scrub.count
-        this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
-        this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
-        this.scrubCmdCount = 0n
-        this.restartScrubTimer()
-      } else if (!command.repairComplete) { this.scrubCmdCount++ }
+    if (repair === Err.REPAIR_NONE && command.scrub) {
+      const next = command.scrub.start + command.scrub.count
+      this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
+      this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
+      this.restartScrubTimer()
     }
     this.updateMeta({
       pending_cmd_seq: null,
@@ -134,11 +127,7 @@ class RepairEngine extends MonsterEngine {
       repair_state: BigInt(repair),
       scrub_next_page: BigInt(this.scrubNextPage),
       scrub_cycle_end: BigInt(this.scrubCycleEnd),
-      scrub_cmd_count: this.scrubCmdCount,
     }, 'write CMD decision')
-    if (repair === Err.REPAIR_NONE) {
-      this.proc._noteDb1ScrubCmd?.()
-    }
   }
 
   leaderChanged() {
@@ -162,7 +151,7 @@ class RepairEngine extends MonsterEngine {
     }
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
-    this.scrubDue = this.state === LEADER && !this.draining && this.scrub !== null && this.scrub.intervalMs !== null
+    this.scrubDue = this.state === LEADER && !this.draining && this.scrub !== null
     super.leaderChanged()
   }
 
@@ -256,7 +245,6 @@ class RepairEngine extends MonsterEngine {
         scrubMeta: {
           nextPage: this.scrubNextPage,
           cycleEnd: this.scrubCycleEnd,
-          cmdCount: this.scrubCmdCount,
         },
       }
     }

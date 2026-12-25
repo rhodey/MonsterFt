@@ -796,7 +796,7 @@ test('applyControl rejects repair_begin at seq 0 or while a CMD is pending', (t)
 })
 
 test('leaderChanged keeps scrubDue cleared while draining', (t) => {
-  const f = protocol({ scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 1_000 }, ['a', 'b', 'c'])
+  const f = protocol({ scrubPages: 1, scrubInterval: 1_000 }, ['a', 'b', 'c'])
   try {
     f.input('drain', { clientId: rpcId('drain-before-election') })
     f.leader()

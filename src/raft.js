@@ -417,9 +417,8 @@ class RaftEngine {
       rows++
     }
     if (rows === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
-    for (const record of this.log.iter(begin, { iterStepSize: rows })) {
+    for (const record of this.log.range(begin, this.log.seq, rows)) {
       data.push({ term: record.term, entry: record.entry })
-      if (data.length >= rows) { break }
     }
     if (data.length === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     const term = this.term

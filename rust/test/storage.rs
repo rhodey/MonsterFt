@@ -17,7 +17,7 @@ impl Locals {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("db");
-        let mut stores = ProcRole::ALL.map(|role| ProtocolStore::new(role, &base, 2).unwrap());
+        let mut stores = ProcRole::ALL.map(|role| ProtocolStore::new(role, &base).unwrap());
         for store in &mut stores {
             store.open(&[1; 16]).unwrap();
         }
@@ -107,7 +107,7 @@ fn paths_and_full_sync_are_preserved() {
 #[test]
 fn log_batches_require_owner_transaction_and_rollback_without_partial_rows() {
     let temp = tempfile::tempdir().unwrap();
-    let mut log = SqliteLog::new(temp.path().join("log"), 2).unwrap();
+    let mut log = SqliteLog::new(temp.path().join("log")).unwrap();
     log.open(|_| Ok(())).unwrap();
     let pair = vec![
         LogEntry {
@@ -176,7 +176,7 @@ fn replacement_generation_stops_old_owners_and_does_not_change_state_digest() {
     let locals = Locals::new();
     let old = &locals.stores[0];
     let digest = storage::state_digest(&storage::read_state(old.db().unwrap()).unwrap()).unwrap();
-    let mut replacement = ProtocolStore::new(ProcRole::A, &locals.base, 2).unwrap();
+    let mut replacement = ProtocolStore::new(ProcRole::A, &locals.base).unwrap();
     replacement.open(&[2; 16]).unwrap();
     assert_eq!(
         old.check_generation().unwrap_err().code,
@@ -298,7 +298,7 @@ fn db2_pristine_initialization_requires_both_generation_and_receipt_tables() {
             db.execute_batch(&format!("DROP TABLE {table}")).unwrap();
         }
         db.close().unwrap();
-        let mut first = ProtocolStore::new(ProcRole::A, &base, 2).unwrap();
+        let mut first = ProtocolStore::new(ProcRole::A, &base).unwrap();
         if missing.is_some() {
             assert_eq!(
                 first.open(&[1; 16]).unwrap_err().code,
@@ -319,7 +319,7 @@ fn db2_pristine_initialization_requires_both_generation_and_receipt_tables() {
 fn partial_pristine_initialization_resumes_but_missing_established_local_does_not() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().join("db");
-    let mut first = ProtocolStore::new(ProcRole::A, &base, 2).unwrap();
+    let mut first = ProtocolStore::new(ProcRole::A, &base).unwrap();
     first.open(&[1; 16]).unwrap();
     storage::check_locals(&storage::database_paths(&base).unwrap()).unwrap();
     first
@@ -832,7 +832,7 @@ fn store_open_adopt_digest_and_reconcile_clean_up_on_error() {
 #[test]
 fn log_sizes_detects_sequence_gaps() {
     let temp = tempfile::tempdir().unwrap();
-    let mut log = SqliteLog::new(temp.path().join("log.sqlite"), 4).unwrap();
+    let mut log = SqliteLog::new(temp.path().join("log.sqlite")).unwrap();
     log.open(|_| Ok(())).unwrap();
     for i in 0..3 {
         log.append(
@@ -1063,7 +1063,7 @@ fn partial_empty_or_pristine_files_require_first_ever() {
         let paths = storage::database_paths(&base).unwrap();
         let seed = [5u8; 16];
         for role in ProcRole::ALL {
-            let mut store = ProtocolStore::new(role, &base, 16).unwrap();
+            let mut store = ProtocolStore::new(role, &base).unwrap();
             store.open_with_first_ever(&seed, true).unwrap();
             store.close().unwrap();
         }

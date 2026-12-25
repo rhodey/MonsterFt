@@ -155,7 +155,7 @@ test('startup rows, row hashes, and checkpoint references retain their corruptio
     t.throws(() => readState(db), isCorrupt(Err.LOG_CORRUPT), 'election row_hash flip is caught')
     db.prepare('UPDATE raft_election SET current_term = 0, voted_for = NULL, row_hash = ?')
       .run(computeElectionHash({ current_term: 0n, voted_for: null }))
-    db.exec('UPDATE monsterft_meta SET scrub_cmd_count = 99')
+    db.exec('UPDATE monsterft_meta SET scrub_page_count = 99')
     t.throws(() => sql.readMeta(db), isCorrupt(Err.MONSTER_CORRUPT), 'meta row_hash flip is caught')
     const hFlip = Buffer.from(h0)
     db.prepare('UPDATE raft_log SET term = 8 WHERE seq = 0').run()

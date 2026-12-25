@@ -15,18 +15,14 @@ export interface ProcOptions {
   rpcMax?: number
   /** Replication byte budget; defaults to 32 MiB. */
   rpcMaxBytes?: number
-  /** Entries per SQLite iteration step; defaults to 1,024. */
-  iterStepSize?: number
   /** Retained entries after pruning; defaults to 400,000. Zero disables retention and ignores keepTrigger. */
   keepTarget?: number
   /** Prune at this entry count; defaults to 410,000. Must exceed an enabled keepTarget, which must be >= 2. */
   keepTrigger?: number
-  /** Pages per DB2 scrub; defaults to 4,096. Zero disables scrubbing and ignores both intervals. */
+  /** Pages per DB2 scrub; defaults to 4,096. Zero disables scrubbing and ignores scrubInterval. */
   scrubPages?: number
-  /** Application CMD batches between scrubs; defaults to 0 (disabled). */
-  scrubIntervalCmd?: number
-  /** Milliseconds between scrubs; defaults to 4,000. Zero disables this trigger. A new leader may scrub earlier. */
-  scrubIntervalMs?: number
+  /** Milliseconds between scrubs; defaults to 4,000. Must be positive when scrubPages > 0. A new leader may scrub earlier. */
+  scrubInterval?: number
   /** Pages per DB2 repair hash/transfer group and DB1 transfer batch; defaults to 1,024. Both repair settings must be zero to disable. */
   repairPages?: number
   /** Total milliseconds per repair attempt; defaults to 3,600,000. Retries do not extend this deadline. */

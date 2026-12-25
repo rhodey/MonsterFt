@@ -36,7 +36,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         ),
     ] {
         let dir = tempfile::tempdir()?;
-        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
+        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"))?;
         store.open(&[1; 16])?;
         store.update_meta(|row| {
             row.applied_seq = 2;
@@ -95,7 +95,7 @@ fn startup_distinguishes_missing_monster_references_from_invalid_log_rows() -> R
         ),
     ] {
         let dir = tempfile::tempdir()?;
-        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"), 128)?;
+        let mut store = ProtocolStore::new(ProcRole::A, dir.path().join("node"))?;
         store.open(&[1; 16])?;
         store.update_meta(|row| {
             row.applied_seq = 2;
@@ -151,9 +151,9 @@ struct Node {
 }
 impl Node {
     fn new(base: &std::path::Path, id: &str, members: &[String], opts: Options) -> Result<Self> {
-        let mut store = ProtocolStore::new(ProcRole::A, base, 128)?;
+        let mut store = ProtocolStore::new(ProcRole::A, base)?;
         store.open(&[1; 16])?;
-        let mut peer = ProtocolStore::new(ProcRole::B, base, 128)?;
+        let mut peer = ProtocolStore::new(ProcRole::B, base)?;
         peer.open(&[1; 16])?;
         peer.close()?;
         drop(storage::open_apply_database(base, &[1; 16])?);
@@ -1937,8 +1937,7 @@ fn short_cid_malformed_rpcs_do_not_reply_overlapping_sync_rejected_and_leader_sc
             election_timeout: 150,
             scrub: Some(monsterft::engine::Scrub {
                 pages: 1,
-                interval_cmd: 0,
-                interval_ms: 60_000,
+                interval: 60_000,
             }),
             ..options()
         },
@@ -2113,7 +2112,6 @@ fn scrub_meta_rejects_inconsistent_cycle_bounds() -> Result<()> {
         applied_local_digest: Some([0; 16]),
         scrub_next_page: 1,
         scrub_cycle_end: 0,
-        scrub_cmd_count: 0,
         scrub_page_count: 4,
     };
     base.validate()?;

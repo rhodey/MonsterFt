@@ -373,7 +373,7 @@ async fn retained_donor_adoption_reaches_the_barrier_before_a_changed_owner_is_r
             let directory = tempfile::tempdir().unwrap();
             let base = directory.path().join("db");
             let mut stores: Vec<_> = ProcRole::ALL.into_iter().map(|role| {
-                let mut store = ProtocolStore::new(role, &base, 1024).unwrap();
+                let mut store = ProtocolStore::new(role, &base).unwrap();
                 store.open(&[1; 16]).unwrap();
                 store
             }).collect();
@@ -451,7 +451,7 @@ async fn retained_donor_adoption_reaches_the_barrier_before_a_changed_owner_is_r
 
             // With 2 Procs, a fresh startup sees same-rev disagreement and refuses to guess.
             let mut stores: Vec<_> = ProcRole::ALL.into_iter().map(|role| {
-                let mut store = ProtocolStore::new(role, &base, 1024).unwrap();
+                let mut store = ProtocolStore::new(role, &base).unwrap();
                 store.open(&[2; 16]).unwrap();
                 store
             }).collect();

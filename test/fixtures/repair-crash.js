@@ -21,7 +21,6 @@ const session = { ...entry.session, seq: state.head.seq, hash: state.meta.applie
 const boundary = { seq: session.seq, term: state.head.term, hash: session.hash, receipt: readApply(db2.db), scrubMeta: {
   nextPage: Number(state.meta.scrub_next_page),
   cycleEnd: Number(state.meta.scrub_cycle_end),
-  cmdCount: state.meta.scrub_cmd_count,
 } }
 const image = (value) => ({ pageSize: value.pageSize, pageCount: value.pageCount, autoVacuum: value.autoVacuum })
 const status = { session, boundary, db2: {

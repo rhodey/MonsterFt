@@ -32,7 +32,7 @@ test('iterate all entries and from an offset', (t) => {
   t.end()
 })
 
-test('iterator batches lazily and preserves order', (t) => {
+test('range respects limits and iterator batches lazily', (t) => {
   const { create } = logFixture(t, '04-batches')
   const log = create()
   log.del()
@@ -42,9 +42,9 @@ test('iterator batches lazily and preserves order', (t) => {
   log.appendBatch(toEntries(expected))
   log.db.exec('COMMIT')
 
-  for (const iterStepSize of [1, 2, 3, 99]) {
-    const found = strings(collect(log.iter(0n, { iterStepSize })))
-    t.deepEqual(found, expected, `step size ${iterStepSize}`)
+  for (const limit of [1, 2, 3, 99]) {
+    const found = strings(log.range(0n, 4n, limit))
+    t.deepEqual(found, expected.slice(0, limit), `range limit ${limit}`)
   }
 
   const range = log._statements.range.all.bind(log._statements.range)
@@ -53,13 +53,13 @@ test('iterator batches lazily and preserves order', (t) => {
     reads++
     return range(...args)
   }
-  const iter = log.iter(0n, { iterStepSize: 2 })
+  const iter = log.iter(0n)
   t.equal(reads, 0, 'creating an iterator does not read rows')
   t.equal(iter.next().value.entry.toString(), 'zero', 'first row is available')
   t.equal(reads, 1, 'first step reads one batch')
   t.deepEqual(strings(collect(iter)), ['one', 'two', 'three', 'four'],
-    'remaining batches preserve order')
-  t.equal(reads, 3, 'five rows use three batches')
+    'remaining entries preserve order')
+  t.equal(reads, 1, 'five rows fit in one internal batch')
   delete log._statements.range.all
   t.end()
 })
@@ -132,12 +132,8 @@ test('iterator validates arguments', (t) => {
   throwsInvalidArgument(
     () => log.iter(0), /\(log iter\) seq must be bigint/,
     'non-bigint start')
-  throwsInvalidArgument(
-    () => log.iter(0n, { iterStepSize: 0 }),
-    /\(log iter\) iterStepSize must be int > 0/, 'zero step')
-  throwsInvalidArgument(
-    () => log.iter(0n, { iterStepSize: 1.5 }),
-    /\(log iter\) iterStepSize must be int > 0/, 'fractional step')
+  t.throws(() => log.range(0n, 4n, 0), /\(log range\) limit must be int > 0/, 'zero limit')
+  t.throws(() => log.range(0n, 4n, 1.5), /\(log range\) limit must be int > 0/, 'fractional limit')
   t.end()
 })
 

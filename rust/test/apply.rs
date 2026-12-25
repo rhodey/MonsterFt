@@ -29,7 +29,7 @@ fn request(seq: i64, items: &[&[u8]]) -> Execute {
 fn initialize_locals(path: &std::path::Path) {
     use monsterft::storage::{ProcRole, ProtocolStore};
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, path, 1024).unwrap();
+        let mut store = ProtocolStore::new(role, path).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }

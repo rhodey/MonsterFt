@@ -474,7 +474,7 @@ impl Db1LogWriter {
         if temp_gen.iter().all(|b| *b == 0) {
             temp_gen[0] = 1;
         }
-        let mut log = SqliteLog::new(&filename, 1024)?;
+        let mut log = SqliteLog::new(&filename)?;
         log.open(|db| storage::create_meta(db, &temp_gen))?;
         if let Err(error) = log.db()?.execute_batch("PRAGMA synchronous=OFF;") {
             let _ = log.close();
@@ -815,13 +815,9 @@ pub async fn finalize_repair_with_election(
     };
     let election_row_hash =
         compute_election_hash(safe_election.term, safe_election.voted_for.as_deref());
-    let (scrub_next_page, scrub_cycle_end, scrub_cmd_count) = match &boundary.scrub_meta {
-        Some(scrub) => (
-            i64::from(scrub.next_page),
-            i64::from(scrub.cycle_end),
-            scrub.cmd_count,
-        ),
-        None => (1, 0, 0),
+    let (scrub_next_page, scrub_cycle_end) = match &boundary.scrub_meta {
+        Some(scrub) => (i64::from(scrub.next_page), i64::from(scrub.cycle_end)),
+        None => (1, 0),
     };
     let mut generation = [0; 16];
     getrandom::fill(&mut generation)
@@ -884,7 +880,6 @@ pub async fn finalize_repair_with_election(
                     applied_local_digest: boundary.receipt.local_digest,
                     scrub_next_page,
                     scrub_cycle_end,
-                    scrub_cmd_count,
                     scrub_page_count: i64::from(db2.page_count),
                 },
             )?;

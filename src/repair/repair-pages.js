@@ -458,7 +458,7 @@ async function finalizeRepair(base, { db2, generation=randomBytes(16), boundary,
     current_term: safeElection.term,
     voted_for: safeElection.votedFor,
   })
-  const scrubMeta = boundary.scrubMeta ?? { nextPage: 1, cycleEnd: 0, cmdCount: 0n }
+  const scrubMeta = boundary.scrubMeta ?? { nextPage: 1, cycleEnd: 0 }
   for (const role of PROCS) {
     active(options)
     const db = new DatabaseSync(paths[role], { readBigInts: true })
@@ -490,7 +490,6 @@ async function finalizeRepair(base, { db2, generation=randomBytes(16), boundary,
         applied_local_digest: Buffer.from(boundary.receipt.local_digest),
         scrub_next_page: BigInt(scrubMeta.nextPage),
         scrub_cycle_end: BigInt(scrubMeta.cycleEnd),
-        scrub_cmd_count: BigInt(scrubMeta.cmdCount),
         scrub_page_count: BigInt(db2.pageCount),
       })
       db.exec('COMMIT')

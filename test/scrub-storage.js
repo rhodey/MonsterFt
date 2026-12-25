@@ -12,14 +12,13 @@ import { ZERO_HASH } from '../src/util.js'
 
 const seed = Buffer.alloc(16, 1)
 const roles = ['procA', 'procB']
-const fields = ['scrub_next_page', 'scrub_cycle_end', 'scrub_cmd_count', 'scrub_page_count']
+const fields = ['scrub_next_page', 'scrub_cycle_end', 'scrub_page_count']
 const progress = (db) => {
   const meta = sql.readMeta(db)
   return Object.fromEntries(fields.map((field) => [field, meta[field]]))
 }
 const update = (db, values) => sql.updateMeta(db, {
-  scrub_next_page: values[0], scrub_cycle_end: values[1],
-  scrub_cmd_count: values[2], scrub_page_count: values[3],
+  scrub_next_page: values[0], scrub_cycle_end: values[1], scrub_page_count: values[2],
 })
 
 function fixture() {
@@ -54,7 +53,7 @@ test('scrub progress survives reopening and removal of historical commands', (t)
   try {
     for (const store of f.stores) {
       t.deepEqual(progress(store.db), {
-        scrub_next_page: 1n, scrub_cycle_end: 0n, scrub_cmd_count: 0n, scrub_page_count: 0n,
+        scrub_next_page: 1n, scrub_cycle_end: 0n, scrub_page_count: 0n,
       }, 'fresh progress starts at page one with no active cycle')
       store.db.exec('BEGIN IMMEDIATE')
       store.log.appendBatch([
@@ -62,7 +61,7 @@ test('scrub progress survives reopening and removal of historical commands', (t)
         { term: 1n, entry: Buffer.from('old scrub command') },
         { term: 1n, entry: Buffer.from('old scrub SYNC') },
       ])
-      update(store.db, [65n, 1000n, 19n, 1200n])
+      update(store.db, [65n, 1000n, 1200n])
       store.db.exec('COMMIT')
       // A retained-history scan cannot recover progress from these old commands.
       store.db.exec('DELETE FROM raft_log WHERE seq < 2')
@@ -73,8 +72,8 @@ test('scrub progress survives reopening and removal of historical commands', (t)
     for (const store of f.stores) {
       t.equal(store.log.begin, 2n, 'old scrub command stays pruned')
       t.deepEqual(progress(store.db), {
-        scrub_next_page: 65n, scrub_cycle_end: 1000n, scrub_cmd_count: 19n, scrub_page_count: 1200n,
-      }, 'cursor, fixed cycle end, command count, and latest size remain durable')
+        scrub_next_page: 65n, scrub_cycle_end: 1000n, scrub_page_count: 1200n,
+      }, 'cursor, fixed cycle end, and latest size remain durable')
     }
   } finally { f.cleanup() }
   t.end()
@@ -85,7 +84,7 @@ test('scrub progress participates in protocol state digests and logical copying'
   try {
     const donor = f.stores[0].db
     const target = f.stores[1].db
-    update(donor, [1n, 10n, 0n, 0n])
+    update(donor, [1n, 10n, 0n])
     const before = stateDigest(readState(donor))
     for (const field of fields) {
       donor.exec('BEGIN IMMEDIATE')
@@ -94,7 +93,7 @@ test('scrub progress participates in protocol state digests and logical copying'
       t.notDeepEqual(stateDigest(readState(donor)), before, `${field} changes protocol identity`)
       donor.exec('ROLLBACK')
     }
-    update(donor, [49n, 500n, 20n, 900n])
+    update(donor, [49n, 500n, 900n])
     target.exec('BEGIN IMMEDIATE')
     sql.claimGeneration(target, 'monsterft_meta', Buffer.alloc(16, 2))
     const selected = stateDigest(readState(donor))
@@ -111,7 +110,7 @@ test('scrub progress participates in protocol state digests and logical copying'
 test('local 2-Proc reconciliation rolls forward an adjacent scrub cursor revision', (t) => {
   const f = fixture().open()
   try {
-    update(f.stores[0].db, [33n, 80n, 9n, 120n])
+    update(f.stores[0].db, [33n, 80n, 120n])
     sql.bumpRev(f.stores[0].db)
     const selections = f.stores.map((store) => store.capture())
     t.ok(selections.every((selection) => selection.donor === 'procA'), 'adjacent rev+1 selects donor')
@@ -138,7 +137,7 @@ test('recovering a completed Apply receipt does not advance an unfinished scrub'
       sql.copyApplyInto(store.db, {
         seq: 0n, entry_hash: setupHash, local_digest: Buffer.alloc(16),
       })
-      update(store.db, [25n, 100n, 15n, 130n])
+      update(store.db, [25n, 100n, 130n])
       store.db.exec('COMMIT')
     }
     const expected = progress(f.stores[0].db)
@@ -148,7 +147,7 @@ test('recovering a completed Apply receipt does not advance an unfinished scrub'
     t.ok(restored.every((meta) => meta.applied_seq === 1n && meta.pending_cmd_seq === 1n),
       'startup imports the already committed Apply receipt as a pending CMD')
     t.ok(f.stores.every((store) => fields.every((field) => progress(store.db)[field] === expected[field])),
-      'import preserves cursor, cycle, command count, and cached size')
+      'import preserves cursor, cycle, and cached size')
     f.close()
     f.open()
     const reopened = f.reconcile()

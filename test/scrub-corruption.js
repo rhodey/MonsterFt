@@ -22,7 +22,7 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
   let callbacks = 0
   const c = cluster({
     opts: {
-      scrubPages: 1, scrubIntervalCmd: 1, scrubIntervalMs: 0,
+      scrubPages: 1, scrubInterval: 150,
       electionTimeout: 1_500, repairPages: 2, repairTimeout: 10_000,
       beforeRepair() { callbacks++; return true },
     },
@@ -51,6 +51,7 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     await broken.gate.open()
     t.ok(broken.gate.isOpen && !broken.gate.repairNeeded,
       'this corruption remains readable through ordinary startup')
+    const beforeScrub = meta(broken).scrub_next_page
 
     const [commandSeq] = await c.leader().append(Buffer.from('before damaged scrub'))
     await until(() => held && broken.procA._fenced,
@@ -65,7 +66,7 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     t.ok(broken.apply.isOpen, 'Apply remains alive for coordinated cleanup')
     t.notOk(broken.apply.db.isTransaction, 'the failed scrub transaction rolled back')
     t.equal(readDatabase(paths.apply, readApply).seq, commandSeq, 'the failed scrub commits no DB2 receipt')
-    t.equal(meta(broken).scrub_next_page, 1n, 'the failed step does not advance durable scrub progress')
+    t.equal(meta(broken).scrub_next_page, beforeScrub, 'the failed step does not advance durable scrub progress')
 
     holdSecond = false
     held.deliver()
@@ -98,7 +99,7 @@ test('openable DB2 classification corruption fences all Procs and repairs instea
     await until(() => !c.nodes.get(c.leader().id).procA.engine.donor, 'repair completion')
     const nextPage = meta(target).scrub_next_page
     await c.leader().append(Buffer.from('after repaired scrub'))
-    await until(() => meta(target).scrub_next_page !== nextPage && meta(target).scrub_cmd_count === 0n,
+    await until(() => meta(target).scrub_next_page !== nextPage,
       'a later scrub completes on the repaired target')
     await c.settled()
     t.ok(target.gate.isOpen && !target.gate.repairNeeded, 'the repaired node rejoins and scrubs normally')

@@ -59,7 +59,6 @@ class MonsterProc extends EventEmitter {
     this._db1Scrubber = null
     this._db1ScrubTimer = null
     this._db1ScrubRunning = false
-    this._db1ScrubCmdCount = 0n
   }
 
   _stopDb1Scrub() {
@@ -76,20 +75,11 @@ class MonsterProc extends EventEmitter {
     const scrub = this.engine?.scrub
     if (this._stopped || this._fenced || this.engine?.draining ||
         this.engine?.repairState !== Err.REPAIR_NONE ||
-        !scrub || !this._db1Scrubber || scrub.intervalMs === null) { return }
+        !scrub || !this._db1Scrubber) { return }
     this._db1ScrubTimer = setTimeout(() => {
       this._db1ScrubTimer = null
       this._scheduleDb1ScrubStep()
-    }, scrub.intervalMs)
-  }
-
-  _noteDb1ScrubCmd() {
-    const scrub = this.engine?.scrub
-    if (!scrub || scrub.intervalCmd === null || !this._db1Scrubber) { return }
-    this._db1ScrubCmdCount++
-    if (this._db1ScrubCmdCount >= scrub.intervalCmd) {
-      this._scheduleDb1ScrubStep()
-    }
+    }, scrub.interval)
   }
 
   _scheduleDb1ScrubStep() {
@@ -105,7 +95,6 @@ class MonsterProc extends EventEmitter {
       : 0
     const maxRows = Math.max(1, Math.min(this.engine.opts.rpcMax, Math.ceil(db1RowCount / db2Steps)))
     const maxBytes = Math.min(this.engine.opts.rpcMaxBytes, Math.max(256 * 1024, scrub.pages * 4096))
-    this._db1ScrubCmdCount = 0n
     this._db1ScrubRunning = true
     const scrubber = this._db1Scrubber
     setImmediate(() => {

@@ -8,7 +8,7 @@ import * as Err from '../src/error.js'
 for (const phase of ['cmd', 'sync']) {
   test(`timed out scrub ${phase.toUpperCase()} append warns while replication continues`, (t) => {
     const f = protocol({
-      scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+      scrubPages: 1, scrubInterval: 60_000,
       keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
     }).leader()
     try {
@@ -64,7 +64,7 @@ for (const [name, outcome, code] of [
 ]) {
   test(`scrub completion rejects ${name} without importing its receipt`, (t) => {
     const f = protocol({
-      scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+      scrubPages: 1, scrubInterval: 60_000,
       keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
     }).leader()
     try {
@@ -90,7 +90,7 @@ for (const [name, outcome, code] of [
 
 test('scrub completion rejects mismatched local_digest with MONSTER_ILLEGAL', (t) => {
   const f = protocol({
-    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    scrubPages: 1, scrubInterval: 60_000,
     keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
   }).leader()
   try {
@@ -119,7 +119,7 @@ test('scrub completion rejects mismatched local_digest with MONSTER_ILLEGAL', (t
 
 test('scrub completion rejects non-empty patchsetHash with MONSTER_ILLEGAL even with matching digest', (t) => {
   const f = protocol({
-    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    scrubPages: 1, scrubInterval: 60_000,
     keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
   }).leader()
   try {

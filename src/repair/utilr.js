@@ -38,7 +38,6 @@ const sessionRequest = request.extend({ session: sessionSchema })
 const scrubMetaSchema = z.object({
   nextPage: page,
   cycleEnd: z.number().int().min(0).max(0xfffffffe),
-  cmdCount: schemas.nonnegativeSeq,
 })
 const db1LogEntrySchema = z.object({
   seq: schemas.nonnegativeSeq,
@@ -134,22 +133,21 @@ const inventoryResultSchema = z.object({
 })
 
 const normalizeScrubOptions = (opts) => {
-  const { scrubPages = 4_096, scrubIntervalCmd = 0, scrubIntervalMs = 4_000 } = opts
+  const { scrubPages = 4_096, scrubInterval = 4_000 } = opts
   if (scrubPages === 0) { return null }
-  for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
+  for (const [name, value] of Object.entries({ scrubPages, scrubInterval })) {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new Err.ErrorWithCode(`${name} must be a nonnegative safe integer`, Err.ARGUMENT_ILLEGAL)
     }
   }
-  if (scrubPages > 0xfffffffe || (scrubIntervalCmd === 0 && scrubIntervalMs === 0)) {
+  if (scrubPages > 0xfffffffe || scrubInterval === 0) {
     throw new Err.ErrorWithCode(
-      'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
+      'scrub requires scrubPages <= 4294967294 and a positive scrubInterval', Err.ARGUMENT_ILLEGAL,
     )
   }
   return {
     pages: scrubPages,
-    intervalCmd: scrubIntervalCmd === 0 ? null : BigInt(scrubIntervalCmd),
-    intervalMs: scrubIntervalMs === 0 ? null : scrubIntervalMs,
+    interval: scrubInterval,
   }
 }
 

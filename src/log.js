@@ -18,27 +18,17 @@ function computeElectionHash(row) {
   )
 }
 
-const defaults = {
-  // fetch records in batches of N when iterating
-  iterStepSize: 1024,
-}
+const ITER_STEP_SIZE = 1024
 
 class SQLiteLog {
-  constructor(databasePath, opts={}) {
+  constructor(databasePath) {
     if (typeof databasePath !== 'string' || databasePath.length <= 0 ||
         databasePath === ':memory:') {
       throw new Err.ErrorWithCode(
         'SQLiteLog DB path must be a non-empty file path', Err.ARGUMENT_ILLEGAL)
     }
 
-    const iterStepSize = opts?.iterStepSize === undefined ? defaults.iterStepSize : opts.iterStepSize
-    if (!Number.isSafeInteger(iterStepSize) || iterStepSize <= 0) {
-      throw new Err.ErrorWithCode(
-        'iterStepSize must be int > 0', Err.ARGUMENT_ILLEGAL)
-    }
-
     this.path = databasePath
-    this.iterStepSize = iterStepSize
     this.db = null
     this._statements = null
     this.term = null
@@ -223,16 +213,27 @@ class SQLiteLog {
     }
   }
 
-  iter(seq=0n, opts={}) {
+  range(first, last, limit) {
+    try {
+      this._assertOpen()
+      this._validateSeq(first)
+      this._validateSeq(last, true)
+      if (!Number.isSafeInteger(limit) || limit <= 0) {
+        throw new Err.ErrorWithCode('limit must be int > 0', Err.RAFT_ILLEGAL)
+      }
+      if (last < first) { return [] }
+      const rows = this._statements.range.all(first, last, limit)
+      let next = first
+      return rows.map((row) => this._entryFromRow(row, next++))
+    } catch (err) {
+      throw this._wrapError(err, 'range')
+    }
+  }
+
+  iter(seq=0n) {
     try {
       this._assertOpen()
       this._validateSeq(seq)
-
-      const iterStepSize = opts.iterStepSize ?? this.iterStepSize
-      if (!Number.isSafeInteger(iterStepSize) || iterStepSize <= 0) {
-        throw new Err.ErrorWithCode(
-          'iterStepSize must be int > 0', Err.RAFT_ILLEGAL)
-      }
 
       const log = this
       const last = this.seq
@@ -241,7 +242,7 @@ class SQLiteLog {
         try {
           while (next <= last) {
             log._assertOpen()
-            const rows = log._statements.range.all(next, last, iterStepSize)
+            const rows = log._statements.range.all(next, last, ITER_STEP_SIZE)
             if (rows.length <= 0) { return }
 
             for (const row of rows) {

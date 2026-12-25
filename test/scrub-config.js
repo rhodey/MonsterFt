@@ -17,23 +17,17 @@ const execute = (entry=command()) => ({
   tickCount: 2n, entryHash: Buffer.alloc(16),
 })
 
-test('scrub configuration defaults to enabled and supports either interval', (t) => {
-  const defaults = { pages: 4_096, intervalCmd: null, intervalMs: 4_000 }
+test('scrub configuration defaults to enabled with timer interval', (t) => {
+  const defaults = { pages: 4_096, interval: 4_000 }
   t.deepEqual(utilr.normalizeScrubOptions({}), defaults, 'omitted settings enable the default timer interval')
   t.deepEqual(utilr.normalizeScrubOptions({
-    scrubPages: undefined, scrubIntervalCmd: undefined, scrubIntervalMs: undefined,
+    scrubPages: undefined, scrubInterval: undefined,
   }), defaults, 'explicit undefined settings also use defaults')
   for (const [options, expected] of [
     [{}, defaults],
     [{ scrubPages: 16 }, { ...defaults, pages: 16 }],
-    [{ scrubIntervalCmd: 200 }, { ...defaults, intervalCmd: 200n }],
-    [{ scrubIntervalMs: 1000 }, { ...defaults, intervalMs: 1000 }],
-    [{ scrubPages: 16, scrubIntervalCmd: 100, scrubIntervalMs: 0 },
-      { pages: 16, intervalCmd: 100n, intervalMs: null }],
-    [{ scrubPages: 16, scrubIntervalCmd: 0, scrubIntervalMs: 1000 },
-      { pages: 16, intervalCmd: null, intervalMs: 1000 }],
-    [{ scrubPages: 16, scrubIntervalCmd: 100, scrubIntervalMs: 1000 },
-      { pages: 16, intervalCmd: 100n, intervalMs: 1000 }],
+    [{ scrubInterval: 1000 }, { ...defaults, interval: 1000 }],
+    [{ scrubPages: 16, scrubInterval: 1000 }, { pages: 16, interval: 1000 }],
   ]) {
     t.deepEqual(utilr.normalizeScrubOptions(options), expected, 'partial settings preserve the other defaults')
     const f = protocol({ scrubPages: undefined, ...options })
@@ -43,42 +37,43 @@ test('scrub configuration defaults to enabled and supports either interval', (t)
         Number(f.db2.prepare('PRAGMA page_count').get().page_count), 'startup initializes the cached DB2 size')
     } finally { f.close() }
   }
-  t.deepEqual(utilr.normalizeScrubOptions({ scrubPages: 0xfffffffe, scrubIntervalCmd: Number.MAX_SAFE_INTEGER }),
-    { pages: 0xfffffffe, intervalCmd: BigInt(Number.MAX_SAFE_INTEGER), intervalMs: 4_000 },
-    'largest supported page count and exact command interval are accepted')
+  t.deepEqual(utilr.normalizeScrubOptions({ scrubPages: 0xfffffffe, scrubInterval: Number.MAX_SAFE_INTEGER }),
+    { pages: 0xfffffffe, interval: Number.MAX_SAFE_INTEGER },
+    'largest supported page count and interval are accepted')
   t.end()
 })
 
-test('zero scrub pages disables scheduling and ignores both intervals', (t) => {
+test('zero scrub pages disables scheduling and ignores scrubInterval', (t) => {
   for (const intervals of [
-    {}, { scrubIntervalCmd: 100, scrubIntervalMs: 30_000 },
-    { scrubIntervalCmd: 0, scrubIntervalMs: 0 },
-    { scrubIntervalCmd: -1, scrubIntervalMs: null },
+    {}, { scrubInterval: 30_000 },
+    { scrubInterval: 0 },
+    { scrubInterval: -1 },
+    { scrubInterval: null },
   ]) {
     t.equal(utilr.normalizeScrubOptions({ scrubPages: 0, ...intervals }), null,
-      'the zero page budget disables both triggers regardless of their settings')
+      'the zero page budget disables scrubbing regardless of scrubInterval')
   }
-  const f = protocol({ scrubPages: 0, scrubIntervalCmd: 100, scrubIntervalMs: 30_000 })
+  const f = protocol({ scrubPages: 0, scrubInterval: 30_000 })
   try {
     t.equal(f.proc.engine.scrub, null, 'Proc receives disabled scheduling')
   } finally { f.close() }
   t.end()
 })
 
-test('scrub configuration rejects unusable budgets and two disabled intervals', (t) => {
+test('scrub configuration rejects unusable budgets and zero or invalid interval', (t) => {
   for (const options of [
-    { scrubIntervalMs: 0 },
-    { scrubPages: 16, scrubIntervalCmd: 0, scrubIntervalMs: 0 },
-    { scrubPages: 0xffffffff, scrubIntervalCmd: 1 },
-    ...['scrubPages', 'scrubIntervalCmd', 'scrubIntervalMs'].flatMap((name) =>
+    { scrubInterval: 0 },
+    { scrubPages: 16, scrubInterval: 0 },
+    { scrubPages: 0xffffffff, scrubInterval: 1000 },
+    ...['scrubPages', 'scrubInterval'].flatMap((name) =>
       [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, null, false, '100', 100n].map((value) =>
-        ({ scrubPages: 16, scrubIntervalCmd: 100, [name]: value }))),
+        ({ scrubPages: 16, scrubInterval: 1000, [name]: value }))),
   ]) {
     t.throws(() => utilr.normalizeScrubOptions(options), illegal(Err.ARGUMENT_ILLEGAL),
-      'configuration requires a positive page budget and at least one positive interval')
+      'configuration requires a positive page budget and positive interval')
   }
-  t.throws(() => protocol({ scrubPages: 16, scrubIntervalCmd: 0, scrubIntervalMs: 0 }),
-    illegal(Err.ARGUMENT_ILLEGAL), 'two disabled intervals fail real Proc startup when scrubbing is enabled')
+  t.throws(() => protocol({ scrubPages: 16, scrubInterval: 0 }),
+    illegal(Err.ARGUMENT_ILLEGAL), 'zero interval fails real Proc startup when scrubbing is enabled')
   t.end()
 })
 

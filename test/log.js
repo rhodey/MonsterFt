@@ -722,12 +722,6 @@ test('constructor validates path and iterator step size', (t) => {
 
   throwsInvalidArgument(() => new SQLiteLog(''),
     'SQLiteLog DB path must be a non-empty file path', 'path')
-  throwsInvalidArgument(
-    () => new SQLiteLog('/tmp/test.sqlite', { iterStepSize: 0 }),
-    'iterStepSize must be int > 0', 'zero step size')
-  throwsInvalidArgument(
-    () => new SQLiteLog('/tmp/test.sqlite', { iterStepSize: 1.5 }),
-    'iterStepSize must be int > 0', 'fractional step size')
   t.end()
 })
 
@@ -777,10 +771,16 @@ test('sizes detects gaps, readHead stays atomic on bad begin, and iter reports L
   t.equal(log.termAt(3n), null, 'termAt after trim returns null past head')
 
   // Closing mid-iteration reports LOG_NOT_OPEN instead of TypeError.
-  const it = log.iter(0n, { iterStepSize: 1 })
+  log.db.exec('BEGIN IMMEDIATE')
+  for (let i = 0; i < 1025; i++) {
+    log.append(toEntry(`batch-${i}`, 1n))
+  }
+  log.db.exec('COMMIT')
+  const it = log.iter(0n)
   t.equal(it.next().value.entry.toString(), 'zero')
   log.close()
-  t.throws(() => it.next(), (err) => err.code === LOG_NOT_OPEN, 'closed iterator throws LOG_NOT_OPEN')
+  t.throws(() => { for (const _ of it) {} }, (err) => err.code === LOG_NOT_OPEN,
+    'closed iterator throws LOG_NOT_OPEN')
 
   // Gap in sizes() reports LOG_CORRUPT.
   log.open()

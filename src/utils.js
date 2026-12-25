@@ -16,7 +16,6 @@ const metaFields = z.looseObject({
   pending_local_digest: util.schemas.digest.nullable(),
   scrub_next_page: z.bigint().min(1n).max(0xfffffffen),
   scrub_cycle_end: z.bigint().min(0n).max(0xfffffffen),
-  scrub_cmd_count: util.schemas.nonnegativeSeq,
   scrub_page_count: z.bigint().min(0n).max(0xfffffffen),
   row_hash: util.schemas.digest,
 })
@@ -65,7 +64,6 @@ function computeMetaHash(row) {
       optBuf(row.applied_local_digest),
       row.scrub_next_page,
       row.scrub_cycle_end,
-      row.scrub_cmd_count,
       row.scrub_page_count,
     ]),
   )
@@ -169,7 +167,6 @@ function createMeta(db1, generation) {
       applied_local_digest BLOB,
       scrub_next_page INTEGER NOT NULL CHECK (scrub_next_page BETWEEN 1 AND 4294967294),
       scrub_cycle_end INTEGER NOT NULL CHECK (scrub_cycle_end BETWEEN 0 AND 4294967294),
-      scrub_cmd_count INTEGER NOT NULL CHECK (scrub_cmd_count >= 0),
       scrub_page_count INTEGER NOT NULL CHECK (scrub_page_count BETWEEN 0 AND 4294967294),
       row_hash BLOB NOT NULL CHECK (length(row_hash) = ${util.HASH_BYTES}),
       CHECK (
@@ -204,7 +201,6 @@ function createMeta(db1, generation) {
     applied_local_digest: null,
     scrub_next_page: 1n,
     scrub_cycle_end: 0n,
-    scrub_cmd_count: 0n,
     scrub_page_count: 0n,
   }
   const rowHash = computeMetaHash(initRow)
@@ -212,8 +208,8 @@ function createMeta(db1, generation) {
     INSERT INTO monsterft_meta
       (id, generation, rev, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
        repair_state, pending_cmd_seq, pending_local_digest, applied_local_digest, scrub_next_page,
-       scrub_cycle_end, scrub_cmd_count, scrub_page_count, row_hash)
-    VALUES (1, ?, 0, -1, NULL, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, NULL, 1, 0, 0, 0, ?)
+       scrub_cycle_end, scrub_page_count, row_hash)
+    VALUES (1, ?, 0, -1, NULL, -1, NULL, ${Err.REPAIR_NONE}, NULL, NULL, NULL, 1, 0, 0, ?)
   `).run(generation, rowHash)
 }
 
@@ -241,7 +237,7 @@ function readMetaRaw(db1) {
   const rows = db1.prepare(`
     SELECT id, generation, rev, applied_seq, applied_entry_hash, receipt_seq, receipt_entry_hash,
            repair_state, pending_cmd_seq, pending_local_digest, applied_local_digest, scrub_next_page,
-           scrub_cycle_end, scrub_cmd_count, scrub_page_count, row_hash
+           scrub_cycle_end, scrub_page_count, row_hash
     FROM monsterft_meta
   `).all()
   if (rows.length !== 1 || rows[0].id !== 1n) {
@@ -282,14 +278,14 @@ function writeMetaRow(db1, row) {
     SET generation = ?, rev = ?, applied_seq = ?, applied_entry_hash = ?,
         receipt_seq = ?, receipt_entry_hash = ?,
         repair_state = ?, pending_cmd_seq = ?, pending_local_digest = ?, applied_local_digest = ?,
-        scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?, scrub_page_count = ?,
+        scrub_next_page = ?, scrub_cycle_end = ?, scrub_page_count = ?,
         row_hash = ?
     WHERE id = 1
   `).run(
     row.generation, row.rev, row.applied_seq, row.applied_entry_hash,
     row.receipt_seq, row.receipt_entry_hash,
     row.repair_state, row.pending_cmd_seq, row.pending_local_digest, row.applied_local_digest,
-    row.scrub_next_page, row.scrub_cycle_end, row.scrub_cmd_count, row.scrub_page_count,
+    row.scrub_next_page, row.scrub_cycle_end, row.scrub_page_count,
     rowHash,
   )
   if (result.changes !== 1n) {

@@ -108,7 +108,7 @@ test('Db1Scrubber detects corruption in raft_log, raft_election, and monsterft_m
         } else if (fault === 'election_hash') {
           writer.exec('UPDATE raft_election SET current_term = 99')
         } else if (fault === 'meta_hash') {
-          writer.exec('UPDATE monsterft_meta SET scrub_cmd_count = 77')
+          writer.exec('UPDATE monsterft_meta SET scrub_page_count = 77')
         }
       } finally { writer.close() }
 
@@ -212,7 +212,7 @@ import { REPAIR_CORRUPT, REPAIR_NO_QUORUM, REPAIR_OUTSIDE, REPAIR_NO_REPL } from
 const [role, id, base, socketPath] = process.argv.slice(2)
 const conn = await udxClient(socketPath)
 const send = (to, frame) => { if (to === 'gate') conn.write(frame) }
-const opts = { electionTimeout: 600, appendTimeout: 2000, localTimeout: 3000, keepTarget: 1000, scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 50 }
+const opts = { electionTimeout: 600, appendTimeout: 2000, localTimeout: 3000, keepTarget: 1000, scrubPages: 1, scrubInterval: 50 }
 const comp = role === 'apply'
   ? new MonsterApply(id, send, base, (db, data, term, seq) => {
       if (seq === 0n) { db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, value BLOB NOT NULL) STRICT'); return null }

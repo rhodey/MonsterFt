@@ -977,9 +977,6 @@ impl Engine {
                     },
                 },
             );
-            if !is_internal {
-                self.db1_scrub_cmd_events = self.db1_scrub_cmd_events.saturating_add(1);
-            }
             self.announce_outcome(ctx);
         }
         self.prune(ctx)?;

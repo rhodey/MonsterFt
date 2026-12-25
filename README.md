@@ -156,8 +156,7 @@ const opts = {
   keepTarget: 400_000,
   keepTrigger: 410_000,
   scrubPages: 4_096,
-  scrubIntervalCmd: 0,
-  scrubIntervalMs: 4_000,
+  scrubInterval: 4_000,
   repairPages: 1_024,
   repairTimeout: 3_600_000,
 }
@@ -168,8 +167,7 @@ const proc = new MonsterProc(
 
 At Raft log entry `410,000` nodes will shrink the logs so only `400,000`
 entries remain, and then again after the next `10,000`. Also every `4s`
-the next `4,096` SQLite pages will be scrubbed (and setting a positive
-`scrubIntervalCmd` can additionally trigger scrubs by command count). Also at
+the next `4,096` SQLite pages will be scrubbed. Also at
 repair time SQLite pages will be compared in groups of `1,024` and a total repair
 budget of `60min` is allowed.
 

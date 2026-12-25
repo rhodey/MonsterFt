@@ -30,7 +30,7 @@ fn session(index: u8) -> RepairSession {
 }
 fn fixture(base: &Path) -> (rusqlite::Connection, RepairDb2, Receipt) {
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, base, 128).unwrap();
+        let mut store = ProtocolStore::new(role, base).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }
@@ -207,7 +207,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().join("node");
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, &base, 128).unwrap();
+        let mut store = ProtocolStore::new(role, &base).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }
@@ -393,7 +393,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().join("node");
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, &base, 128).unwrap();
+        let mut store = ProtocolStore::new(role, &base).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }

@@ -386,10 +386,10 @@ test('Raft replicate throws LOG_CORRUPT when log rows for a page are missing', (
       (err) => err instanceof Err.ErrorWithCode && err.code === Err.LOG_CORRUPT,
       'empty sizes throws LOG_CORRUPT instead of ARGUMENT_ILLEGAL')
     engine.log.sizes = origSizes
-    engine.log.iter = () => [][Symbol.iterator]()
+    engine.log.range = () => []
     t.throws(() => engine.replicate(state),
       (err) => err instanceof Err.ErrorWithCode && err.code === Err.LOG_CORRUPT,
-      'empty iter throws LOG_CORRUPT instead of sending empty data')
+      'empty range throws LOG_CORRUPT instead of sending empty data')
   } finally { f.close() }
   t.end()
 })

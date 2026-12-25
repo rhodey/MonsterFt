@@ -72,7 +72,7 @@ test('log retains hash-chained payload records and joins executor transactions',
     log.db.exec('BEGIN IMMEDIATE')
     log.appendBatch(entries)
     log.db.exec('COMMIT')
-    const rows = [...log.iter(0n, { iterStepSize: 1 })]
+    const rows = [...log.iter(0n)]
     t.deepEqual(rows.map((r) => ({ term: r.term, entry: r.entry })), entries,
       'paged iteration preserves mixed terms and exact binary payloads')
     t.deepEqual(rows[0].prevHash, util.ZERO_HASH)
@@ -229,7 +229,7 @@ test('single damaged established DB1 heals from verified sibling while both dama
         if (damage === 'schema') { db.exec('DROP TABLE monsterft_meta') }
         if (damage === 'meta') { db.exec('DELETE FROM monsterft_meta') }
         if (damage === 'term') { db.exec('UPDATE raft_election SET current_term = -1') }
-        if (damage === 'rowhash') { db.exec('UPDATE monsterft_meta SET scrub_cmd_count = 42') }
+        if (damage === 'rowhash') { db.exec('UPDATE monsterft_meta SET scrub_page_count = 42') }
         db.close()
       }
       const nextSeed = Buffer.alloc(16, 9)

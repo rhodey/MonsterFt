@@ -57,7 +57,7 @@ function stateDigest(state) {
     meta.receipt_seq, asBuffer(meta.receipt_entry_hash),
     meta.repair_state,
     meta.pending_cmd_seq, asBuffer(meta.pending_local_digest), asBuffer(meta.applied_local_digest),
-    meta.scrub_next_page, meta.scrub_cycle_end, meta.scrub_cmd_count, meta.scrub_page_count,
+    meta.scrub_next_page, meta.scrub_cycle_end, meta.scrub_page_count,
     begin ?? -1n,
     head === null ? null : [head.seq, head.term, asBuffer(head.prev_hash), asBuffer(head.entry_hash)],
   ]))
@@ -314,7 +314,7 @@ function checkLocals(paths, firstEver = true) {
           state.meta.rev === 0n &&
           state.meta.applied_seq === -1n && state.meta.repair_state === BigInt(Err.REPAIR_NONE) &&
           state.meta.scrub_next_page === 1n && state.meta.scrub_cycle_end === 0n &&
-          state.meta.scrub_cmd_count === 0n && state.meta.scrub_page_count === 0n &&
+          state.meta.scrub_page_count === 0n &&
           tables.every((row) => row.type === 'table' && TABLES.includes(row.name))
         return {
           empty: false, role, pristine, state, digest: stateDigest(state),

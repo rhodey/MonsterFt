@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 
 fn seed_store(base: &std::path::Path, count: usize) -> ([u8; 16], ProtocolStore) {
     let generation = [7u8; 16];
-    let mut store = ProtocolStore::new(ProcRole::A, base, 64).unwrap();
+    let mut store = ProtocolStore::new(ProcRole::A, base).unwrap();
     store.open(&generation).unwrap();
     store
         .db()
@@ -163,7 +163,7 @@ fn db1_scrubber_detects_interior_log_and_metadata_corruption() {
     {
         let db = Connection::open(&path4).unwrap();
         db.execute(
-            "UPDATE monsterft_meta SET scrub_cmd_count=42 WHERE id=1",
+            "UPDATE monsterft_meta SET scrub_page_count=42 WHERE id=1",
             [],
         )
         .unwrap();
@@ -261,7 +261,7 @@ fn db1_scrubber_verifies_uncommitted_tail_and_raw_row_hashes() {
 
     // Sanity check helper usage for raw election/meta creation.
     let path2 = dir.path().join("raw.db");
-    let mut log = SqliteLog::new(&path2, 16).unwrap();
+    let mut log = SqliteLog::new(&path2).unwrap();
     log.open(|db| storage::create_meta(db, &[9u8; 16])).unwrap();
     let elec_hash = compute_election_hash(2, Some("a"));
     log.db()
@@ -286,7 +286,6 @@ fn db1_scrubber_verifies_uncommitted_tail_and_raw_row_hashes() {
             applied_local_digest: None,
             scrub_next_page: 1,
             scrub_cycle_end: 0,
-            scrub_cmd_count: 0,
             scrub_page_count: 0,
         },
     )
@@ -367,8 +366,7 @@ async fn run_db1_scrub_e2e(corrupt_both: bool) {
                     keep: None,
                     scrub: Some(Scrub {
                         pages: 4,
-                        interval_cmd: 0,
-                        interval_ms: 40,
+                        interval: 40,
                     }),
                     repair: RepairOptions {
                         pages: 8,
@@ -377,7 +375,6 @@ async fn run_db1_scrub_e2e(corrupt_both: bool) {
                     ..Default::default()
                 },
                 local_timeout: Duration::from_secs(5),
-                iter_step: 1024,
             };
             let proc = Proc::new(role, id, ids.to_vec(), send, base, opts).unwrap();
             handles.push(tokio::task::spawn_local(async move {

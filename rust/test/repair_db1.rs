@@ -11,7 +11,7 @@ fn seed_log(
     generation: &[u8; 16],
     count: usize,
 ) -> (i64, [u8; 16], Vec<[u8; 16]>) {
-    let mut log = SqliteLog::new(path, 64).unwrap();
+    let mut log = SqliteLog::new(path).unwrap();
     log.open(|db| storage::create_meta(db, generation)).unwrap();
     log.db().unwrap().execute_batch("BEGIN IMMEDIATE").unwrap();
     let mut hashes = Vec::new();
@@ -57,7 +57,7 @@ fn pin_serves_verified_descending_slices_across_live_pruning() {
 
     // Live writer prunes rows 0..3 and appends seq 6 after pin.
     {
-        let mut live = SqliteLog::new(&path, 64).unwrap();
+        let mut live = SqliteLog::new(&path).unwrap();
         live.open(|_| Ok(())).unwrap();
         live.db().unwrap().execute_batch("BEGIN IMMEDIATE").unwrap();
         live.prune_before(4).unwrap();

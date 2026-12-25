@@ -25,14 +25,12 @@ use std::{
 pub struct Options {
     pub protocol: engine::Options,
     pub local_timeout: Duration,
-    pub iter_step: usize,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             protocol: engine::Options::default(),
             local_timeout: Duration::from_millis(1000),
-            iter_step: 1024,
         }
     }
 }
@@ -60,7 +58,6 @@ pub struct Proc {
     db1_scrubber: Option<Db1Scrubber>,
     db1_scrub_timer: Option<tokio::time::Instant>,
     db1_scrub_pending: bool,
-    db1_scrub_cmd_count: u64,
     checkpointer: Option<WalCheckpointer>,
     checkpoint_failed: Option<tokio::sync::oneshot::Receiver<Error>>,
 }
@@ -92,7 +89,7 @@ impl Proc {
                 "localTimeout must be positive milliseconds",
             ));
         }
-        let store = ProtocolStore::new(role, base.as_ref(), options.iter_step)?;
+        let store = ProtocolStore::new(role, base.as_ref())?;
         let repair1 = RepairDb1::new(store.paths.proc(role));
         let startup = Startup::new(base.as_ref(), &options.protocol);
         let local_ms = u64::try_from(options.local_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -124,7 +121,6 @@ impl Proc {
             db1_scrubber: None,
             db1_scrub_timer: None,
             db1_scrub_pending: false,
-            db1_scrub_cmd_count: 0,
             checkpointer: None,
             checkpoint_failed: None,
         })
@@ -152,26 +148,10 @@ impl Proc {
             return;
         }
         if let Some(scrub) = engine.opts.scrub
-            && scrub.interval_ms > 0
+            && scrub.interval > 0
         {
             self.db1_scrub_timer =
-                Some(tokio::time::Instant::now() + Duration::from_millis(scrub.interval_ms));
-        }
-    }
-
-    fn note_db1_scrub_cmds(&mut self, count: u64) {
-        if count == 0 || self.db1_scrubber.is_none() {
-            return;
-        }
-        let Some(scrub) = self.engine.as_ref().and_then(|e| e.opts.scrub) else {
-            return;
-        };
-        if scrub.interval_cmd == 0 {
-            return;
-        }
-        self.db1_scrub_cmd_count = self.db1_scrub_cmd_count.saturating_add(count);
-        if self.db1_scrub_cmd_count >= scrub.interval_cmd {
-            self.db1_scrub_pending = true;
+                Some(tokio::time::Instant::now() + Duration::from_millis(scrub.interval));
         }
     }
 
@@ -200,7 +180,6 @@ impl Proc {
         let max_rows = (db1_row_count.div_ceil(db2_steps) as usize).clamp(1, engine.opts.rpc_max);
         let max_bytes = ((scrub.pages as usize).saturating_mul(4096).max(256 * 1024))
             .min(engine.opts.rpc_max_bytes);
-        self.db1_scrub_cmd_count = 0;
 
         let Some(scrubber) = self.db1_scrubber.as_mut() else {
             return;
@@ -704,15 +683,12 @@ impl Proc {
             .as_mut()
             .unwrap()
             .after_commit(&self.repair1, generation.as_ref())?;
-        let scrub_cmds = std::mem::take(&mut self.engine.as_mut().unwrap().db1_scrub_cmd_events);
         if self
             .engine
             .as_ref()
             .is_some_and(|e| e.draining || e.repair_state != REPAIR_NONE)
         {
             self.stop_db1_scrub();
-        } else {
-            self.note_db1_scrub_cmds(scrub_cmds);
         }
         if let Some(error) = fatal_error {
             if repair_code.is_none() {

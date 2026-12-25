@@ -110,13 +110,11 @@ pub fn is_attempt(attempt: &str) -> bool {
 pub struct ScrubMeta {
     pub next_page: u32,
     pub cycle_end: u32,
-    pub cmd_count: i64,
 }
 impl ScrubMeta {
     pub fn validate(&self) -> Result<()> {
         if !(1..=0xffff_fffe).contains(&self.next_page)
             || self.cycle_end > 0xffff_fffe
-            || self.cmd_count < 0
             || (self.cycle_end == 0 && self.next_page != 1)
             || (self.cycle_end > 0 && self.next_page > self.cycle_end)
         {

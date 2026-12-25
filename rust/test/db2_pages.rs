@@ -94,7 +94,7 @@ impl Member {
             wire::checksum(format!("generation:{}:{}", self.id, self.generations.len()).as_bytes());
         self.generations.push(generation);
         for role in ProcRole::ALL {
-            let mut store = ProtocolStore::new(role, &self.base, 1024)?;
+            let mut store = ProtocolStore::new(role, &self.base)?;
             store.open(&generation)?;
             store.close()?;
         }

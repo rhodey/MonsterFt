@@ -47,15 +47,13 @@ impl Default for Retention {
 #[derive(Clone, Copy, Debug)]
 pub struct Scrub {
     pub pages: u32,
-    pub interval_cmd: u64,
-    pub interval_ms: u64,
+    pub interval: u64,
 }
 impl Default for Scrub {
     fn default() -> Self {
         Self {
             pages: 4_096,
-            interval_cmd: 0,
-            interval_ms: 4_000,
+            interval: 4_000,
         }
     }
 }
@@ -108,14 +106,11 @@ impl Options {
         }
         if self.scrub.is_some_and(|s| {
             s.pages != 0
-                && (s.pages > 0xffff_fffe
-                    || s.interval_cmd > i64::MAX as u64
-                    || s.interval_ms > i64::MAX as u64
-                    || (s.interval_cmd == 0 && s.interval_ms == 0))
+                && (s.pages > 0xffff_fffe || s.interval == 0 || s.interval > i64::MAX as u64)
         }) {
             return Err(Error::new(
                 Code::ArgumentIllegal,
-                "scrub requires pages <= 4294967294 and at least one valid interval",
+                "scrub requires pages <= 4294967294 and a valid interval",
             ));
         }
         Ok(())
@@ -360,11 +355,9 @@ pub struct Engine {
     pub(crate) report_timer: Option<TimerId>,
     pub(crate) scrub_next_page: i64,
     pub(crate) scrub_cycle_end: i64,
-    pub(crate) scrub_cmd_count: i64,
     pub(crate) scrub_page_count: i64,
     pub(crate) scrub_timer: Option<TimerId>,
     pub(crate) scrub_due: bool,
-    pub(crate) db1_scrub_cmd_events: u64,
     pub(crate) draining: bool,
     pub(crate) drain_requests: Vec<u64>,
     pub(crate) fatal_error: Option<Error>,
@@ -476,11 +469,9 @@ impl Engine {
             report_timer: None,
             scrub_next_page: meta.scrub_next_page,
             scrub_cycle_end: meta.scrub_cycle_end,
-            scrub_cmd_count: meta.scrub_cmd_count,
             scrub_page_count: meta.scrub_page_count,
             scrub_timer: None,
             scrub_due: false,
-            db1_scrub_cmd_events: 0,
             draining: false,
             drain_requests: Vec::new(),
             fatal_error: None,

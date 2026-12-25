@@ -42,9 +42,9 @@ impl Engine {
         self.cancel_scrub_timer(ctx);
         if self.state == State::Leader
             && !self.draining
-            && let Some(scrub) = self.opts.scrub.filter(|scrub| scrub.interval_ms > 0)
+            && let Some(scrub) = self.opts.scrub
         {
-            self.scrub_timer = Some(ctx.executor.after(scrub.interval_ms, Task::ScrubDue, 0)?);
+            self.scrub_timer = Some(ctx.executor.after(scrub.interval, Task::ScrubDue, 0)?);
         }
         Ok(())
     }
@@ -78,15 +78,9 @@ impl Engine {
                 repair_complete: Some(next.next),
             }));
         }
-        // decide() can append the next CMD together with a not-yet-applied SYNC.
-        let count = i128::from(self.scrub_cmd_count)
-            + i128::from(
-                completing.is_some_and(|(scrub, repair_complete)| !scrub && !repair_complete),
-            );
         if let Some(scrub) = self.opts.scrub
             && completing.is_none_or(|(has_scrub, _)| !has_scrub)
-            && (self.scrub_due
-                || (scrub.interval_cmd > 0 && count >= i128::from(scrub.interval_cmd)))
+            && self.scrub_due
         {
             let cycle_end = if self.scrub_cycle_end == 0 {
                 self.scrub_page_count
@@ -123,26 +117,21 @@ impl Engine {
         hash: Hash,
         repair: i64,
     ) -> Result<()> {
-        if repair == REPAIR_NONE {
-            if let Some(scrub) = command.scrub {
-                let next = i64::from(scrub.start) + i64::from(scrub.count);
-                self.scrub_next_page = if next > i64::from(scrub.cycle_end) {
-                    1
-                } else {
-                    next
-                };
-                self.scrub_cycle_end = if next > i64::from(scrub.cycle_end) {
-                    0
-                } else {
-                    i64::from(scrub.cycle_end)
-                };
-                self.scrub_cmd_count = 0;
-                self.restart_scrub_timer(ctx)?;
-            } else if command.repair_complete.is_none() {
-                self.scrub_cmd_count = self.scrub_cmd_count.checked_add(1).ok_or_else(|| {
-                    Error::new(Code::MonsterIllegal, "scrub command count overflow")
-                })?;
-            }
+        if repair == REPAIR_NONE
+            && let Some(scrub) = command.scrub
+        {
+            let next = i64::from(scrub.start) + i64::from(scrub.count);
+            self.scrub_next_page = if next > i64::from(scrub.cycle_end) {
+                1
+            } else {
+                next
+            };
+            self.scrub_cycle_end = if next > i64::from(scrub.cycle_end) {
+                0
+            } else {
+                i64::from(scrub.cycle_end)
+            };
+            self.restart_scrub_timer(ctx)?;
         }
         ctx.store
             .update_meta(|row| {
@@ -159,7 +148,6 @@ impl Engine {
                 row.repair_state = repair;
                 row.scrub_next_page = self.scrub_next_page;
                 row.scrub_cycle_end = self.scrub_cycle_end;
-                row.scrub_cmd_count = self.scrub_cmd_count;
                 Ok(())
             })
             .map_err(|e| e.context("DB1 write CMD decision "))?;
@@ -168,9 +156,7 @@ impl Engine {
 
     pub(crate) fn scrub_leader_changed(&mut self, ctx: &mut Context<'_>) {
         self.cancel_scrub_timer(ctx);
-        self.scrub_due = self.state == State::Leader
-            && !self.draining
-            && self.opts.scrub.is_some_and(|scrub| scrub.interval_ms > 0);
+        self.scrub_due = self.state == State::Leader && !self.draining && self.opts.scrub.is_some();
     }
 
     pub(crate) fn record_apply(

@@ -464,7 +464,7 @@ test('MonsterEngine constructor rejects missing, non-CMD, or invalid pending CMD
 
 test('leader scrub REPAIR_OUTSIDE steps down and rejects queued forwarded commands', (t) => {
   const f = protocol({
-    scrubPages: 1, scrubIntervalCmd: 0, scrubIntervalMs: 60_000,
+    scrubPages: 1, scrubInterval: 60_000,
     keepTarget: 0, electionTimeout: 1_000, appendTimeout: 100,
   }).leader()
   try {

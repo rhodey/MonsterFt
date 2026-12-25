@@ -17,13 +17,9 @@ use rusqlite::Connection;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use support::{Outputs, Protocol};
 
-fn progress(f: &Protocol) -> [i64; 3] {
+fn progress(f: &Protocol) -> [i64; 2] {
     let meta = storage::read_meta(&f.db(ProcRole::A)).unwrap();
-    [
-        meta.scrub_next_page,
-        meta.scrub_cycle_end,
-        meta.scrub_cmd_count,
-    ]
+    [meta.scrub_next_page, meta.scrub_cycle_end]
 }
 
 fn page_count(f: &Protocol) -> u32 {
@@ -255,8 +251,7 @@ fn defaults_enable_scrubbing_and_retention() {
     assert_eq!(options.append_timeout, 3_000);
     let scrub = options.scrub.unwrap();
     assert_eq!(scrub.pages, 4_096);
-    assert_eq!(scrub.interval_cmd, 0);
-    assert_eq!(scrub.interval_ms, 4_000);
+    assert_eq!(scrub.interval, 4_000);
     let keep = options.keep.unwrap();
     assert_eq!(keep.target, 400_000);
     assert_eq!(keep.trigger, 410_000);
@@ -264,8 +259,7 @@ fn defaults_enable_scrubbing_and_retention() {
     Options {
         scrub: Some(Scrub {
             pages: 0,
-            interval_cmd: u64::MAX,
-            interval_ms: u64::MAX,
+            interval: u64::MAX,
         }),
         keep: None,
         ..Options::default()
@@ -290,15 +284,10 @@ fn defaults_enable_scrubbing_and_retention() {
         },
         Scrub {
             pages: 1,
-            interval_cmd: 0,
-            interval_ms: 0,
+            interval: 0,
         },
         Scrub {
-            interval_cmd: u64::MAX,
-            ..Scrub::default()
-        },
-        Scrub {
-            interval_ms: u64::MAX,
+            interval: u64::MAX,
             ..Scrub::default()
         },
     ] {
@@ -326,7 +315,7 @@ fn defaults_enable_scrubbing_and_retention() {
     assert_eq!(
         driver.scrubs().len(),
         1,
-        "default command interval is disabled"
+        "ordinary commands do not trigger scrubs"
     );
     driver.advance(4_000);
     assert_eq!(
@@ -337,8 +326,7 @@ fn defaults_enable_scrubbing_and_retention() {
     let mut disabled = Driver::with_options(Options {
         scrub: Some(Scrub {
             pages: 0,
-            interval_cmd: u64::MAX,
-            interval_ms: u64::MAX,
+            interval: u64::MAX,
         }),
         keep: Some(Retention {
             target: 0,
@@ -352,80 +340,53 @@ fn defaults_enable_scrubbing_and_retention() {
 }
 
 #[test]
-fn command_cadence_counts_batches_including_rejected_batches() {
-    let mut driver = Driver::new(Scrub {
-        pages: 1,
-        interval_cmd: 2,
-        interval_ms: 0,
-    });
-    driver.elect();
-    driver.submit(3);
-    assert_eq!(progress(&driver.f)[2], 1);
-    assert!(driver.scrubs().is_empty());
-    driver.reject_next = true;
-    driver.submit(1);
-    assert_eq!(
-        driver.scrubs(),
-        vec![ScrubRange {
-            start: 1,
-            count: 1,
-            cycle_end: page_count(&driver.f)
-        }]
-    );
-    assert_eq!(
-        progress(&driver.f),
-        [2, i64::from(page_count(&driver.f)), 0]
-    );
-    driver.advance(500);
-    assert_eq!(
-        driver.scrubs().len(),
-        1,
-        "scrub/SYNC/heartbeat work does not count as an application CMD"
-    );
-}
-
-#[test]
 fn due_scrubs_are_not_starved_by_the_application_queue() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 2,
-        interval_ms: 0,
+        interval: 500,
     });
     driver.elect();
+    assert_eq!(driver.scrubs().len(), 1);
+    driver.advance(500);
+    assert_eq!(driver.scrubs().len(), 2);
+    driver.hold_scrub = true;
+    driver.advance(500);
+    let execute = driver.held.take().unwrap();
     let mut outputs = vec![];
-    for index in 0..8 {
+    for index in 0..4 {
         outputs.extend(driver.f.input(Input::Append {
             client_id: rpc_id(format!("queued-{index}")),
             items: vec![Bytes::from_static(b"queued")],
         }));
     }
     driver.drive(outputs);
-    let kinds: Vec<_> = driver
-        .executed
-        .iter()
-        .filter(|execute| execute.seq > 0)
-        .map(|execute| execute.scrub.is_some())
-        .collect();
-    assert_eq!(kinds, [false, false, true].repeat(4));
+    driver.advance(500);
+    driver.hold_scrub = false;
+    let completion = driver.completion(&execute);
+    let out = driver.f.input(Input::ApplyResult {
+        frame: wire::encode_frame(&monsterft::local::LocalReply::completion(completion)).unwrap(),
+    });
+    driver.drive(out);
+    assert!(driver.scrubs().len() >= 3);
 }
 
 #[test]
 fn cycles_keep_their_boundary_during_growth_then_use_the_refreshed_size() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 1,
-        interval_ms: 0,
+        interval: 500,
     });
     driver.elect();
     let initial = page_count(&driver.f);
+    assert_eq!(driver.scrubs().len(), 1);
     Connection::open(storage::database_paths(&driver.f.base).unwrap().apply)
         .unwrap()
         .execute_batch("CREATE TABLE bulk(data BLOB); INSERT INTO bulk VALUES(zeroblob(65536))")
         .unwrap();
     let grown = page_count(&driver.f);
     assert!(grown > initial);
-    for _ in 0..initial {
-        driver.submit(1);
+    for _ in 1..initial {
+        driver.advance(500);
     }
     let cycle = driver.scrubs();
     assert_eq!(
@@ -433,8 +394,8 @@ fn cycles_keep_their_boundary_during_growth_then_use_the_refreshed_size() {
         (1..=initial).collect::<Vec<_>>()
     );
     assert!(cycle.iter().all(|range| range.cycle_end == initial));
-    assert_eq!(progress(&driver.f), [1, 0, 0]);
-    driver.submit(1);
+    assert_eq!(progress(&driver.f), [1, 0]);
+    driver.advance(500);
     assert_eq!(
         driver.scrubs().last(),
         Some(&ScrubRange {
@@ -449,8 +410,7 @@ fn cycles_keep_their_boundary_during_growth_then_use_the_refreshed_size() {
 fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
     let mut driver = Driver::new(Scrub {
         pages: 2,
-        interval_cmd: 1,
-        interval_ms: 0,
+        interval: 500,
     });
     driver.elect();
     let pages = page_count(&driver.f);
@@ -473,10 +433,9 @@ fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
     );
     assert_eq!(
         progress(&driver.f),
-        [i64::from(pages + 1), i64::from(pages + 2), 0]
+        [i64::from(pages + 1), i64::from(pages + 2)]
     );
     driver.elect();
-    driver.submit(1);
     assert_eq!(
         driver.scrubs().last(),
         Some(&ScrubRange {
@@ -485,8 +444,8 @@ fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
             cycle_end: pages + 2
         })
     );
-    assert_eq!(progress(&driver.f), [1, 0, 0]);
-    driver.submit(1);
+    assert_eq!(progress(&driver.f), [1, 0]);
+    driver.advance(500);
     assert_eq!(
         driver.scrubs().last(),
         Some(&ScrubRange {
@@ -501,8 +460,7 @@ fn stale_cycle_beyond_current_page_count_finishes_without_clipping() {
 fn idle_timer_and_new_leader_continue_the_saved_cycle() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 0,
-        interval_ms: 500,
+        interval: 500,
     });
     driver.elect();
     assert_eq!(driver.scrubs().len(), 1);
@@ -525,34 +483,11 @@ fn idle_timer_and_new_leader_continue_the_saved_cycle() {
 }
 
 #[test]
-fn command_and_timer_intervals_share_a_successful_completion_reset() {
-    let mut driver = Driver::new(Scrub {
-        pages: 1,
-        interval_cmd: 2,
-        interval_ms: 500,
-    });
-    driver.elect();
-    driver.advance(300);
-    driver.submit(1);
-    driver.submit(1);
-    assert_eq!(driver.scrubs().len(), 2);
-    driver.advance(200);
-    assert_eq!(
-        driver.scrubs().len(),
-        2,
-        "the earlier timer was replaced by the command scrub"
-    );
-    driver.advance(300);
-    assert_eq!(driver.scrubs().len(), 3);
-}
-
-#[test]
-fn pruning_and_restart_preserve_the_cursor_and_partial_command_interval() {
+fn pruning_and_restart_preserve_the_cursor() {
     let mut driver = Driver::with_options(Options {
         scrub: Some(Scrub {
             pages: 1,
-            interval_cmd: 3,
-            interval_ms: 0,
+            interval: 60_000,
         }),
         keep: Some(Retention {
             target: 2,
@@ -566,7 +501,6 @@ fn pruning_and_restart_preserve_the_cursor_and_partial_command_interval() {
     }
     let before = progress(&driver.f);
     assert_eq!(before[0], 2);
-    assert_eq!(before[2], 2);
     assert!(driver.f.procs.iter().all(|proc| proc.store.log.begin > 0));
     assert!(driver.f.snapshot()[0].1.iter().all(|row| {
         row.entry.is_empty()
@@ -578,26 +512,19 @@ fn pruning_and_restart_preserve_the_cursor_and_partial_command_interval() {
     driver.f.reopen();
     assert_eq!(progress(&driver.f), before);
     driver.elect();
-    assert_eq!(
-        progress(&driver.f),
-        before,
-        "election no-op does not consume a command interval"
-    );
-    driver.submit(1);
     assert_eq!(driver.scrubs().last().unwrap().start, 2);
-    assert_eq!(progress(&driver.f)[2], 0);
 }
 
 #[test]
 fn lost_scrub_completion_recovers_its_decision_without_reexecution() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 1,
-        interval_ms: 0,
+        interval: 500,
     });
     driver.elect();
+    assert_eq!(progress(&driver.f)[0], 2);
     driver.hold_scrub = true;
-    driver.submit(1);
+    driver.advance(500);
     let execute = driver.held.take().unwrap();
     let before = progress(&driver.f);
     let completion = driver.completion(&execute);
@@ -618,12 +545,11 @@ fn lost_scrub_completion_recovers_its_decision_without_reexecution() {
             .count(),
         1
     );
-    assert_eq!(progress(&driver.f)[0], 2);
-    assert_eq!(progress(&driver.f)[2], 0);
+    assert_eq!(progress(&driver.f)[0], 3);
     driver.f.reopen();
     assert_eq!(
         progress(&driver.f)[0],
-        2,
+        3,
         "another restart cannot advance the same scrub twice"
     );
 }
@@ -668,12 +594,10 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
     for (name, outcome, expected) in cases {
         let mut driver = Driver::new(Scrub {
             pages: 1,
-            interval_cmd: 1,
-            interval_ms: 0,
+            interval: 500,
         });
-        driver.elect();
         driver.hold_scrub = true;
-        driver.submit(1);
+        driver.elect();
         let execute = driver.held.take().unwrap();
         let before = driver.f.snapshot();
         let reply = persist(&driver.f, &execute, vec![outcome]);
@@ -702,12 +626,10 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
 
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 1,
-        interval_ms: 0,
+        interval: 500,
     });
-    driver.elect();
     driver.hold_scrub = true;
-    driver.submit(1);
+    driver.elect();
     let execute = driver.held.take().unwrap();
     let before = driver.f.snapshot();
     let mut reply = driver.completion(&execute);
@@ -733,12 +655,10 @@ fn invalid_scrub_completions_report_their_error_class_and_roll_back_db1() {
 fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 1,
-        interval_ms: 500,
+        interval: 500,
     });
-    driver.elect();
     driver.hold_scrub = true;
-    driver.submit(1);
+    driver.elect();
     let execute = driver.held.take().unwrap();
     let out = driver.f.input(Input::Drain {
         client_id: rpc_id("drain"),
@@ -770,7 +690,7 @@ fn drain_waits_for_pending_scrub_and_cancels_future_timer_work() {
         },
     );
     driver.drive(out);
-    assert_eq!(progress(&driver.f)[0], 3);
+    assert_eq!(progress(&driver.f)[0], 2);
     assert_eq!(driver.f.snapshot()[0].0.meta.pending_cmd_seq, None);
     assert!(driver.published.iter().any(|output| {
         output.to == "gate"
@@ -789,8 +709,7 @@ fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
     for sync in [false, true] {
         let mut driver = Driver::new(Scrub {
             pages: 1,
-            interval_cmd: 0,
-            interval_ms: 60_000,
+            interval: 60_000,
         });
         driver.hold_replication_seq = Some(if sync { 2 } else { 1 });
         let warnings = Rc::new(RefCell::new(vec![]));
@@ -855,8 +774,7 @@ fn scrub_cmd_and_sync_commit_timeouts_warn_and_keep_replication_running() {
 fn scrub_completion_rejects_non_empty_patchset_hash_even_with_matching_digest() {
     let mut driver = Driver::new(Scrub {
         pages: 1,
-        interval_cmd: 0,
-        interval_ms: 60_000,
+        interval: 60_000,
     });
     driver.hold_scrub = true;
     driver.elect();

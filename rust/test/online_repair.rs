@@ -236,7 +236,6 @@ impl Cluster {
                 Options {
                     protocol,
                     local_timeout: Duration::from_secs(6),
-                    ..Default::default()
                 },
             )
             .unwrap();

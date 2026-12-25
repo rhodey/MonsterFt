@@ -377,7 +377,6 @@ impl Engine {
                 scrub_meta: Some(ScrubMeta {
                     next_page: self.scrub_next_page as u32,
                     cycle_end: self.scrub_cycle_end as u32,
-                    cmd_count: self.scrub_cmd_count,
                 }),
             });
         }

@@ -51,7 +51,7 @@ fn seed(directory: &Path) {
     drop(db);
     let entry = b"repair boundary".to_vec();
     let hash = monsterft::log::entry_hash(1, 1, &zero_hash, &entry);
-    let mut log = SqliteLog::new(directory.join("donor-db1"), 2).unwrap();
+    let mut log = SqliteLog::new(directory.join("donor-db1")).unwrap();
     log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
     log.append(
         &LogEntry {

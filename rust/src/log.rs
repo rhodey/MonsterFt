@@ -77,6 +77,8 @@ pub struct Election {
     pub voted_for: Option<String>,
 }
 
+const ITER_STEP: usize = 1024;
+
 pub struct SqliteLog {
     pub path: PathBuf,
     pub seq: i64,
@@ -87,7 +89,6 @@ pub struct SqliteLog {
     pub election: Election,
     pub dirty: bool,
     prev_term: i64,
-    iter_step: usize,
     connection: Option<Connection>,
 }
 
@@ -179,18 +180,12 @@ pub(crate) fn row_error(error: rusqlite::Error, code: Code, context: &str) -> Er
 }
 
 impl SqliteLog {
-    pub fn new(path: impl AsRef<Path>, iter_step: usize) -> Result<Self> {
+    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path.as_os_str().is_empty() || path == Path::new(":memory:") {
             return Err(Error::new(
                 Code::ArgumentIllegal,
                 "SQLiteLog DB path must be a non-empty file path",
-            ));
-        }
-        if iter_step == 0 || iter_step > i64::MAX as usize {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "iterStepSize must be int > 0",
             ));
         }
         Ok(Self {
@@ -206,7 +201,6 @@ impl SqliteLog {
             },
             dirty: false,
             prev_term: -1,
-            iter_step,
             connection: None,
         })
     }
@@ -634,7 +628,7 @@ impl Iterator for LogIter<'_> {
                 self.next = None;
                 return None;
             }
-            match self.log.range(next, self.last, self.log.iter_step) {
+            match self.log.range(next, self.last, ITER_STEP) {
                 Ok(rows) if rows.is_empty() => {
                     self.next = None;
                     return None;

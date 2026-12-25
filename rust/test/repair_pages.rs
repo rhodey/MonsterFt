@@ -375,10 +375,9 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
         scrub_meta: Some(ScrubMeta {
             next_page: 2,
             cycle_end: 5,
-            cmd_count: 3,
         }),
     };
-    let mut log = SqliteLog::new(&source_log, 2).unwrap();
+    let mut log = SqliteLog::new(&source_log).unwrap();
     log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
     log.append(
         &LogEntry {
@@ -446,7 +445,6 @@ async fn final_validation_checks_each_db1_all_db2_groups_and_receipt_pairing() {
     assert_eq!(states[0].meta.rev, 0);
     assert_eq!(states[0].meta.scrub_next_page, 2);
     assert_eq!(states[0].meta.scrub_cycle_end, 5);
-    assert_eq!(states[0].meta.scrub_cmd_count, 3);
     assert_eq!(
         states[0].meta.scrub_page_count,
         i64::from(manifest.page_count)
@@ -489,7 +487,7 @@ async fn preserved_election_handles_two_proc_merge_and_conflicting_votes() {
     drop(db2);
 
     let source_log = dir.path().join("db1");
-    let mut log = SqliteLog::new(&source_log, 16).unwrap();
+    let mut log = SqliteLog::new(&source_log).unwrap();
     log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
     log.append(
         &LogEntry {
@@ -636,7 +634,7 @@ async fn finalize_repair_detects_raw_disk_corruption_on_db1_and_untouched_partia
         scrub_meta: None,
     };
 
-    let mut log = SqliteLog::new(&source_log, 2).unwrap();
+    let mut log = SqliteLog::new(&source_log).unwrap();
     log.open(|db| storage::create_meta(db, &[1; 16])).unwrap();
     log.append(
         &LogEntry {

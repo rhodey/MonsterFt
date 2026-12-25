@@ -147,7 +147,6 @@ impl Cluster {
                 let mut opts = Options {
                     local_timeout: LOCAL_TIMEOUT,
                     protocol: protocol.clone(),
-                    ..Default::default()
                 };
                 opts.protocol.election_timeout = 3_000;
                 opts.protocol.append_timeout = 10_000;
@@ -292,7 +291,6 @@ async fn default_scrub_runs_through_gate_and_apply_without_calling_the_applicati
                 let bytes: Vec<u8> = db.query_row("SELECT entry FROM raft_log WHERE seq=1", [], |row| row.get(0)).unwrap();
                 assert!(matches!(monsterft::wire::decode_payload::<monsterft::protocol::Entry>(&bytes).unwrap(),
                     monsterft::protocol::Entry::Cmd { scrub: Some(_), items, .. } if items.is_empty()));
-                assert_eq!(storage::read_meta(&db).unwrap().scrub_cmd_count, 0);
             }
         }
         let (seq, value) = cluster.gates[0].append(Bytes::from_static(b"ordinary")).await.unwrap();
@@ -338,8 +336,7 @@ async fn actual_scrub_hash_disagreement_uses_the_existing_repair_fences() {
                     Rc::new(Cell::new(0)),
                     monsterft::engine::Options {
                         scrub: Some(monsterft::engine::Scrub {
-                            interval_cmd: 0,
-                            interval_ms: 200,
+                            interval: 200,
                             ..Default::default()
                         }),
                         ..Default::default()

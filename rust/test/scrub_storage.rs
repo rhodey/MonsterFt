@@ -5,29 +5,22 @@ use monsterft::{
 use rusqlite::{Connection, params};
 use std::path::PathBuf;
 
-const FIELDS: [&str; 4] = [
-    "scrub_next_page",
-    "scrub_cycle_end",
-    "scrub_cmd_count",
-    "scrub_page_count",
-];
+const FIELDS: [&str; 3] = ["scrub_next_page", "scrub_cycle_end", "scrub_page_count"];
 
-fn progress(db: &Connection) -> [i64; 4] {
+fn progress(db: &Connection) -> [i64; 3] {
     let meta = storage::read_meta(db).unwrap();
     [
         meta.scrub_next_page,
         meta.scrub_cycle_end,
-        meta.scrub_cmd_count,
         meta.scrub_page_count,
     ]
 }
 
-fn update(db: &Connection, values: [i64; 4]) {
+fn update(db: &Connection, values: [i64; 3]) {
     storage::update_meta(db, |row| {
         row.scrub_next_page = values[0];
         row.scrub_cycle_end = values[1];
-        row.scrub_cmd_count = values[2];
-        row.scrub_page_count = values[3];
+        row.scrub_page_count = values[2];
         Ok(())
     })
     .unwrap();
@@ -57,7 +50,7 @@ impl Locals {
         self.stores = ProcRole::ALL
             .into_iter()
             .map(|role| {
-                let mut store = ProtocolStore::new(role, &self.base, 1024).unwrap();
+                let mut store = ProtocolStore::new(role, &self.base).unwrap();
                 store.open(&[1; 16]).unwrap();
                 store
             })
@@ -104,7 +97,7 @@ impl Drop for Locals {
 fn scrub_progress_survives_reopening_and_removal_of_historical_commands() {
     let mut locals = Locals::new();
     for store in &mut locals.stores {
-        assert_eq!(progress(store.db().unwrap()), [1, 0, 0, 0]);
+        assert_eq!(progress(store.db().unwrap()), [1, 0, 0]);
         store
             .db()
             .unwrap()
@@ -130,7 +123,7 @@ fn scrub_progress_survives_reopening_and_removal_of_historical_commands() {
                 None,
             )
             .unwrap();
-        update(store.db().unwrap(), [65, 1000, 19, 1200]);
+        update(store.db().unwrap(), [65, 1000, 1200]);
         store
             .db()
             .unwrap()
@@ -141,7 +134,7 @@ fn scrub_progress_survives_reopening_and_removal_of_historical_commands() {
     locals.reopen();
     for store in &locals.stores {
         assert_eq!(store.log.begin, 2);
-        assert_eq!(progress(store.db().unwrap()), [65, 1000, 19, 1200]);
+        assert_eq!(progress(store.db().unwrap()), [65, 1000, 1200]);
     }
 }
 
@@ -150,7 +143,7 @@ fn scrub_progress_participates_in_state_digest_and_logical_copy() {
     let locals = Locals::new();
     let donor = locals.stores[0].db().unwrap();
     let target = locals.stores[1].db().unwrap();
-    update(donor, [1, 10, 0, 0]);
+    update(donor, [1, 10, 0]);
     let before = storage::state_digest(&storage::read_state(donor).unwrap()).unwrap();
     for field in FIELDS {
         donor.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -158,7 +151,6 @@ fn scrub_progress_participates_in_state_digest_and_logical_copy() {
             match field {
                 "scrub_next_page" => row.scrub_next_page += 1,
                 "scrub_cycle_end" => row.scrub_cycle_end += 1,
-                "scrub_cmd_count" => row.scrub_cmd_count += 1,
                 "scrub_page_count" => row.scrub_page_count += 1,
                 _ => unreachable!(),
             }
@@ -172,7 +164,7 @@ fn scrub_progress_participates_in_state_digest_and_logical_copy() {
         );
         donor.execute_batch("ROLLBACK").unwrap();
     }
-    update(donor, [49, 500, 20, 900]);
+    update(donor, [49, 500, 900]);
     target.execute_batch("BEGIN IMMEDIATE").unwrap();
     storage::claim_generation(target, "monsterft_meta", &[2u8; 16]).unwrap();
     target.execute_batch("COMMIT").unwrap();
@@ -191,18 +183,18 @@ fn scrub_progress_participates_in_state_digest_and_logical_copy() {
 #[test]
 fn local_dbpage_reconciliation_repairs_an_outlier_scrub_cursor() {
     let mut locals = Locals::new();
-    update(locals.stores[0].db().unwrap(), [33, 80, 9, 120]);
+    update(locals.stores[0].db().unwrap(), [33, 80, 120]);
     locals.stores[0].bump_rev().unwrap();
-    update(locals.stores[1].db().unwrap(), [17, 60, 2, 60]);
+    update(locals.stores[1].db().unwrap(), [17, 60, 60]);
     for store in &mut locals.stores {
         assert_eq!(store.capture().unwrap().donor, ProcRole::A);
     }
     for store in &mut locals.stores {
         store.adopt().unwrap();
     }
-    assert_eq!(progress(locals.stores[1].db().unwrap()), [33, 80, 9, 120]);
+    assert_eq!(progress(locals.stores[1].db().unwrap()), [33, 80, 120]);
     locals.reopen();
-    assert_eq!(progress(locals.stores[1].db().unwrap()), [33, 80, 9, 120]);
+    assert_eq!(progress(locals.stores[1].db().unwrap()), [33, 80, 120]);
 }
 
 #[test]
@@ -238,7 +230,7 @@ fn recovered_apply_receipt_preserves_unfinished_scrub_progress() {
             },
         )
         .unwrap();
-        update(store.db().unwrap(), [25, 100, 15, 130]);
+        update(store.db().unwrap(), [25, 100, 130]);
         store.db().unwrap().execute_batch("COMMIT").unwrap();
         let _ = scrub_hash;
     }
@@ -264,7 +256,7 @@ fn recovered_apply_receipt_preserves_unfinished_scrub_progress() {
         locals
             .stores
             .iter()
-            .all(|store| progress(store.db().unwrap()) == [25, 100, 15, 130])
+            .all(|store| progress(store.db().unwrap()) == [25, 100, 130])
     );
     locals.reopen();
     assert!(
@@ -277,6 +269,6 @@ fn recovered_apply_receipt_preserves_unfinished_scrub_progress() {
         locals
             .stores
             .iter()
-            .all(|store| progress(store.db().unwrap()) == [25, 100, 15, 130])
+            .all(|store| progress(store.db().unwrap()) == [25, 100, 130])
     );
 }
