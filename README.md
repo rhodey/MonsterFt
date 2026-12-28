@@ -198,10 +198,13 @@ Nix.
 A thorough reading of [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
-[Our modeling](MODEL.md) has Ft at 1 error per 100 Million years.
+[Our modeling](MODEL.md) has Ft at 1 error per 100 Million years. To put
+this in context: the FAA defines "extremely improbable" as error rates of
+1 in 1 Billion flight-hours, or 1 in 114 Thousand years.
 
-The next frontier for MonsterFT is to expand on roughly 15k test cases and
-to include the best of new testing methodologies, especially deterministic
+The next frontier for MonsterFt is split between: experimenting with pushing
+the error rates further and: expanding on roughly 15k test cases and to
+include the best of new testing methodologies, especially deterministic
 simulation testing. MonsterFt has these users in mind: space, aerospace,
 defense, fintech, ai (autonomy).
 
