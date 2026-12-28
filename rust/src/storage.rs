@@ -1814,3 +1814,172 @@ pub mod optional_digest {
         crate::binary::optional_hash(deserializer)
     }
 }
+
+#[cfg(target_os = "linux")]
+type FileId = (u64, u64);
+
+/// Cached Linux descriptors for advisory OS page-cache eviction during scrubs.
+/// Reuses SQLite's already-open descriptors (discovered via `/proc/self/fd`)
+/// rather than opening and closing a duplicate descriptor to the same inode,
+/// because closing any fd to an open SQLite database releases all POSIX `fcntl`
+/// locks held by this process.
+#[cfg(target_os = "linux")]
+pub(crate) struct ScrubFds {
+    db: Option<(libc::c_int, FileId)>,
+    wal: Option<(libc::c_int, FileId)>,
+}
+
+#[cfg(target_os = "linux")]
+impl ScrubFds {
+    pub(crate) fn new() -> Self {
+        Self {
+            db: None,
+            wal: None,
+        }
+    }
+
+    fn fd_matches(fd: libc::c_int, expected: FileId) -> bool {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` only writes into `stat` and returns -1 (EBADF) if `fd` is closed.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `fstat` succeeded, so `stat` is fully initialized.
+        let stat = unsafe { stat.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let id = (stat.st_dev as u64, stat.st_ino as u64);
+        id == expected
+    }
+
+    fn path_ids(db_path: &Path) -> (Option<FileId>, Option<FileId>) {
+        use std::os::unix::fs::MetadataExt;
+        let db_id = std::fs::metadata(db_path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        let mut wal = db_path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal_id = std::fs::metadata(&wal)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        (db_id, wal_id)
+    }
+
+    pub(crate) fn refresh(&mut self, db_path: &Path) {
+        let (db_id, wal_id) = Self::path_ids(db_path);
+        if !self
+            .db
+            .is_some_and(|(fd, id)| Some(id) == db_id && Self::fd_matches(fd, id))
+        {
+            self.db = None;
+        }
+        if !self
+            .wal
+            .is_some_and(|(fd, id)| Some(id) == wal_id && Self::fd_matches(fd, id))
+        {
+            self.wal = None;
+        }
+        let need_db = db_id.is_some() && self.db.is_none();
+        let need_wal = wal_id.is_some() && self.wal.is_none();
+        if !need_db && !need_wal {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::c_int>().ok())
+                .filter(|fd| *fd >= 0)
+            else {
+                continue;
+            };
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `fstat` only writes into `stat` and returns -1 (EBADF) if `fd` is closed.
+            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+                continue;
+            }
+            // SAFETY: `fstat` succeeded, so `stat` is fully initialized.
+            let stat = unsafe { stat.assume_init() };
+            #[allow(clippy::unnecessary_cast)]
+            let id = (stat.st_dev as u64, stat.st_ino as u64);
+            if need_db && self.db.is_none() && db_id == Some(id) {
+                self.db = Some((fd, id));
+            }
+            if need_wal && self.wal.is_none() && wal_id == Some(id) {
+                self.wal = Some((fd, id));
+            }
+            if (!need_db || self.db.is_some()) && (!need_wal || self.wal.is_some()) {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.db = None;
+        self.wal = None;
+    }
+
+    pub(crate) fn evict_range(&mut self, db_path: &Path, page_size: i64, start: u32, count: u32) {
+        let Some(page_size) = u64::try_from(page_size).ok().filter(|size| *size >= 512) else {
+            return;
+        };
+        self.refresh(db_path);
+        if let Some((fd, _)) = self.db {
+            if let Ok(header_len) = libc::off_t::try_from(page_size) {
+                // SAFETY: `fd` is SQLite's open descriptor for `db_path`; DONTNEED only drops clean cache pages.
+                unsafe {
+                    libc::posix_fadvise(fd, 0, header_len, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+            if let Some(offset) = u64::from(start.saturating_sub(1)).checked_mul(page_size)
+                && let Some(len) = u64::from(count).checked_mul(page_size)
+                && let (Ok(offset), Ok(len)) =
+                    (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+            {
+                // SAFETY: `fd` is SQLite's open descriptor for `db_path`; DONTNEED only drops clean cache pages.
+                unsafe {
+                    libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+        if let Some((fd, _)) = self.wal {
+            // SAFETY: `fd` is SQLite's open descriptor for `db_path-wal`; (0, 0) drops clean cache pages for the whole WAL.
+            unsafe {
+                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+
+    pub(crate) fn evict_all(&mut self, db_path: &Path) {
+        self.refresh(db_path);
+        for fd in [self.db, self.wal].into_iter().flatten().map(|(fd, _)| fd) {
+            // SAFETY: `fd` is SQLite's open descriptor for `db_path` or `db_path-wal`; (0, 0) drops clean cache pages.
+            unsafe {
+                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct ScrubFds;
+
+#[cfg(not(target_os = "linux"))]
+impl ScrubFds {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+    pub(crate) fn refresh(&mut self, _db_path: &Path) {}
+    pub(crate) fn clear(&mut self) {}
+    pub(crate) fn evict_range(
+        &mut self,
+        _db_path: &Path,
+        _page_size: i64,
+        _start: u32,
+        _count: u32,
+    ) {
+    }
+    pub(crate) fn evict_all(&mut self, _db_path: &Path) {}
+}

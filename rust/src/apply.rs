@@ -5,13 +5,13 @@ use crate::{
     diagnostics::{Diagnostics, StopHandle, panic_error},
     error::{Code, Error, Result},
     local::{self, LocalReply, Received, SendFrame, StartupRequest},
-    protocol::{ApplyCompletion, ApplyTx, Execute, Hash, Outcome, ScrubRange, Seed, digest_cmd},
+    protocol::{ApplyCompletion, ApplyTx, Execute, Hash, Outcome, Seed, digest_cmd},
     repair::{
         db2::{Dispatch, RepairDb2},
         types::RepairApplyRequest,
     },
     rpc::ApplyRequest,
-    storage,
+    storage::{self, ScrubFds},
     wal::{self, WalCheckpointer},
     wire,
 };
@@ -23,156 +23,6 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
-
-#[cfg(target_os = "linux")]
-type FileId = (u64, u64);
-
-/// Cached Linux descriptors for advisory OS page-cache eviction during DB2 scrubs.
-/// Reuses SQLite's already-open descriptors (discovered via `/proc/self/fd` at
-/// `Apply::open`) rather than opening and closing a duplicate descriptor to the
-/// same inode, because closing any fd to an open SQLite database releases all
-/// POSIX `fcntl` locks held by this process.
-#[cfg(target_os = "linux")]
-struct ScrubFds {
-    db: Option<(libc::c_int, FileId)>,
-    wal: Option<(libc::c_int, FileId)>,
-}
-
-#[cfg(target_os = "linux")]
-impl ScrubFds {
-    fn new() -> Self {
-        Self {
-            db: None,
-            wal: None,
-        }
-    }
-    fn fd_matches(fd: libc::c_int, expected: FileId) -> bool {
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `fstat` only writes into `stat` and returns -1 (EBADF) if `fd` is closed.
-        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-            return false;
-        }
-        // SAFETY: `fstat` succeeded, so `stat` is fully initialized.
-        let stat = unsafe { stat.assume_init() };
-        #[allow(clippy::unnecessary_cast)]
-        let id = (stat.st_dev as u64, stat.st_ino as u64);
-        id == expected
-    }
-
-    fn path_ids(apply_path: &Path) -> (Option<FileId>, Option<FileId>) {
-        use std::os::unix::fs::MetadataExt;
-        let db_id = std::fs::metadata(apply_path)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
-        let mut wal = apply_path.as_os_str().to_os_string();
-        wal.push("-wal");
-        let wal_id = std::fs::metadata(&wal)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()));
-        (db_id, wal_id)
-    }
-
-    fn refresh(&mut self, apply_path: &Path) {
-        let (db_id, wal_id) = Self::path_ids(apply_path);
-        if !self
-            .db
-            .is_some_and(|(fd, id)| Some(id) == db_id && Self::fd_matches(fd, id))
-        {
-            self.db = None;
-        }
-        if !self
-            .wal
-            .is_some_and(|(fd, id)| Some(id) == wal_id && Self::fd_matches(fd, id))
-        {
-            self.wal = None;
-        }
-        let need_db = db_id.is_some() && self.db.is_none();
-        let need_wal = wal_id.is_some() && self.wal.is_none();
-        if !need_db && !need_wal {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Some(fd) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<libc::c_int>().ok())
-                .filter(|fd| *fd >= 0)
-            else {
-                continue;
-            };
-            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: `fstat` only writes into `stat` and returns -1 (EBADF) if `fd` is closed.
-            if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-                continue;
-            }
-            // SAFETY: `fstat` succeeded, so `stat` is fully initialized.
-            let stat = unsafe { stat.assume_init() };
-            #[allow(clippy::unnecessary_cast)]
-            let id = (stat.st_dev as u64, stat.st_ino as u64);
-            if need_db && self.db.is_none() && db_id == Some(id) {
-                self.db = Some((fd, id));
-            }
-            if need_wal && self.wal.is_none() && wal_id == Some(id) {
-                self.wal = Some((fd, id));
-            }
-            if (!need_db || self.db.is_some()) && (!need_wal || self.wal.is_some()) {
-                break;
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        self.db = None;
-        self.wal = None;
-    }
-
-    fn evict(&mut self, apply_path: &Path, page_size: i64, range: &ScrubRange) {
-        let Some(page_size) = u64::try_from(page_size).ok().filter(|size| *size >= 512) else {
-            return;
-        };
-        self.refresh(apply_path);
-        if let Some((fd, _)) = self.db {
-            if let Ok(header_len) = libc::off_t::try_from(page_size) {
-                // SAFETY: `fd` is SQLite's open descriptor for `apply_path`; DONTNEED only drops clean cache pages.
-                unsafe {
-                    libc::posix_fadvise(fd, 0, header_len, libc::POSIX_FADV_DONTNEED);
-                }
-            }
-            if let Some(offset) = u64::from(range.start.saturating_sub(1)).checked_mul(page_size)
-                && let Some(len) = u64::from(range.count).checked_mul(page_size)
-                && let (Ok(offset), Ok(len)) =
-                    (libc::off_t::try_from(offset), libc::off_t::try_from(len))
-            {
-                // SAFETY: `fd` is SQLite's open descriptor for `apply_path`; DONTNEED only drops clean cache pages.
-                unsafe {
-                    libc::posix_fadvise(fd, offset, len, libc::POSIX_FADV_DONTNEED);
-                }
-            }
-        }
-        if let Some((fd, _)) = self.wal {
-            // SAFETY: `fd` is SQLite's open descriptor for `apply_path-wal`; (0, 0) drops clean cache pages for the whole WAL.
-            unsafe {
-                libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct ScrubFds;
-
-#[cfg(not(target_os = "linux"))]
-impl ScrubFds {
-    fn new() -> Self {
-        Self
-    }
-    fn refresh(&mut self, _apply_path: &Path) {}
-    fn clear(&mut self) {}
-    fn evict(&mut self, _apply_path: &Path, _page_size: i64, _range: &ScrubRange) {}
-}
 
 /// Context shared by all items in one CMD. Setup receives sequence zero and no command.
 #[derive(Clone, Debug)]
@@ -534,7 +384,8 @@ impl<C: ApplyCallback> Apply<C> {
                 let page_size: i64 = db.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
                 db.execute_batch("PRAGMA shrink_memory;")?;
                 let apply_path = storage::database_paths(&self.path)?.apply;
-                self.scrub_fds.evict(&apply_path, page_size, range);
+                self.scrub_fds
+                    .evict_range(&apply_path, page_size, range.start, range.count);
                 Ok(())
             })()
             .map_err(|error| {

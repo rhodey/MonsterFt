@@ -1,7 +1,8 @@
 //! Local, non-consensus background DB1 scrubber (cycle-coupled to DB2 scrub settings,
 //! zero new config options). Uses a dedicated read-only SQLite connection that evicts
-//! clean PCache pages via `PRAGMA shrink_memory` before each short read snapshot so reads
-//! check backing storage instead of stale cache.
+//! clean PCache pages via `PRAGMA shrink_memory` before each short read snapshot
+//! (and drops clean OS page-cache pages via Linux `posix_fadvise(POSIX_FADV_DONTNEED)`
+//! at the start of each cycle) so reads check backing storage instead of stale cache.
 use crate::{
     error::{Code, Error, Result},
     log::{
@@ -34,6 +35,7 @@ pub struct Db1Scrubber {
     db1_path: PathBuf,
     expected_generation: Option<Seed>,
     db: Option<Connection>,
+    fds: storage::ScrubFds,
     cursor_seq: Option<i64>,
     expected_hash: Option<[u8; 16]>,
     pub cycle_checked_rows: u64,
@@ -47,6 +49,7 @@ impl Db1Scrubber {
             db1_path: db1_path.into(),
             expected_generation,
             db: None,
+            fds: storage::ScrubFds::new(),
             cursor_seq: None,
             expected_hash: None,
             cycle_checked_rows: 0,
@@ -75,6 +78,7 @@ impl Db1Scrubber {
             return Err(err);
         }
         self.db = Some(db);
+        self.fds.refresh(&self.db1_path);
         Ok(())
     }
 
@@ -148,6 +152,9 @@ impl Db1Scrubber {
 
     pub fn step(&mut self, max_rows: usize, max_bytes: usize) -> Result<Db1ScrubStep> {
         self.open()?;
+        if self.cursor_seq.is_none() {
+            self.fds.evict_all(&self.db1_path);
+        }
         let db = self.db.as_ref().expect("opened above");
         db.execute_batch("PRAGMA shrink_memory;")?;
         db.execute_batch("BEGIN")?;
@@ -325,6 +332,7 @@ impl Db1Scrubber {
 
     pub fn close(&mut self) {
         self.closed = true;
+        self.fds.clear();
         if let Some(db) = self.db.take() {
             let _ = db.close();
         }
