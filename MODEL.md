@@ -162,16 +162,3 @@ taskset -c 2 /path/to/gate ...
 # Verify:
 taskset -pc <pid>
 ```
-
----
-
-## 6. Rust vs. JS Runtime Summary
-
-| Area | JS Reference (`Node.js` / V8) | Rust Crate (`monsterft`) | Preferred |
-| :--- | :--- | :--- | :--- |
-| **DMR & Determinism** | `procA` + `procB` full `XXH3-128` | Parity; zero `HashMap`/`HashSet` (`BTreeMap`/`BTreeSet`) | Tie |
-| **Local IPC** | Unix Domain Sockets (`UdxRouter`) | Per-child SPSC rings (`shmem-ipc` `memfd` on Linux, `iceoryx2` on macOS) | **Rust** |
-| **Volatile DRAM Surface** | 4 V8 isolates (JIT/GC heap) | 4 lean native binaries (immutable `.text`, no GC/JIT) | **Rust** |
-| **Scrub Cache Bypass** | `PRAGMA shrink_memory` (`DB2` & `DB1`) | `PRAGMA shrink_memory` + Linux `POSIX_FADV_DONTNEED` (`DB2` & `DB1`) | **Rust** |
-| **Wire Decoding** | `msgpackr` ([doc/WIRE.md](doc/WIRE.md)) | `rmp_serde` (`MAX_DEPTH = 128`, capped pre-alloc) | **Rust** |
-| **Deadlines & Clock** | Monotonic `Gate` clock; wall-clock repair | Monotonic `tokio::time::Instant` + checked math | **Rust** |
