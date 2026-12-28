@@ -1,6 +1,6 @@
 # MonsterFt Reliability & Fault-Tolerance Analysis
 
-> **5-Node, 7-Node & 3-Node Rust Verdict (`0.9.7`, 100 GiB `DB2`, Library Defaults, 3-Physical-Core CPU Pinning):**
+> **5-Node, 7-Node & 3-Node Rust Verdict (100 GiB `DB2`, Library Defaults, 3-Physical-Core CPU Pinning):**
 > MonsterFt separates **Integrity (Safety)** and **Data Durability** from **Operational Availability**:
 > - **Integrity (No Silent Data Corruption):**
 >   - **Common-mode Linux kernel + CPU uncore/L3/IMC faults in scope:** **`<= 1e-8` / cluster-year (`1 in 100 Million`)** across 5-, 7-, and 3-node clusters (see §3.1 for the residual leader cut-set).
@@ -128,7 +128,7 @@ Exact CTMC over $(l, r, \phi)$ modeling parallel scrub detection ($2l / T_{\text
 
 *Under bounded (deterministic) swaps instead of exponential, 5-node risk tightens `~2×` and 7-node `~6×`.*
 
-**Local `DB1` durability (`0.9.7`):** Both `DB1` copies (`1a`, `1b`) are self-validating via `raft_log` hash chaining (`prev_hash`/`entry_hash`) and metadata `row_hash` with monotonic `rev`. A single damaged `DB1` heals locally from its verified sibling on restart (requiring $\ge 2$ simultaneous failures — fewer pairs than 2-of-3), while `Db1Scrubber` continuously sweeps `DB1` at the same `7.14 hr` pace as `DB2` (with per-cycle `POSIX_FADV_DONTNEED` on Rust/Linux). If both `DB1`s remain valid yet disagree at the same `rev` (or `|revA - revB| > 1`), `Gate` fails closed into online repair.
+**Local `DB1` durability:** Both `DB1` copies (`1a`, `1b`) are self-validating via `raft_log` hash chaining (`prev_hash`/`entry_hash`) and metadata `row_hash` with monotonic `rev`. A single damaged `DB1` heals locally from its verified sibling on restart (requiring $\ge 2$ simultaneous failures — fewer pairs than 2-of-3), while `Db1Scrubber` continuously sweeps `DB1` at the same `7.14 hr` pace as `DB2` (with per-cycle `POSIX_FADV_DONTNEED` on Rust/Linux). If both `DB1`s remain valid yet disagree at the same `rev` (or `|revA - revB| > 1`), `Gate` fails closed into online repair.
 
 ---
 
