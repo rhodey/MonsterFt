@@ -203,10 +203,10 @@ this in context: the FAA defines "extremely improbable" as error rates of
 1 in 1 Billion flight-hours, or 1 in 114 Thousand years.
 
 The next frontier for MonsterFt is split between: experimenting with pushing
-the error rates further and: expanding on roughly 15k test cases and to
-include the best of new testing methodologies, especially deterministic
-simulation testing. MonsterFt has these users in mind: space, aerospace,
-defense, fintech, ai (autonomy).
+error rates further and: expanding on roughly 15k test cases to include the
+best of new testing methodologies, especially deterministic simulation
+testing. MonsterFt has these users in mind: space, aerospace, defense,
+fintech, ai (autonomy).
 
 #### Latency (rust (p95))
 
