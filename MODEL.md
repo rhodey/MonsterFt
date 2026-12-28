@@ -15,7 +15,7 @@
 
 ## 1. Headline Summary (100 GiB `DB2`, Library Defaults, Rust Runtime)
 
-Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `scrub.pages = 4_096` (16 MiB/step), `scrub.interval = 4_000 ms` (`4.0 MiB/s`, $T_{\text{scrub}} = 7.14\text{ hr}$), `repair.timeout = 3_600_000 ms`, `keep.target = 400_000` / `keep.trigger = 410_000`. Online repairs assume **90% partial** (copying only the mismatched 4 MiB group(s), ~3–5 min) and **10% full** (copying all 100 GiB for blank-disk or unrecoverable metadata faults, ~11–36 min). All rates below are **per cluster-year** (divide by $N$ for per-server-year):
+Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `scrub.pages = 4_096` (16 MiB/step), `scrub.interval = 4_000 ms` (`4.0 MiB/s`, $T_{\text{scrub}} = 7.14\text{ hr}$), `repair.timeout = 3_600_000 ms`, `keep.target = 400_000` / `keep.trigger = 410_000`. Online repairs assume **90% partial** (copying only the mismatched 4 MiB group(s), ~3–5 min) and **10% full** (copying all 100 GiB for blank-disk or unrecoverable metadata faults, ~11–36 min). All rates below are **per cluster-year**:
 
 | Metric (100 GiB `DB2`, Full HW) | **5-Node Cluster (Recommended)** | **7-Node Cluster** | **3-Node Cluster** |
 | :--- | :--- | :--- | :--- |
@@ -64,11 +64,11 @@ High-assurance callers enforce these application-level checks:
 ### 3.1 Fault Profiles & Common-Mode Scope
 Rates are per physical server-year (Linux Rust runtime, assuming independent host failures):
 - **DRAM-Only:** $\lambda_{\text{DRAM}} = 1.0 \times 10^{-2}$/yr ([DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)), modeled as 90% latent (`DB2` cache) and 10% immediate (active process memory). Persistent bad DIMMs (`30%–50%` of ECC UCEs) are modeled conservatively alongside the full 100% `UECC`/`DUE` transient background in §3.3B.
-- **Full-Hardware:** Adds $\lambda_{\text{CPU-SDC}} = 1.0 \times 10^{-3}$/yr (100% immediate under 3-core pinning) and $\lambda_{\text{disk}} = 1.0 \times 10^{-2}$/yr (95% latent `DB2`; `DB1` covered by 2-Proc self-healing and `Db1Scrubber`) $\implies \lambda_{\text{lat}} = 0.0185$/yr, $\lambda_{\text{imm}} = 0.0020$/yr.
+- **Full-Hardware:** Adds $\lambda_{\text{CPU-SDC}} = 1.0 \times 10^{-3}$/yr (100% immediate under 3-core pinning) and $\lambda_{\text{disk}} = 1.0 \times 10^{-2}$/yr (95% latent `DB2`; remaining 5% `DB1` covered by 2-Proc local healing) $\implies \lambda_{\text{lat}} = 0.0185$/yr, $\lambda_{\text{imm}} = 0.0020$/yr.
 - **Common-Mode Single-Host Random Hardware Faults (uncore/L3/IMC & kernel-RAM upsets):**
   - *Durability:* Equivalent to a single-host outage and already absorbed by §3.3B `Whole-Server AFR` (`2%–3%/yr`).
   - *Integrity:* With 3-core pinning, separate binary inodes, static `musl`, and separate heaps/`DB1`s, `ProcA` and `ProcB` share zero user-space DRAM or L3 lines; both independently verify raw end-to-end `XXH3-128` frames on `ClusterMessage` and `Apply*Result` (catching kernel `skb`, IPC, and `Gate` buffer flips). Input/output CRCs, `DB1` hash chaining, `DB2` scrub, and honest followers' `monster_outcome` voting reject any compromised follower or corrupted leader data/wire/disk payload.
-  - *Residual Size-1 cut-set:* A random uncore/L3/IMC or kernel-RAM upset (`~1e-5–1e-4`/yr machine-wide) on the **leader** can only escape if it strikes shared Linux kernel `.text` or kernel control structures without panicking/crashing, passes `XXH3-128`/msgpack/SQLite/hash-chain/Raft checks ($p_{\text{escape}} \ll 10^{-4}$), and causes both `ProcA` and `ProcB` identically to fabricate an invalid quorum decision (e.g., forging `Entry::Sync` or advancing `commit_seq` prematurely) — yielding **`<= 1e-8` / cluster-year (`1 in 100M`)**. Systematic design bugs (Linux kernel software bugs, deterministic CPU microcode errata, SQLite/application/MonsterFt bugs) and Byzantine compromise are separated from random hardware failure rates (standard DO-178C / IEC 61508 practice; closing arbitrary leader compromise structurally requires BFT quorum proofs).
+  - *Residual Size-1 cut-set:* A random uncore/L3/IMC or kernel-RAM upset (`~1e-5–1e-4`/yr machine-wide) on the **leader** can only escape if it strikes shared Linux kernel `.text` or kernel control structures without panicking/crashing, passes `XXH3-128`/msgpack/SQLite/hash-chain/Raft checks ($p_{\text{escape}} \ll 10^{-4}$, an architectural estimate rather than a formal kernel bound), and causes both `ProcA` and `ProcB` identically to fabricate an invalid quorum decision (e.g., forging `Entry::Sync` or advancing `commit_seq` prematurely) — yielding **`<= 1e-8` / cluster-year (`1 in 100M`)**. Systematic design bugs (Linux kernel software bugs, deterministic CPU microcode errata, SQLite/application/MonsterFt bugs) and Byzantine compromise are separated from random hardware failure rates (standard DO-178C / IEC 61508 practice; closing arbitrary leader compromise structurally requires BFT quorum proofs).
 
 ### 3.2 Scrub Cycle Time $T_{\text{scrub}}$
 Scrubbing is purely time-driven (`scrub.interval`), resetting after each scrub `SYNC`:
@@ -103,7 +103,7 @@ Exact `CTMC` over $(l, r, \phi)$ ($l$ latent-fault nodes, $r$ repairing nodes, r
 
 - **7-node defaults (100 GiB, 90% partial / 10% full):** **`1.33e-17`–`9.77e-17`** (`1 in 75.3Q–10.2Q`) silent/cached and **`1.36e-15`–`1.48e-15`** (`1 in 736T–675T`) at 100% uncached `UECC`/`DUE` (`1 in 346T` at 100% 60m full rebuilds).
 - **Silent/cached vs. uncached `UECC`/`DUE`:** Donor `RepairDb2::inventory` reads through the OS page cache, isolating silent ordinary-page flips (and cached media faults) to 1 of $G$ groups. Uncached `EIO` / `DUE` aborts the donor snapshot to `REPAIR_CORRUPT`, losing that voter across all groups. A silent flip in a donor's clean OS page cache during inventory is outvoted on 5/7-node (retried/aborted on 3-node).
-- **Repair timing anchors & scaling ([rust/bench/repair/README.md](rust/bench/repair/README.md)):** On 3× AWS `i8g.2xlarge` (100 GiB `DB2`), measured repair times are `2.95–3.37 min` partial (`idle` / `active-localized`), `8.13 min` `active-uniform` partial, `11.2 min` `idle-full`, and `36.3 min` `active-uniform-full`. Partial repair is dominated by the `DB2` inventory scan, which scales roughly linearly with database size (`~60 s` at 10 GiB, `30–60 min` at 1 TiB). Dialing 10 GiB down to low-I/O (`2_048p / 10s`, `0.8 MiB/s`) still clears `1 in 5.5T` silent / `1 in 113B` `UECC`/`DUE`.
+- **Repair timing anchors & scaling ([rust/bench/repair/README.md](rust/bench/repair/README.md)):** On 3× AWS `i8g.2xlarge` (100 GiB `DB2`), measured repair times are `2.95–3.37 min` partial (`idle` / `active-localized`), `8.13 min` `active-uniform` partial, `11.2 min` `idle-full`, and `36.3 min` `active-uniform-full`. Partial repair is dominated by the `DB2` inventory scan, which scales roughly linearly with database size (`~60 s` at 10 GiB, `30–60 min` at 1 TiB). Dialing 10 GiB down to low-I/O (`2_048p / 10s`, `0.8 MiB/s`) still clears `1 in 3.5T` silent / `1 in 112B` `UECC`/`DUE`.
 
 #### B. Persistent Hardware Faults (Total Recovery Time `MTTR_HW` = Swap + Rebuild, Serial Replacement, 100 GiB Defaults + 100% `UECC`/`DUE` Background)
 
@@ -123,7 +123,7 @@ Exact `CTMC` over $(l, r, \phi)$ ($l$ latent-fault nodes, $r$ repairing nodes, r
 
 *Under bounded (deterministic) swaps instead of exponential, 5-node risk tightens `~2×` and 7-node `~6×`.*
 
-**Local `DB1` durability:** Both `DB1` copies (`1a`, `1b`) are self-validating via `raft_log` hash chaining (`prev_hash`/`entry_hash`) and metadata `row_hash` with monotonic `rev`. A single damaged `DB1` heals locally from its verified sibling on restart (requiring $\ge 2$ simultaneous failures), while `Db1Scrubber` continuously sweeps `DB1` at the same `7.14 hr` pace as `DB2` (with per-cycle `POSIX_FADV_DONTNEED` on Rust/Linux). If both `DB1`s remain valid yet disagree at the same `rev` (or `|revA - revB| > 1`), `Gate` fails closed into online repair.
+**Local `DB1` durability:** Both `DB1` copies (`1a`, `1b`) are self-validating via `raft_log` hash chaining (`prev_hash`/`entry_hash`) and metadata `row_hash` with monotonic `rev`. A single damaged `DB1` heals locally from its verified sibling on restart (requiring $\ge 2$ simultaneous failures), while `Db1Scrubber` continuously sweeps `DB1` at the `DB2` scrub pace (`7.14 hr` full sweep on idle logs; under heavy load pruned rows live `< 35 min`) (with per-cycle `POSIX_FADV_DONTNEED` on Rust/Linux). If both `DB1`s remain valid yet disagree at the same `rev` (or `|revA - revB| > 1`), `Gate` fails closed into online repair.
 
 ---
 
@@ -131,7 +131,7 @@ Exact `CTMC` over $(l, r, \phi)$ ($l$ latent-fault nodes, $r$ repairing nodes, r
 
 For 5+ node clusters (e.g., $\{A, B, C, D, E\}$, quorum 3), leader `A` in term $T$ prevents split-brain while repairing `D`:
 
-1. After **both** `Proc`s of `D` have stopped, `A` excludes `D` and commits a new `repair_begin` entry at $(T, S)$ on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$.
+1. After `D`'s `Supervisor` stops **both** `Proc`s of `D`, `A` excludes `D` and commits a new `repair_begin` entry at $(T, S)$ on a quorum $M \subseteq \text{Nodes} \setminus \{D\}$.
 2. Any candidate `E` that raised its term to $T' > T$ before `D` stopped cannot hold $(T, S)$ and rejects term-$T$ `append` RPCs, so `E`'s log is strictly behind $(T, S)$.
 3. Every node in $M$ rejects `E`'s `vote_request` via Raft's log-completeness check, and $\text{Nodes} \setminus M$ is smaller than a quorum.
 
