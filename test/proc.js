@@ -928,3 +928,27 @@ test('Proc rejects reserved local destination names and closes repair1 on fence'
   } finally { f.cleanup() }
   t.end()
 })
+
+test('runtime Proc corruption outside Db1Scrubber writes .corrupt hint', (t) => {
+  const f = fixture().startup()
+  try {
+    f.input(0, 'start')
+    const proc = f.procs[0]
+    const hintPath = `${f.paths.procA}.corrupt`
+    t.notOk(fs.existsSync(hintPath), 'no hint before corruption')
+    proc.store.db.prepare('UPDATE monsterft_meta SET generation = zeroblob(16) WHERE id = 1').run()
+    const reply = f.input(0, 'tick')
+    t.equal(reply?.type, 'err')
+    t.equal(reply?.code, Err.REPAIR_CORRUPT)
+    t.ok(fs.existsSync(hintPath), 'runtime corruption in _input writes .corrupt hint')
+  } finally { f.cleanup() }
+
+  const f2 = fixture().startup()
+  try {
+    f2.input(0, 'start')
+    const hintPath = `${f2.paths.procA}.corrupt`
+    f2.procs[0]._fatal(new Err.ErrorWithCode('WAL checkpointer I/O error', Err.REPAIR_CORRUPT))
+    t.ok(fs.existsSync(hintPath), 'runtime REPAIR_CORRUPT in _fatal writes .corrupt hint')
+  } finally { f2.cleanup() }
+  t.end()
+})

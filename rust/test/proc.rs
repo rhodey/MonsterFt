@@ -1296,6 +1296,10 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
         locals.procs[0].fatal_error().unwrap().code,
         Some(Code::RepairCorrupt)
     );
+    assert!(
+        storage::corrupt_hint_path(&db1_path).exists(),
+        "runtime corruption in Proc must write .corrupt hint"
+    );
     assert_eq!(*order.borrow(), vec!["error", "close"]);
     let replies = locals.replies[0].borrow();
     assert_eq!(replies.len(), before + 1);

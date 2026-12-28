@@ -200,8 +200,7 @@ impl Proc {
                 }
                 if err.is_corruption() {
                     let repair_err = err.with_code(Code::RepairCorrupt).without_stack();
-                    let hint = storage::corrupt_hint_path(self.store.paths.proc(self.role));
-                    let _ = std::fs::write(hint, []);
+                    self.write_corrupt_hint();
                     let notice = Value::Map(vec![
                         ("type".into(), "db1_scrub_error".into()),
                         (
@@ -284,9 +283,19 @@ impl Proc {
         self.fatal_with_reply(error, None);
     }
 
+    fn write_corrupt_hint(&self) {
+        let hint = storage::corrupt_hint_path(self.store.paths.proc(self.role));
+        let _ = std::fs::write(hint, []);
+    }
+
     fn fatal_with_reply(&mut self, error: Error, reply: Option<LocalReply>) {
         if self.stopped {
             return;
+        }
+        if self.startup.is_none()
+            && (error.is_corruption() || error.code == Some(Code::RepairCorrupt))
+        {
+            self.write_corrupt_hint();
         }
         self.fatal_error = Some(error.clone());
         let _ = self.close_with(Some(error), reply);

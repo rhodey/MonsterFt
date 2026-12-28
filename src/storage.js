@@ -251,6 +251,11 @@ function canRollForward(winnerDb, winner, loser) {
   if (winner.election.term < loser.election.term) {
     corrupt('DB1 newer revision regressed election term')
   }
+  if (winner.election.term === loser.election.term &&
+      loser.election.votedFor !== null &&
+      winner.election.votedFor !== loser.election.votedFor) {
+    corrupt('DB1 newer revision changed same-term voted_for')
+  }
   if (winner.meta.applied_seq < loser.meta.applied_seq) {
     corrupt('DB1 newer revision regressed applied_seq')
   }

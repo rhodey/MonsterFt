@@ -1078,3 +1078,78 @@ fn partial_empty_or_pristine_files_require_first_ever() {
         assert!(storage::check_locals_with_first_ever(&paths, false).is_ok());
     }
 }
+
+#[test]
+fn roll_forward_enforces_same_term_voted_for_monotonicity() {
+    let cases = [
+        (
+            "same term changed vote",
+            (2, Some("1")),
+            (2, Some("2")),
+            false,
+        ),
+        ("same term cleared vote", (2, Some("1")), (2, None), false),
+        ("same term cast vote", (2, None), (2, Some("1")), true),
+        (
+            "higher term changed vote",
+            (2, Some("1")),
+            (3, Some("2")),
+            true,
+        ),
+    ];
+    for (name, (loser_term, loser_vote), (winner_term, winner_vote), ok) in cases {
+        let mut locals = Locals::new();
+        for store in &mut locals.stores {
+            store
+                .db()
+                .unwrap()
+                .execute_batch("BEGIN IMMEDIATE")
+                .unwrap();
+            store
+                .log
+                .election(loser_term, loser_vote.map(str::to_owned))
+                .unwrap();
+            store.db().unwrap().execute_batch("COMMIT").unwrap();
+        }
+        locals.stores[0]
+            .db()
+            .unwrap()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        locals.stores[0]
+            .log
+            .election(winner_term, winner_vote.map(str::to_owned))
+            .unwrap();
+        locals.stores[0].bump_rev().unwrap();
+        locals.stores[0]
+            .db()
+            .unwrap()
+            .execute_batch("COMMIT")
+            .unwrap();
+        if ok {
+            let captures: Vec<_> = locals
+                .stores
+                .iter_mut()
+                .map(|store| store.capture().unwrap())
+                .collect();
+            assert!(
+                captures.iter().all(|c| c.donor == ProcRole::A),
+                "{name}: higher rev wins"
+            );
+            for store in &mut locals.stores {
+                store.adopt().unwrap();
+            }
+            let election = locals.stores[1].log.election.clone();
+            assert_eq!(election.term, winner_term, "{name}");
+            assert_eq!(election.voted_for.as_deref(), winner_vote, "{name}");
+        } else {
+            let err = locals.stores[0].capture().unwrap_err();
+            assert_eq!(err.code, Some(Code::MonsterCorrupt), "{name}");
+            assert!(
+                err.message.contains("changed same-term voted_for"),
+                "{name}: {}",
+                err.message
+            );
+        }
+    }
+}

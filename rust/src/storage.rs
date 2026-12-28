@@ -775,6 +775,12 @@ pub fn can_roll_forward(winner_db: &Connection, winner: &State, loser: &State) -
     if winner.election.term < loser.election.term {
         return Err(corrupt("DB1 newer revision regressed election term"));
     }
+    if winner.election.term == loser.election.term
+        && loser.election.voted_for.is_some()
+        && winner.election.voted_for != loser.election.voted_for
+    {
+        return Err(corrupt("DB1 newer revision changed same-term voted_for"));
+    }
     if winner.meta.applied_seq < loser.meta.applied_seq {
         return Err(corrupt("DB1 newer revision regressed applied_seq"));
     }
@@ -1815,6 +1821,27 @@ pub mod optional_digest {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn align_fadvise_range(offset: u64, len: u64, os_page: u64) -> Option<(u64, u64)> {
+    if len == 0 || os_page == 0 {
+        return None;
+    }
+    let end = offset.checked_add(len)?;
+    let aligned_offset = (offset / os_page) * os_page;
+    let aligned_end = end.div_ceil(os_page).checked_mul(os_page)?;
+    Some((aligned_offset, aligned_end.saturating_sub(aligned_offset)))
+}
+
+#[cfg(target_os = "linux")]
+fn os_page_size() -> u64 {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query with no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size)
+        .ok()
+        .filter(|s| *s >= 4096)
+        .unwrap_or(4096)
+}
+
 #[cfg(target_os = "linux")]
 type FileId = (u64, u64);
 
@@ -1927,7 +1954,10 @@ impl ScrubFds {
         };
         self.refresh(db_path);
         if let Some((fd, _)) = self.db {
-            if let Ok(header_len) = libc::off_t::try_from(page_size) {
+            let os_page = os_page_size();
+            if let Some((_, aligned_len)) = align_fadvise_range(0, page_size, os_page)
+                && let Ok(header_len) = libc::off_t::try_from(aligned_len)
+            {
                 // SAFETY: `fd` is SQLite's open descriptor for `db_path`; DONTNEED only drops clean cache pages.
                 unsafe {
                     libc::posix_fadvise(fd, 0, header_len, libc::POSIX_FADV_DONTNEED);
@@ -1935,8 +1965,12 @@ impl ScrubFds {
             }
             if let Some(offset) = u64::from(start.saturating_sub(1)).checked_mul(page_size)
                 && let Some(len) = u64::from(count).checked_mul(page_size)
-                && let (Ok(offset), Ok(len)) =
-                    (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+                && let Some((aligned_offset, aligned_len)) =
+                    align_fadvise_range(offset, len, os_page)
+                && let (Ok(offset), Ok(len)) = (
+                    libc::off_t::try_from(aligned_offset),
+                    libc::off_t::try_from(aligned_len),
+                )
             {
                 // SAFETY: `fd` is SQLite's open descriptor for `db_path`; DONTNEED only drops clean cache pages.
                 unsafe {
@@ -1982,4 +2016,23 @@ impl ScrubFds {
     ) {
     }
     pub(crate) fn evict_all(&mut self, _db_path: &Path) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align_fadvise_range;
+
+    #[test]
+    fn align_fadvise_range_rounds_outward_to_os_page() {
+        assert_eq!(align_fadvise_range(0, 4096, 4096), Some((0, 4096)));
+        assert_eq!(align_fadvise_range(0, 4096, 65536), Some((0, 65536)));
+        assert_eq!(align_fadvise_range(4096, 4096, 65536), Some((0, 65536)));
+        assert_eq!(
+            align_fadvise_range(65536, 16 * 1024 * 1024, 65536),
+            Some((65536, 16 * 1024 * 1024))
+        );
+        assert_eq!(align_fadvise_range(60000, 12000, 65536), Some((0, 131072)));
+        assert_eq!(align_fadvise_range(0, 0, 4096), None);
+        assert_eq!(align_fadvise_range(0, 4096, 0), None);
+    }
 }

@@ -229,6 +229,11 @@ Selects a quorum-backed DB2 snapshot context and hash for every group.
   requires both other members to agree on every group; five members require
   three of the other four. All-member quorums cannot repair. Failed repair
   voting aborts that attempt without a new cluster-wide no-quorum fence.
+- **Accepted: silent donor loss with a split vote waits out `repair.timeout`.**
+  If a donor crashes or aborts on `Apply` corruption without sending a failure
+  report while remaining donors split on a group (three simultaneous faults on
+  5-node), voting waits until `repair.timeout` because the leader cannot
+  distinguish a lost donor from a slow inventory scan.
 
 ## `updateDb2SourcesAndNominee`
 

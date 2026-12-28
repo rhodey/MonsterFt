@@ -428,3 +428,36 @@ test('checkpoint authentication includes term, payload, and chain hash', (t) => 
   }
   t.end()
 })
+
+test('2-Proc roll-forward enforces same-term voted_for monotonicity', (t) => {
+  const cases = [
+    { name: 'same term changed vote', loser: [2n, '1'], winner: [2n, '2'], ok: false },
+    { name: 'same term cleared vote', loser: [2n, '1'], winner: [2n, null], ok: false },
+    { name: 'same term cast vote', loser: [2n, null], winner: [2n, '1'], ok: true },
+    { name: 'higher term changed vote', loser: [2n, '1'], winner: [3n, '2'], ok: true },
+  ]
+  for (const tc of cases) {
+    const f = fixture().open()
+    try {
+      f.stores.forEach((store) => {
+        store.db.exec('BEGIN IMMEDIATE')
+        store.log.election(tc.loser[0], tc.loser[1])
+        store.db.exec('COMMIT')
+      })
+      f.stores[0].db.exec('BEGIN IMMEDIATE')
+      f.stores[0].log.election(tc.winner[0], tc.winner[1])
+      sql.bumpRev(f.stores[0].db)
+      f.stores[0].db.exec('COMMIT')
+      if (tc.ok) {
+        const reports = f.capture()
+        t.ok(reports.every((r) => r.donor === 'procA'), `${tc.name}: higher rev wins`)
+        f.stores.forEach((store) => store.adopt())
+        t.equal(f.stores[1].log.elec.term, tc.winner[0], `${tc.name}: adopted term`)
+        t.equal(f.stores[1].log.elec.votedFor, tc.winner[1], `${tc.name}: adopted votedFor`)
+      } else {
+        t.throws(() => f.capture(), /changed same-term voted_for/, `${tc.name}: rejected`)
+      }
+    } finally { f.cleanup() }
+  }
+  t.end()
+})
