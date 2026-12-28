@@ -757,3 +757,20 @@ async fn finalize_repair_detects_raw_disk_corruption_on_db1_and_untouched_partia
         check.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;").unwrap();
     }
 }
+
+#[tokio::test]
+async fn target_inventory_matches_strict_inventory_on_healthy_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("target.db");
+    let db = seed(&path, 40, 4096, 0, 2500);
+    let image = RepairImage::pin(&path, true).unwrap();
+    let strict = image.inventory(4, &active).await.unwrap();
+    let lenient = image.target_inventory(4, &active).await.unwrap();
+    assert_eq!(lenient.page_count, strict.page_count);
+    assert_eq!(lenient.hashes.len(), strict.hashes.len());
+    for (i, hash) in strict.hashes.iter().enumerate() {
+        assert_eq!(lenient.hashes[i], Some(*hash));
+    }
+    drop(image);
+    drop(db);
+}

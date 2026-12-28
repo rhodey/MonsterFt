@@ -258,6 +258,14 @@ class RepairEngine extends MonsterEngine {
       session: local.session, receipt: local.receipt, pages: local.pages })
   }
 
+  fenceDb2Corruption(error) {
+    this.rollbackApply(this.pendingCommand)
+    this.updateMeta({ repair_state: BigInt(Err.REPAIR_OUTSIDE) }, 'write repair')
+    this.repairState = Err.REPAIR_OUTSIDE
+    if (this.state === LEADER) { this.follower() }
+    this.fatal(Err.wrapError(error, Err.REPAIR_OUTSIDE))
+  }
+
   receiveRepairDb2PinResult(reply) {
     const local = this.localRepair
     if (!local || local.db2PinCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
@@ -265,7 +273,11 @@ class RepairEngine extends MonsterEngine {
     local.blocked = false
     if (reply.error) {
       const error = errorFromWire(reply.error)
-      if (Err.isCorruptionError(error)) { throw error }
+      if (Err.isCorruptionError(error)) {
+        if (this.id !== local.session.leader) { this.localRepairFailed(local, error) }
+        this.fenceDb2Corruption(error)
+        return
+      }
       this.localRepairFailed(local, error)
       this.applyNextReady()
       return
@@ -289,7 +301,11 @@ class RepairEngine extends MonsterEngine {
     local.db2InventoryCid = null
     if (reply.error) {
       const error = errorFromWire(reply.error)
-      if (Err.isCorruptionError(error)) { throw error }
+      if (Err.isCorruptionError(error)) {
+        if (this.id !== local.session.leader) { this.localRepairFailed(local, error) }
+        this.fenceDb2Corruption(error)
+        return
+      }
       this.localRepairFailed(local, error)
       return
     }
@@ -298,9 +314,9 @@ class RepairEngine extends MonsterEngine {
     else { this.reportToLeader('repair_report', local, { report: local.report }) }
   }
 
-  requestRepairDb2Read(session, group, callback) {
+  requestRepairDb2Read(session, group, callback, direct = false) {
     const cid = this.nextLocalCid()
-    this.db2Reads.set(cid, { session, callback })
+    this.db2Reads.set(cid, { session, callback, direct })
     this.output('apply', { type: 'repair_db2_read', cid, session, group })
   }
 
@@ -309,7 +325,11 @@ class RepairEngine extends MonsterEngine {
     if (!read || !utilr.sameSession(read.session, reply.session)) { return }
     this.db2Reads.delete(reply.cid)
     const error = reply.error ? errorFromWire(reply.error) : null
-    if (error && Err.isCorruptionError(error)) { throw error }
+    if (error && Err.isCorruptionError(error)) {
+      if (read.direct) { read.callback(error, null) }
+      this.fenceDb2Corruption(error)
+      return
+    }
     read.callback(error, reply.result)
   }
 
@@ -676,7 +696,7 @@ class RepairEngine extends MonsterEngine {
         this.requestRepairDb2Read(session, message.group, (error, result) => {
           if (error) { this.rpcError(from, cid, error) }
           else { this.repairAck(from, cid, { session, pages: result.pages }) }
-        })
+        }, true)
         return
       }
       if (message.type === 'repair_cancel') {

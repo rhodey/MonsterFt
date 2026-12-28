@@ -148,7 +148,7 @@ class RepairTarget {
     let image
     try {
       image = pinRepairImage(databasePaths(this.settings.databasePath).apply, 'db2')
-      const result = await image.inventory(this.settings.repairPages, { checkActive: this.checkActive })
+      const result = await image.targetInventory(this.settings.repairPages, { checkActive: this.checkActive })
       return { ...result, pageSize: image.pageSize, autoVacuum: image.autoVacuum }
     } catch (err) {
       this.checkActive()
@@ -305,10 +305,11 @@ class RepairTarget {
     }
     for (const writer of db1Writers) { writer.finish() }
     const groupCount = utilr.hashCount(db2.hashes)
-    const oldCount = full ? 0 : utilr.hashCount(inventory.hashes)
+    const oldCount = full ? 0 : inventory.hashes.length
     const groups = []
     for (let index = 0; index < groupCount; index++) {
-      if (full || index >= oldCount || !utilr.hashEqualsAt(inventory.hashes, db2.hashes, index)) {
+      const localHash = index < oldCount ? inventory.hashes[index] : null
+      if (full || localHash === null || !utilr.hashSlice(db2.hashes, index).equals(localHash)) {
         groups.push(index)
       }
     }

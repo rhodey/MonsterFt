@@ -396,6 +396,66 @@ impl RepairImage {
             hashes,
         })
     }
+
+    pub async fn target_inventory(
+        &self,
+        group_pages: u32,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<TargetInventory> {
+        if !(1..=MAX_PAGE).contains(&group_pages) {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "repair group size is illegal",
+            ));
+        }
+        self.prepare(check).await?;
+        target_inventory_with(self.info.page_count, group_pages, check, |pgno| {
+            self.page(pgno)
+        })
+        .await
+    }
+}
+
+async fn target_inventory_with<F>(
+    page_count: u32,
+    group_pages: u32,
+    check: &dyn Fn() -> Result<()>,
+    mut read_page: F,
+) -> Result<TargetInventory>
+where
+    F: FnMut(u32) -> Result<RepairPage>,
+{
+    let mut hashes = Vec::new();
+    let mut start = 1;
+    while start <= page_count {
+        let count = group_pages.min(page_count - start + 1);
+        let mut digest = create_repair_group_digest(start, count);
+        let mut bad = false;
+        for pgno in start..start + count {
+            check()?;
+            match read_page(pgno) {
+                Ok(page) => digest.update(&page)?,
+                Err(err) if err.is_corruption() => {
+                    bad = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        hashes.push(if bad { None } else { Some(digest.digest()?) });
+        start += count;
+        if start <= page_count {
+            yield_work(check).await?;
+        }
+    }
+    check()?;
+    Ok(TargetInventory { page_count, hashes })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetInventory {
+    pub page_count: u32,
+    pub hashes: Vec<Option<Hash>>,
 }
 
 fn read_page(db: &Connection, schema: &str, pgno: u32, size: u32) -> Result<Vec<u8>> {
@@ -925,4 +985,71 @@ pub async fn finalize_repair_with_election(
     }
     check()?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn target_inventory_isolates_corrupt_group_and_propagates_non_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA page_size=4096; PRAGMA auto_vacuum=0; PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL; BEGIN IMMEDIATE;",
+        )
+        .unwrap();
+        storage::create_apply(&db, &[1; 16]).unwrap();
+        db.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY, value BLOB NOT NULL) STRICT;")
+            .unwrap();
+        {
+            let mut stmt = db.prepare("INSERT INTO items VALUES(?,?)").unwrap();
+            for i in 0..40i64 {
+                stmt.execute(params![i, vec![i as u8; 2500]]).unwrap();
+            }
+        }
+        db.execute_batch("COMMIT;").unwrap();
+        drop(db);
+
+        let image = RepairImage::pin(&path, true).unwrap();
+        let check = || Ok(());
+        let strict = image.inventory(4, &check).await.unwrap();
+        assert!(strict.hashes.len() >= 3);
+
+        // Inject SQLITE_IOERR (10) on page 5 (first page of group 1).
+        let partial = target_inventory_with(strict.page_count, 4, &check, |pgno| {
+            if pgno == 5 {
+                let mut err = Error::new(Code::SqliteError, "injected EIO");
+                err.sql_code = Some(10);
+                return Err(err);
+            }
+            image.page(pgno)
+        })
+        .await
+        .unwrap();
+        assert_eq!(partial.page_count, strict.page_count);
+        assert_eq!(partial.hashes.len(), strict.hashes.len());
+        for (i, expected) in strict.hashes.iter().enumerate() {
+            if i == 1 {
+                assert_eq!(partial.hashes[i], None);
+            } else {
+                assert_eq!(partial.hashes[i], Some(*expected));
+            }
+        }
+
+        // Non-corruption SQLITE_BUSY (5) must abort and propagate.
+        let err = target_inventory_with(strict.page_count, 4, &check, |pgno| {
+            if pgno == 5 {
+                let mut err = Error::new(Code::SqliteError, "injected busy");
+                err.sql_code = Some(5);
+                return Err(err);
+            }
+            image.page(pgno)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.sql_code, Some(5));
+    }
 }

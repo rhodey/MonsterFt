@@ -185,6 +185,37 @@ function readRepairImage(db, kind='db2', schema='main') {
       active(options)
       return { pageCount, hashes }
     },
+    async targetInventory(groupPages, options={}) {
+      if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
+        throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
+      }
+      await image.prepare(options)
+      const groupCount = Math.ceil(pageCount / groupPages)
+      const hashes = new Array(groupCount)
+      let groupIndex = 0
+      for (let start = 1; start <= pageCount; start += groupPages) {
+        const count = Math.min(groupPages, pageCount - start + 1)
+        const digest = createRepairGroupDigest(start, count)
+        let bad = false
+        for (let offset = 0; offset < count; offset++) {
+          active(options)
+          try {
+            digest.update(image.page(start + offset))
+          } catch (err) {
+            if (Err.isCorruptionError(Err.wrapError(err))) {
+              bad = true
+              break
+            }
+            throw err
+          }
+        }
+        hashes[groupIndex] = bad ? null : digest.digest()
+        groupIndex++
+        if (start + count <= pageCount) { await yieldWork(options) }
+      }
+      active(options)
+      return { pageCount, hashes }
+    },
   }
   return image
 }

@@ -298,7 +298,7 @@ impl RepairTarget {
         let result = async {
             let image = image?;
             let inventory = image
-                .inventory(settings.repair_pages, &|| self.check())
+                .target_inventory(settings.repair_pages, &|| self.check())
                 .await?;
             Ok::<_, Error>(LocalInventory {
                 info: image.info(),
@@ -614,7 +614,9 @@ impl RepairTarget {
                 .hashes
                 .iter()
                 .enumerate()
-                .filter_map(|(i, hash)| (old.hashes.get(i) != Some(hash)).then_some(i as u32))
+                .filter_map(|(i, hash)| {
+                    (old.hashes.get(i).and_then(Option::as_ref) != Some(hash)).then_some(i as u32)
+                })
                 .collect()
         };
         for group in groups {
@@ -694,7 +696,7 @@ impl RepairTarget {
 
 struct LocalInventory {
     info: ImageInfo,
-    hashes: Vec<[u8; 16]>,
+    hashes: Vec<Option<[u8; 16]>>,
 }
 
 #[derive(Deserialize)]

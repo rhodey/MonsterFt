@@ -450,7 +450,10 @@ impl Engine {
                 local.blocked = false;
                 if let Some(error) = reply.error {
                     if error.is_corruption() {
-                        return Err(error);
+                        if local.session.leader != self.id {
+                            self.local_repair_failed(ctx, error.clone(), false)?;
+                        }
+                        return self.fence_db2_corruption(ctx, error);
                     }
                     self.local_repair_failed(ctx, error, false)?;
                     return self.apply_ready(ctx);
@@ -494,7 +497,10 @@ impl Engine {
                 local.inventory_cid = None;
                 if let Some(error) = reply.error {
                     if error.is_corruption() {
-                        return Err(error);
+                        if local.session.leader != self.id {
+                            self.local_repair_failed(ctx, error.clone(), false)?;
+                        }
+                        return self.fence_db2_corruption(ctx, error);
                     }
                     return self.local_repair_failed(ctx, error, false);
                 }
@@ -537,7 +543,11 @@ impl Engine {
                 if let Some(error) = reply.error.as_ref()
                     && error.is_corruption()
                 {
-                    return Err(error.clone());
+                    let error = error.clone();
+                    if let ReadAction::Direct { to, cid } = read.action {
+                        self.rpc_error(ctx, to, cid, error.clone(), None);
+                    }
+                    return self.fence_db2_corruption(ctx, error);
                 }
                 match read.action {
                     ReadAction::Direct { to, cid } => {

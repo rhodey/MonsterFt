@@ -1,5 +1,6 @@
 import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
+import fs from 'node:fs'
 import { protocol, messages, append, record, cmd } from './fixtures/protocol.js'
 import { pack } from 'msgpackr'
 import { Gate } from '../src/gate.js'
@@ -1003,5 +1004,97 @@ test('followers do not pin DB1, auto-release DB2 on repairTimeout, and apply (te
     f.rpc({ type: 'repair_release', cid: 100n, session: higherSession }, 'a')
     t.equal(f.proc.engine.localRepair?.session.seq, 5n, 'stale lower-seq repair_release leaves newer localRepair active')
   } finally { f.close() }
+  t.end()
+})
+
+test('donor DB2 corruption during pin/inventory/read fences REPAIR_OUTSIDE without DB1 corrupt hints', (t) => {
+  const corruptWire = () => ({ message: 'database disk image is malformed', code: Err.SQLITE_ERROR, sqlCode: 11 })
+
+  // 1. Leader pin corruption fences REPAIR_OUTSIDE and steps down without writing .corrupt hint.
+  const f1 = fixture()
+  try {
+    for (const from of f1.nodes.slice(1, -1)) {
+      const state = f1.proc.engine.replication.get(from)
+      if (state.cid !== null) { f1.rpc({ type: 'ack', term: 1n, cid: state.cid, seq: 0n }, from) }
+    }
+    const proposed = f1.rpcRepair('repair_request', {
+      term: f1.proc.engine.term, attempt: attemptId('pin-corrupt'), repairPages: 2,
+    })
+    let committed
+    for (const from of f1.nodes.slice(1, f1.proc.engine.quorum)) {
+      const msg = page(proposed, from)
+      committed = f1.rpc({ type: 'ack', term: msg.term, cid: msg.cid, seq: msg.seqP + 1n }, from)
+    }
+    const pin = envelope(committed, 'repair_db2_pin', 'apply')
+    const session = pin.session
+    const out = f1.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'err', cid: pin.cid, session, error: corruptWire(),
+    }) })
+    t.equal(messages(out, 'fence', 'gate')[0]?.code, Err.REPAIR_OUTSIDE, 'leader emits REPAIR_OUTSIDE fence')
+    t.equal(f1.proc.engine.repairState, Err.REPAIR_OUTSIDE)
+    t.equal(f1.proc.engine.fatalError?.code, Err.REPAIR_OUTSIDE)
+    t.equal(f1.proc.engine.fatalError?.sqlCode, 11)
+    t.equal(f1.proc.engine.state, 'follower', 'leader steps down')
+    for (const proc of f1.procs) {
+      t.equal(proc.store.load().repair_state, BigInt(Err.REPAIR_OUTSIDE))
+      t.notOk(fs.existsSync(`${proc.store.paths[proc.role]}.corrupt`), `${proc.role}: no bogus DB1 .corrupt hint`)
+    }
+  } finally { f1.close() }
+
+  // 2. Follower inventory corruption reports failure to leader AND fences REPAIR_OUTSIDE.
+  const f2 = fixture()
+  const d2 = protocol({ repairPages: 2 }, f2.nodes, 'd').setup()
+  try {
+    const proposed = f2.begin()
+    const session = f2.getSession()
+    const committed = d2.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
+    const pin = envelope(committed, 'repair_db2_pin', 'apply')
+    const image = f2.report()
+    const pinned = d2.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: pin.cid, session,
+      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+    }) })
+    const inv = envelope(pinned, 'repair_db2_inventory', 'apply')
+    const out = d2.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result', reply: { cid: inv.cid, session, error: corruptWire() },
+    }) })
+    t.ok(envelope(out, 'repair_report', 'a')?.error, 'follower reports inventory failure to leader')
+    t.equal(messages(out, 'fence', 'gate')[0]?.code, Err.REPAIR_OUTSIDE, 'follower emits REPAIR_OUTSIDE fence')
+    for (const proc of d2.procs) {
+      t.equal(proc.store.load().repair_state, BigInt(Err.REPAIR_OUTSIDE))
+      t.notOk(fs.existsSync(`${proc.store.paths[proc.role]}.corrupt`), `${proc.role}: no bogus DB1 .corrupt hint`)
+    }
+  } finally { f2.close(); d2.close() }
+
+  // 3. Follower direct read corruption replies err to leader AND fences REPAIR_OUTSIDE.
+  const f3 = fixture()
+  const d3 = protocol({ repairPages: 2 }, f3.nodes, 'd').setup()
+  try {
+    const proposed = f3.begin()
+    const session = f3.getSession()
+    const committed = d3.rpc({ ...page(proposed, 'd'), commitSeq: session.seq }, 'a')
+    const pin = envelope(committed, 'repair_db2_pin', 'apply')
+    const image = f3.report()
+    const pinned = d3.input('repair_db2_pin_result', { frame: wire.encodeFrame({
+      type: 'ack', cid: pin.cid, session,
+      receipt: image.receipt, pageSize: image.pageSize, pageCount: image.pageCount, autoVacuum: image.autoVacuum,
+    }) })
+    const inv = envelope(pinned, 'repair_db2_inventory', 'apply')
+    d3.input('repair_db2_inventory_result', { frame: wire.encodeFrame({
+      type: 'repair_db2_inventory_result',
+      reply: { cid: inv.cid, session, result: { pageCount: image.pageCount, hashes: image.hashes } },
+    }) })
+    const fetched = d3.rpc({ type: 'repair_fetch', cid: 77n, session, group: 0 }, 'a')
+    const readReq = envelope(fetched, 'repair_db2_read', 'apply')
+    const out = d3.input('repair_db2_read_result', { frame: wire.encodeFrame({
+      type: 'err', cid: readReq.cid, session, error: corruptWire(),
+    }) })
+    t.equal(envelope(out, 'err', 'a')?.cid, 77n, 'follower replies err to leader repair_fetch')
+    t.equal(messages(out, 'fence', 'gate')[0]?.code, Err.REPAIR_OUTSIDE, 'follower emits REPAIR_OUTSIDE fence')
+    for (const proc of d3.procs) {
+      t.equal(proc.store.load().repair_state, BigInt(Err.REPAIR_OUTSIDE))
+      t.notOk(fs.existsSync(`${proc.store.paths[proc.role]}.corrupt`), `${proc.role}: no bogus DB1 .corrupt hint`)
+    }
+  } finally { f3.close(); d3.close() }
   t.end()
 })

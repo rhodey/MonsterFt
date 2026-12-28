@@ -486,3 +486,55 @@ test('readPreservedElection safely merges 2-Proc elections and finalizeRepair re
   } finally { f.close() }
   t.end()
 })
+
+test('targetInventory isolates single-group read corruption while strict inventory fails', async (t) => {
+  const f = fixture()
+  try {
+    f.seed('target', { rows: 40 })
+    const image = f.pin('target')
+    const strict = await image.inventory(4)
+    const groupCount = strict.hashes.byteLength / 16
+    t.ok(groupCount >= 3, 'fixture spans multiple groups')
+
+    const realPage = image.page
+    const badPgno = 5 // first page of group 1 (pages 5..8)
+    image.page = (pgno) => {
+      if (pgno === badPgno) {
+        throw new Err.ErrorWithCode('injected EIO', Err.SQLITE_ERROR, 10)
+      }
+      return realPage(pgno)
+    }
+
+    await image.inventory(4).then(
+      () => t.fail('strict inventory must reject unreadable page'),
+      (err) => t.equal(err.sqlCode, 10, 'strict inventory throws corruption error'),
+    )
+    const lenient = await image.targetInventory(4)
+    t.equal(lenient.pageCount, strict.pageCount)
+    t.equal(lenient.hashes.length, groupCount)
+    for (let i = 0; i < groupCount; i++) {
+      if (i === 1) {
+        t.equal(lenient.hashes[i], null, 'unreadable group marked null')
+      } else {
+        t.deepEqual(
+          lenient.hashes[i],
+          strict.hashes.subarray(i * 16, (i + 1) * 16),
+          `group ${i} hash matches strict inventory`,
+        )
+      }
+    }
+
+    // Non-corruption errors still abort targetInventory.
+    image.page = (pgno) => {
+      if (pgno === badPgno) {
+        throw new Err.ErrorWithCode('non-corruption busy', Err.SQLITE_ERROR, 5)
+      }
+      return realPage(pgno)
+    }
+    await image.targetInventory(4).then(
+      () => t.fail('targetInventory must rethrow non-corruption error'),
+      (err) => t.equal(err.sqlCode, 5, 'non-corruption error propagated'),
+    )
+  } finally { f.close() }
+  t.end()
+})

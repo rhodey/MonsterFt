@@ -131,6 +131,28 @@ impl Engine {
         self.fatal(ctx, self.repair_error(None));
         Ok(())
     }
+    pub(crate) fn fence_db2_corruption(
+        &mut self,
+        ctx: &mut Context<'_>,
+        error: Error,
+    ) -> Result<()> {
+        if let Some(mut command) = self.pending_command.take() {
+            self.rollback_apply(ctx, &mut command);
+            self.pending_command = Some(command);
+        }
+        ctx.store
+            .update_meta(|row| {
+                row.repair_state = REPAIR_OUTSIDE;
+                Ok(())
+            })
+            .map_err(|e| e.context("DB1 write repair "))?;
+        self.repair_state = REPAIR_OUTSIDE;
+        if self.state == State::Leader {
+            self.follower(ctx, None, true)?;
+        }
+        self.fatal(ctx, error.with_code(Code::RepairOutside));
+        Ok(())
+    }
     fn finish_drain(&mut self, ctx: &mut Context<'_>) -> bool {
         if !self.draining
             || self.pending_apply.is_some()

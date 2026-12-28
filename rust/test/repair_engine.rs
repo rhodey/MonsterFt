@@ -1333,9 +1333,16 @@ fn follower_auto_releases_db2_on_repair_timeout_and_enforces_seq_watermark() {
 }
 
 #[test]
-fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
+fn donor_self_read_corruption_fences_donor_with_repair_outside() {
     use monsterft::local::Input;
-    use monsterft::repair::types::RepairInput;
+    use monsterft::repair::pages::Inventory;
+    use monsterft::repair::types::{PinInfo, RepairInput};
+    use monsterft::storage;
+
+    let fence_code = |out: &Outputs| -> Option<Code> {
+        let fence = named(out, "gate", "fence").into_iter().next()?;
+        rmpv::ext::from_value::<Code>(rpc::field(&fence, "code")?.clone()).ok()
+    };
 
     // 1. Non-corruption SqliteError (no corruption sql_code) aborts only the target's repair; donor stays healthy.
     let mut f = leader();
@@ -1359,22 +1366,154 @@ fn donor_self_read_corruption_promotes_donor_to_repair_corrupt() {
         "non-corruption donor read failure aborts repair without killing donor"
     );
 
-    // 2. Corruption-class SqliteError (SQLITE_CORRUPT=11) promotes donor itself to RepairCorrupt.
+    // 2. Leader pin corruption-class SqliteError (SQLITE_CORRUPT=11) fences REPAIR_OUTSIDE without DB1 .corrupt hints.
     let mut f2 = leader();
     let (session2, pin_msg2) = boundary(&mut f2);
     let pin_cid2 = rpc::field(&pin_msg2, "cid").unwrap().as_u64().unwrap();
     let mut corrupt = Error::new(Code::SqliteError, "database disk image is malformed");
     corrupt.sql_code = Some(11);
-    assert!(
-        f2.try_input(Input::Repair(RepairInput::RepairDb2PinResult {
-            frame: repair_err_frame(pin_cid2, &session2, &corrupt),
-        }))
-        .is_none()
-    );
+    let out2 = f2.input(Input::Repair(RepairInput::RepairDb2PinResult {
+        frame: repair_err_frame(pin_cid2, &session2, &corrupt),
+    }));
+    assert_eq!(fence_code(&out2), Some(Code::RepairOutside));
     for proc in &f2.procs {
-        assert!(proc.is_stopped());
-        let err = proc.fatal_error().unwrap();
-        assert_eq!(err.code, Some(Code::RepairCorrupt));
-        assert_eq!(err.sql_code, Some(11));
+        assert!(
+            !proc.is_stopped(),
+            "fenced Proc stays alive for Gate cleanup"
+        );
+        assert_eq!(
+            storage::read_meta(proc.store.db().unwrap())
+                .unwrap()
+                .repair_state,
+            storage::REPAIR_OUTSIDE
+        );
+        assert!(
+            !storage::corrupt_hint_path(proc.store.paths.proc(proc.role)).exists(),
+            "DB2 corruption must not write bogus DB1 .corrupt hint"
+        );
+    }
+
+    // 3. Follower inventory corruption reports failure to leader AND fences REPAIR_OUTSIDE.
+    let make_begin = |attempt: &str| LogEntry {
+        term: 1,
+        entry: wire::encode_payload(&Entry::RepairBegin {
+            session: RepairSession {
+                target: "c".into(),
+                attempt: cid(attempt),
+                leader: "b".into(),
+                term: 1,
+                seq: None,
+                hash: None,
+            },
+            repair_pages: 4,
+        })
+        .unwrap(),
+    };
+    let mut f3 = Protocol::new(options());
+    f3.setup();
+    let r3 = f3.rpc(
+        "b",
+        append(1, 0, 1, 1, Some(vec![make_begin("inv-corrupt")])),
+    );
+    let pin3 = named(&r3, "apply", "repair_db2_pin").remove(0);
+    let session3: RepairSession =
+        rmpv::ext::from_value(rpc::field(&pin3, "session").unwrap().clone()).unwrap();
+    let pin_cid3 = rpc::field(&pin3, "cid").unwrap().as_u64().unwrap();
+    let info3 = PinInfo {
+        info: monsterft::repair::pages::ImageInfo {
+            page_count: 8,
+            page_size: 4096,
+            auto_vacuum: 0,
+        },
+        receipt: f3.receipt(),
+    };
+    let pinned3 = f3.input(Input::Repair(RepairInput::RepairDb2PinResult {
+        frame: repair_ack_frame(pin_cid3, &session3, &info3),
+    }));
+    let inv3 = named(&pinned3, "apply", "repair_db2_inventory").remove(0);
+    let inv_cid3 = rpc::field(&inv3, "cid").unwrap().as_u64().unwrap();
+    let out3 = f3.input(Input::Repair(RepairInput::RepairDb2InventoryResult {
+        frame: inventory_result_frame(RepairResult {
+            cid: inv_cid3,
+            session: session3.clone(),
+            result: None,
+            error: Some(corrupt.clone()),
+        }),
+    }));
+    assert_eq!(named(&out3, "b", "repair_report").len(), 1);
+    assert_eq!(fence_code(&out3), Some(Code::RepairOutside));
+    for proc in &f3.procs {
+        assert!(!proc.is_stopped());
+        assert_eq!(
+            storage::read_meta(proc.store.db().unwrap())
+                .unwrap()
+                .repair_state,
+            storage::REPAIR_OUTSIDE
+        );
+        assert!(!storage::corrupt_hint_path(proc.store.paths.proc(proc.role)).exists());
+    }
+
+    // 4. Follower direct repair_fetch read corruption replies err to leader AND fences REPAIR_OUTSIDE.
+    let mut f4 = Protocol::new(options());
+    f4.setup();
+    let r4 = f4.rpc(
+        "b",
+        append(1, 0, 1, 1, Some(vec![make_begin("read-corrupt")])),
+    );
+    let pin4 = named(&r4, "apply", "repair_db2_pin").remove(0);
+    let session4: RepairSession =
+        rmpv::ext::from_value(rpc::field(&pin4, "session").unwrap().clone()).unwrap();
+    let pin_cid4 = rpc::field(&pin4, "cid").unwrap().as_u64().unwrap();
+    let info4 = PinInfo {
+        info: monsterft::repair::pages::ImageInfo {
+            page_count: 8,
+            page_size: 4096,
+            auto_vacuum: 0,
+        },
+        receipt: f4.receipt(),
+    };
+    let pinned4 = f4.input(Input::Repair(RepairInput::RepairDb2PinResult {
+        frame: repair_ack_frame(pin_cid4, &session4, &info4),
+    }));
+    let inv4 = named(&pinned4, "apply", "repair_db2_inventory").remove(0);
+    let inv_cid4 = rpc::field(&inv4, "cid").unwrap().as_u64().unwrap();
+    let inv_res4 = Inventory {
+        page_count: 8,
+        hashes: vec![[1; 16], [2; 16]],
+    };
+    f4.input(Input::Repair(RepairInput::RepairDb2InventoryResult {
+        frame: inventory_result_frame(RepairResult {
+            cid: inv_cid4,
+            session: session4.clone(),
+            result: Some(wire::decode_payload(&wire::encode_payload(&inv_res4).unwrap()).unwrap()),
+            error: None,
+        }),
+    }));
+    let fetch_cid4 = rcid("fetch-4");
+    let fetch_out4 = send(
+        &mut f4,
+        "b",
+        RepairMessage::RepairFetch {
+            cid: fetch_cid4,
+            session: session4.clone(),
+            group: 0,
+        },
+    );
+    let read_req4 = named(&fetch_out4, "apply", "repair_db2_read").remove(0);
+    let read_cid4 = rpc::field(&read_req4, "cid").unwrap().as_u64().unwrap();
+    let out4 = f4.input(Input::Repair(RepairInput::RepairDb2ReadResult {
+        frame: repair_err_frame(read_cid4, &session4, &corrupt),
+    }));
+    assert_eq!(named(&out4, "b", "err").len(), 1);
+    assert_eq!(fence_code(&out4), Some(Code::RepairOutside));
+    for proc in &f4.procs {
+        assert!(!proc.is_stopped());
+        assert_eq!(
+            storage::read_meta(proc.store.db().unwrap())
+                .unwrap()
+                .repair_state,
+            storage::REPAIR_OUTSIDE
+        );
+        assert!(!storage::corrupt_hint_path(proc.store.paths.proc(proc.role)).exists());
     }
 }
