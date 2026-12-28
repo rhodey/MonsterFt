@@ -6,7 +6,7 @@
 >   - **Common-mode Linux kernel + CPU uncore/L3/memory-controller (`IMC`) faults in scope:** **`<= 1e-8` / cluster-year (`1 in 100 Million`)** across 5-, 7-, and 3-node clusters (see §3.1 for the residual leader cut-set).
 >   - **Independent-component faults only:** **`< 5e-15` / cluster-year** (`> 14 nines`; `< 1e-15` / server-year).
 > - **Data Durability (No Unrecoverable Quorum Loss):**
->   - **5-Node Cluster (Recommended):** Clears **`1 in 100 Million` cluster-years** on unmirrored single NVMe drives across both transient faults (**`1 in 405B–25.5B`**) and whole-server annualized failure rate (**`AFR`**: **`1 in 1.8B–194M`** at `6–12 hr` swaps; **`1 in 145M`** at `24 hr`, `2%` `AFR`).
+>   - **5-Node Cluster (Recommended):** Clears **`1 in 100 Million` cluster-years** on unmirrored single NVMe drives across both transient faults (**`1 in 222B–25.5B`**) and whole-server annualized failure rate (**`AFR`**: **`1 in 1.8B–194M`** at `6–12 hr` swaps; **`1 in 145M`** at `24 hr`, `2%` `AFR`).
 >   - **7-Node Cluster:** Clears **`1 in 100 Billion` cluster-years** across transient faults (**`1 in 75.3Q–675T`**) and `2%` whole-server AFR (**`1 in 9.4T–190B`** at `6–24 hr` swaps).
 >   - **3-Node Cluster (Minimal):** Fails closed cleanly (`REPAIR_NO_QUORUM`) on simultaneous loss (`1 in 1.0M` transient).
 > - **Operational Availability:** Follower faults, restarts, and online repairs do not pause writes; leader elections (`~1.5 s`) and network/ops govern uptime (typically 4–5 nines).
@@ -21,7 +21,7 @@ Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `
 | :--- | :--- | :--- | :--- |
 | **Integrity: SDC** *(with kernel + uncore/L3/IMC)* | **`<= 1e-8`** *(1 in 100M)* | **`<= 1e-8`** *(1 in 100M)* | **`<= 1e-8`** *(1 in 100M)* |
 | **Integrity: SDC** *(independent components only)* | **`< 5e-15`** *(> 14 nines)* | **`< 7e-15`** *(> 14 nines)* | **`< 3e-15`** *(> 14 nines)* |
-| **Durability — Transient Soft Errors & Disk Bit-Rot** *(90% partial / 10% full; silent/cached → 100% uncached disk/DRAM read errors, `UECC`/`DUE`)* | **`1 in 405B–25.5B`** | **`1 in 75.3Q–675T`** | `1 in 1.0M` |
+| **Durability — Transient Soft Errors & Disk Bit-Rot** *(90% partial / 10% full; silent/cached → 100% uncached disk/DRAM read errors, `UECC`/`DUE`)* | **`1 in 222B–25.5B`** | **`1 in 75.3Q–675T`** | `1 in 1.0M` |
 | **Durability — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1 NVMe, `6 / 24 hr`)* | **`1 in 30.0B–19.3B`** (`6h`) / **`4.2B–2.2B`** (`24h`) | **`1 in 778T–335T`** (`6h`) / **`27.3T–9.6T`** (`24h`) | `1 in 867K–364K` |
 | **Durability — Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`, `6 / 24 hr`)* | **`1 in 8.1B–2.9B`** (`6h`) / **`846M–251M`** (`24h`) | **`1 in 94.2T–19.2T`** (`6h`) / **`2.4T–409B`** (`24h`) | `1 in 510K–110K` |
 | **Durability — Whole-Server AFR** *(`2%–3%/yr`, `6 / 12 / 24 hr` serial)* | **`1 in 1.8B–688M`** (`6h`) / **`529M–194M`** (`12h`) / **`145M–52M`** (`24h`) | **`1 in 9.4T–2.4T`** (`6h`) / **`1.4T–337B`** (`12h`) / **`190B–45B`** (`24h`) | `1 in 247K–42.5K` |
@@ -95,22 +95,16 @@ Exact `CTMC` over $(l, r, \phi)$ ($l$ latent-fault nodes, $r$ repairing nodes, r
 
 | Scenario (Rust, 90% DRAM / 95% Disk Lat.) | Repair Mix & Duration | **5-Node: Full HW** *(silent/cached)* | **5-Node: Full HW** *(100% UECC/DUE)* | **5-Node: DRAM-Only** *(silent → DUE)* | **3-Node: Full HW** |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **100 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s) | `90% partial (5m), 10% full (20m)` | **`2.47e-12`** *(1 in 405B)* | `3.73e-11` *(1 in 26.8B)* | **`2.86e-13`–`4.31e-12`** *(3.5T–232B)* | `9.59e-07` *(1 in 1.0M)* |
-| **100 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s) | `90% partial (5m), 10% full (30m)` | **`2.92e-12`** *(1 in 342B)* | `3.78e-11` *(1 in 26.5B)* | **`3.39e-13`–`4.36e-12`** *(3.0T–229B)* | `9.64e-07` *(1 in 1.0M)* |
 | **100 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s) | `90% partial (5m), 10% full (60m)` | **`4.51e-12`** *(1 in 222B)* | `3.92e-11` *(1 in 25.5B)* | **`5.23e-13`–`4.52e-12`** *(1.9T–221B)* | `9.78e-07` *(1 in 1.0M)* |
 | **100 GiB / 2× Scrub** (`4_096p / 2s`, 8.0 MiB/s) | `90% partial (5m), 10% full (20m)` | **`1.29e-12`** *(1 in 774B)* | **`9.96e-12`** *(1 in 100.4B)* | **`1.50e-13`–`1.15e-12`** *(6.7T–869B)* | `4.95e-07` *(1 in 2.0M)* |
-| **100 GiB / All partial** (`4_096p / 4s`) | `100% partial (5m)` | **`1.86e-12`** *(1 in 539B)* | `3.68e-11` *(1 in 27.2B)* | **`2.15e-13`–`4.25e-12`** *(4.7T–236B)* | `9.52e-07` *(1 in 1.1M)* |
-| **100 GiB / All full** (`4_096p / 4s`) | `100% full (20m)` | **`7.99e-12`** *(1 in 125B)* | `4.25e-11` *(1 in 23.5B)* | **`9.25e-13`–`4.91e-12`** *(1.1T–204B)* | `1.02e-06` *(1 in 980K)* |
-| **100 GiB / All full** (`4_096p / 4s`) | `100% full (30m)` | `1.25e-11` *(1 in 80B)* | `4.65e-11` *(1 in 21.5B)* | **`1.45e-12`–`5.38e-12`** *(689B–186B)* | `1.07e-06` *(1 in 935K)* |
-| **100 GiB / All full** (`4_096p / 4s`) | `100% full (60m)` | `2.84e-11` *(1 in 35.2B)* | `6.06e-11` *(1 in 16.5B)* | **`3.29e-12`–`7.01e-12`** *(304B–143B)* | `1.22e-06` *(1 in 820K)* |
-| **10 GiB / Low-I/O** (`2_048p / 10s`, 0.8 MiB/s) | `60 s` partial | **`1.82e-13`** *(1 in 5.5T)* | **`8.87e-12`** *(1 in 113B)* | **`2.11e-14`–`1.02e-12`** *(47.4T–976B)* | `4.67e-07` *(1 in 2.1M)* |
+| **100 GiB / Full-Rebuild Stress** (`4_096p / 4s`, 4.0 MiB/s) | `100% full (60m)` | `2.84e-11` *(1 in 35.2B)* | `6.06e-11` *(1 in 16.5B)* | **`3.29e-12`–`7.01e-12`** *(304B–143B)* | `1.22e-06` *(1 in 820K)* |
 | **10 GiB / Defaults** (`4_096p / 4s`, 4.0 MiB/s) | `60 s` partial | **`3.81e-14`** *(1 in 26.3T)* | **`3.87e-13`** *(1 in 2.6T)* | **`4.41e-15`–`4.47e-14`** *(227T–22.4T)* | `9.76e-08` *(1 in 10.2M)* |
 | **1 TiB / Daily** (`16_384p / 5s`, 12.8 MiB/s) | `60 min` partial | `7.66e-11` *(1 in 13.1B)* | `4.34e-10` *(1 in 2.3B)* | **`8.87e-12`–`5.02e-11`** *(113B–19.9B)* | `3.27e-06` *(1 in 306K)* |
 | **1 TiB / NVMe** (`16_384p / 1s`, 64.0 MiB/s) | `30 min` partial | **`8.95e-12`** *(1 in 112B)* | `2.38e-11` *(1 in 42.0B)* | **`1.04e-12`–`2.75e-12`** *(965B–363B)* | `7.65e-07` *(1 in 1.3M)* |
 
 - **7-node defaults (100 GiB, 90% partial / 10% full):** **`1.33e-17`–`9.77e-17`** (`1 in 75.3Q–10.2Q`) silent/cached and **`1.36e-15`–`1.48e-15`** (`1 in 736T–675T`) at 100% uncached `UECC`/`DUE` (`1 in 346T` at 100% 60m full rebuilds).
 - **Silent/cached vs. uncached `UECC`/`DUE`:** Donor `RepairDb2::inventory` reads through the OS page cache, isolating silent ordinary-page flips (and cached media faults) to 1 of $G$ groups. Uncached `EIO` / `DUE` aborts the donor snapshot to `REPAIR_CORRUPT`, losing that voter across all groups. A silent flip in a donor's clean OS page cache during inventory is outvoted on 5/7-node (retried/aborted on 3-node).
-- **Measured 100 GiB repair times:** `idle` partial `2.95 min`, `active-localized` (`~9,200 CMD/s`) `3.37 min` (modeled at `5 min`); `active-uniform` `8.1–19.7 min` (modeled at `20–30 min`); `idle-full` `11.2 min` (`206.7 MiB/s`, modeled at `20 min`); `active-uniform-full` `36.3 min` (`55.2 MiB/s`, modeled at `60 min`).
+- **Repair timing anchors & scaling ([rust/bench/repair/README.md](rust/bench/repair/README.md)):** On 3× AWS `i8g.2xlarge` (100 GiB `DB2`), measured repair times are `2.95–3.37 min` partial (`idle` / `active-localized`), `8.13 min` `active-uniform` partial, `11.2 min` `idle-full`, and `36.3 min` `active-uniform-full`. Partial repair is dominated by the `DB2` inventory scan, which scales roughly linearly with database size (`~60 s` at 10 GiB, `30–60 min` at 1 TiB). Dialing 10 GiB down to low-I/O (`2_048p / 10s`, `0.8 MiB/s`) still clears `1 in 5.5T` silent / `1 in 113B` `UECC`/`DUE`.
 
 #### B. Persistent Hardware Faults (Hardware Replacement Time `MTTR_HW`, Serial Replacement, 100 GiB Defaults)
 
