@@ -3,11 +3,11 @@
 > **5-Node, 7-Node & 3-Node Rust Verdict (100 GiB `DB2`, Library Defaults, 3-Physical-Core CPU Pinning):**
 > MonsterFt separates **Integrity (Safety)** and **Data Durability** from **Operational Availability**:
 > - **Integrity (No Silent Data Corruption):**
->   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`)** across 5-, 7-, and 3-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
+>   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`, est.)** across 5-, 7-, and 3-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
 >   - **Independent-component faults only:** **`< 5e-15` / cluster-year** (`> 14 nines`; `< 1e-15` / server-year).
 > - **Data Durability (No Unrecoverable Quorum Loss):**
->   - **5-Node Cluster (Recommended):** Clears **`1 in 100 Million` cluster-years** on unmirrored single NVMe drives across both transient faults (**`1 in 222B–25.5B`**) and whole-server annualized failure rate (**`AFR`**: **`1 in 1.6B–179M`** at `6–12 hr` swaps; **`1 in 127M`** at `24 hr`, `2%` `AFR`).
->   - **7-Node Cluster:** Clears **`1 in 100 Billion` cluster-years** across transient faults (**`1 in 75.3Q–675T`**) and `2%` whole-server AFR (**`1 in 8.0T–165B`** at `6–24 hr` swaps).
+>   - **5-Node Cluster (Recommended):** Clears **`1 in 100 Million` cluster-years** on unmirrored single NVMe drives across both transient faults (**`1 in 222B–25.5B`**) and whole-server annualized failure rate (**`AFR`**: **`1 in 1.3B–161M`** at `6–12 hr` swaps; **`1 in 119M`** at `24 hr`, `2%` `AFR`).
+>   - **7-Node Cluster:** Clears **`1 in 100 Billion` cluster-years** across transient faults (**`1 in 75.3Q–675T`**) and `2%` whole-server AFR (**`1 in 6.4T–155B`** at `6–24 hr` swaps).
 >   - **3-Node Cluster (Minimal):** Fails closed cleanly (`REPAIR_NO_QUORUM`) on simultaneous loss (`1 in 1.0M` transient).
 > - **Operational Availability:** Follower faults, restarts, and online repairs do not take the cluster offline (only a brief ms snapshot-pin pause during repair); leader elections (`~1.5 s`) and network/ops govern uptime (typically 4–5 nines).
 
@@ -19,12 +19,12 @@ Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `
 
 | Metric (100 GiB `DB2`, Full HW) | **5-Node Cluster (Recommended)** | **7-Node Cluster** | **3-Node Cluster** |
 | :--- | :--- | :--- | :--- |
-| **Integrity: SDC** *(random HW incl. uncore/L3/IMC & kernel-RAM)* | **`<= 1e-8`** *(1 in 100M)* | **`<= 1e-8`** *(1 in 100M)* | **`<= 1e-8`** *(1 in 100M)* |
+| **Integrity: SDC** *(random HW incl. uncore/L3/IMC & kernel-RAM)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* |
 | **Integrity: SDC** *(independent components only)* | **`< 5e-15`** *(> 14 nines)* | **`< 7e-15`** *(> 14 nines)* | **`< 3e-15`** *(> 14 nines)* |
 | **Durability — Transient Soft Errors & Disk Bit-Rot** *(90% partial / 10% full; silent/cached → 100% uncached disk/DRAM read errors, `UECC`/`DUE`)* | **`1 in 222B–25.5B`** | **`1 in 75.3Q–675T`** | `1 in 1.0M` |
-| **Durability — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1 NVMe, `6 / 24 hr`)* | **`1 in 12.7B–9.2B`** (`6h`) / **`3.1B–1.6B`** (`24h`) | **`1 in 220T–127T`** (`6h`) / **`19.4T–6.8T`** (`24h`) | `1 in 719K–278K` |
-| **Durability — Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`, `6 / 24 hr`)* | **`1 in 5.9B–2.4B`** (`6h`) / **`733M–213M`** (`24h`) | **`1 in 60.6T–15.2T`** (`6h`) / **`2.1T–347B`** (`24h`) | `1 in 478K–94.2K` |
-| **Durability — Whole-Server AFR** *(`2%–3%/yr`, `6 / 12 / 24 hr` serial)* | **`1 in 1.6B–649M`** (`6h`) / **`465M–179M`** (`12h`) / **`127M–46.8M`** (`24h`) | **`1 in 8.0T–2.2T`** (`6h`) / **`1.2T–311B`** (`12h`) / **`165B–40.7B`** (`24h`) | `1 in 230K–38.5K` |
+| **Durability — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1 NVMe, `6 / 24 hr`)* | **`1 in 11.1B–7.7B`** (`6h`) / **`2.8B–1.5B`** (`24h`) | **`1 in 191T–106T`** (`6h`) / **`17.9T–6.2T`** (`24h`) | `1 in 636K–258K` |
+| **Durability — Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`, `6 / 24 hr`)* | **`1 in 4.7B–1.9B`** (`6h`) / **`676M–198M`** (`24h`) | **`1 in 49.1T–12.0T`** (`6h`) / **`2.0T–323B`** (`24h`) | `1 in 400K–88.2K` |
+| **Durability — Whole-Server AFR** *(`2%–3%/yr`, `6 / 12 / 24 hr` serial)* | **`1 in 1.3B–534M`** (`6h`) / **`411M–161M`** (`12h`) / **`119M–44.4M`** (`24h`) | **`1 in 6.4T–1.8T`** (`6h`) / **`1.1T–280B`** (`12h`) / **`155B–38.6B`** (`24h`) | `1 in 190K–36.6K` |
 
 *5-node clears `1 in 100M` without RAID-1 for `6–12 hr` swaps (and `24 hr` at `2%` AFR). On a persistent CPU, DIMM, or chassis fault, 2-Proc DMR fails closed leaving the halted host's NVMe `DB2` intact; only an unmirrored whole-drive NVMe death destroys the local replica until replaced.*
 
@@ -68,7 +68,7 @@ Rates are per physical server-year (Linux Rust runtime, assuming independent hos
 - **Common-Mode Single-Host Random Hardware Faults (uncore/L3/IMC & kernel-RAM upsets):**
   - *Durability:* Equivalent to a single-host outage and already absorbed by §3.3B `Whole-Server AFR` (`2%–3%/yr`).
   - *Integrity:* With 3-core pinning, separate binary inodes, static `musl`, and separate heaps/`DB1`s, `ProcA` and `ProcB` share zero user-space DRAM or L3 lines; both independently verify raw end-to-end `XXH3-128` frames on `ClusterMessage` and `Apply*Result` (catching kernel `skb`, IPC, and `Gate` buffer flips). Input/output CRCs, `DB1` hash chaining, `DB2` scrub, and honest followers' `monster_outcome` voting reject any compromised follower or corrupted leader data/wire/disk payload.
-  - *Residual Size-1 cut-set:* A random uncore/L3/IMC or kernel-RAM upset (`~1e-5–1e-4`/yr machine-wide) on the **leader** can only escape if it strikes shared Linux kernel `.text` or kernel control structures without panicking/crashing, passes `XXH3-128`/msgpack/SQLite/hash-chain/Raft checks ($p_{\text{escape}} \ll 10^{-4}$, an architectural estimate rather than a formal kernel bound), and causes both `ProcA` and `ProcB` identically to fabricate an invalid quorum decision (e.g., forging `Entry::Sync` or advancing `commit_seq` prematurely) — yielding **`<= 1e-8` / cluster-year (`1 in 100M`)**. Systematic design bugs (Linux kernel software bugs, deterministic CPU microcode errata, SQLite/application/MonsterFt bugs) and Byzantine compromise are separated from random hardware failure rates (standard DO-178C / IEC 61508 practice; closing arbitrary leader compromise structurally requires BFT quorum proofs).
+  - *Residual Size-1 cut-set:* Detected ECC UCEs in kernel RAM trigger MCE kernel panics (fail-stop, absorbed by `Whole-Server AFR`); only a **silent/undetected** uncore/L3/IMC or Chipkill-escaping DRAM SDC (`~1e-5–1e-4`/yr machine-wide across all RAM/cache) on the **leader** can escape if it strikes shared Linux kernel `.text` or kernel control structures (not `skb`/IPC/page-cache buffers, which are protected by end-to-end `XXH3-128`, hash chains, and CRCs) without crashing, passes `XXH3-128`/msgpack/SQLite/hash-chain/Raft checks ($p_{\text{escape}} \ll 10^{-4}$, an architectural estimate rather than a formal kernel bound), and causes both `ProcA` and `ProcB` identically to fabricate an invalid quorum decision (e.g., forging `Entry::Sync` or advancing `commit_seq` prematurely) — yielding **`<= 1e-8` / cluster-year (`1 in 100M`, est.)**. Systematic design bugs (Linux kernel software bugs, deterministic CPU microcode errata, SQLite/application/MonsterFt bugs) and Byzantine compromise are separated from random hardware failure rates (standard DO-178C / IEC 61508 practice; closing arbitrary leader compromise structurally requires BFT quorum proofs).
 
 ### 3.2 Scrub Cycle Time $T_{\text{scrub}}$
 Scrubbing is purely time-driven (`scrub.interval`), resetting after each scrub `SYNC`:
@@ -109,19 +109,19 @@ Exact `CTMC` over $(l, r, \phi)$ ($l$ latent-fault nodes, $r$ repairing nodes, r
 
 | Persistent Hardware Profile *(serial swap)* | `MTTR_HW` | **5-Node Cluster** *(clus-yr)* | **7-Node Cluster** *(clus-yr)* | **3-Node Cluster** *(clus-yr)* |
 | :--- | :---: | :--- | :--- | :--- |
-| **Persistent CPU Core** *(`0.1%/yr`, RAID-1 NVMe)* | `6 / 12 / 24 hr` | **`1 in 21.3B`** / `18.0B` / `13.1B` | **`1 in 490T`** / **`389T`** / **`224T`** | `1 in 936K` / `864K` / `750K` |
-| **Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1)* | `6 hr` | `1 in 12.7B–9.2B` | **`1 in 220T–127T`** | `1 in 719K–608K` |
-| **Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1)* | `12 hr` | `1 in 7.2B–4.4B` | **`1 in 82.1T–35.6T`** | `1 in 558K–435K` |
-| **Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1)* | `24 hr` | `1 in 3.1B–1.6B` | **`1 in 19.4T–6.8T`** | `1 in 385K–278K` |
-| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `30 min` *(cloud)* | **`1 in 21.3B–18.5B`** | **`1 in 495T–415T`** | `1 in 917K–822K` |
-| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `6 hr` | `1 in 5.9B–2.4B` | **`1 in 60.6T–15.2T`** | `1 in 478K–293K` |
-| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `12 hr` | `1 in 2.3B–759M` | **`1 in 13.1T–2.5T`** | `1 in 314K–172K` |
-| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `24 hr` | `1 in 733M–213M` | **`1 in 2.1T–347B`** | `1 in 187K–94.2K` |
-| **Whole-Server AFR** *(`2%–3%/yr`)* | `6 hr` | `1 in 1.6B–649M` | **`1 in 8.0T–2.2T`** | `1 in 230K–137K` |
-| **Whole-Server AFR** *(`2%–3%/yr`)* | `12 hr` | `1 in 465M–179M` | **`1 in 1.2T–311B`** | `1 in 130K–74.1K` |
-| **Whole-Server AFR** *(`2%–3%/yr`)* | `24 hr` | `1 in 127M–46.8M` | **`1 in 165B`** (`2%`) / `40.7B` (`3%`) | `1 in 69.8K–38.5K` |
+| **Persistent CPU Core** *(`0.1%/yr`, RAID-1 NVMe)* | `6 / 12 / 24 hr` | **`1 in 20.4B`** / `17.3B` / `12.6B` | **`1 in 472T`** / **`373T`** / **`215T`** | `1 in 898K` / `832K` / `725K` |
+| **Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1)* | `6 hr` | `1 in 11.1B–7.7B` | **`1 in 191T–106T`** | `1 in 636K–522K` |
+| **Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1)* | `12 hr` | `1 in 6.4B–3.8B` | **`1 in 72.9T–31.1T`** | `1 in 507K–389K` |
+| **Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1)* | `24 hr` | `1 in 2.8B–1.5B` | **`1 in 17.9T–6.2T`** | `1 in 360K–258K` |
+| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `60 min` *(cloud, active)* | **`1 in 13.7B–9.1B`** | **`1 in 309T–185T`** | `1 in 629K–467K` |
+| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `6 hr` | `1 in 4.7B–1.9B` | **`1 in 49.1T–12.0T`** | `1 in 400K–242K` |
+| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `12 hr` | `1 in 2.0B–665M` | **`1 in 11.3T–2.2T`** | `1 in 279K–153K` |
+| **Unmirrored NVMe + CPU + DIMM** *(`0.9%–1.6%/yr`)* | `24 hr` | `1 in 676M–198M` | **`1 in 2.0T–323B`** | `1 in 173K–88.2K` |
+| **Whole-Server AFR** *(`2%–3%/yr`)* | `6 hr` | `1 in 1.3B–534M` | **`1 in 6.4T–1.8T`** | `1 in 190K–116K` |
+| **Whole-Server AFR** *(`2%–3%/yr`)* | `12 hr` | `1 in 411M–161M` | **`1 in 1.1T–280B`** | `1 in 116K–67.3K` |
+| **Whole-Server AFR** *(`2%–3%/yr`)* | `24 hr` | `1 in 119M–44.4M` | **`1 in 155B`** (`2%`) / `38.6B` (`3%`) | `1 in 65.6K–36.6K` |
 
-*Under bounded (deterministic) swaps instead of exponential, 5-node risk tightens `~2×` and 7-node `~6×`.*
+*Includes mandatory online donor-inventory scan on persistent-node recovery ($l + r + p \ge F + 1$ under 100% `UECC`/`DUE`). Under bounded (deterministic) swaps instead of exponential, 5-node risk tightens `~2×` and 7-node `~6×`.*
 
 **Local `DB1` durability:** Both `DB1` copies (`1a`, `1b`) are self-validating via `raft_log` hash chaining (`prev_hash`/`entry_hash`) and metadata `row_hash` with monotonic `rev`. A single damaged `DB1` heals locally from its verified sibling on restart (requiring $\ge 2$ simultaneous failures), while `Db1Scrubber` continuously sweeps `DB1` at the `DB2` scrub pace (`7.14 hr` full sweep on idle logs; under heavy load pruned rows live `< 35 min`) (with per-cycle `POSIX_FADV_DONTNEED` on Rust/Linux). If both `DB1`s remain valid yet disagree at the same `rev` (or `|revA - revB| > 1`), `Gate` fails closed into online repair.
 
