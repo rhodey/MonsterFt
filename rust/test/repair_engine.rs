@@ -1366,7 +1366,7 @@ fn donor_self_read_corruption_fences_donor_with_repair_outside() {
         "non-corruption donor read failure aborts repair without killing donor"
     );
 
-    // 2. Leader pin corruption-class SqliteError (SQLITE_CORRUPT=11) fences REPAIR_OUTSIDE without DB1 .corrupt hints.
+    // 2. Leader pin corruption-class SqliteError (SQLITE_CORRUPT=11) fences REPAIR_OUTSIDE.
     let mut f2 = leader();
     let (session2, pin_msg2) = boundary(&mut f2);
     let pin_cid2 = rpc::field(&pin_msg2, "cid").unwrap().as_u64().unwrap();
@@ -1386,10 +1386,6 @@ fn donor_self_read_corruption_fences_donor_with_repair_outside() {
                 .unwrap()
                 .repair_state,
             storage::REPAIR_OUTSIDE
-        );
-        assert!(
-            !storage::corrupt_hint_path(proc.store.paths.proc(proc.role)).exists(),
-            "DB2 corruption must not write bogus DB1 .corrupt hint"
         );
     }
 
@@ -1450,7 +1446,6 @@ fn donor_self_read_corruption_fences_donor_with_repair_outside() {
                 .repair_state,
             storage::REPAIR_OUTSIDE
         );
-        assert!(!storage::corrupt_hint_path(proc.store.paths.proc(proc.role)).exists());
     }
 
     // 4. Follower direct repair_fetch read corruption replies err to leader AND fences REPAIR_OUTSIDE.
@@ -1514,6 +1509,5 @@ fn donor_self_read_corruption_fences_donor_with_repair_outside() {
                 .repair_state,
             storage::REPAIR_OUTSIDE
         );
-        assert!(!storage::corrupt_hint_path(proc.store.paths.proc(proc.role)).exists());
     }
 }

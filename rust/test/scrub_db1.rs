@@ -656,7 +656,6 @@ async fn run_db1_scrub_e2e(corrupt_both: bool) {
         .await
         .unwrap();
         assert_eq!(before_repair_calls.get(), 0);
-        assert!(!storage::corrupt_hint_path(&a_paths.proc_b).exists());
         // Wait for healed node "a" and confirm normal commands still commit cleanly.
         let leader = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

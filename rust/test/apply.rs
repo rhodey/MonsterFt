@@ -368,6 +368,7 @@ async fn framed_owner_accepts_close_while_async_callback_waits() {
             StartupRequest::Open {
                 cid: rpc_id("open"),
                 first_ever: None,
+                verify_db1: None,
             },
             StartupRequest::Ready {
                 cid: rpc_id("ready"),
@@ -834,6 +835,7 @@ async fn startup_sqlite_busy_replies_with_sqlite_error_and_stopped_run_skips_que
         frame: wire::encode_frame(&StartupRequest::Open {
             cid: rpc_id("o"),
             first_ever: None,
+            verify_db1: None,
         })
         .unwrap(),
     })
@@ -1081,6 +1083,7 @@ async fn fatal_err_reply_and_db2_close_precede_error_listeners() {
         frame: wire::encode_frame(&StartupRequest::Open {
             cid: rpc_id("o"),
             first_ever: None,
+            verify_db1: None,
         })
         .unwrap(),
     })

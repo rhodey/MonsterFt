@@ -267,6 +267,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             StartupRequest::Open {
                 cid: 12,
                 first_ever: None,
+                verify_db1: None,
             },
             StartupRequest::Ready { cid: 13 },
         ] {

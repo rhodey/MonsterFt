@@ -1,5 +1,4 @@
 import { EventEmitter } from 'node:events'
-import fs from 'node:fs'
 import * as Err from './error.js'
 import { isCid } from './util.js'
 import * as utilm from './utilm.js'
@@ -121,7 +120,6 @@ class MonsterProc extends EventEmitter {
         }
         if (Err.isCorruptionError(wrapped)) {
           const repairErr = Err.wrapError(wrapped, Err.REPAIR_CORRUPT)
-          this._writeCorruptHint()
           this._sendBestEffort({ type: 'db1_scrub_error', error: wire.errorToWire(repairErr) })
           this._fatal(repairErr)
           return
@@ -147,17 +145,9 @@ class MonsterProc extends EventEmitter {
     }
   }
 
-  _writeCorruptHint() {
-    try { fs.writeFileSync(`${this.store.paths[this.role]}.corrupt`, '') } catch { }
-  }
-
   _fatal(err, reply = null) {
     if (this._stopped) { return }
     err = Err.wrapError(err)
-    if (this._startup === null &&
-        (Err.isCorruptionError(err) || err.code === Err.REPAIR_CORRUPT)) {
-      this._writeCorruptHint()
-    }
     this._fatalError = err
     try { this._close(err, reply) } catch { }
   }

@@ -117,6 +117,7 @@ class Gate extends EventEmitter {
     this._repairSettings = null
     this._repairReason = null
     this._localRepairCandidate = false
+    this._verifyDb1 = false
     this._repairTarget = null
     this._repairWork = null
     this._repairInstalled = null
@@ -141,6 +142,7 @@ class Gate extends EventEmitter {
   get repairNeeded() { return this._repairReason !== null }
 
   _clearFirstEver() { this._firstEver = false }
+  _setVerifyDb1() { this._verifyDb1 = true }
 
   async prepareAutoRepair() {
     if (!this.repairNeeded || this._repairSettings?.repairPages === 0 || !this._repairSettings) {
@@ -817,7 +819,11 @@ class Gate extends EventEmitter {
       // Opening inspects peer files; do not overlap those reads with fresh
       // schema creation or another owner's switch into WAL mode.
       for (const to of COMPONENTS) {
-        await this._request(to, { type: 'open', firstEver: this._firstEver }, this.startupTimeout)
+        await this._request(to, {
+          type: 'open',
+          firstEver: this._firstEver,
+          ...(to !== 'apply' && this._verifyDb1 ? { verifyDb1: true } : {}),
+        }, this.startupTimeout)
       }
       // New readers can contend while SQLite recovers the shared WAL index.
       const captured = []

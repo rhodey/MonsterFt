@@ -158,6 +158,7 @@ struct View {
     pending_corrupt_check: bool,
     before_repair: Option<BeforeRepair>,
     first_ever: bool,
+    verify_db1: bool,
 }
 enum Command {
     Open(Reply<()>),
@@ -238,6 +239,7 @@ impl Gate {
             pending_corrupt_check: false,
             before_repair: options.before_repair.clone(),
             first_ever,
+            verify_db1: false,
         }));
         let listeners = Listeners::default();
         let warnings = Listeners::default();
@@ -445,6 +447,9 @@ impl Gate {
     }
     pub(crate) fn clear_first_ever(&self) {
         self.view.borrow_mut().first_ever = false;
+    }
+    pub(crate) fn set_verify_db1(&self) {
+        self.view.borrow_mut().verify_db1 = true;
     }
     pub fn stop(&self) -> Result<()> {
         if self.is_stopped() {
@@ -1175,6 +1180,8 @@ impl GateRunner {
                 Stage::Open(_) => StartupRequest::Open {
                     cid,
                     first_ever: Some(self.view.borrow().first_ever),
+                    verify_db1: (component.is_proc() && self.view.borrow().verify_db1)
+                        .then_some(true),
                 },
                 Stage::Capture(_) => StartupRequest::Capture { cid },
                 Stage::Adopt => StartupRequest::Adopt { cid },

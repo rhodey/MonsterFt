@@ -11,6 +11,7 @@ const requestSchemas = {
   Proc: requestSchema.extend({
     type: z.enum(['open', 'capture', 'adopt', 'reconcile', 'close']),
     firstEver: z.boolean().optional(),
+    verifyDb1: z.boolean().optional(),
   }),
   Apply: requestSchema.extend({
     type: z.enum(['open', 'ready', 'close']),

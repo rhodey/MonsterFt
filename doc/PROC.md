@@ -82,8 +82,8 @@ no findings
 ## `onReceive`
 
 Handles Gate’s startup, runtime, and shutdown requests, and manages background
-`Db1Scrubber` lifecycle (writing a `.corrupt` hint and notifying Gate with
-`db1_scrub_error` on interior corruption so restart heals locally). Startup
+`Db1Scrubber` lifecycle (notifying Gate with `db1_scrub_error` on interior
+corruption so Supervisor retries with `verifyDb1`). Startup
 SQLite locks remain ordinary failures eligible for restart; they do not request
 database repair.
 

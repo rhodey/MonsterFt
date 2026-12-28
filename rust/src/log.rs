@@ -599,7 +599,7 @@ impl SqliteLog {
         if self.is_open() {
             return Err(Error::new(Code::LogOpen, "log is open"));
         }
-        for suffix in ["", "-wal", "-shm", ".corrupt"] {
+        for suffix in ["", "-wal", "-shm"] {
             let mut path = self.path.as_os_str().to_owned();
             path.push(suffix);
             match std::fs::remove_file(PathBuf::from(path)) {

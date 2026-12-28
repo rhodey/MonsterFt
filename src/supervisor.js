@@ -269,6 +269,7 @@ class Supervisor extends EventEmitter {
   async _loop() {
     let repair = null
     let localRepairRetry = null
+    let verifyDb1 = false
     let openedOnce = false
     while (!this._stopped) {
       let setup
@@ -295,6 +296,7 @@ class Supervisor extends EventEmitter {
         const entries = this._validate(setup)
         run.validated = true
         if (openedOnce) { setup.gate._clearFirstEver() }
+        if (verifyDb1) { setup.gate._setVerifyDb1() }
         if (this._stopped) { continue }
         this._gate = setup.gate
         run.onError = (err) => {
@@ -349,9 +351,11 @@ class Supervisor extends EventEmitter {
               localRepairRetry.term !== gate.term ||
               localRepairRetry.seq !== gate.commitSeq)) {
           localRepairRetry = { term: gate.term, seq: gate.commitSeq }
+          verifyDb1 = true
           repair = null
         } else {
           localRepairRetry = null
+          verifyDb1 = false
           try {
             repair = await gate.prepareAutoRepair()
             if (repair === null) {
@@ -369,6 +373,7 @@ class Supervisor extends EventEmitter {
         }
       } else if (run.repair === null) {
         localRepairRetry = null
+        verifyDb1 = false
         repair = null
       }
       await this._delay()

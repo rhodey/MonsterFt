@@ -311,7 +311,6 @@ conn.on('close', () => process.exit(0))
     const digestA = readDatabase(paths.procA, (db) => stateDigest(verifyDb1Full(db)))
     const digestB = readDatabase(paths.procB, (db) => stateDigest(verifyDb1Full(db)))
     t.deepEqual(digestA, digestB, 'procA and procB pass full verification and agree after Supervisor local heal')
-    t.equal(fs.existsSync(`${paths.procA}.corrupt`), false, 'corrupt hint cleared after successful heal')
 
     const activeLeader = await until(() => {
       for (const id of ids) {

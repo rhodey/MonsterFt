@@ -279,9 +279,7 @@ function resetDamagedDb1(filename) {
 // Resume interrupted initialization only while all existing local databases
 // are still pristine. With 2 Procs, tolerate one missing, empty, or corrupt DB1
 // when DB2 exists and the surviving DB1 passes full logical hash-chain verification.
-const corruptHintPath = (filename) => `${filename}.corrupt`
-
-function checkLocals(paths, firstEver = true) {
+function checkLocals(paths, firstEver = true, verifyFull = false) {
   let applyIncomplete = false
   let applyPristine = true
   let applyReceipt = null
@@ -299,7 +297,6 @@ function checkLocals(paths, firstEver = true) {
         row.type === 'table' && ['monsterft_generation', 'monsterft_meta_apply'].includes(row.name))
     })
   }
-  const verifyFull = PROCS.some((role) => fs.existsSync(corruptHintPath(paths[role])))
   const healthy = []
   const missing = []
   const damaged = []
@@ -463,7 +460,7 @@ class ProtocolStore {
     snapshot?.db.close()
   }
 
-  open(generation, firstEver = true) {
+  open(generation, firstEver = true, verifyFull = false) {
     if (!util.isSeed(generation)) {
       throw new Err.ErrorWithCode('generation must be a nonzero 16-byte Buffer', Err.MONSTER_ILLEGAL)
     }
@@ -474,7 +471,7 @@ class ProtocolStore {
       this.checkGeneration()
       return
     }
-    const local = checkLocals(this.paths, firstEver)
+    const local = checkLocals(this.paths, firstEver, verifyFull)
     // Proc owns teardown if startup fails; only roll back any open transaction here
     // so native db.close() is attempted once and cleanup failures are not swallowed.
     try {
@@ -499,7 +496,6 @@ class ProtocolStore {
       this._generationGet = this.db.prepare('SELECT generation FROM monsterft_meta WHERE id = 1')
       this.db.exec('COMMIT')
       this._generation = generation
-      try { fs.rmSync(corruptHintPath(this.paths[this.role]), { force: true }) } catch { }
     } catch (err) {
       if (this.db?.isTransaction) { try { this.db.exec('ROLLBACK') } catch { } }
       throw err

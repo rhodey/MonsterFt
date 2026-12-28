@@ -997,7 +997,7 @@ async fn online_repair_recovers_blank_disk_replacement() {
             let paths = storage::database_paths(&base).unwrap();
             cluster.stop_node(&target).await;
             for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
-                for suffix in ["", "-wal", "-shm", ".corrupt"] {
+                for suffix in ["", "-wal", "-shm"] {
                     let mut raw = path.as_os_str().to_os_string();
                     raw.push(suffix);
                     let _ = std::fs::remove_file(raw);

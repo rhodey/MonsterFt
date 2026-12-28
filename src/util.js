@@ -161,7 +161,6 @@ const deleteSQLiteFiles = (databasePath) => {
     `${databasePath}-journal`,
     `${databasePath}-wal`,
     `${databasePath}-shm`,
-    `${databasePath}.corrupt`,
   ]
   try {
     for (const file of files) {

@@ -277,15 +277,12 @@ fn write_db1_from_source(source: &Path, target: &Path) {
 }
 
 #[test]
-fn db1_log_writer_streams_rows_and_clears_corrupt_hint() {
+fn db1_log_writer_streams_rows() {
     let temp = tempfile::tempdir().unwrap();
     let target = temp.path().join("target");
-    let hint = storage::corrupt_hint_path(&target);
-    std::fs::write(&hint, b"").unwrap();
     let h0 = entry_hash(0, 1, &ZERO_HASH, b"");
     let h1 = entry_hash(1, 1, &h0, b"cmd");
     let mut writer = Db1LogWriter::open(&target).unwrap();
-    assert!(!hint.exists());
     writer
         .write_batch(&[
             Db1LogEntry {

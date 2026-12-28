@@ -73,8 +73,8 @@ no findings
 ## `checkLocals`
 
 Checks whether the local databases can be opened or initialized (requiring
-`firstEver` to resume incomplete pristine creation), runs `verifyDb1Full` when a
-`.corrupt` hint is present, and returns a verified survivor when one DB1 is
+`firstEver` to resume incomplete pristine creation), runs `verifyDb1Full` when
+requested via `verifyDb1`, and returns a verified survivor when one DB1 is
 missing or corrupt.
 
 ### findings

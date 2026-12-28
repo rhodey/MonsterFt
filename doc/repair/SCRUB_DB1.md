@@ -22,9 +22,10 @@ backward `raft_log` hash chain anchored at `applied_seq`. No
 
 - **Accepted:** uses existing DB2 scrub config and `rpcMax`/`rpcMaxBytes` to
   derive per-step bounds without adding new configuration options.
-- **Accepted:** interior corruption writes a `.corrupt` hint (without deleting
-  DB1) and notifies Gate via `db1_scrub_error`, so restart runs `verifyDb1Full`
-  and heals locally from a verified sibling or escalates if both are corrupt.
+- **Accepted:** interior corruption notifies Gate via `db1_scrub_error`
+  (without deleting DB1), so Supervisor retries with `verifyDb1` to run
+  `verifyDb1Full` and heal locally from a verified sibling or escalate if both
+  are corrupt.
 
 ## `close`
 

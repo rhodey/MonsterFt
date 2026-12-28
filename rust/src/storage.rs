@@ -315,10 +315,6 @@ pub fn database_paths(base: impl AsRef<Path>) -> Result<DatabasePaths> {
     })
 }
 
-pub fn corrupt_hint_path(path: &Path) -> PathBuf {
-    suffixed_path(path, ".corrupt")
-}
-
 fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -334,7 +330,7 @@ fn remove_optional_file(path: &Path) -> Result<()> {
 }
 
 pub fn delete_sqlite_files(path: &Path) -> Result<()> {
-    for suffix in ["", "-wal", "-shm", "-journal", ".corrupt"] {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         remove_optional_file(&suffixed_path(path, suffix))?;
     }
     Ok(())
@@ -870,7 +866,11 @@ enum Db1Inspect {
     Healthy(HealthyDb1),
 }
 
-fn inspect_locals(paths: &DatabasePaths, first_ever: bool) -> Result<LocalCheck> {
+fn inspect_locals(
+    paths: &DatabasePaths,
+    first_ever: bool,
+    verify_full: bool,
+) -> Result<LocalCheck> {
     let mut apply_incomplete = false;
     let mut apply_pristine = true;
     let mut apply_receipt: Option<Receipt> = None;
@@ -893,9 +893,6 @@ fn inspect_locals(paths: &DatabasePaths, first_ever: bool) -> Result<LocalCheck>
             Ok(())
         })?;
     }
-    let verify_full = ProcRole::ALL
-        .iter()
-        .any(|role| corrupt_hint_path(paths.proc(*role)).exists());
     let mut healthy = Vec::with_capacity(2);
     let mut missing = Vec::new();
     let mut damaged: Vec<(ProcRole, Error)> = Vec::new();
@@ -988,11 +985,19 @@ fn inspect_locals(paths: &DatabasePaths, first_ever: bool) -> Result<LocalCheck>
 }
 
 pub fn check_locals(paths: &DatabasePaths) -> Result<()> {
-    inspect_locals(paths, true).map(|_| ())
+    inspect_locals(paths, true, false).map(|_| ())
 }
 
 pub fn check_locals_with_first_ever(paths: &DatabasePaths, first_ever: bool) -> Result<()> {
-    inspect_locals(paths, first_ever).map(|_| ())
+    inspect_locals(paths, first_ever, false).map(|_| ())
+}
+
+pub fn check_locals_with_options(
+    paths: &DatabasePaths,
+    first_ever: bool,
+    verify_full: bool,
+) -> Result<()> {
+    inspect_locals(paths, first_ever, verify_full).map(|_| ())
 }
 
 pub fn create_apply(db: &Connection, generation: &Digest) -> Result<()> {
@@ -1535,10 +1540,19 @@ impl ProtocolStore {
     }
 
     pub fn open(&mut self, generation: &Digest) -> Result<()> {
-        self.open_with_first_ever(generation, true)
+        self.open_with_options(generation, true, false)
     }
 
     pub fn open_with_first_ever(&mut self, generation: &Digest, first_ever: bool) -> Result<()> {
+        self.open_with_options(generation, first_ever, false)
+    }
+
+    pub fn open_with_options(
+        &mut self,
+        generation: &Digest,
+        first_ever: bool,
+        verify_full: bool,
+    ) -> Result<()> {
         validate_generation(generation)?;
         if self.log.is_open() {
             if self.generation.as_ref() != Some(generation) {
@@ -1546,7 +1560,7 @@ impl ProtocolStore {
             }
             return self.check_generation();
         }
-        let local = inspect_locals(&self.paths, first_ever)?;
+        let local = inspect_locals(&self.paths, first_ever, verify_full)?;
         let result = (|| {
             if local.heal == Some(self.role) {
                 delete_sqlite_files(self.paths.proc(self.role))?;
@@ -1579,7 +1593,6 @@ impl ProtocolStore {
                 .prepare_cached("SELECT generation FROM monsterft_meta WHERE id=1")?;
             self.db()?.execute_batch("COMMIT")?;
             self.generation = Some(*generation);
-            let _ = std::fs::remove_file(corrupt_hint_path(self.paths.proc(self.role)));
             Ok(())
         })();
         if let Err(error) = result {

@@ -82,6 +82,7 @@ impl LocalProcs {
                 wire::encode_frame(&StartupRequest::Open {
                     cid: rpc_id("open"),
                     first_ever: None,
+                    verify_db1: None,
                 })
                 .unwrap(),
                 "gate",
@@ -177,6 +178,7 @@ fn startup_lock_is_reported_without_requesting_repair() {
         StartupRequest::Open {
             cid: rpc_id("open"),
             first_ever: None,
+            verify_db1: None,
         },
     ] {
         proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
@@ -1295,10 +1297,6 @@ fn runtime_corruption_promotes_to_repair_corrupt_and_replies_best_effort() {
     assert_eq!(
         locals.procs[0].fatal_error().unwrap().code,
         Some(Code::RepairCorrupt)
-    );
-    assert!(
-        storage::corrupt_hint_path(&db1_path).exists(),
-        "runtime corruption in Proc must write .corrupt hint"
     );
     assert_eq!(*order.borrow(), vec!["error", "close"]);
     let replies = locals.replies[0].borrow();

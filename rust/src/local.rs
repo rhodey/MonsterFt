@@ -33,6 +33,8 @@ pub enum StartupRequest {
         cid: u64,
         #[serde(rename = "firstEver", default, skip_serializing_if = "Option::is_none")]
         first_ever: Option<bool>,
+        #[serde(rename = "verifyDb1", default, skip_serializing_if = "Option::is_none")]
+        verify_db1: Option<bool>,
     },
     Capture {
         cid: u64,

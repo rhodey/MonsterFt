@@ -1,6 +1,5 @@
 import { rpcId, attemptId } from './fixtures/rpc-id.js'
 import test from 'tape'
-import fs from 'node:fs'
 import { protocol, messages, append, record, cmd } from './fixtures/protocol.js'
 import { pack } from 'msgpackr'
 import { Gate } from '../src/gate.js'
@@ -1007,10 +1006,10 @@ test('followers do not pin DB1, auto-release DB2 on repairTimeout, and apply (te
   t.end()
 })
 
-test('donor DB2 corruption during pin/inventory/read fences REPAIR_OUTSIDE without DB1 corrupt hints', (t) => {
+test('donor DB2 corruption during pin/inventory/read fences REPAIR_OUTSIDE', (t) => {
   const corruptWire = () => ({ message: 'database disk image is malformed', code: Err.SQLITE_ERROR, sqlCode: 11 })
 
-  // 1. Leader pin corruption fences REPAIR_OUTSIDE and steps down without writing .corrupt hint.
+  // 1. Leader pin corruption fences REPAIR_OUTSIDE and steps down.
   const f1 = fixture()
   try {
     for (const from of f1.nodes.slice(1, -1)) {
@@ -1037,7 +1036,6 @@ test('donor DB2 corruption during pin/inventory/read fences REPAIR_OUTSIDE witho
     t.equal(f1.proc.engine.state, 'follower', 'leader steps down')
     for (const proc of f1.procs) {
       t.equal(proc.store.load().repair_state, BigInt(Err.REPAIR_OUTSIDE))
-      t.notOk(fs.existsSync(`${proc.store.paths[proc.role]}.corrupt`), `${proc.role}: no bogus DB1 .corrupt hint`)
     }
   } finally { f1.close() }
 
@@ -1062,7 +1060,6 @@ test('donor DB2 corruption during pin/inventory/read fences REPAIR_OUTSIDE witho
     t.equal(messages(out, 'fence', 'gate')[0]?.code, Err.REPAIR_OUTSIDE, 'follower emits REPAIR_OUTSIDE fence')
     for (const proc of d2.procs) {
       t.equal(proc.store.load().repair_state, BigInt(Err.REPAIR_OUTSIDE))
-      t.notOk(fs.existsSync(`${proc.store.paths[proc.role]}.corrupt`), `${proc.role}: no bogus DB1 .corrupt hint`)
     }
   } finally { f2.close(); d2.close() }
 
@@ -1093,7 +1090,6 @@ test('donor DB2 corruption during pin/inventory/read fences REPAIR_OUTSIDE witho
     t.equal(messages(out, 'fence', 'gate')[0]?.code, Err.REPAIR_OUTSIDE, 'follower emits REPAIR_OUTSIDE fence')
     for (const proc of d3.procs) {
       t.equal(proc.store.load().repair_state, BigInt(Err.REPAIR_OUTSIDE))
-      t.notOk(fs.existsSync(`${proc.store.paths[proc.role]}.corrupt`), `${proc.role}: no bogus DB1 .corrupt hint`)
     }
   } finally { f3.close(); d3.close() }
   t.end()
