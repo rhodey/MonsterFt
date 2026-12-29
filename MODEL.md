@@ -15,7 +15,7 @@
 
 ## 1. Headline Summary (100 GiB `DB2`, Library Defaults, Rust Runtime)
 
-Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `scrub.pages = 4_096` (16 MiB/step), `scrub.interval = 4_000 ms` (`4.0 MiB/s`, $T_{\text{scrub}} = 7.14\text{ hr}$), `repair.timeout = 3_600_000 ms`, `keep.target = 400_000` / `keep.trigger = 410_000`. Online repairs assume **90% partial** (copying only the mismatched 4 MiB group(s), ~3–5 min) and **10% full** (copying all 100 GiB for blank-disk or unrecoverable metadata faults, ~11–36 min). All rates below are **per cluster-year**:
+Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `scrub.pages = 4_096` (16 MiB/step), `scrub.interval = 4_000 ms` (`4.0 MiB/s`, $T_{\text{scrub}} = 7.14\text{ hr}$), `repair.timeout = 3_600_000 ms`, `keep.target = 400_000` / `keep.trigger = 410_000`. Online repairs assume **90% partial** (copying only the mismatched 4 MiB group(s), ~3–5 min) and **10% full** (copying all 100 GiB for blank-disk or unrecoverable metadata faults, ~7–18 min). All rates below are **per cluster-year**:
 
 | Metric (100 GiB `DB2`, Full HW) | **5-Node Cluster (Recommended)** | **7-Node Cluster** | **3-Node Cluster** |
 | :--- | :--- | :--- | :--- |
@@ -103,7 +103,7 @@ Exact `CTMC` over $(l, r, \phi)$ ($l$ latent-fault nodes, $r$ repairing nodes, r
 
 - **7-node defaults (100 GiB, 90% partial / 10% full):** **`1.33e-17`–`9.77e-17`** (`1 in 75.3Q–10.2Q`) silent/cached and **`1.36e-15`–`1.48e-15`** (`1 in 736T–675T`) at 100% uncached `UECC`/`DUE` (`1 in 346T` at 100% 60m full rebuilds).
 - **Silent/cached vs. uncached `UECC`/`DUE`:** Donor `RepairDb2::inventory` reads through the OS page cache, isolating silent ordinary-page flips (and cached media faults) to 1 of $G$ groups. Uncached `EIO` / `DUE` aborts the donor snapshot to `REPAIR_CORRUPT`, losing that voter across all groups. A silent flip in a donor's clean OS page cache during inventory is outvoted on 5/7-node (retried/aborted on 3-node).
-- **Repair timing anchors & scaling ([rust/bench/repair/README.md](rust/bench/repair/README.md)):** On 3× AWS `i8g.2xlarge` (100 GiB `DB2`), measured repair times are `2.95–3.37 min` partial (`idle` / `active-localized`), `8.13 min` `active-uniform` partial, `11.2 min` `idle-full`, and `36.3 min` `active-uniform-full`. Partial repair is dominated by the `DB2` inventory scan, which scales roughly linearly with database size (`~60 s` at 10 GiB, `30–60 min` at 1 TiB). Dialing 10 GiB down to low-I/O (`2_048p / 10s`, `0.8 MiB/s`) still clears `1 in 3.5T` silent / `1 in 112B` `UECC`/`DUE`.
+- **Repair timing anchors & scaling ([rust/bench/repair/README.md](rust/bench/repair/README.md)):** On 3× AWS `i8g.2xlarge` (100 GiB `DB2`), measured repair times are `2.92–3.01 min` partial (`idle` / `active-localized`), `5.31 min` `active-uniform` partial, `7.38 min` `idle-full`, and `17.8 min` `active-uniform-full`. Partial repair is dominated by the `DB2` inventory scan, which scales roughly linearly with database size (`~60 s` at 10 GiB, `30–60 min` at 1 TiB). Dialing 10 GiB down to low-I/O (`2_048p / 10s`, `0.8 MiB/s`) still clears `1 in 3.5T` silent / `1 in 112B` `UECC`/`DUE`.
 
 #### B. Persistent Hardware Faults (Total Recovery Time `MTTR_HW` = Swap + Rebuild, Serial Replacement, 100 GiB Defaults + 100% `UECC`/`DUE` Background)
 
