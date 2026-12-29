@@ -273,7 +273,7 @@ fn corrupt_one_group(base: &Path, group: u32) -> Result<()> {
 fn wipe_node(base: &Path) -> Result<()> {
     let paths = storage::database_paths(base)?;
     for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
-        for suffix in ["", "-wal", "-shm", "-journal", ".corrupt"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut p = path.as_os_str().to_os_string();
             p.push(suffix);
             let _ = fs::remove_file(p);

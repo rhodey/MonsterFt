@@ -102,7 +102,7 @@ def ensure_clean_cluster(hosts, data_dir, clean_wal=False):
         script = r"""
 import glob, json, os, sqlite3, sys
 data_dir, node_id, clean_wal = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
-bases = [f"{data_dir}/{node_id}{s}" for s in ("1a", "1b", "1c", "2")]
+bases = [f"{data_dir}/{node_id}{s}" for s in ("1a", "1b", "2")]
 stale_wals = []
 for b in bases:
     w = b + "-wal"
@@ -435,7 +435,7 @@ def main():
 
     for idx, trial_name in enumerate(args.trials):
         print(f"\n================ TRIAL: {trial_name} ({args.size_mib} MiB) ================", flush=True)
-        if args.restore_golden and (idx > 0 or not args.skip_seed):
+        if args.restore_golden and (idx > 0 or args.skip_seed):
             restore_golden(hosts, args.remote_root)
         ref = ensure_clean_cluster(hosts, data_dir, clean_wal=args.clean_wal)
         num_rows = ref["rows"]

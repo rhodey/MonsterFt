@@ -1336,22 +1336,30 @@ impl Engine {
                 if error.is_some() {
                     return self.fetch_received(ctx, fetch, error, None);
                 }
-                let pages = reply
-                    .as_ref()
-                    .and_then(|reply| local::field(reply, "pages"))
-                    .cloned();
-                match pages {
-                    Some(pages) => match validate_repair_pages(&pages) {
-                        Ok(()) => {
-                            self.fetch_received(ctx, fetch, None, Some(fields([("pages", pages)])))
-                        }
-                        Err(err) => {
-                            self.warn(ctx, err.clone());
-                            self.fetch_received(ctx, fetch, Some(err), None)
-                        }
-                    },
-                    None => {
-                        let err = Error::new(Code::RpcIllegal, "repair_fetch pages are missing");
+                let Some(reply) = reply.as_ref() else {
+                    let err = Error::new(Code::RpcIllegal, "repair_fetch pages are missing");
+                    self.warn(ctx, err.clone());
+                    return self.fetch_received(ctx, fetch, Some(err), None);
+                };
+                match validate_packed_pages(reply) {
+                    Ok(()) => {
+                        let start = local::field(reply, "start").unwrap().clone();
+                        let count = local::field(reply, "count").unwrap().clone();
+                        let kinds = local::field(reply, "kinds").unwrap().clone();
+                        let pages = local::field(reply, "pages").unwrap().clone();
+                        self.fetch_received(
+                            ctx,
+                            fetch,
+                            None,
+                            Some(fields([
+                                ("start", start),
+                                ("count", count),
+                                ("kinds", kinds),
+                                ("pages", pages),
+                            ])),
+                        )
+                    }
+                    Err(err) => {
                         self.warn(ctx, err.clone());
                         self.fetch_received(ctx, fetch, Some(err), None)
                     }

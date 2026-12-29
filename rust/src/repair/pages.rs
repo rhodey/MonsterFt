@@ -74,6 +74,14 @@ impl ImageInfo {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedPages {
+    pub start: u32,
+    pub count: u32,
+    pub kinds: Bytes,
+    pub pages: Bytes,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairPage {
     pub pgno: u32,
@@ -239,6 +247,83 @@ impl RepairImage {
         Ok(())
     }
 
+    pub fn prepare_sync(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        check()?;
+        self.with_db(|_| Ok(()))?;
+        if self.state.borrow().prepared {
+            return Ok(());
+        }
+        let header = self.state.borrow().header.clone();
+        let expected = u32_at(&header, 36);
+        if expected >= self.info.page_count {
+            return Err(corrupt("freelist count exceeds the image"));
+        }
+        let mut seen = vec![0u8; self.info.page_count.div_ceil(8) as usize];
+        let mut leaves = vec![0u8; seen.len()];
+        let mut total = 0u32;
+        let mut visit = |pgno: u32, leaf: bool| -> Result<()> {
+            if pgno < 2 || pgno > self.info.page_count {
+                return Err(corrupt(
+                    "freelist contains an invalid, repeated, or cyclic page",
+                ));
+            }
+            let index = ((pgno - 1) >> 3) as usize;
+            let mask = 1 << ((pgno - 1) & 7);
+            if seen[index] & mask != 0 {
+                return Err(corrupt(
+                    "freelist contains an invalid, repeated, or cyclic page",
+                ));
+            }
+            seen[index] |= mask;
+            if leaf {
+                leaves[index] |= mask;
+            }
+            total += 1;
+            Ok(())
+        };
+        let mut trunk = u32_at(&header, 32);
+        while trunk != 0 {
+            check()?;
+            visit(trunk, false)?;
+            let bytes = self.read(trunk)?;
+            let count = u32_at(&bytes, 4) as usize;
+            if count > (bytes.len() - 8) / 4 {
+                return Err(corrupt("freelist trunk is overfull"));
+            }
+            for index in 0..count {
+                visit(u32_at(&bytes, 8 + index * 4), true)?;
+            }
+            trunk = u32_at(&bytes, 0);
+        }
+        if total != expected {
+            return Err(corrupt("freelist count does not match its graph"));
+        }
+        check()?;
+        let generation = if self.db2 {
+            let schema = self.state.borrow().schema.clone();
+            let generation = self.with_db(|db| read_generation(db, &schema))?;
+            if generation.root <= 1 || generation.root > i64::from(self.info.page_count) {
+                return Err(corrupt("generation root is outside the allocated image"));
+            }
+            let root = generation.root as u32;
+            if seen[((root - 1) >> 3) as usize] & (1 << ((root - 1) & 7)) != 0 {
+                return Err(corrupt("generation root is outside the allocated image"));
+            }
+            Some((
+                root,
+                canonical_generation_page(&self.read(root)?, &generation.generation)?.into(),
+            ))
+        } else {
+            None
+        };
+        self.with_db(|_| Ok(()))?;
+        let mut state = self.state.borrow_mut();
+        state.leaves = leaves;
+        state.generation = generation;
+        state.prepared = true;
+        Ok(())
+    }
+
     pub async fn prepare(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         check()?;
         self.with_db(|_| Ok(()))?;
@@ -361,6 +446,84 @@ impl RepairImage {
             ));
         }
         (start..start + count).map(|pgno| self.page(pgno)).collect()
+    }
+
+    pub fn pages_packed(&self, start: u32, count: u32) -> Result<PackedPages> {
+        let state = self.state.borrow();
+        if !state.prepared
+            || start < 1
+            || u64::from(start) + u64::from(count) > u64::from(self.info.page_count) + 1
+        {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "repair range is outside the image",
+            ));
+        }
+        let db = state.db.as_ref().ok_or_else(closed)?;
+        if db.is_autocommit() {
+            return Err(closed());
+        }
+        let page_size = self.info.page_size as usize;
+        let mut kinds = Vec::with_capacity(count as usize);
+        let mut pages = vec![0u8; count as usize * page_size];
+        for offset in 0..count {
+            let pgno = start + offset;
+            let raw = read_page(db, &state.schema, pgno, self.info.page_size)?;
+            let dst = &mut pages[offset as usize * page_size..(offset as usize + 1) * page_size];
+            if pgno == 1 {
+                kinds.push(HEADER);
+                dst.copy_from_slice(&raw);
+                dst[24..28].fill(0);
+                dst[92..96].fill(0);
+            } else if let Some((_, template)) =
+                state.generation.as_ref().filter(|(root, _)| *root == pgno)
+            {
+                kinds.push(GENERATION);
+                dst.copy_from_slice(template);
+            } else if state.leaves[((pgno - 1) >> 3) as usize] & (1 << ((pgno - 1) & 7)) != 0 {
+                kinds.push(FREE_LEAF);
+            } else {
+                kinds.push(ORDINARY);
+                dst.copy_from_slice(&raw);
+            }
+        }
+        Ok(PackedPages {
+            start,
+            count,
+            kinds: Bytes::from(kinds),
+            pages: Bytes::from(pages),
+        })
+    }
+
+    pub fn inventory_sync(
+        &self,
+        group_pages: u32,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Inventory> {
+        if !(1..=MAX_PAGE).contains(&group_pages) {
+            return Err(Error::new(
+                Code::MonsterIllegal,
+                "repair group size is illegal",
+            ));
+        }
+        self.prepare_sync(check)?;
+        let mut hashes = Vec::new();
+        let mut start = 1;
+        while start <= self.info.page_count {
+            let count = group_pages.min(self.info.page_count - start + 1);
+            let mut digest = create_repair_group_digest(start, count);
+            for pgno in start..start + count {
+                check()?;
+                digest.update(&self.page(pgno)?)?;
+            }
+            hashes.push(digest.digest()?);
+            start += count;
+        }
+        check()?;
+        Ok(Inventory {
+            page_count: self.info.page_count,
+            hashes,
+        })
     }
 
     pub async fn inventory(
@@ -518,6 +681,44 @@ pub fn repair_group_digest(start: u32, pages: &[RepairPage]) -> Result<Hash> {
     }
     hash.digest()
 }
+pub fn packed_group_digest(start: u32, count: u32, kinds: &[u8], pages: &[u8]) -> Result<Hash> {
+    if start < 1
+        || count < 1
+        || u64::from(start) + u64::from(count) - 1 > u64::from(MAX_PAGE)
+        || kinds.len() != count as usize
+        || pages.is_empty()
+        || !pages.len().is_multiple_of(count as usize)
+    {
+        return Err(Error::new(
+            Code::RpcIllegal,
+            "packed repair pages are illegal",
+        ));
+    }
+    let page_size = pages.len() / count as usize;
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(Error::new(
+            Code::RpcIllegal,
+            "packed repair page size is illegal",
+        ));
+    }
+    let mut hash = Xxh3::new();
+    hash.update(GROUP_DOMAIN);
+    hash.update(&start.to_be_bytes());
+    hash.update(&count.to_be_bytes());
+    for i in 0..count as usize {
+        let kind = kinds[i];
+        if kind > FREE_LEAF {
+            return Err(Error::new(
+                Code::RpcIllegal,
+                "packed repair page kind is illegal",
+            ));
+        }
+        hash.update(&(start + i as u32).to_be_bytes());
+        hash.update(&[kind]);
+        hash.update(&pages[i * page_size..(i + 1) * page_size]);
+    }
+    Ok(hash.digest128().to_be_bytes())
+}
 /// Streams verified descending `raft_log` batches straight into a fresh DB1
 /// SQLite file so target RAM stays bounded at O(rpcMaxBytes).
 pub struct Db1LogWriter {
@@ -670,6 +871,28 @@ impl RepairWriter {
             }
             if page.pgno != lock_page {
                 write.execute(params![page.pgno, page.canonical.as_ref()])?;
+            }
+        }
+        Ok(())
+    }
+    pub fn write_packed(&self, start: u32, count: u32, pages: &[u8]) -> Result<()> {
+        let page_size = self.page_size as usize;
+        if start < 1
+            || count < 1
+            || u64::from(start) + u64::from(count) - 1 > u64::from(MAX_PAGE)
+            || pages.len() != count as usize * page_size
+        {
+            return Err(Error::new(Code::RpcIllegal, "repair write page is illegal"));
+        }
+        let mut write = self.db()?.prepare_cached(
+            "INSERT INTO main.sqlite_dbpage(pgno,data,schema) VALUES(?,?,'repair')",
+        )?;
+        let lock_page = 0x4000_0000 / self.page_size + 1;
+        for offset in 0..count {
+            let pgno = start + offset;
+            if pgno != lock_page {
+                let slice = &pages[offset as usize * page_size..(offset as usize + 1) * page_size];
+                write.execute(params![pgno, slice])?;
             }
         }
         Ok(())

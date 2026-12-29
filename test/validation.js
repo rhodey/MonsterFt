@@ -151,7 +151,8 @@ test('repair local requests and typed results have separate validation from clus
     }) }),
     input('repair_db2_inventory_result', { frame: wire.encodeFrame(inventory) }),
     input('repair_db2_read_result', { frame: wire.encodeFrame({
-      type: 'ack', ...identity, pages: [{ pgno: 1, type: 1, canonical: Buffer.alloc(4096) }],
+      type: 'ack', ...identity, start: 1, count: 1,
+      kinds: Buffer.from([1]), pages: Buffer.alloc(4096),
     }) }),
     input('repair_db2_release_result', { frame: wire.encodeFrame({ type: 'ack', ...identity }) }),
   ]

@@ -1425,3 +1425,54 @@ fn supervisor_clears_first_ever_after_initial_open() {
         Ok(())
     });
 }
+
+#[test]
+fn supervisor_skips_restart_delay_on_first_online_repair() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("node");
+        let record = Rc::new(Run::default());
+        record.fence.set(Some(Code::RepairOutside));
+        *record.repair.borrow_mut() = Some(RepairSettings {
+            database_path: base,
+            repair_pages: 8,
+            repair_timeout: 5_000,
+            rpc_timeout: 450,
+            retryms: 50,
+            rpc_max: 1024,
+            rpc_max_bytes: 32 * 1024 * 1024,
+        });
+        *record.before_repair.borrow_mut() = Some(Rc::new(|_| Box::pin(async { Ok(true) })));
+        let setups = Rc::new(Cell::new(0usize));
+        let setup_count = setups.clone();
+        let copy = record.clone();
+        let (supervisor, runner) = Supervisor::new(
+            move || {
+                setup_count.set(setup_count.get() + 1);
+                let copy = copy.clone();
+                async move { setup(copy, false, false, false) }
+            },
+            SupervisorOptions {
+                restart_delay: Duration::from_millis(200),
+                ..options()
+            },
+        )?;
+        let task = tokio::task::spawn_local(runner.run());
+        let opening = supervisor.open();
+        until(|| record.held_fence.borrow().is_some()).await;
+        let gate = record.gate.borrow().as_ref().unwrap().clone();
+        let completion = record.held_fence.borrow_mut().take().unwrap();
+        let started = std::time::Instant::now();
+        gate.receiver().try_send(completion).unwrap();
+        until(|| setups.get() >= 2).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(160),
+            "first online repair skipped restart_delay (elapsed={elapsed:?})"
+        );
+        supervisor.close(false).await?;
+        let _ = opening.await;
+        task.await.unwrap();
+        Ok(())
+    });
+}

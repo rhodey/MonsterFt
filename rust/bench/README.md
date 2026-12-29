@@ -35,12 +35,10 @@ for options.
 
 ## Results
 
-On December 20, 2026, three AWS `i8g.2xlarge` hosts (8 cores, 64 GiB each) ran
-Rust `0.9.6` (`jemalloc`) with local NVMe/ext4/noatime, SQLite WAL/FULL,
+On December 28, 2026, three AWS `i8g.2xlarge` hosts (8 cores, 64 GiB each) ran
+Rust `0.9.7` (`jemalloc`) with local NVMe/ext4/noatime, SQLite WAL/FULL,
 private TCP, and `FT_IPC_POLL_US=60`. Three hosts in `us-east-2b` ran same-AZ
-(pinned leader `3`); one host each in `us-east-2a`, `us-east-2b`, and
-`us-east-2c` ran multi-AZ (with the `us-east-2c` host leading all multi-AZ
-trials).
+(pinned leader `3`); Multi-AZ `0.9.7` runs are pending (`—`).
 
 Retention, scrub, and repair use library defaults; append timeout is 10 seconds.
 One run per configuration: 5-second warmup, then 30 seconds for latency or
@@ -53,17 +51,17 @@ One outstanding batch. Times are milliseconds until the **whole batch** returns.
 
 | CMDs per batch | Same-AZ p50 | Same-AZ p95 | Same-AZ p99 | Multi-AZ p50 | Multi-AZ p95 | Multi-AZ p99 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.663 | 0.818 | 0.907 | 1.353 | 1.545 | 1.732 |
-| 16 | 0.740 | 0.882 | 0.965 | 1.424 | 1.611 | 1.783 |
-| 32 | 0.814 | 0.966 | 1.061 | 1.454 | 1.662 | 1.835 |
-| 64 | 0.949 | 1.094 | 1.182 | 1.663 | 1.879 | 2.084 |
-| 128 | 1.220 | 1.362 | 1.450 | 1.936 | 2.166 | 2.326 |
-| 256 | 1.894 | 2.111 | 2.240 | 2.494 | 2.707 | 2.872 |
-| 512 | 2.929 | 3.094 | 3.227 | 3.664 | 3.868 | 4.052 |
-| 1024 | 5.262 | 5.440 | 5.585 | 5.946 | 6.172 | 6.403 |
-| 2048 | 9.999 | 10.180 | 10.425 | 10.471 | 10.689 | 11.023 |
-| 4096 | 19.126 | 19.347 | 19.774 | 19.796 | 20.048 | 20.460 |
-| 8192 | 37.600 | 37.897 | 38.207 | 38.388 | 38.708 | 39.275 |
+| 1 | 0.664 | 0.944 | 1.155 | — | — | — |
+| 16 | 0.755 | 1.038 | 1.248 | — | — | — |
+| 32 | 0.832 | 1.072 | 1.312 | — | — | — |
+| 64 | 0.971 | 1.244 | 1.520 | — | — | — |
+| 128 | 1.251 | 1.420 | 1.781 | — | — | — |
+| 256 | 1.851 | 2.052 | 2.460 | — | — | — |
+| 512 | 2.953 | 3.414 | 3.612 | — | — | — |
+| 1024 | 5.192 | 5.572 | 5.945 | — | — | — |
+| 2048 | 9.652 | 10.268 | 10.714 | — | — | — |
+| 4096 | 18.431 | 19.348 | 20.226 | — | — | — |
+| 8192 | 35.648 | 37.122 | 38.625 | — | — | — |
 
 ### Throughput
 
@@ -72,17 +70,17 @@ drain submitted batches. A backlog exercises paired SYNC/CMD replication.
 
 | CMDs per batch | Same-AZ CMD/s | Multi-AZ CMD/s |
 | ---: | ---: | ---: |
-| 1 | 1,882 | 1,008 |
-| 16 | 26,284 | 14,352 |
-| 32 | 44,763 | 27,132 |
-| 64 | 77,277 | 48,214 |
-| 128 | 114,919 | 78,795 |
-| 256 | 151,963 | 115,891 |
-| 512 | 182,582 | 154,768 |
-| 1024 | 200,054 | 181,796 |
-| 2048 | 210,436 | 201,284 |
-| 4096 | 213,421 | 211,774 |
-| 8192 | 217,494 | 214,570 |
+| 1 | 1,649 | — |
+| 16 | 22,841 | — |
+| 32 | 41,885 | — |
+| 64 | 70,908 | — |
+| 128 | 109,787 | — |
+| 256 | 140,280 | — |
+| 512 | 173,244 | — |
+| 1024 | 190,272 | — |
+| 2048 | 208,061 | — |
+| 4096 | 210,173 | — |
+| 8192 | 218,881 | — |
 
 ### Private-network RTT
 
@@ -91,9 +89,9 @@ Times include Python processing and scheduling overhead.
 
 | Deployment | Pair | p50 RTT, ms | p95 RTT, ms |
 | --- | --- | ---: | ---: |
-| same-az | b1–b2 | 0.069 | 0.071 |
-| same-az | b1–b3 | 0.039 | 0.041 |
-| same-az | b2–b3 | 0.133 | 0.136 |
-| multi-az | a–c | 0.700 | 0.704 |
-| multi-az | a–b | 0.664 | 0.670 |
-| multi-az | c–b | 0.268 | 0.274 |
+| same-az | b1–b2 | 0.090 | 0.096 |
+| same-az | b1–b3 | 0.041 | 0.043 |
+| same-az | b2–b3 | 0.092 | 0.098 |
+| multi-az | a–c | — | — |
+| multi-az | a–b | — | — |
+| multi-az | c–b | — | — |

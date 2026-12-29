@@ -85,9 +85,51 @@ function readRepairImage(db, kind='db2', schema='main') {
   let generationTemplate = null
   let prepared = false
   let preparation = null
+  const prepareSync = (options={}) => {
+    if (prepared) { return image }
+    active(options)
+    const expected = header.readUInt32BE(36)
+    if (expected >= pageCount) { corrupt('freelist count exceeds the image') }
+    const seen = new Uint8Array(leaves.length)
+    let total = 0
+    const visit = (pgno, leaf=false) => {
+      const index = (pgno - 1) >>> 3
+      const mask = 1 << ((pgno - 1) & 7)
+      if (pgno < 2 || pgno > pageCount || (seen[index] & mask)) {
+        corrupt('freelist contains an invalid, repeated, or cyclic page')
+      }
+      seen[index] |= mask
+      if (leaf) { leaves[index] |= mask }
+      total++
+    }
+    let trunk = header.readUInt32BE(32)
+    while (trunk !== 0) {
+      active(options)
+      visit(trunk)
+      const bytes = read(trunk)
+      const count = bytes.readUInt32BE(4)
+      if (count > (pageSize - 8) / 4) { corrupt('freelist trunk is overfull') }
+      for (let i = 0; i < count; i++) { visit(bytes.readUInt32BE(8 + i * 4), true) }
+      trunk = bytes.readUInt32BE(0)
+    }
+    if (total !== expected) { corrupt('freelist count does not match its graph') }
+    active(options)
+    if (kind === 'db2') {
+      const generation = readGeneration(db, schema)
+      generationRoot = generation.root
+      if (!Number.isInteger(generationRoot) || generationRoot <= 1 || generationRoot > pageCount ||
+          (seen[(generationRoot - 1) >>> 3] & (1 << ((generationRoot - 1) & 7)))) {
+        corrupt('generation root is outside the allocated image')
+      }
+      generationTemplate = canonicalGenerationPage(read(generationRoot), generation.generation)
+    }
+    prepared = true
+    return image
+  }
   const image = {
     db, pageSize, pageCount, autoVacuum: format.autoVacuum,
     close() { closed = true },
+    prepareSync,
     prepare(options={}) {
       preparation ??= (async () => {
         active(options)
@@ -162,6 +204,58 @@ function readRepairImage(db, kind='db2', schema='main') {
         throw new Err.ErrorWithCode('repair range is outside the image', Err.MONSTER_ILLEGAL)
       }
       return Array.from({ length: count }, (_, offset) => image.page(start + offset))
+    },
+    pagesPacked(start, count) {
+      if (!prepared || !Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 0 ||
+          start + count > pageCount + 1) {
+        throw new Err.ErrorWithCode('repair range is outside the image', Err.MONSTER_ILLEGAL)
+      }
+      const kinds = Buffer.allocUnsafeSlow(count)
+      const pages = Buffer.allocUnsafeSlow(count * pageSize)
+      for (let offset = 0; offset < count; offset++) {
+        const pgno = start + offset
+        // Read even normalized pages: an unreadable page must not be hidden by
+        // substituting its generation template or freelist zeros.
+        const raw = read(pgno)
+        const dst = pages.subarray(offset * pageSize, (offset + 1) * pageSize)
+        if (pgno === 1) {
+          kinds[offset] = HEADER
+          raw.copy(dst)
+          dst.fill(0, 24, 28)
+          dst.fill(0, 92, 96)
+        } else if (pgno === generationRoot) {
+          kinds[offset] = GENERATION
+          generationTemplate.copy(dst)
+        } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
+          kinds[offset] = FREE_LEAF
+          dst.fill(0)
+        } else {
+          kinds[offset] = ORDINARY
+          raw.copy(dst)
+        }
+      }
+      return { start, count, kinds, pages }
+    },
+    inventorySync(groupPages, options={}) {
+      if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
+        throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
+      }
+      prepareSync(options)
+      const groupCount = Math.ceil(pageCount / groupPages)
+      const hashes = Buffer.allocUnsafeSlow(groupCount * 16)
+      let groupIndex = 0
+      for (let start = 1; start <= pageCount; start += groupPages) {
+        const count = Math.min(groupPages, pageCount - start + 1)
+        const digest = createRepairGroupDigest(start, count)
+        for (let offset = 0; offset < count; offset++) {
+          active(options)
+          digest.update(image.page(start + offset))
+        }
+        digest.digest().copy(hashes, groupIndex * 16)
+        groupIndex++
+      }
+      active(options)
+      return { pageCount, hashes }
     },
     async inventory(groupPages, options={}) {
       if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
@@ -273,6 +367,39 @@ function repairGroupDigest(start, pages) {
   return hash.digest()
 }
 
+function packedGroupDigest(start, count, kinds, pages) {
+  if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1 ||
+      start + count - 1 > MAX_PAGE || !(kinds instanceof Uint8Array) || kinds.byteLength !== count ||
+      !(pages instanceof Uint8Array) || pages.byteLength === 0 || pages.byteLength % count !== 0) {
+    throw new Err.ErrorWithCode('packed repair pages are illegal', Err.RPC_ILLEGAL)
+  }
+  const pageSize = pages.byteLength / count
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+    throw new Err.ErrorWithCode('packed repair page size is illegal', Err.RPC_ILLEGAL)
+  }
+  const hash = new XXHash128(Buffer.alloc(8))
+  hash.update(GROUP_DOMAIN)
+  const dimensions = Buffer.alloc(8)
+  dimensions.writeUInt32BE(start)
+  dimensions.writeUInt32BE(count, 4)
+  hash.update(dimensions)
+  const identity = Buffer.alloc(5)
+  const pageBytes = Buffer.isBuffer(pages)
+    ? pages
+    : Buffer.from(pages.buffer, pages.byteOffset, pages.byteLength)
+  for (let i = 0; i < count; i++) {
+    const kind = kinds[i]
+    if (kind > FREE_LEAF) {
+      throw new Err.ErrorWithCode('packed repair page kind is illegal', Err.RPC_ILLEGAL)
+    }
+    identity.writeUInt32BE(start + i)
+    identity[4] = kind
+    hash.update(identity)
+    hash.update(pageBytes.subarray(i * pageSize, (i + 1) * pageSize))
+  }
+  return hash.digest()
+}
+
 // Streams verified descending raft_log batches straight into a fresh DB1 SQLite
 // file so target RAM stays bounded at O(rpcMaxBytes).
 function openDb1LogWriter(filename, options = {}) {
@@ -370,6 +497,24 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
             throw new Err.ErrorWithCode('repair write page is illegal', Err.RPC_ILLEGAL)
           }
           if (page.pgno !== lockPage) { write.run(page.pgno, page.canonical, 'repair') }
+        }
+      },
+      writePacked(start, count, pages) {
+        ready()
+        if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1 ||
+            start + count - 1 > MAX_PAGE || !(pages instanceof Uint8Array) ||
+            pages.byteLength !== count * pageSize) {
+          throw new Err.ErrorWithCode('repair write page is illegal', Err.RPC_ILLEGAL)
+        }
+        const buf = Buffer.isBuffer(pages)
+          ? pages
+          : Buffer.from(pages.buffer, pages.byteOffset, pages.byteLength)
+        for (let offset = 0; offset < count; offset++) {
+          active(options)
+          const pgno = start + offset
+          if (pgno !== lockPage) {
+            write.run(pgno, buf.subarray(offset * pageSize, (offset + 1) * pageSize), 'repair')
+          }
         }
       },
       finish(pageCount) {
@@ -565,7 +710,7 @@ async function finalizeRepair(base, { db2, generation=randomBytes(16), boundary,
 
 export {
   pinRepairImage, readRepairImage, repairPageFormat,
-  createRepairGroupDigest, repairGroupDigest,
+  createRepairGroupDigest, repairGroupDigest, packedGroupDigest,
   openRepairWriter, openDb1LogWriter, repairMarkerPath, writeRepairMarker, readRepairMarker,
   removeRepairMarker, readPreservedElection, finalizeRepair,
 }

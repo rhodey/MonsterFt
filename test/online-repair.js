@@ -70,7 +70,8 @@ test('online repair replaces DB1, repairs only changed DB2 groups, and rejoins n
     await c.settled()
     t.equal(target.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 4n,
       'normal replication resumes immediately after activation')
-    await until(() => [...c.nodes.values()].every((node) => node.apply._repair.snapshot === null), 'snapshot release')
+    await until(() => [...c.nodes.values()].every((node) => node.apply._repair.snapshot === null &&
+      !node.apply._repair.isReaderOpen) && dropped.has('repair_release'), 'snapshot release')
     t.deepEqual([...dropped].sort(), ['repair_installed', 'repair_read_db1', 'repair_read_db2', 'repair_release'],
       'lost transfer, activation and release ACKs all recover')
   } catch (error) {
@@ -108,15 +109,16 @@ test('lost installed notifications can elect a new leader and release every repa
       'followers do not pin DB1 readers during online repair')
     const readers = [
       ...roles.map((role) => c.nodes.get(leader.id)[role]._repair1.active),
-      ...donors.map((node) => node.apply._repair.snapshot.image),
     ]
-    t.equal(readers.length, 4, 'leader holds two DB1 readers and each donor/verifier holds one DB2 reader')
-    t.ok(readers.every((image) => image.db.isOpen), 'repair readers remain open until completion is learned')
+    t.equal(readers.length, 2, 'leader holds two DB1 readers')
+    t.ok(readers.every((image) => image.db.isOpen), 'DB1 repair readers remain open until completion is learned')
+    t.ok(donors.every((node) => node.apply._repair.isReaderOpen), 'each donor/verifier holds one DB2 reader')
     await target.gate.open()
     t.equal(notifications, 1, 'the first installed request is lost before reaching the donor')
     t.ok(c.nodes.get(leader.id).procA.engine.donor, 'the donor still holds the admitted repair')
     await until(() => c.leader()?.term > term, 'election after lost installed notifications')
     await until(() => donors.every((node) => node.apply._repair.snapshot === null &&
+      !node.apply._repair.isReaderOpen &&
       roles.every((role) => node[role]._repair1.active === null && node[role].engine.localRepair === null)),
     'all repair snapshots released after the election')
     t.ok(notifications > 1, 'the short RPC timeout permits retries before the election')
@@ -261,7 +263,7 @@ test('a five-member repair relays the winning follower pages when its leader dis
     t.ok(reads.every(({ message }) => !('start' in message) && !('count' in message)),
       'DB2 requests identify a group without subranges')
     const first = c.history.find(({ message }) => message.cid === reads[0].message.cid && message.pages).message
-    t.equal(first.pages.length, repairPages, 'one target reply carries all 512 pages')
+    t.equal(first.count, repairPages, 'one target reply carries all 512 pages')
     const fetches = c.history.filter(({ from, message }) => from === leader.id && message.type === 'repair_fetch')
     t.ok(fetches.length > 0, 'leader fetches a quorum-approved group from a follower')
     t.equal(new Set(fetches.map(({ message }) => message.group)).size, fetches.length,
@@ -269,7 +271,7 @@ test('a five-member repair relays the winning follower pages when its leader dis
     t.ok(fetches.every(({ message }) => !('start' in message) && !('count' in message)),
       'follower requests also identify complete groups')
     const relayed = c.history.find(({ message }) => message.cid === fetches[0].message.cid && message.pages).message
-    t.equal(relayed.pages.length, repairPages, 'one follower reply carries all 512 pages')
+    t.equal(relayed.count, repairPages, 'one follower reply carries all 512 pages')
     const db1Read = c.history.find(({ from, message }) => from === targetId && message.type === 'repair_read_db1').message
     t.ok(db1Read.maxEntries >= 1 && db1Read.maxBytes >= 1, 'DB1 donation uses logical log-slice bounds')
     await target.gate.open()
@@ -346,8 +348,8 @@ test('a 32-page group with 64 KiB SQLite pages is transferred in one RPC', async
     const reads = c.history.filter(({ from, message }) => from === id && message.type === 'repair_read_db2')
     t.equal(reads.length, status.db2.hashes.byteLength / 16, 'each configured group is one request at this page size too')
     const first = c.history.find(({ message }) => message.cid === reads[0].message.cid && message.pages)
-    t.equal(first.message.pages.length, 32)
-    t.equal(first.message.pages.reduce((sum, page) => sum + page.canonical.byteLength, 0), 2 * 1024 * 1024,
+    t.equal(first.message.count, 32)
+    t.equal(first.message.pages.byteLength, 2 * 1024 * 1024,
       'the 2 MiB group is not split by a byte cap')
     t.ok(first.frame.length > 2 * 1024 * 1024, 'the ordinary RPC checksum and framing wrap the complete group')
     await target.gate.open()

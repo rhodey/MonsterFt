@@ -6,9 +6,11 @@ import { entryHash } from '../utilm.js'
 import * as utilr from './utilr.js'
 import { PROCS, databasePaths } from '../storage.js'
 import {
-  pinRepairImage, openRepairWriter, openDb1LogWriter,
+  pinRepairImage, openRepairWriter, openDb1LogWriter, packedGroupDigest,
   writeRepairMarker, removeRepairMarker, readPreservedElection, finalizeRepair,
 } from './repair-pages.js'
+
+const DB2_READ_CONCURRENCY = 4
 
 const error = (message, code) => new Err.ErrorWithCode(message, code)
 const same = (a, b) => wire.encodePayload(a).equals(wire.encodePayload(b))
@@ -216,13 +218,19 @@ class RepairTarget {
     }
   }
 
-  async read(type, fields, start, count) {
-    const reply = await this.request(this.session.leader, type, { session: this.session, ...fields })
+  async readDb2(group, start, count, pageSize, expectedHash) {
+    const reply = await this.request(this.session.leader, 'repair_read_db2', {
+      session: this.session, group,
+    })
     if (!utilr.sameSession(reply.session, this.session) ||
-        !utilr.repairPagesSchema.safeParse(reply.pages).success ||
-        reply.pages.length !== count ||
-        reply.pages.some((page, index) => page.pgno !== start + index)) {
+        !utilr.packedPagesSchema.safeParse(reply).success ||
+        reply.start !== start || reply.count !== count ||
+        reply.pages.byteLength !== count * pageSize) {
       throw error('repair page response is illegal', Err.RPC_ILLEGAL)
+    }
+    const digest = packedGroupDigest(reply.start, reply.count, reply.kinds, reply.pages)
+    if (!digest.equals(Buffer.from(expectedHash))) {
+      throw error('repair group digest mismatch', Err.RPC_ILLEGAL)
     }
     return reply
   }
@@ -313,12 +321,19 @@ class RepairTarget {
         groups.push(index)
       }
     }
-    for (const group of groups) {
-      const start = group * db2.repairPages + 1
-      const count = Math.min(db2.repairPages, db2.pageCount - start + 1)
-      const reply = await this.read('repair_read_db2', { group }, start, count)
-      db2Writer.write(reply.pages)
-    }
+    let next = 0
+    const workerCount = Math.min(DB2_READ_CONCURRENCY, groups.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (next < groups.length) {
+        const group = groups[next++]
+        const start = group * db2.repairPages + 1
+        const count = Math.min(db2.repairPages, db2.pageCount - start + 1)
+        const expectedHash = utilr.hashSlice(db2.hashes, group)
+        const reply = await this.readDb2(group, start, count, db2.pageSize, expectedHash)
+        this.checkActive()
+        db2Writer.writePacked(reply.start, reply.count, reply.pages)
+      }
+    }))
     db2Writer.finish(db2.pageCount)
     this.writers.length = 0
     await finalizeRepair(this.settings.databasePath, {

@@ -1139,7 +1139,9 @@ fn dispatch_repair(
     send: &mut SendFrame,
     work: &mut FuturesUnordered<LocalBoxFuture<'static, Option<Value>>>,
 ) -> Result<()> {
-    send_reply(send, dispatch.reply)?;
+    if let Some(reply) = dispatch.reply {
+        send_reply(send, reply)?;
+    }
     if let Some(completion) = dispatch.completion {
         work.push(completion);
     }

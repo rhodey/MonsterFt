@@ -50,7 +50,6 @@ struct Traffic {
     kind: String,
     group: Option<u64>,
     count: Option<u64>,
-    pages: Option<usize>,
     status: Option<RepairStatus>,
 }
 #[derive(Default)]
@@ -148,9 +147,6 @@ impl Cluster {
                 kind: kind.clone(),
                 group: field(message, "group").and_then(Value::as_u64),
                 count: field(message, "count").and_then(Value::as_u64),
-                pages: field(message, "pages")
-                    .and_then(Value::as_array)
-                    .map(Vec::len),
                 status,
             });
             if kind == "ack"
@@ -673,7 +669,7 @@ async fn five_members_relay_winning_follower_groups_and_nominate_the_dissenting_
                     network
                         .history
                         .iter()
-                        .any(|message| message.to == target && message.pages == Some(16))
+                        .any(|message| message.to == target && message.count == Some(16))
                 );
             }
             gate.open().await.unwrap();

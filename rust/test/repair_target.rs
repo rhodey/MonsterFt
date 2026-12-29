@@ -335,3 +335,28 @@ async fn admit_ignores_negative_discovery_terms_and_deduplicates_leaders() {
     let (result, ()) = tokio::join!(admission, peer);
     assert_eq!(result.unwrap().leader, "b");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_db2_rejects_packed_group_digest_mismatch() {
+    let (target, mut outgoing) = target(500);
+    let session = session();
+    let read = target.read_db2(&session, 0, 1, 1, 4096, [0xaa; 16]);
+    let peer = async {
+        let req = outgoing.recv().await.unwrap();
+        ack(
+            &target,
+            &req,
+            vec![
+                ("session", rmpv::ext::to_value(&session).unwrap()),
+                ("start", 1.into()),
+                ("count", 1.into()),
+                ("kinds", Value::Binary(vec![0])),
+                ("pages", Value::Binary(vec![7; 4096])),
+            ],
+        );
+    };
+    let (result, ()) = tokio::join!(read, peer);
+    let err = result.err().expect("digest mismatch must fail");
+    assert_eq!(err.code, Some(Code::RpcIllegal));
+    assert!(err.message.contains("digest mismatch"), "{err}");
+}

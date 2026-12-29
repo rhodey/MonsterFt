@@ -620,8 +620,12 @@ class RepairEngine extends MonsterEngine {
           (error, reply) => {
             if (error) { received(error); return }
             try {
-              const pages = util.validate(utilr.repairPagesSchema, reply?.pages, 'repair_fetch pages')
-              received(null, { pages })
+              const packed = util.validate(
+                utilr.packedPagesSchema,
+                { start: reply?.start, count: reply?.count, kinds: reply?.kinds, pages: reply?.pages },
+                'repair_fetch pages',
+              )
+              received(null, packed)
             } catch (err) {
               this.warn(err)
               received(err)
@@ -638,7 +642,15 @@ class RepairEngine extends MonsterEngine {
     if (!sources) { throw failed('repair group is outside the winning image', Err.RPC_ILLEGAL) }
     this.fetchGroup(session, group, sources, (error, result) => {
       if (error) { this.rpcError(from, cid, error) }
-      else { this.repairAck(from, cid, { session, pages: result.pages }) }
+      else {
+        this.repairAck(from, cid, {
+          session,
+          start: result.start,
+          count: result.count,
+          kinds: result.kinds,
+          pages: result.pages,
+        })
+      }
     })
   }
 
@@ -695,7 +707,15 @@ class RepairEngine extends MonsterEngine {
             !utilr.sameSession(this.localRepair.session, session)) { throw failed('repair snapshot is unavailable') }
         this.requestRepairDb2Read(session, message.group, (error, result) => {
           if (error) { this.rpcError(from, cid, error) }
-          else { this.repairAck(from, cid, { session, pages: result.pages }) }
+          else {
+            this.repairAck(from, cid, {
+              session,
+              start: result.start,
+              count: result.count,
+              kinds: result.kinds,
+              pages: result.pages,
+            })
+          }
         }, true)
         return
       }

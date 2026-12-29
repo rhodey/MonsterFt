@@ -292,9 +292,7 @@ fn validate_repair_result(reply: &RepairResult, kind: RepairKind) -> Result<()> 
                 }
             }
             RepairKind::Read => {
-                let pages = crate::local::field(value, "pages")
-                    .ok_or_else(|| Error::new(Code::RpcIllegal, "repair read pages are illegal"))?;
-                validate_repair_pages(pages)?;
+                validate_packed_pages(value)?;
             }
             RepairKind::Release => {}
         }
@@ -637,23 +635,37 @@ impl RepairMessage {
         Ok(())
     }
 }
-pub(crate) fn validate_repair_pages(value: &Value) -> Result<()> {
+pub(crate) fn validate_packed_pages(value: &Value) -> Result<()> {
     let bad = || Error::new(Code::RpcIllegal, "repair read pages are illegal");
-    let pages = value.as_array().ok_or_else(bad)?;
-    for page in pages {
-        let Some(pgno) = crate::local::field(page, "pgno").and_then(Value::as_u64) else {
-            return Err(bad());
-        };
-        let Some(kind) = crate::local::field(page, "type").and_then(Value::as_u64) else {
-            return Err(bad());
-        };
-        let Some(canonical) = crate::local::field(page, "canonical") else {
-            return Err(bad());
-        };
-        if !(1..=0xffff_fffe).contains(&pgno) || kind > 3 || !matches!(canonical, Value::Binary(_))
-        {
-            return Err(bad());
-        }
+    let start = crate::local::field(value, "start")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    let count = crate::local::field(value, "count")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    let kinds = match crate::local::field(value, "kinds") {
+        Some(Value::Binary(bytes)) => bytes.as_slice(),
+        _ => return Err(bad()),
+    };
+    let pages = match crate::local::field(value, "pages") {
+        Some(Value::Binary(bytes)) => bytes.as_slice(),
+        _ => return Err(bad()),
+    };
+    if !(1..=0xffff_fffe).contains(&start)
+        || !(1..=0xffff_fffe).contains(&count)
+        || start + count - 1 > 0xffff_fffe
+        || kinds.len() as u64 != count
+        || pages.is_empty()
+        || !pages.len().is_multiple_of(count as usize)
+    {
+        return Err(bad());
+    }
+    let page_size = pages.len() / count as usize;
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(bad());
+    }
+    if kinds.iter().any(|k| *k > 3) {
+        return Err(bad());
     }
     Ok(())
 }

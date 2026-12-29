@@ -118,6 +118,7 @@ class MonsterApply extends EventEmitter {
       return Promise.all([
         Promise.resolve(active).catch(noop),
         checkpointer ? checkpointer.close().catch(noop) : Promise.resolve(),
+        this._repair.waitWorkerExit().catch(noop),
       ]).then(() => repairErr)
     }).then((repairErr) => {
       let dbErr = null

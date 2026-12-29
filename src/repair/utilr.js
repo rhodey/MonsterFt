@@ -101,6 +101,22 @@ const inventoryResult = resultReply(sessionRequest, z.object({
 const repairPagesSchema = z.array(z.object({
   pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
 }))
+const packedPagesSchema = z.object({
+  start: page,
+  count: page,
+  kinds: schemas.bytes,
+  pages: schemas.bytes,
+}).refine((data) => {
+  if (data.start + data.count - 1 > 0xfffffffe) { return false }
+  if (data.kinds.byteLength !== data.count) { return false }
+  if (data.pages.byteLength === 0 || data.pages.byteLength % data.count !== 0) { return false }
+  const pageSize = data.pages.byteLength / data.count
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) { return false }
+  for (let i = 0; i < data.count; i++) {
+    if (data.kinds[i] > 3) { return false }
+  }
+  return true
+})
 const repairStatusSchema = z.looseObject({
   session: sessionSchema,
   boundary: z.looseObject({
@@ -118,7 +134,7 @@ const repairStatusSchema = z.looseObject({
 const repairReplySchemas = {
   repair_db2_pin_result: resultReply(sessionRequest, format.extend({ receipt: receiptSchema })),
   repair_db2_inventory_result: inventoryResult,
-  repair_db2_read_result: resultReply(sessionRequest, z.object({ pages: repairPagesSchema })),
+  repair_db2_read_result: resultReply(sessionRequest, packedPagesSchema),
   repair_db2_release_result: resultReply(releaseRequest, z.object({})),
 }
 const repairInputSchemas = {
@@ -216,5 +232,5 @@ export {
   validateRepairMessage, validateRepairBegin, sessionSchema, reportSchema,
   validateRepairApplyRequest,
   validateRepairInventoryResult, parseRepairApplyReply, repairInputSchemas,
-  repairPagesSchema, repairStatusSchema, db1LogEntrySchema, scrubMetaSchema,
+  repairPagesSchema, packedPagesSchema, repairStatusSchema, db1LogEntrySchema, scrubMetaSchema,
 }

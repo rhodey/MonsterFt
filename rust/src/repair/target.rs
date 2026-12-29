@@ -1,9 +1,6 @@
 //! Offline installation and the separate notification after normal activation.
 use super::{
-    pages::{
-        self, Db1LogWriter, Db2Manifest, ImageInfo, PageFormat, RepairImage, RepairPage,
-        RepairWriter,
-    },
+    pages::{self, Db1LogWriter, Db2Manifest, ImageInfo, PageFormat, RepairImage, RepairWriter},
     types::*,
 };
 use crate::{
@@ -15,7 +12,9 @@ use crate::{
     rpc::Rpc,
     storage, wire,
 };
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
+
+const DB2_READ_CONCURRENCY: usize = 4;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Duration};
 use tokio::{
@@ -480,25 +479,36 @@ impl RepairTarget {
         }
         Ok(reply)
     }
-    async fn read(
+    async fn read_db2(
         &self,
         session: &RepairSession,
-        kind: &str,
-        mut fields: Vec<(&str, Value)>,
+        group: u32,
         start: u32,
         count: u32,
-    ) -> Result<PageReply> {
-        fields.push(("session", value(session)?));
-        let reply: PageReply = decode(self.request(&session.leader, kind, fields, true).await?)?;
+        page_size: u32,
+        expected_hash: [u8; 16],
+    ) -> Result<PackedPageReply> {
+        let reply: PackedPageReply = decode(
+            self.request(
+                &session.leader,
+                "repair_read_db2",
+                vec![("group", group.into()), ("session", value(session)?)],
+                true,
+            )
+            .await?,
+        )?;
         if !reply.session.same_session(session)
-            || reply.pages.len() != count as usize
-            || reply
-                .pages
-                .iter()
-                .enumerate()
-                .any(|(i, p)| u64::from(p.pgno) != u64::from(start) + i as u64)
+            || reply.start != start
+            || reply.count != count
+            || reply.kinds.len() != count as usize
+            || reply.pages.len() != count as usize * page_size as usize
         {
             return Err(failure(Code::RpcIllegal, "repair page response is illegal"));
+        }
+        let digest =
+            pages::packed_group_digest(reply.start, reply.count, &reply.kinds, &reply.pages)?;
+        if digest != expected_hash {
+            return Err(failure(Code::RpcIllegal, "repair group digest mismatch"));
         }
         Ok(reply)
     }
@@ -619,24 +629,36 @@ impl RepairTarget {
                 })
                 .collect()
         };
-        for group in groups {
-            let start = u64::from(group) * u64::from(settings.repair_pages) + 1;
+        let mut in_flight = FuturesUnordered::new();
+        let mut next_idx = 0usize;
+        let spawn_next = |next_idx: &mut usize, in_flight: &mut FuturesUnordered<_>| {
+            if *next_idx >= groups.len() {
+                return;
+            }
+            let group = groups[*next_idx];
+            *next_idx += 1;
+            let start = (u64::from(group) * u64::from(settings.repair_pages) + 1) as u32;
             let count = settings
                 .repair_pages
-                .min(status.db2.info.page_count - start as u32 + 1);
-            let reply = self
-                .read(
-                    &status.session,
-                    "repair_read_db2",
-                    vec![("group", group.into())],
-                    start as u32,
-                    count,
-                )
-                .await?;
-            for page in &reply.pages {
-                self.check()?;
-                db2.write(std::slice::from_ref(page))?;
-            }
+                .min(status.db2.info.page_count - start + 1);
+            let page_size = status.db2.info.page_size;
+            let expected_hash = status.db2.hashes[group as usize];
+            let target = self.clone();
+            let session = status.session.clone();
+            in_flight.push(async move {
+                target
+                    .read_db2(&session, group, start, count, page_size, expected_hash)
+                    .await
+            });
+        };
+        for _ in 0..DB2_READ_CONCURRENCY.min(groups.len()) {
+            spawn_next(&mut next_idx, &mut in_flight);
+        }
+        while let Some(res) = in_flight.next().await {
+            let reply = res?;
+            self.check()?;
+            db2.write_packed(reply.start, reply.count, &reply.pages)?;
+            spawn_next(&mut next_idx, &mut in_flight);
         }
         self.check()?;
         db2.finish(status.db2.info.page_count)?;
@@ -706,9 +728,14 @@ struct LogReply {
     done: bool,
 }
 #[derive(Deserialize)]
-struct PageReply {
+struct PackedPageReply {
     session: RepairSession,
-    pages: Vec<RepairPage>,
+    start: u32,
+    count: u32,
+    #[serde(deserialize_with = "crate::binary::bytes")]
+    kinds: bytes::Bytes,
+    #[serde(deserialize_with = "crate::binary::bytes")]
+    pages: bytes::Bytes,
 }
 
 pub(crate) struct RepairInstalled {

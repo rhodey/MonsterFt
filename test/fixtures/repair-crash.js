@@ -46,7 +46,7 @@ target.request = async (to, type, request) => {
   }
   const start = request.group * status.db2.repairPages + 1
   const count = Math.min(status.db2.repairPages, db2.pageCount - start + 1)
-  return { session, pages: db2.pages(start, count) }
+  return { session, ...db2.pagesPacked(start, count) }
 }
 
 // Crash the actual install process without running JS cleanup. The parent then

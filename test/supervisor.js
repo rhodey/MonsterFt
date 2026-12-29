@@ -1618,3 +1618,52 @@ test('Supervisor clears firstEver on replacement Gate after initial open succeed
   }
   t.end()
 })
+
+test('Supervisor skips restartDelay on first online repair entry and keeps it on retry', async (t) => {
+  const times = []
+  let repairAttempts = 0
+  const repairSettings = {
+    databasePath: '/tmp/monsterft-sup-skip-delay',
+    repairPages: 4,
+    repairTimeout: 5_000,
+    rpcTimeout: 450,
+    retryms: 50,
+    rpcMax: 1024,
+    rpcMaxBytes: 33_554_432,
+  }
+  const h = harness({
+    opts: { restartDelay: 180, startupTimeout: 5_000 },
+    gateOptions: {
+      beforeRepair: async () => true,
+    },
+    local(run, to, message, reply) {
+      if (message.type === 'hello' && to !== 'apply') {
+        reply(to, {
+          type: 'ack', cid: message.cid, appendTimeout: 1_500, repair: repairSettings,
+        })
+        return true
+      }
+      return false
+    },
+    repair() {
+      times.push(Date.now())
+      repairAttempts++
+      return Promise.reject(new Err.ErrorWithCode('repair retry test', Err.REPAIR_FAILED))
+    },
+  })
+  try {
+    const opening = h.supervisor.open()
+    opening.catch(() => {})
+    await until(() => h.runs.length >= 1 && h.runs[0].gate?.isOpen, 'initial open')
+    const fencedAt = Date.now()
+    h.runs[0].gate._fatal(new Err.ErrorWithCode('force repair', Err.REPAIR_OUTSIDE))
+    await until(() => repairAttempts >= 2, 'initial repair and one retry', 5_000)
+    const firstGap = times[0] - fencedAt
+    const retryGap = times[1] - times[0]
+    t.ok(firstGap < 140, `first repair entry skipped restartDelay (gap=${firstGap}ms)`)
+    t.ok(retryGap >= 150, `repair retry preserved restartDelay (gap=${retryGap}ms)`)
+  } finally {
+    await h.supervisor.close()
+  }
+  t.end()
+})

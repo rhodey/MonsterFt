@@ -69,17 +69,17 @@ def verify_node(directory, node, expected, last):
         # A committed scrub can advance the receipt after the last workload CMD.
         assert receipt[0] >= last, (node, receipt[0], last)
     copies = []
-    for role in ('a', 'b', 'c'):
+    for role in ('a', 'b'):
         path = directory/'data'/f'{node}1{role}'
         assert path.is_file(), path
         with closing(sqlite3.connect(str(path))) as db:
             meta = db.execute('SELECT * FROM monsterft_meta').fetchall()
             election = db.execute('SELECT * FROM raft_election').fetchall()
-            log = db.execute('SELECT seq,term,entry FROM raft_log ORDER BY seq').fetchall()
+            log = db.execute('SELECT seq,term,prev_hash,entry,entry_hash FROM raft_log ORDER BY seq').fetchall()
             fence, pending = db.execute('SELECT repair_state,pending_cmd_seq FROM monsterft_meta').fetchone()
             assert fence == 0 and pending is None, (node, role, fence, pending)
             copies.append((meta, election, log))
-    assert copies[0] == copies[1] == copies[2], f'node {node} DB1 copies differ'
+    assert copies[0] == copies[1], f'node {node} DB1 copies differ'
     return dict(counter=expected, receipt=[receipt[0], receipt[1].hex(), receipt[2].hex()], db1_copies_agree=True)
 
 

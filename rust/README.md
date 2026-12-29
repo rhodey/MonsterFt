@@ -2,7 +2,7 @@
 
 MonsterFt lives [here](https://github.com/rhodey/MonsterFt).
 
-MonsterFt is architected around 5 processes: Gate, Proc A/B/C, Apply and `send` and `localSend` for IPC.
+MonsterFt is architected around 4 processes: Gate, Proc A/B, Apply and `send` and `localSend` for IPC.
 
 This design lends itself to a very literal JS-to-Rust port with one current-thread Tokio loop per process.
 
@@ -37,19 +37,19 @@ python3 test/supervised_fault_smoke.py --no-build
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.818ms | 1.545ms |
-| 256 | 2.111ms | 2.707ms |
-| 512 | 3.094ms | 3.868ms |
-| 1024 | 5.440ms | 6.172ms |
+| 1 | 0.944ms | — |
+| 256 | 2.052ms | — |
+| 512 | 3.414ms | — |
+| 1024 | 5.572ms | — |
 
 #### Throughput
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,882/s | 1,008/s |
-| 256 | 151,963/s | 115,891/s |
-| 512 | 182,582/s | 154,768/s |
-| 1024 | 200,054/s | 181,796/s |
+| 1 | 1,649/s | — |
+| 256 | 140,280/s | — |
+| 512 | 173,244/s | — |
+| 1024 | 190,272/s | — |
 
 ## License
 

@@ -649,9 +649,15 @@ test('winning groups may use different quorums and failed byte providers are ski
       code: Err.REPAIR_FAILED, message: 'reader closed' }, 'b')
     const replacement = envelope(fallback, 'repair_fetch', 'c')
     t.ok(replacement, 'another winning provider can replace an unavailable reader')
-    const pages = [1, 2].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
-    const relayed = f.rpc({ type: 'ack', term: donor.session.term, cid: replacement.cid, pages }, 'c')
-    t.deepEqual(envelope(relayed, 'ack', 'e').pages, pages, 'the replacement provider supplies the entire group')
+    const packed = {
+      start: 1, count: 2, kinds: Buffer.from([0, 0]), pages: Buffer.alloc(2 * 4096),
+    }
+    const relayed = f.rpc({ type: 'ack', term: donor.session.term, cid: replacement.cid, ...packed }, 'c')
+    const forwarded = envelope(relayed, 'ack', 'e')
+    t.equal(forwarded.start, 1, 'the replacement provider supplies the entire group')
+    t.equal(forwarded.count, 2)
+    t.deepEqual(Buffer.from(forwarded.kinds), packed.kinds)
+    t.deepEqual(Buffer.from(forwarded.pages), packed.pages)
     const next = f.rpcRepair('repair_read_db2', { session: donor.session, group: 1 })
     const local = envelope(next, 'repair_db2_read', 'apply')
     t.equal(local.group, 1, 'the leader first tries its own agreeing group')
@@ -687,7 +693,8 @@ for (const [name, code] of [['timeout', Err.RPC_TIMEOUT], ['send failure', Err.S
         return f.rpc({ type: 'err', term: session.term, cid: request.cid,
           code, message: 'transient send failure' }, from)
       }
-      const pages = [1, 2, 3, 4].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
+      const packed0 = { start: 1, count: 2, kinds: Buffer.from([0, 0]), pages: Buffer.alloc(2 * 4096) }
+      const packed1 = { start: 3, count: 2, kinds: Buffer.from([0, 0]), pages: Buffer.alloc(2 * 4096) }
       const initial = f.rpcRepair('repair_read_db2', { session, group: 0 })
       const firstFetch = envelope(initial, 'repair_fetch', 'b')
       t.equal(f.proc.executor.timers.get(engine.requests.get(firstFetch.cid).timer).due - f.proc.executor.timems,
@@ -695,8 +702,11 @@ for (const [name, code] of [['timeout', Err.RPC_TIMEOUT], ['send failure', Err.S
       const fallback = fail(firstFetch, 'b')
       const replacement = envelope(fallback, 'repair_fetch', 'c')
       t.ok(replacement, 'the current read still tries another agreeing provider')
-      const first = f.rpc({ type: 'ack', term: session.term, cid: replacement.cid, pages: pages.slice(0, 2) }, 'c')
-      t.deepEqual(envelope(first, 'ack', 'e').pages, pages.slice(0, 2))
+      const first = f.rpc({ type: 'ack', term: session.term, cid: replacement.cid, ...packed0 }, 'c')
+      const firstAck = envelope(first, 'ack', 'e')
+      t.equal(firstAck.start, 1)
+      t.equal(firstAck.count, 2)
+      t.deepEqual(Buffer.from(firstAck.pages), packed0.pages)
 
       let reply = f.rpcRepair('repair_read_db2', { session, group: 1 })
       const old = envelope(reply, 'repair_fetch', 'b')
@@ -710,11 +720,14 @@ for (const [name, code] of [['timeout', Err.RPC_TIMEOUT], ['send failure', Err.S
       const retry = f.rpcRepair('repair_read_db2', { session, group: 1 })
       const current = envelope(retry, 'repair_fetch', 'b')
       t.notEqual(current.cid, old.cid, 'the retry has a fresh request identity')
-      const late = f.rpc({ type: 'ack', term: session.term, cid: old.cid, pages: pages.slice(2) }, 'b')
+      const late = f.rpc({ type: 'ack', term: session.term, cid: old.cid, ...packed1 }, 'b')
       t.notOk(envelope(late, 'ack', 'e'), 'a delayed reply from the expired request is ignored')
       t.ok(engine.requests.has(current.cid), 'the current retry still awaits its own reply')
-      const repaired = f.rpc({ type: 'ack', term: session.term, cid: current.cid, pages: pages.slice(2) }, 'b')
-      t.deepEqual(envelope(repaired, 'ack', 'e').pages, pages.slice(2), 'the same group succeeds on retry')
+      const repaired = f.rpc({ type: 'ack', term: session.term, cid: current.cid, ...packed1 }, 'b')
+      const repairedAck = envelope(repaired, 'ack', 'e')
+      t.equal(repairedAck.start, 3, 'the same group succeeds on retry')
+      t.equal(repairedAck.count, 2)
+      t.deepEqual(Buffer.from(repairedAck.pages), packed1.pages)
       t.equal(f.proc.executor.timers.get(donor.timer).due, deadline)
     } finally { f.close() }
     t.end()
@@ -735,10 +748,18 @@ test('whole-group reads retry independently and relay supplied bytes without ano
       const local = envelope(requested, 'repair_db2_read', 'apply')
       requests.push(local.cid)
       t.equal(local.group, group)
-      const supplied = pages.slice(group * 2, group * 2 + 2)
-      const result = f.local(local, { pages: supplied })
-      t.deepEqual(envelope(result, 'ack', 'e').pages, supplied,
-        'supplied pages are relayed; complete installed-image validation checks the agreed hashes')
+      const supplied = {
+        start: group * 2 + 1,
+        count: 2,
+        kinds: Buffer.from([0, 0]),
+        pages: Buffer.alloc(2 * 4096, group),
+      }
+      const result = f.local(local, supplied)
+      const ack = envelope(result, 'ack', 'e')
+      t.equal(ack.start, supplied.start)
+      t.equal(ack.count, supplied.count)
+      t.deepEqual(Buffer.from(ack.pages), supplied.pages,
+        'supplied pages are relayed; target validates each group digest immediately')
     }
     t.equal(new Set(requests).size, 3, 'a delayed retry performs another whole-group read from the pinned image')
     t.equal(f.proc.engine.donor, donor, 'group retries keep the same repair attempt and deadline')
@@ -835,9 +856,14 @@ test('fetchGroup rejects malformed repair_fetch ACKs and fails over to the next 
     t.ok(donor.unavailable.has('b'), 'provider sending an ACK without pages is marked unavailable')
     const replacement = envelope(fallback, 'repair_fetch', 'c')
     t.ok(replacement, 'fetchGroup fails over to the next agreeing provider')
-    const pages = [1, 2].map((pgno) => ({ pgno, type: 0, canonical: Buffer.alloc(4096) }))
-    const relayed = f.rpc({ type: 'ack', term: donor.session.term, cid: replacement.cid, pages }, 'c')
-    t.deepEqual(envelope(relayed, 'ack', 'e').pages, pages, 'the replacement provider completes the group read')
+    const packed = {
+      start: 1, count: 2, kinds: Buffer.from([0, 0]), pages: Buffer.alloc(2 * 4096),
+    }
+    const relayed = f.rpc({ type: 'ack', term: donor.session.term, cid: replacement.cid, ...packed }, 'c')
+    const ack = envelope(relayed, 'ack', 'e')
+    t.equal(ack.start, 1, 'the replacement provider completes the group read')
+    t.equal(ack.count, 2)
+    t.deepEqual(Buffer.from(ack.pages), packed.pages)
   } finally { f.close() }
   t.end()
 })

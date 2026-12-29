@@ -888,6 +888,7 @@ impl SupervisorRunner {
                 self.finish(Err(failure.error), None);
                 return;
             }
+            let mut skip_delay = false;
             if self.requested.is_none() && attempt.gate.repair_needed() {
                 let status = attempt.gate.status();
                 let key = (status.term, status.commit_seq);
@@ -899,7 +900,10 @@ impl SupervisorRunner {
                     local_repair_retry = None;
                     verify_db1 = false;
                     match self.prepare_auto_repair(&attempt.gate).await {
-                        Ok(Some(prepared)) => repair = Some(prepared),
+                        Ok(Some(prepared)) => {
+                            skip_delay = active_repair.is_none();
+                            repair = Some(prepared);
+                        }
                         Ok(None) => {
                             let reason = if active_repair.is_some() {
                                 attempt_error
@@ -928,7 +932,9 @@ impl SupervisorRunner {
                 local_repair_retry = None;
                 verify_db1 = false;
             }
-            self.delay().await;
+            if !skip_delay {
+                self.delay().await;
+            }
         }
     }
 }

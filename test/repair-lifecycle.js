@@ -244,7 +244,7 @@ test('repair target inventories readable DB2 independently of unreadable DB1', a
     for (const role of ['procA', 'procB']) { fs.writeFileSync(paths[role], 'broken DB1') }
     const inventory = await target.inventory()
     t.ok(inventory.pageCount > 0)
-    t.equal(inventory.hashes.byteLength, Math.ceil(inventory.pageCount / 8) * 16)
+    t.equal(inventory.hashes.length, Math.ceil(inventory.pageCount / 8))
     fs.writeFileSync(paths.apply, 'broken DB2')
     t.equal(await target.inventory(), null, 'unreadable DB2 requests full replacement')
   } finally { target.close(); fs.rmSync(directory, { recursive: true, force: true }) }
@@ -578,17 +578,17 @@ test('repair target validates status, discovery terms, deduplication, and page e
     } finally { target.close() }
   }
 
-  // read() rejects non-object elements in pages with RPC_ILLEGAL rather than TypeError
+  // readDb2() rejects malformed packed pages with RPC_ILLEGAL rather than TypeError
   {
     let target
     const gate = remoteGate((message) => {
-      target.receive(respond(message, { session: target.session, pages: [null] }))
+      target.receive(respond(message, { session: target.session, start: 1, count: 1, kinds: null, pages: null }))
     })
     target = new RepairTarget(gate, settings())
     target.session = session()
     try {
-      const err = await target.read('repair_read_db2', { group: 0 }, 1, 1).catch((e) => e)
-      t.equal(err.code, Err.RPC_ILLEGAL, 'null page element fails with RPC_ILLEGAL, not TypeError')
+      const err = await target.readDb2(0, 1, 1, 4096, Buffer.alloc(16)).catch((e) => e)
+      t.equal(err.code, Err.RPC_ILLEGAL, 'null packed page payload fails with RPC_ILLEGAL, not TypeError')
     } finally { target.close() }
   }
   t.end()
@@ -721,5 +721,28 @@ test('partial empty or pristine files without FT_FIRST_EVER request online repai
     t.pass('all 3 initialized pristine files reopen cleanly with firstEver: false')
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
 
+  t.end()
+})
+
+test('RepairTarget rejects packed group digest mismatch immediately', async (t) => {
+  let target
+  const gate = remoteGate((message) => {
+    const pages = Buffer.alloc(4096, 7)
+    target.receive(respond(message, {
+      session: target.session,
+      start: 1,
+      count: 1,
+      kinds: Buffer.from([0]),
+      pages,
+    }))
+  })
+  target = new RepairTarget(gate, settings())
+  target.session = session()
+  try {
+    const wrongHash = Buffer.alloc(16, 0xaa)
+    const err = await target.readDb2(0, 1, 1, 4096, wrongHash).catch((e) => e)
+    t.equal(err.code, Err.RPC_ILLEGAL)
+    t.equal(err.message, 'repair group digest mismatch')
+  } finally { target.close() }
   t.end()
 })

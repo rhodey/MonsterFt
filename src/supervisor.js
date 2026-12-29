@@ -344,6 +344,7 @@ class Supervisor extends EventEmitter {
           return
         }
       }
+      let skipDelay = false
       if (!this._stopped && run.validated && setup?.gate?.repairNeeded) {
         const { gate } = setup
         if (gate._localRepairCandidate &&
@@ -363,6 +364,7 @@ class Supervisor extends EventEmitter {
               this._openWait.reject(run.error ?? closed())
               return
             }
+            skipDelay = run.repair === null
           } catch (err) {
             this._stopped = true
             const error = Err.wrapError(err)
@@ -376,7 +378,7 @@ class Supervisor extends EventEmitter {
         verifyDb1 = false
         repair = null
       }
-      await this._delay()
+      if (!skipDelay) { await this._delay() }
     }
   }
 }

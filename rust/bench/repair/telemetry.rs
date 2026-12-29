@@ -83,6 +83,7 @@ struct Inner {
     donor_wal_peak_bytes: u64,
 
     in_flight: BTreeMap<u64, InFlight>,
+    pending_db2_reads: std::collections::VecDeque<f64>,
     last_small_req_kind: Option<(String, f64)>,
 
     warnings: Vec<String>,
@@ -207,7 +208,7 @@ impl Telemetry {
                 if let Some(group) = map_field(msg, "group").and_then(Value::as_u64) {
                     inner.db2_distinct_groups.insert(group);
                 }
-                inner.last_small_req_kind = Some((kind.to_owned(), ms));
+                inner.pending_db2_reads.push_back(ms);
             }
             "repair_installed" => {
                 inner.repair_installed_req_ms.get_or_insert(ms);
@@ -238,6 +239,27 @@ impl Telemetry {
         let ms = self.now_ms();
         if len > 2_048 {
             let mut inner = self.0.borrow_mut();
+            if let Some(sent_ms) = inner.pending_db2_reads.pop_front() {
+                inner.db2_last_reply_ms = Some(ms);
+                inner.db2_bytes += len as u64;
+                inner.db2_rpc_ms.push((ms - sent_ms).max(0.0));
+                inner.last_db2_reply_for_write_ms = Some(ms);
+                let n = inner.db2_rpc_ms.len();
+                if n.is_multiple_of(500) {
+                    let elapsed_s =
+                        ((ms - inner.db2_first_req_ms.unwrap_or(ms)) / 1000.0).max(0.001);
+                    let mib = inner.db2_bytes as f64 / (1024.0 * 1024.0);
+                    eprintln!(
+                        "[repair] node {} db2 groups={} ({:.1} MiB) rate={:.1} MiB/s last_rpc={:.1}ms",
+                        inner.node_id,
+                        n,
+                        mib,
+                        mib / elapsed_s,
+                        ms - sent_ms
+                    );
+                }
+                return;
+            }
             if let Some((ref kind, sent_ms)) = inner.last_small_req_kind.clone() {
                 match kind.as_str() {
                     "repair_status" => {
@@ -257,28 +279,6 @@ impl Telemetry {
                         inner.db1_bytes += len as u64;
                         inner.db1_rpc_ms.push((ms - sent_ms).max(0.0));
                         inner.last_small_req_kind = None;
-                        return;
-                    }
-                    "repair_read_db2" => {
-                        inner.db2_last_reply_ms = Some(ms);
-                        inner.db2_bytes += len as u64;
-                        inner.db2_rpc_ms.push((ms - sent_ms).max(0.0));
-                        inner.last_db2_reply_for_write_ms = Some(ms);
-                        inner.last_small_req_kind = None;
-                        let n = inner.db2_rpc_ms.len();
-                        if n.is_multiple_of(500) {
-                            let elapsed_s =
-                                ((ms - inner.db2_first_req_ms.unwrap_or(ms)) / 1000.0).max(0.001);
-                            let mib = inner.db2_bytes as f64 / (1024.0 * 1024.0);
-                            eprintln!(
-                                "[repair] node {} db2 groups={} ({:.1} MiB) rate={:.1} MiB/s last_rpc={:.1}ms",
-                                inner.node_id,
-                                n,
-                                mib,
-                                mib / elapsed_s,
-                                ms - sent_ms
-                            );
-                        }
                         return;
                     }
                     _ => {}
