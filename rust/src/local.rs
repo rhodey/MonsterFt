@@ -8,8 +8,8 @@ use crate::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-pub const PROCS: [&str; 3] = ["procA", "procB", "procC"];
-pub const COMPONENTS: [&str; 4] = ["procA", "procB", "procC", "apply"];
+pub const PROCS: [&str; 2] = ["procA", "procB"];
+pub const COMPONENTS: [&str; 3] = ["procA", "procB", "apply"];
 pub type SendFrame = Box<dyn FnMut(&str, Bytes) -> Result<()>>;
 
 #[derive(Clone, Debug)]
@@ -33,6 +33,8 @@ pub enum StartupRequest {
         cid: u64,
         #[serde(rename = "firstEver", default, skip_serializing_if = "Option::is_none")]
         first_ever: Option<bool>,
+        #[serde(rename = "verifyDb1", default, skip_serializing_if = "Option::is_none")]
+        verify_db1: Option<bool>,
     },
     Capture {
         cid: u64,
@@ -88,6 +90,14 @@ pub enum Input {
         client_id: u64,
     },
     ApplyResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
+    },
+    ApplyCommitResult {
+        #[serde(deserialize_with = "crate::binary::bytes")]
+        frame: Bytes,
+    },
+    ApplyRollbackResult {
         #[serde(deserialize_with = "crate::binary::bytes")]
         frame: Bytes,
     },

@@ -10,13 +10,14 @@ import { Gate } from '../src/gate.js'
 import { MonsterProc } from '../src/proc.js'
 import { MonsterApply } from '../src/apply.js'
 import { SQLiteLog } from '../src/log.js'
-import { createApply, createMeta } from '../src/utils.js'
+import { createApply, createMeta, updateMeta } from '../src/utils.js'
 import { databasePaths } from '../src/storage.js'
-import { digestEntry } from '../src/utilm.js'
+import { entryHash } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import { readRepairMarker } from '../src/repair/repair-pages.js'
 import * as Err from '../src/error.js'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const worker = fileURLToPath(new URL('./fixtures/repair-crash.js', import.meta.url))
 const checkpoints = [
   ...['write', 'generation'].flatMap((operation) => [...roles, 'apply'].flatMap((role) =>
@@ -30,13 +31,14 @@ const checkpoints = [
 function donor(base) {
   const paths = databasePaths(base)
   const generation = Buffer.alloc(16, 1)
+  const setupHash = entryHash(0n, 1n, ZERO_HASH, Buffer.alloc(0))
   const db = new DatabaseSync(paths.apply, { readBigInts: true })
   try {
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
     createApply(db, generation)
     db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT) STRICT; INSERT INTO items VALUES(1,'donated')")
     db.prepare('UPDATE monsterft_meta_apply SET seq=0,entry_hash=?,local_digest=?')
-      .run(digestEntry(1n, Buffer.alloc(0)), Buffer.alloc(16))
+      .run(setupHash, Buffer.alloc(16))
     db.exec('COMMIT')
   } finally { db.close() }
   const log = new SQLiteLog(paths.procA)
@@ -51,8 +53,11 @@ function donor(base) {
       const entry = pack({ type: 'repair_begin', repairPages: 2,
         session: { target: 'a', attempt, leader: 'b', term: 1n } })
       current.append({ term: 1n, entry })
-      current.db.prepare(`UPDATE monsterft_meta SET applied_seq=?,applied_entry_hash=?,receipt_seq=0,receipt_entry_hash=?,applied_local_digest=?`)
-        .run(current.seq, digestEntry(1n, entry), digestEntry(1n, Buffer.alloc(0)), Buffer.alloc(16))
+      updateMeta(current.db, {
+        applied_seq: current.seq, applied_entry_hash: current.headHash,
+        receipt_seq: 0n, receipt_entry_hash: setupHash,
+        applied_local_digest: Buffer.alloc(16),
+      })
       return current.seq
     } finally { current.close() }
   }

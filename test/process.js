@@ -96,14 +96,14 @@ test('runs nine independent protocol processes against shared files with delayed
         children.push(record)
         child.send({
           type: 'boot', id, role, nodes: ids, databasePath: base, opts,
-          delay: role === 'procC' ? 1_600 : role === 'procB' ? 100 : 0,
+          delay: role === 'procB' ? 1_600 : 0,
         })
       }
       members.set(id, node)
     }
     await bounded(Promise.all([...members.values()].map((node) => node.gate.open())), 'startup')
-    t.equal(children.length, 9)
-    t.ok([...helloCounts].filter(([key]) => key.endsWith('/procC')).every(([, count]) => count >= 2),
+    t.equal(children.length, 6)
+    t.ok([...helloCounts].filter(([key]) => key.endsWith('/procB')).every(([, count]) => count >= 2),
       'late processes join through fresh hello retries')
     // Prevent a leader from being elected until the no-leader path is checked,
     // regardless of how long the independent owners take to become ready.

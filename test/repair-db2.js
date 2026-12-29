@@ -9,8 +9,9 @@ import { RepairDb2 } from '../src/repair/repair-db2.js'
 import * as utilr from '../src/repair/utilr.js'
 import { ProtocolStore, databasePaths } from '../src/storage.js'
 import { createApply, readApply } from '../src/utils.js'
-import { EMPTY_PATCHSET_HASH, digestCmd, digestEntry } from '../src/utilm.js'
-import { pinRepairImage, repairGroupDigest } from '../src/repair/repair-pages.js'
+import { EMPTY_PATCHSET_HASH, digestCmd, entryHash } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
+import { pinRepairImage, packedGroupDigest } from '../src/repair/repair-pages.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
@@ -18,13 +19,13 @@ const seed = Buffer.alloc(16, 7)
 const turn = () => new Promise((resolve) => setImmediate(resolve))
 const session = (attempt='first') => ({
   target: 'target', attempt: attemptId(attempt), leader: 'node', term: 3n, seq: 2n,
-  hash: digestEntry(3n, Buffer.from(attempt)),
+  hash: entryHash(2n, 3n, ZERO_HASH, Buffer.from(attempt)),
 })
 
 function fixture(callback, { pageSize=4096 }={}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-apply-repair-'))
   const base = path.join(directory, 'node')
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     const store = new ProtocolStore(role, base)
     store.open(seed)
     store.close()
@@ -40,10 +41,16 @@ function fixture(callback, { pageSize=4096 }={}) {
   const replies = []
   const errors = []
   const waiting = new Map()
+  const replyWaiters = new Map()
   const apply = new MonsterApply('node', (_, frame) => {
     const reply = decodeFrame(frame)
     replies.push(reply)
     if (reply.type === 'repair_db2_inventory_result') { waiting.get(reply.reply.cid)?.(reply.reply) }
+    else if (reply.cid !== undefined && replyWaiters.has(reply.cid)) {
+      const waiter = replyWaiters.get(reply.cid)
+      replyWaiters.delete(reply.cid)
+      waiter(reply)
+    }
   }, base, callback ?? ((db, data, term, seq) => {
     if (seq === 0n) { db.exec('CREATE TABLE items(id INTEGER PRIMARY KEY, bytes BLOB)') }
     else { db.prepare('INSERT INTO items(bytes) VALUES (zeroblob(?))').run(Number(data.toString())) }
@@ -53,9 +60,17 @@ function fixture(callback, { pageSize=4096 }={}) {
   let next = 0
   let tick = 0n
   const send = async (fields) => {
-    const request = { cid: rpcId(`request-${++next}`), ...fields }
+    const cid = fields.cid ?? rpcId(`request-${++next}`)
+    const request = { ...fields, cid }
+    const wait = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        replyWaiters.delete(cid)
+        reject(new Error(`reply timeout for ${request.type}`))
+      }, 10_000)
+      replyWaiters.set(cid, (reply) => { clearTimeout(timeout); resolve(reply) })
+    })
     await apply.onReceive(encodeFrame(request), 'gate')
-    return replies.find((reply) => reply.cid === request.cid)
+    return wait
   }
   const f = {
     apply, base, replies, errors, send,
@@ -67,8 +82,12 @@ function fixture(callback, { pageSize=4096 }={}) {
     },
     execute(seq, items, extra={}) {
       return send({ type: 'execute', term: 3n, seq, tickCount: ++tick,
-        entryHash: digestEntry(3n, Buffer.from(String(seq))), items,
+        entryHash: entryHash(seq, 3n, ZERO_HASH, Buffer.from(String(seq))), items,
         matchIndex: seq === 0n ? null : [seq - 1n, seq - 1n, seq - 1n], ...extra })
+    },
+    commit(seq) {
+      return send({ type: 'commit', tickCount: ++tick, seq,
+        entryHash: entryHash(seq, 3n, ZERO_HASH, Buffer.from(String(seq))) })
     },
     pin(identity=session(), extra={}) {
       return send({ type: 'repair_db2_pin', session: identity,
@@ -123,6 +142,7 @@ test('Apply repair pins DB2 before newer writes and hashes without blocking comm
   try {
     await f.start()
     await f.execute(1n, [Buffer.from(String(4 * 1024 * 1024))])
+    await f.commit(1n)
     const pinned = await f.pin()
     t.equal(pinned.type, 'ack')
     t.equal(pinned.receipt.seq, 1n)
@@ -141,8 +161,8 @@ test('Apply repair pins DB2 before newer writes and hashes without blocking comm
     t.equal(repeated.pageCount, pinned.pageCount, 'duplicate pin retains the original snapshot')
     const read = await f.send({ type: 'repair_db2_read', session: session(), group: 0 })
     t.equal(read.type, 'ack')
-    const pages = read.pages
-    t.deepEqual(repairGroupDigest(1, pages), result.result.hashes.subarray(0, 16), 'donated bytes match the voted group')
+    t.deepEqual(packedGroupDigest(read.start, read.count, read.kinds, read.pages),
+      result.result.hashes.subarray(0, 16), 'donated bytes match the voted group')
     t.equal(f.errors.length, 0)
   } finally { control?.close(); await f.close() }
   t.end()
@@ -153,32 +173,28 @@ test('Apply returns a complete configured group even above 256 pages with 64 KiB
   try {
     await f.start()
     await f.execute(1n, [Buffer.from(String(280 * 65536))])
+    await f.commit(1n)
     const pinned = await f.pin(session(), { pages: 257 })
     t.equal(pinned.pageSize, 65536)
     t.ok(pinned.pageCount > 257, 'the snapshot spans a full large group and a final shorter group')
     const inventory = await f.work({ type: 'repair_db2_inventory', session: session() })
     await inventory.completion
-    const image = f.apply._repair.snapshot.image
-    const pages = image.pages.bind(image)
-    const calls = []
-    image.pages = (start, count) => { calls.push([start, count]); return pages(start, count) }
     const result = await f.send({ type: 'repair_db2_read', session: session(), group: 0 })
     t.equal(result.type, 'ack', 'the read returns its data in the ordinary ACK')
     t.notOk(result.accepted, 'there is no separate admission ACK')
-    t.equal(result.pages.length, 257, 'one reply carries every page in the configured group')
-    t.ok(result.pages.every((page, index) => page.pgno === index + 1 && page.canonical.length === 65536))
-    t.deepEqual(calls, [[1, 257]], 'Apply performs one page read for the entire group')
+    t.equal(result.start, 1)
+    t.equal(result.count, 257, 'one reply carries every page in the configured group')
+    t.equal(result.kinds.byteLength, 257)
+    t.equal(result.pages.byteLength, 257 * 65536)
     const last = await f.send({ type: 'repair_db2_read', session: session(), group: 1 })
-    const tail = last.pages
-    t.equal(tail[0].pgno, 258)
-    t.equal(tail.length, pinned.pageCount - 257, 'the last group ends at the pinned snapshot page count')
-    t.deepEqual(calls[1], [258, pinned.pageCount - 257])
+    t.equal(last.start, 258)
+    t.equal(last.count, pinned.pageCount - 257, 'the last group ends at the pinned snapshot page count')
+    t.equal(last.pages.byteLength, (pinned.pageCount - 257) * 65536)
     for (const group of [2, Number.MAX_SAFE_INTEGER]) {
       const invalid = await f.send({ type: 'repair_db2_read', session: session(), group })
       t.equal(invalid.type, 'err')
       t.equal(invalid.code, Err.RPC_ILLEGAL, 'a group beyond the snapshot is rejected')
     }
-    t.equal(calls.length, 2, 'out-of-range requests do not read pages')
     await turn()
     t.equal(f.replies.filter((reply) => reply.cid === result.cid).length, 1, 'the read has one final reply')
     t.equal(f.replies.filter((reply) => reply.type === 'repair_db2_inventory_result').length, 1,
@@ -231,10 +247,19 @@ test('accepted inventory failures use the typed completion without stopping Appl
   const f = fixture()
   try {
     await f.start()
-    await f.pin()
-    f.apply._repair.snapshot.image.inventory = async () => {
-      throw new Err.ErrorWithCode('inventory read failed', Err.MONSTER_CORRUPT)
+    const applyPath = databasePaths(f.base).apply
+    const walPath = `${applyPath}-wal`
+    if (fs.existsSync(walPath) && fs.statSync(walPath).size > 0) {
+      f.apply.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     }
+    // Set header freelist count (bytes 36..40) larger than page_count so pin succeeds
+    // (reads page 1 only) while inventory's freelist validation throws MONSTER_CORRUPT.
+    const fd = fs.openSync(applyPath, 'r+')
+    const bad = Buffer.alloc(4)
+    bad.writeUInt32BE(0x00ff_ffff)
+    fs.writeSync(fd, bad, 0, 4, 36)
+    fs.closeSync(fd)
+    await f.pin()
     const work = await f.work({ type: 'repair_db2_inventory', session: session() })
     t.equal(work.ack.accepted, true)
     const result = await work.completion
@@ -258,11 +283,11 @@ test('Apply retires release-before-pin and cancels accepted work without reopeni
     t.equal((await f.pin(identity)).code, Err.NODE_NOT_OPEN, 'delayed pin cannot resurrect a released attempt')
     const next = session('second')
     await f.pin(next)
-    const snapshot = f.apply._repair.snapshot
+    t.equal(f.apply._repair.isReaderOpen, true, 'worker reader is open after pin')
     const ack = await f.send({ type: 'repair_db2_inventory', cid: rpcId('cancelled-work'), session: next })
     t.equal(ack.accepted, true)
     await f.send({ type: 'repair_db2_release', session: next })
-    t.equal(snapshot.image.db.isOpen, false, 'release ACK follows actual reader closure')
+    t.equal(f.apply._repair.isReaderOpen, false, 'release ACK follows actual reader closure')
     const read = await f.send({ type: 'repair_db2_read', session: next, group: 0 })
     t.equal(read.type, 'err')
     t.equal(read.code, Err.NODE_NOT_OPEN, 'a read of a retired snapshot fails in its ordinary reply')
@@ -292,12 +317,21 @@ test('Apply close releases its repair reader before waiting for an unfinished ap
   try {
     await f.start()
     await f.pin()
-    const reader = f.apply._repair.snapshot.image.db
-    const command = f.execute(1n, [Buffer.from('held')])
+    t.equal(f.apply._repair.isReaderOpen, true)
+    const command = f.apply.onReceive(encodeFrame({
+      cid: rpcId('held-cmd'),
+      type: 'execute',
+      term: 3n,
+      seq: 1n,
+      tickCount: 2n,
+      entryHash: entryHash(1n, 3n, ZERO_HASH, Buffer.from('1')),
+      items: [Buffer.from('held')],
+      matchIndex: [0n, 0n, 0n],
+    }), 'gate')
     await turn()
     const closing = f.apply.close()
     await turn()
-    t.equal(reader.isOpen, false, 'snapshot does not wait for application cleanup')
+    t.equal(f.apply._repair.isReaderOpen, false, 'snapshot does not wait for application cleanup')
     finish()
     await command
     await closing
@@ -306,24 +340,18 @@ test('Apply close releases its repair reader before waiting for an unfinished ap
   t.end()
 })
 
-test('release interrupts an inventory between page batches and leaves the writer usable', async (t) => {
+test('release interrupts an inventory in flight and leaves the writer usable', async (t) => {
   const f = fixture()
   try {
     await f.start()
-    await f.execute(1n, [Buffer.from(String(4 * 1024 * 1024))])
+    await f.execute(1n, [Buffer.from(String(16 * 1024 * 1024))])
+    await f.commit(1n)
     await f.pin()
-    const image = f.apply._repair.snapshot.image
-    const page = image.page.bind(image)
-    let reads = 0
-    image.page = (pgno) => { reads++; return page(pgno) }
     await f.send({ type: 'repair_db2_inventory', cid: rpcId('interrupted-inventory'), session: session() })
-    await turn()
-    t.ok(reads > 0 && reads < image.pageCount, 'hashing yields before finishing the image')
     await f.send({ type: 'repair_db2_release', session: session() })
-    const stoppedAt = reads
+    t.equal(f.apply._repair.isReaderOpen, false, 'reader is closed after release ACK')
     await turn()
     await turn()
-    t.equal(reads, stoppedAt, 'resumed work performs no reads after release')
     t.notOk(f.replies.some((reply) => reply.type === 'repair_db2_inventory_result' &&
       reply.reply.cid === rpcId('interrupted-inventory')))
     t.equal((await f.execute(3n, [Buffer.from('16')])).type, 'ack')

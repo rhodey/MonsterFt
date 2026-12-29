@@ -9,7 +9,6 @@ const GENERATION = 2
 const FREE_LEAF = 3
 const MISSING = 4
 const DOMAINS = {
-  db1: Buffer.from('monsterft:db1:canonical:v1\0'),
   db2: Buffer.from('monsterft:db2:canonical:v1\0'),
   scrub: Buffer.from('monsterft:db2:scrub:v1\0'),
 }
@@ -145,7 +144,6 @@ function readImage(db, schema, kind) {
   return { pageSize, pageCount, pages, digest: imageDigest(DOMAINS[kind], pageSize, pageCount, pages()) }
 }
 
-function readDb1Image(db, schema='main') { return readImage(db, schema, 'db1') }
 function readDb2Image(db, schema='main') { return readImage(db, schema, 'db2') }
 
 // Scrubs read only their selected pages plus schema, generation and freelist
@@ -223,49 +221,4 @@ function readDb2Range(db, { start, count, cycleEnd }, schema='main') {
   return { pageCount, digest: hash.digest() }
 }
 
-// Use an in-memory main database controlling an attached recipient. The caller
-// checks generation before these writes, commits immediately after them, and
-// closes/reopens the recipient before interpreting its new schema through SQL.
-function writeDb1Image(controller, image, schema='repair') {
-  requireTransaction(controller)
-  const name = quoted(schema)
-  if (Number(scalar(controller, `PRAGMA ${name}.page_size`)) !== image.pageSize) {
-    corrupt('recipient page size differs from the donor')
-  }
-  const originalPageCount = Number(scalar(controller, `PRAGMA ${name}.page_count`))
-  const insert = controller.prepare(
-    'INSERT INTO main.sqlite_dbpage(pgno, data, schema) VALUES (?, ?, ?)',
-  )
-  const read = controller.prepare(
-    'SELECT data FROM main.sqlite_dbpage WHERE schema = ? AND pgno = ?',
-  )
-  const lockPage = 0x40000000 / image.pageSize + 1
-  for (const page of image.pages()) {
-    // DBPAGE returns zeros for SQLite's reserved lock-byte page but rejects writes.
-    if (page.pgno === lockPage) { continue }
-    insert.run(page.pgno, page.type === HEADER ? page.raw : page.canonical, schema)
-  }
-  // A later DBPAGE write would cancel this pending truncation.
-  // At SQLite's maximum page count no larger recipient exists, and N+1 is illegal.
-  if (image.pageCount < 0xfffffffe) { insert.run(image.pageCount + 1, null, schema) }
-  // DBPAGE reads are bounded by the B-tree's original page count until commit.
-  // Verify the visible donor range while rollback is possible; the caller must
-  // verify the complete image after reopening, including any newly grown pages.
-  // Donor classification avoids interpreting the recipient's new schema/freelist.
-  for (const page of image.pages()) {
-    if (page.pgno > originalPageCount) { break }
-    const data = read.get(schema, page.pgno)?.data
-    if (data?.byteLength !== image.pageSize) {
-      corrupt(`installed page ${page.pgno} is missing or incorrectly sized`)
-    }
-    if (page.type === FREE_LEAF) { continue }
-    const bytes = Buffer.from(data)
-    if (page.type === HEADER) {
-      bytes.fill(0, 24, 28)
-      bytes.fill(0, 92, 96)
-    }
-    if (!bytes.equals(page.canonical)) { corrupt(`installed page ${page.pgno} differs from the donor`) }
-  }
-}
-
-export { readDb1Image, readDb2Image, readDb2Range, writeDb1Image }
+export { readDb2Image, readDb2Range }

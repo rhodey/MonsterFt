@@ -11,6 +11,7 @@ const requestSchemas = {
   Proc: requestSchema.extend({
     type: z.enum(['open', 'capture', 'adopt', 'reconcile', 'close']),
     firstEver: z.boolean().optional(),
+    verifyDb1: z.boolean().optional(),
   }),
   Apply: requestSchema.extend({
     type: z.enum(['open', 'ready', 'close']),
@@ -60,6 +61,13 @@ const syncSchema = z.union([
 const executeSchema = requestSchema.extend({
   type: z.literal('execute'), term: schemas.term, seq: schemas.nonnegativeSeq,
   tickCount: schemas.tickCount, entryHash: schemas.digest,
+  deferCommit: z.boolean().optional(),
+})
+const applyTxSchema = requestSchema.extend({
+  type: z.enum(['commit', 'rollback']),
+  tickCount: schemas.tickCount,
+  seq: schemas.nonnegativeSeq.refine((value) => value > 0n),
+  entryHash: schemas.digest,
 })
 const setupSchema = executeSchema.extend({
   items: z.null(), matchIndex: z.null(),
@@ -89,16 +97,18 @@ const inputSchemas = {
   }),
   drain: inputSchema.extend({ clientId: schemas.cid }),
   apply_result: inputSchema.extend({ frame: schemas.buffer }),
+  apply_commit_result: inputSchema.extend({ frame: schemas.buffer }),
+  apply_rollback_result: inputSchema.extend({ frame: schemas.buffer }),
   ...Object.fromEntries(Object.entries(utilr.repairInputSchemas).map(([type, schema]) =>
     [type, inputSchema.extend(schema.shape)])),
 }
 const envelopeSchema = z.looseObject({ to: schemas.id, message: schemas.rpc })
 const outputCompletionSchema = completionSchema.extend({ outputs: z.array(schemas.buffer) })
 const checksumCompletionSchema = completionSchema.extend({
-  outputs: z.array(z.custom((value) => Buffer.isBuffer(value) && value.length === HASH_BYTES / 2)),
+  outputs: z.array(z.custom((value) => Buffer.isBuffer(value) && value.length === HASH_BYTES)),
 })
 const captureSchema = z.looseObject({ selection: z.looseObject({
-  state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB', 'procC']),
+  state: schemas.hash, receipt: schemas.hash, donor: z.enum(['procA', 'procB']),
 }) })
 const reconciledSchema = z.looseObject({ state: schemas.hash })
 const statusSchema = z.looseObject({
@@ -214,11 +224,11 @@ const outcomesPublic = (outcomes) => outcomes.map((item) => {
   }
 })
 
-const digestEntry = (term, buffer) => {
-  const prefix = Buffer.allocUnsafe(8)
-  prefix.writeBigUInt64LE(term)
-  return buffer === null ? hash(prefix) : hashParts(prefix, buffer)
-}
+const ENTRY_DOMAIN = Buffer.from('monsterft:entry:v1\0')
+const entryHash = (seq, term, prevHash, entry) => hashParts(
+  ENTRY_DOMAIN,
+  wire.encodePayload([seq, term, asBuffer(prevHash), asBuffer(entry)]),
+)
 
 const EMPTY_PATCHSET_HASH = hash(Buffer.alloc(0))
 const digestCmd = (term, seq, patchsetHash, outcomes) =>
@@ -305,17 +315,26 @@ function validateExecute(message) {
     schema = executeScrubSchema
   }
   validate(schema, message, setup ? 'Apply setup' : 'Apply command')
+  if (setup && message.deferCommit === true) {
+    fail('Apply setup cannot defer commit')
+  }
   if (!setup && !message.matchIndex.every((seq) => seq < message.seq)) {
     fail('Apply command matchIndex is illegal')
   }
   return message
 }
 
+const validateApplyTx = (message) =>
+  validate(applyTxSchema, message, 'Apply transaction')
+
 const validateApplyRequest = (message) => {
   if (typeof message?.type === 'string' && message.type.startsWith('repair_')) {
     return utilr.validateRepairApplyRequest(message)
   }
   if (message?.type === 'execute') { return validateExecute(message) }
+  if (message?.type === 'commit' || message?.type === 'rollback') {
+    return validateApplyTx(message)
+  }
   return validateRequest(message, 'Apply')
 }
 
@@ -327,7 +346,7 @@ function validateLocalAckErr(message, request, role) {
   if (procInput) {
     validate(role === 'procA' ? outputCompletionSchema : checksumCompletionSchema,
       message, 'Proc completion')
-  } else if (request.type === 'execute') {
+  } else if (request.type === 'execute' || request.type === 'commit' || request.type === 'rollback') {
     validate(completionSchema, message, 'Apply ACK')
   } else if (request.type === 'capture') {
     validate(captureSchema, message, 'capture ACK')
@@ -336,7 +355,7 @@ function validateLocalAckErr(message, request, role) {
   } else if (request.type === 'ready') {
     validate(pageCountSchema, message.pageCount, 'Apply ready page count')
   }
-  if ((procInput || request.type === 'execute') &&
+  if ((procInput || request.type === 'execute' || request.type === 'commit' || request.type === 'rollback') &&
       message.tickCount !== request.tickCount) {
     fail(`${procInput ? 'Proc' : 'Apply'} completion tickCount is illegal`, Err.MONSTER_ILLEGAL)
   }
@@ -453,10 +472,11 @@ function parseProcRequest(message, id, nodes) {
     parsed.pageCount = reply.pageCount
     return parsed
   }
-  if (message.type === 'apply_result') {
+  if (message.type === 'apply_result' || message.type === 'apply_commit_result' ||
+      message.type === 'apply_rollback_result') {
     // Gate has checked this frame already; a later checksum failure is local.
     const payload = wire.verifyFrame(message.frame)
-    parsed.applyReply = validate(applyReplySchema, wire.decodePayload(payload), 'Proc apply_result')
+    parsed.applyReply = validate(applyReplySchema, wire.decodePayload(payload), `Proc ${message.type}`)
     return parsed
   }
   if (message.type.startsWith('repair_db2_') && message.type.endsWith('_result')) {
@@ -482,11 +502,11 @@ function parseProcRequest(message, id, nodes) {
 }
 
 export {
-  monsterSchemas, validateApplyRequest, validateAckErr, validateClientAckErr,
+  monsterSchemas, validateApplyRequest, validateApplyTx, validateAckErr, validateClientAckErr,
   parseProcRequest, validateExecute, validateLocalAckErr,
   parseOutput, validateEvent, validateCommandResult, commandBytes, decodeEntry,
   asBuffer, outcomesWire, outcomesPublic, EMPTY_PATCHSET_HASH, digestCmd, digestWireCmd, assertEncodable,
-  digestEntry, isDigest, isInputType,
+  entryHash, isDigest, isInputType,
   validateOutcomeRequestMsg, validateOutcomeMsg,
   validateCmdEntry, validateSyncEntry,
   isFwdCmdMsg, isFwdCmdAck, isOutcomeTuple, isOutcomes,

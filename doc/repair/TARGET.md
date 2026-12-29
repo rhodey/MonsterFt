@@ -102,14 +102,15 @@ no findings
 
 ## `RepairTarget.install`
 
-Preserves eligible local election state, diffs local DB2 against donor hashes,
-installs donated DB1 and required DB2 groups, finalizes validation, and clears
-the repair marker.
+Preserves eligible local election state, downloads and verifies the descending
+DB1 `raft_log` hash chain via `openDb1LogWriter`, diffs local DB2 against donor
+hashes, installs required DB2 groups, finalizes validation, and clears the
+repair marker.
 
 ### findings
 
-- **Safety invariant (`repair_begin` log-completeness barrier):** When fewer
-  than 2 of 3 local DB1s agree (total local amnesia), online repair still
+- **Safety invariant (`repair_begin` log-completeness barrier):** When neither
+  local DB1 is readable (total local amnesia), online repair still
   preserves Raft Election Safety and Leader Completeness under majority quorum
   alone because the donor commits a fresh `repair_begin` entry at `(T, S)` on a
   quorum excluding the target after all target `Proc`s have stopped, making

@@ -15,7 +15,7 @@ function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-raft-'))
   const base = path.join(directory, 'node')
   const replies = []
-  const procs = ['procA', 'procB', 'procC'].map((role) => {
+  const procs = ['procA', 'procB'].map((role) => {
     const proc = new MonsterProc(role, 'a', ['a', 'b', 'c'], (to, frame) => {
       replies.push(wire.decodeFrame(frame))
     }, base, { electionTimeout: 150, localTimeout: 10_000, scrubPages: 0 })
@@ -298,7 +298,7 @@ test('Raft denied higher-term vote preserves the existing election deadline', (t
 })
 
 test('RaftEngine constructor rejects missing applied entry with MONSTER_CORRUPT', (t) => {
-  const log = { seq: -1n, begin: -1n, elec: { term: 0n, votedFor: null } }
+  const log = { seq: -1n, begin: -1n, elec: { term: 0n, votedFor: null }, get: () => null }
   const store = { log, load: () => ({ applied_seq: 0n }) }
   t.throws(() => new RaftEngine({
     id: 'a', nodes: ['a', 'b', 'c'], store, executor: new Executor(),
@@ -309,7 +309,7 @@ test('RaftEngine constructor rejects missing applied entry with MONSTER_CORRUPT'
 })
 
 test('RaftEngine request always generates a fresh CID rather than reusing message.cid', (t) => {
-  const log = { seq: -1n, begin: -1n, elec: { term: 0n, votedFor: null } }
+  const log = { seq: -1n, begin: -1n, elec: { term: 0n, votedFor: null }, get: () => null }
   const store = { log, load: () => ({ applied_seq: -1n }) }
   const sent = []
   const executor = new Executor()
@@ -386,10 +386,10 @@ test('Raft replicate throws LOG_CORRUPT when log rows for a page are missing', (
       (err) => err instanceof Err.ErrorWithCode && err.code === Err.LOG_CORRUPT,
       'empty sizes throws LOG_CORRUPT instead of ARGUMENT_ILLEGAL')
     engine.log.sizes = origSizes
-    engine.log.iter = () => [][Symbol.iterator]()
+    engine.log.range = () => []
     t.throws(() => engine.replicate(state),
       (err) => err instanceof Err.ErrorWithCode && err.code === Err.LOG_CORRUPT,
-      'empty iter throws LOG_CORRUPT instead of sending empty data')
+      'empty range throws LOG_CORRUPT instead of sending empty data')
   } finally { f.close() }
   t.end()
 })

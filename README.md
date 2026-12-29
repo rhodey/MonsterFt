@@ -10,7 +10,7 @@ and the return value.
 [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 reveals that even ECC RAM has an error rate of 1 error per 100 server-years
 (Earth). Thus a 100 server fleet is 1 error per 1 year. [Our modeling](MODEL.md)
-has Ft at 1 error per 100 Billion years.
+has Ft at 1 error per 100 Million years.
 
 
 See also [MonsterXt](https://github.com/rhodey/MonsterXt)
@@ -70,7 +70,7 @@ function createNode(id) {
   local.set('gate', gate)
 
   const databasePath = `/tmp/node${id}.db`
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     local.set(role, new MonsterProc(
       role, id, nodeIds, localSend(role), databasePath,
     ))
@@ -96,10 +96,10 @@ console.log('count =', value)
 ```
 
 What's going on here is important and also easy to miss: this is a 3 node
-Raft cluster but every node is made up of a "gate", three protocol engines,
-and one "apply" worker. Gate has this rule: ProcA sends message bodies,
-ProcB sends 1/2 their hash, ProcC sends the other half. The three protocol
-engines per node turn "strong leader" Raft into "strong correct leader".
+Raft cluster but every node is made up of a "gate", two protocol engines,
+and one "apply" worker. Gate has this rule: ProcA sends message bodies and
+ProcB sends their full hash. The two protocol engines per node turn
+"strong leader" Raft into "strong correct leader".
 
 `send(to, frame)` and `localSend(to, frame)` allow MonsterFt to be fully
 transport-agnostic. send must be ordered but is allowed to be lossy. localSend
@@ -156,8 +156,7 @@ const opts = {
   keepTarget: 400_000,
   keepTrigger: 410_000,
   scrubPages: 4_096,
-  scrubIntervalCmd: 0,
-  scrubIntervalMs: 4_000,
+  scrubInterval: 4_000,
   repairPages: 1_024,
   repairTimeout: 3_600_000,
 }
@@ -168,8 +167,7 @@ const proc = new MonsterProc(
 
 At Raft log entry `410,000` nodes will shrink the logs so only `400,000`
 entries remain, and then again after the next `10,000`. Also every `4s`
-the next `4,096` SQLite pages will be scrubbed (and setting a positive
-`scrubIntervalCmd` can additionally trigger scrubs by command count). Also at
+the next `4,096` SQLite pages will be scrubbed. Also at
 repair time SQLite pages will be compared in groups of `1,024` and a total repair
 budget of `60min` is allowed.
 
@@ -200,31 +198,33 @@ Nix.
 A thorough reading of [DRAM Errors in the Wild](https://research.google/pubs/dram-errors-in-the-wild-a-large-scale-field-study/)
 will reveal that even server-grade ECC RAM has an error rate of 1 error
 per 100 server-years (Earth). Thus a 100 server fleet is 1 error per 1 year.
-Our original goal was 1 in 100 Billion and [Our Modeling](MODEL.md) says
-we've unlocked this.
+[Our modeling](MODEL.md) has Ft at 1 error per 100 Million years. To put
+this in context: the FAA defines "extremely improbable" as error rates of
+1 in 1 Billion flight-hours, or 1 in 114 Thousand years.
 
-The next frontier for MonsterFT is to expand on roughly 15k test cases and
-to include the best of new testing methodologies, especially deterministic
-simulation testing. MonsterFt has these users in mind: space, aerospace,
-defense, fintech, ai (autonomy).
+The next frontier for MonsterFt is split between: experimenting with pushing
+error rates further and: expanding on roughly 15k test cases to include the
+best of new testing methodologies, especially deterministic simulation
+testing. MonsterFt has these users in mind: space, aerospace, defense,
+fintech, ai (autonomy).
 
 #### Latency (rust (p95))
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 0.818ms | 1.545ms |
-| 256 | 2.111ms | 2.707ms |
-| 512 | 3.094ms | 3.868ms |
-| 1024 | 5.440ms | 6.172ms |
+| 1 | 0.944ms | 1.423ms |
+| 256 | 2.052ms | 2.483ms |
+| 512 | 3.414ms | 3.782ms |
+| 1024 | 5.572ms | 6.225ms |
 
 #### Throughput (rust)
 
 | Batch size | Same-AZ | Multi-AZ |
 | ---: | ---: | ---: |
-| 1 | 1,882/s | 1,008/s |
-| 256 | 151,963/s | 115,891/s |
-| 512 | 182,582/s | 154,768/s |
-| 1024 | 200,054/s | 181,796/s |
+| 1 | 1,649/s | 989/s |
+| 256 | 140,280/s | 115,525/s |
+| 512 | 173,244/s | 153,568/s |
+| 1024 | 190,272/s | 176,900/s |
 
 ### Collaborations
 
@@ -237,7 +237,7 @@ and other inquiries. Opening GitHub issues is also encouraged.
 ### Install
 
 
-The software is on NPM with version `0.9.6`. You'd use [the rust/](rust/)
+The software is on NPM with version `0.9.7`. You'd use [the rust/](rust/)
 pretty much in all prod cases but the JS is here for dev/prototype. See
 [PRODUCTION.md](PRODUCTION.md) for everything not yet mentioned:
 

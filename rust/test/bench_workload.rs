@@ -70,7 +70,9 @@ fn benchmark_append_timeout_defaults_and_override() {
     std::fs::write(file.path(), serde_json::to_vec(&value).unwrap()).unwrap();
     assert_eq!(
         config::Config::read(file.path()).unwrap().append_timeout_ms,
-        monsterft::engine::Options::default().append_timeout
+        monsterft::engine::Options::default()
+            .append_timeout
+            .as_millis() as u64
     );
     value["append_timeout_ms"] = 10_000.into();
     std::fs::write(file.path(), serde_json::to_vec(&value).unwrap()).unwrap();

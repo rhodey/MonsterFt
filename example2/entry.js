@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { Gate, Supervisor, TcpCluster, UdxRouter } from '../src/index.js'
 
 const nodeIds = ['1', '2', '3']
-const roles = ['procA', 'procB', 'procC', 'apply']
+const roles = ['procA', 'procB', 'apply']
 const id = process.argv[2]
 if (!nodeIds.includes(id)) { throw new Error('usage: node example2/entry.js 1|2|3') }
 const exitWithError = (err) => {

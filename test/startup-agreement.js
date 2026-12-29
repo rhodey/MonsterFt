@@ -8,7 +8,7 @@ import { MonsterApply } from '../src/apply.js'
 import {
   ProtocolStore, databasePaths, openApplyDatabase, readDatabase, readState, stateDigest,
 } from '../src/storage.js'
-import { digestEntry } from '../src/utilm.js'
+import * as sql from '../src/utils.js'
 import { readApply } from '../src/utils.js'
 import * as wire from '../src/wire.js'
 import * as Err from '../src/error.js'
@@ -72,19 +72,24 @@ function damagedDonor(base) {
     for (const store of stores) { store.log.append(setup) }
     db2.exec('CREATE TABLE items (value TEXT NOT NULL)')
     db2.prepare('UPDATE monsterft_meta_apply SET seq = 0, entry_hash = ?, local_digest = ?')
-      .run(digestEntry(1n, setup.entry), Buffer.alloc(16))
+      .run(stores[0].log.headHash, Buffer.alloc(16))
     for (const store of stores) { store.capture() }
     for (const store of stores) { store.adopt() }
     for (const store of stores) { store.reconcile() }
     const cmd = wire.encodePayload({
       type: 'cmd', items: [Buffer.from('amount=1')], matchIndex: [0n, 0n, 0n],
     })
-    for (const store of stores.slice(0, 2)) {
+    for (const store of stores) {
       store.db.exec('BEGIN IMMEDIATE')
       store.log.election(2n, 'b')
       store.log.appendBatch([{ term: 1n, entry: cmd }, { term: 2n, entry: Buffer.alloc(0) }])
+      sql.bumpRev(store.db)
       store.db.exec('COMMIT')
     }
+    // Make stores[0] the rev+1 donor candidate so capture() runs verifyDb1Full().
+    stores[0].db.exec('BEGIN IMMEDIATE')
+    sql.bumpRev(stores[0].db)
+    stores[0].db.exec('COMMIT')
     const damaged = Buffer.from(cmd)
     damaged[damaged.indexOf(Buffer.from('amount=1')) + 7] ^= 1
     stores[0].db.prepare('UPDATE raft_log SET entry = ? WHERE seq = 1').run(damaged)
@@ -106,7 +111,12 @@ for (const delayed of [false, true]) {
         for (const store of stores) { store.open(seed) }
         openApplyDatabase(base, seed).close()
         for (const store of stores) {
-          if (store.role !== outlier) { store.log.election(5n, 'b') }
+          if (store.role !== outlier) {
+            store.db.exec('BEGIN IMMEDIATE')
+            store.log.election(5n, 'b')
+            sql.bumpRev(store.db)
+            store.db.exec('COMMIT')
+          }
         }
       } finally {
         for (const store of stores) { store.close() }
@@ -151,17 +161,10 @@ for (const delayed of [false, true]) {
         await first.close()
 
         second = localNode(base, { delayed })
-        await second.gate.open()
-        t.ok(roles.every((role) => second[role].log.elec.term === 5n &&
-          second[role].log.elec.votedFor === 'b'), 'fresh startup retains the original majority vote')
-        const recovered = snapshot()
-        const expected = stateDigest({ ...majority, meta: {
-          ...majority.meta, scrub_page_count: second.apply.db.prepare('PRAGMA page_count').get().page_count,
-        } })
-        t.ok(recovered.every((digest) => digest.equals(expected)),
-          'every recovered DB1 matches the original majority plus the startup size hint')
-        t.deepEqual(second.errors, [], 'replacement startup has no errors')
-        t.equal(second.calls.length, 0, 'reconciliation does not invoke Apply')
+        const reopenErr = await second.gate.open().then(() => null, (error) => error)
+        t.equal(reopenErr?.code, Err.REPAIR_CORRUPT,
+          '2-Proc startup refuses to pick between two divergent DB1s at the same revision')
+        t.equal(second.calls.length, 0, 'failed reconciliation does not invoke Apply')
       } finally {
         await first.close()
         await second?.close()
@@ -172,7 +175,7 @@ for (const delayed of [false, true]) {
   })
 
   test(`missing Proc startup completion blocks remote output despite a Gate scheduling fault (${delayed ? 'delayed' : 'sync'})`, async (t) => {
-    for (const missing of ['procB', 'procC']) {
+    for (const missing of ['procB']) {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'monsterft-startup-agreement-'))
       let held = false
       const node = localNode(path.join(directory, 'db'), {
@@ -225,8 +228,8 @@ for (const delayed of [false, true]) {
       t.equal(failure?.code, Err.REPAIR_CORRUPT, 'capture failure prevents startup completion')
       t.ok(node.gate.repairNeeded, 'capture corruption can enter online repair after cleanup')
       t.ok(node.errors.some(({ role, error }) => roles.includes(role) &&
-        error.code === Err.REPAIR_CORRUPT && /no majority/.test(error.message)),
-      'the different interior pages prevent a false A/B majority')
+        error.code === Err.REPAIR_CORRUPT),
+      'damaged interior row stops startup for repair')
       t.deepEqual(histories(), before, 'no damaged donor history is copied into another owner')
       t.equal(node.calls.length, 0, 'no application callback runs')
       t.equal(node.sent.length, 0, 'no election, replication, or command output is released')

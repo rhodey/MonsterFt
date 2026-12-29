@@ -50,7 +50,6 @@ struct Traffic {
     kind: String,
     group: Option<u64>,
     count: Option<u64>,
-    pages: Option<usize>,
     status: Option<RepairStatus>,
 }
 #[derive(Default)]
@@ -118,7 +117,7 @@ impl Cluster {
         let first_ever = self.bootstrapped.insert(id.to_owned());
         let mut senders = BTreeMap::new();
         let mut receivers = BTreeMap::new();
-        for role in ["procA", "procB", "procC", "apply"] {
+        for role in ["procA", "procB", "apply"] {
             let (tx, rx) = mpsc::channel(256);
             senders.insert(role.to_owned(), tx);
             receivers.insert(role.to_owned(), rx);
@@ -148,9 +147,6 @@ impl Cluster {
                 kind: kind.clone(),
                 group: field(message, "group").and_then(Value::as_u64),
                 count: field(message, "count").and_then(Value::as_u64),
-                pages: field(message, "pages")
-                    .and_then(Value::as_array)
-                    .map(Vec::len),
                 status,
             });
             if kind == "ack"
@@ -217,14 +213,14 @@ impl Cluster {
             let send: SendFrame =
                 Box::new(move |_, frame| to_gate.on_receive(frame, Some(role.as_str())));
             let protocol = engine::Options {
-                election_timeout: 3_000,
-                append_timeout: 8_000,
+                election_timeout: Duration::from_secs(3),
+                append_timeout: Duration::from_secs(8),
                 keep: None,
                 scrub: None,
-                repair: RepairOptions {
+                repair: Some(RepairOptions {
                     pages: self.pages,
-                    timeout: 30_000,
-                },
+                    timeout: Duration::from_secs(30),
+                }),
                 ..Default::default()
             };
             let proc = Proc::new(
@@ -236,7 +232,6 @@ impl Cluster {
                 Options {
                     protocol,
                     local_timeout: Duration::from_secs(6),
-                    ..Default::default()
                 },
             )
             .unwrap();
@@ -674,7 +669,7 @@ async fn five_members_relay_winning_follower_groups_and_nominate_the_dissenting_
                     network
                         .history
                         .iter()
-                        .any(|message| message.to == target && message.pages == Some(16))
+                        .any(|message| message.to == target && message.count == Some(16))
                 );
             }
             gate.open().await.unwrap();
@@ -756,8 +751,8 @@ async fn unreadable_db1_startup_obeys_callback_and_preserves_partial_db2_repair(
 
             // Two unreadable DB1s fail startup and enter online repair while preserving partial DB2 copy.
             cluster.stop_node(&target).await;
+            std::fs::write(&paths.proc_a, b"unreadable DB1").unwrap();
             std::fs::write(&paths.proc_b, b"unreadable DB1").unwrap();
-            std::fs::write(&paths.proc_c, b"unreadable DB1").unwrap();
             let node = cluster.make_node(&target);
             let gate = node.gate.clone();
             cluster.nodes.insert(target.clone(), node);
@@ -924,13 +919,13 @@ async fn online_repair_preserves_higher_local_two_of_three_election() {
             let preserved_term = leader_term + 1;
             for role in [ProcRole::A, ProcRole::B] {
                 let db = Connection::open(paths.proc(role)).unwrap();
+                let hash = monsterft::log::compute_election_hash(preserved_term, Some("other-peer"));
                 db.execute(
-                    "UPDATE raft_election SET current_term=?, voted_for='other-peer' WHERE id=1",
-                    [preserved_term],
+                    "UPDATE raft_election SET current_term=?, voted_for='other-peer', row_hash=? WHERE id=1",
+                    rusqlite::params![preserved_term, hash.as_slice()],
                 )
                 .unwrap();
             }
-            std::fs::write(&paths.proc_c, b"corrupt third DB1").unwrap();
             std::fs::write(&paths.apply, b"unreadable DB2").unwrap();
             let failed = cluster.make_node(&target);
             let failed_gate = failed.gate.clone();
@@ -993,11 +988,11 @@ async fn online_repair_recovers_blank_disk_replacement() {
                 .unwrap();
             cluster.settled(seq).await;
 
-            // Stop target and wipe all 4 local database files (plus sidecars).
+            // Stop target and wipe all 3 local database files (plus sidecars).
             let base = cluster.base(&target).to_path_buf();
             let paths = storage::database_paths(&base).unwrap();
             cluster.stop_node(&target).await;
-            for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+            for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
                 for suffix in ["", "-wal", "-shm"] {
                     let mut raw = path.as_os_str().to_os_string();
                     raw.push(suffix);

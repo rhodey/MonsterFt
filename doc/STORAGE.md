@@ -5,13 +5,15 @@ Trivial helpers and getters are omitted, and nested callbacks are covered with
 their enclosing function.
 
 Each database belongs to a startup generation. DB1 stores it with protocol
-metadata; DB2 uses its dedicated generation table. Local reconciliation selects
-a canonical DB1 page image and reconciles protocol progress with DB2's receipt.
-Existing databases require the current schema and hash format; there is no migration.
+metadata and row hashes; DB2 uses its dedicated generation table. Local
+reconciliation selects between the two DB1 copies logically (matching `rev`,
+adjacent `rev + 1` roll-forward, or single-survivor healing) and reconciles
+protocol progress with DB2's receipt. Existing databases require the current
+schema and hash format; there is no migration.
 
 ## `databasePaths`
 
-Returns the database paths for the three Procs and Apply.
+Returns the database paths for the two Procs and Apply.
 
 ### findings
 
@@ -24,7 +26,7 @@ Checks whether a database file exists, rejecting paths that are not files.
 ### findings
 
 - **Open: non-file path (`database is not a file`) cannot be cleared by local or online repair.**
-  If a directory or other non-regular file occupies a DB1 or DB2 path, `fileExists` throws `MONSTER_CORRUPT` (`database is not a file`), which startup promotes to `REPAIR_CORRUPT`. Local 2-of-3 DB1 healing intentionally refuses to remove a directory, and `RepairTarget` (`openRepairWriter`) removes only regular files (failing with `EISDIR` rather than recursively deleting a directory). Recovering from a non-file path at a database location requires operator intervention.
+  If a directory or other non-regular file occupies a DB1 or DB2 path, `fileExists` throws `MONSTER_CORRUPT` (`database is not a file`), which startup promotes to `REPAIR_CORRUPT`. Local DB1 healing intentionally refuses to remove a directory, and `RepairTarget` (`openRepairWriter`) removes only regular files (failing with `EISDIR` rather than recursively deleting a directory). Recovering from a non-file path at a database location requires operator intervention.
 
 ## `receiptDigest`
 
@@ -36,7 +38,8 @@ no findings
 
 ## `stateDigest`
 
-Produces the digest used to compare captured Proc states.
+Produces the digest used to compare captured Proc states, including
+`pending_local_digest`.
 
 ### findings
 
@@ -70,8 +73,9 @@ no findings
 ## `checkLocals`
 
 Checks whether the local databases can be opened or initialized (requiring
-`firstEver` to resume incomplete pristine creation), tolerating one missing or
-corrupt DB1 beside agreeing established copies.
+`firstEver` to resume incomplete pristine creation), runs `verifyDb1Full` when
+requested via `verifyDb1`, and returns a verified survivor when one DB1 is
+missing or corrupt.
 
 ### findings
 
@@ -87,7 +91,8 @@ no findings
 
 ## `copyDb1Into`
 
-Replaces a Proc's stored protocol state with the selected donor's state.
+Replaces a Proc's stored protocol state (including `pending_local_digest`) with
+the selected donor's state.
 
 ### findings
 
@@ -128,7 +133,8 @@ Opens or initializes the Proc database for the current startup generation.
 
 ## `ProtocolStore.capture`
 
-Selects the local 2-of-3 majority DB1 page image and captures the Apply receipt.
+Selects the winning DB1 state across both Procs (same-`rev` match, adjacent
+`rev + 1` roll-forward, or single survivor) and captures the Apply receipt.
 
 ### findings
 
@@ -136,16 +142,16 @@ no findings
 
 ## `ProtocolStore.adopt`
 
-Installs the captured majority DB1 page image in an outlying Proc and verifies
-the committed result.
+Installs the captured donor DB1 state logically into the lagging Proc and
+verifies the committed result.
 
 ### findings
 
 no findings
 
-## `ProtocolStore.pageDigest`
+## `ProtocolStore.stateDigest`
 
-Returns the canonical DB1 page digest for the current startup generation.
+Returns the logical DB1 state digest for the current startup generation.
 
 ### findings
 
@@ -153,7 +159,9 @@ no findings
 
 ## `ProtocolStore.reconcile`
 
-Reconciles the adopted protocol state with the captured Apply receipt.
+Reconciles the adopted protocol state with the captured Apply receipt,
+supporting uncommitted staged commands (Crash A) and committed-before-SYNC
+receipts (Crash B).
 
 ### findings
 

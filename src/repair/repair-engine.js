@@ -4,7 +4,7 @@ import * as Err from '../error.js'
 import * as util from '../util.js'
 import { pack } from 'msgpackr'
 import { errorFromWire, errorToWire } from '../wire.js'
-import * as utilm from '../utilm.js'
+import * as sql from '../utils.js'
 import * as utilr from './utilr.js'
 
 const PHASE_DRAINING = 'draining'
@@ -36,7 +36,6 @@ class RepairEngine extends MonsterEngine {
     this.scrub = utilr.normalizeScrubOptions(this.opts)
     this.scrubNextPage = Number(meta.scrub_next_page)
     this.scrubCycleEnd = Number(meta.scrub_cycle_end)
-    this.scrubCmdCount = meta.scrub_cmd_count
     this.scrubPageCount = Number(meta.scrub_page_count)
     this.scrubTimer = null
     this.scrubDue = false
@@ -64,12 +63,13 @@ class RepairEngine extends MonsterEngine {
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
     this.scrubDue = false
+    this.proc._stopDb1Scrub?.()
     super.drain(clientId)
   }
 
   cacheScrubPageCount(pageCount) {
-    this.writeOne('UPDATE monsterft_meta SET scrub_page_count = ? WHERE id = 1',
-      [pageCount], 'cache scrub page count')
+    if (this.scrubPageCount === pageCount) { return }
+    this.updateMeta({ scrub_page_count: BigInt(pageCount) }, 'cache scrub page count')
     this.scrubPageCount = pageCount
   }
 
@@ -77,8 +77,8 @@ class RepairEngine extends MonsterEngine {
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
     this.scrubDue = false
-    if (this.state === LEADER && !this.draining && this.scrub && this.scrub.intervalMs !== null) {
-      this.scrubTimer = this.executor.after(this.scrub.intervalMs, () => {
+    if (this.state === LEADER && !this.draining && this.scrub) {
+      this.scrubTimer = this.executor.after(this.scrub.interval, () => {
         this.scrubTimer = null
         this.scrubDue = true
         this.pumpLeader()
@@ -94,10 +94,7 @@ class RepairEngine extends MonsterEngine {
       this.nextRepair = null
       return { items: [], repairComplete: next }
     }
-    // decide() can append the next CMD together with a not-yet-applied SYNC.
-    const count = this.scrubCmdCount + (completing && !completing.scrub && !completing.repairComplete ? 1n : 0n)
-    if (this.scrub && !completing?.scrub && (this.scrubDue ||
-        (this.scrub.intervalCmd !== null && count >= this.scrub.intervalCmd))) {
+    if (this.scrub && !completing?.scrub && this.scrubDue) {
       const cycleEnd = this.scrubCycleEnd || this.scrubPageCount
       const start = this.scrubNextPage
       if (cycleEnd < start) {
@@ -112,20 +109,25 @@ class RepairEngine extends MonsterEngine {
 
   writeCommandDecision(entry, seq, hash, repair) {
     const command = this.pendingCommand
-    if (repair === Err.REPAIR_NONE) {
-      if (command.scrub) {
-        const next = command.scrub.start + command.scrub.count
-        this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
-        this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
-        this.scrubCmdCount = 0n
-        this.restartScrubTimer()
-      } else if (!command.repairComplete) { this.scrubCmdCount++ }
+    const current = sql.readMetaRaw(this.store.db)
+    if (current.pending_cmd_seq !== entry.cmdSeq) {
+      throw Err.wrapError(failure('update count not one', Err.SQLITE_ERROR), Err.SQLITE_ERROR, 'DB1 write CMD decision ')
     }
-    this.writeOne(`UPDATE monsterft_meta SET pending_cmd_seq = NULL,
-      applied_seq = ?, applied_entry_hash = ?, repair_state = ?,
-      scrub_next_page = ?, scrub_cycle_end = ?, scrub_cmd_count = ?
-      WHERE id = 1 AND pending_cmd_seq = ?`, [seq, hash, repair,
-      this.scrubNextPage, this.scrubCycleEnd, this.scrubCmdCount, entry.cmdSeq], 'write CMD decision')
+    if (repair === Err.REPAIR_NONE && command.scrub) {
+      const next = command.scrub.start + command.scrub.count
+      this.scrubNextPage = next > command.scrub.cycleEnd ? 1 : next
+      this.scrubCycleEnd = next > command.scrub.cycleEnd ? 0 : command.scrub.cycleEnd
+      this.restartScrubTimer()
+    }
+    this.updateMeta({
+      pending_cmd_seq: null,
+      pending_local_digest: null,
+      applied_seq: seq,
+      applied_entry_hash: hash,
+      repair_state: BigInt(repair),
+      scrub_next_page: BigInt(this.scrubNextPage),
+      scrub_cycle_end: BigInt(this.scrubCycleEnd),
+    }, 'write CMD decision')
   }
 
   leaderChanged() {
@@ -149,18 +151,27 @@ class RepairEngine extends MonsterEngine {
     }
     this.executor.cancel(this.scrubTimer)
     this.scrubTimer = null
-    this.scrubDue = this.state === LEADER && !this.draining && this.scrub !== null && this.scrub.intervalMs !== null
+    this.scrubDue = this.state === LEADER && !this.draining && this.scrub !== null
     super.leaderChanged()
   }
 
   recordApply(receipt, outcomes) {
     super.recordApply(receipt, outcomes)
     this.lastReceipt = receipt
+  }
+
+  recordStagedApply(receipt, outcomes) {
+    super.recordStagedApply(receipt, outcomes)
     if (this.pendingApply.scrub) {
       const result = util.validate(utilr.scrubResultSchema, outcomes[0][1],
         'scrub result', Err.RPC_ILLEGAL)
       this.cacheScrubPageCount(result.pageCount)
     }
+  }
+
+  recordCommitReceipt(receipt) {
+    super.recordCommitReceipt(receipt)
+    this.lastReceipt = receipt
   }
 
   afterCommit() {
@@ -204,7 +215,7 @@ class RepairEngine extends MonsterEngine {
     if (seq === 0n || this.lastReceipt.seq < 0n) {
       throw new Err.ErrorWithCode('repair boundary precedes setup', Err.MONSTER_CORRUPT)
     }
-    if (this.pendingCommand !== null) {
+    if (this.pendingCommand !== null || this.pendingCommit !== null) {
       throw new Err.ErrorWithCode('repair boundary while a CMD is pending', Err.MONSTER_CORRUPT)
     }
     this.advanceApplied(seq, hash)
@@ -216,8 +227,8 @@ class RepairEngine extends MonsterEngine {
     }
     if (this.localRepair) { this.releaseLocal(this.localRepair.session) }
     const local = { session, pages: entry.repairPages, receipt: this.lastReceipt, blocked: true,
-      info: null, db1: null, report: null, failed: false,
-      db2PinCid: null, db2InventoryCid: null, db1PrepareCid: null, timer: null }
+      info: null, report: null, failed: false,
+      db2PinCid: null, db2InventoryCid: null, timer: null }
     this.localRepair = local
     if (session.leader === this.id) {
       this.pinAfterCommit = session
@@ -229,10 +240,15 @@ class RepairEngine extends MonsterEngine {
     if (this.donor && utilr.sameAttempt(this.donor.session, session)) {
       this.donor.session = session
       this.donor.phase = PHASE_PINNING
-      this.donor.boundary = { seq, hash, receipt: this.lastReceipt }
+      this.donor.boundary = {
+        seq, hash, term: record.term, receipt: this.lastReceipt,
+        scrubMeta: {
+          nextPage: this.scrubNextPage,
+          cycleEnd: this.scrubCycleEnd,
+        },
+      }
     }
     this.requestRepairDb2Pin(local)
-    if (session.leader === this.id) { this.requestRepairDb1Prepare(local) }
     return true
   }
 
@@ -242,6 +258,14 @@ class RepairEngine extends MonsterEngine {
       session: local.session, receipt: local.receipt, pages: local.pages })
   }
 
+  fenceDb2Corruption(error) {
+    this.rollbackApply(this.pendingCommand)
+    this.updateMeta({ repair_state: BigInt(Err.REPAIR_OUTSIDE) }, 'write repair')
+    this.repairState = Err.REPAIR_OUTSIDE
+    if (this.state === LEADER) { this.follower() }
+    this.fatal(Err.wrapError(error, Err.REPAIR_OUTSIDE))
+  }
+
   receiveRepairDb2PinResult(reply) {
     const local = this.localRepair
     if (!local || local.db2PinCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
@@ -249,7 +273,11 @@ class RepairEngine extends MonsterEngine {
     local.blocked = false
     if (reply.error) {
       const error = errorFromWire(reply.error)
-      if (Err.isCorruptionError(error)) { throw error }
+      if (Err.isCorruptionError(error)) {
+        if (this.id !== local.session.leader) { this.localRepairFailed(local, error) }
+        this.fenceDb2Corruption(error)
+        return
+      }
       this.localRepairFailed(local, error)
       this.applyNextReady()
       return
@@ -273,7 +301,11 @@ class RepairEngine extends MonsterEngine {
     local.db2InventoryCid = null
     if (reply.error) {
       const error = errorFromWire(reply.error)
-      if (Err.isCorruptionError(error)) { throw error }
+      if (Err.isCorruptionError(error)) {
+        if (this.id !== local.session.leader) { this.localRepairFailed(local, error) }
+        this.fenceDb2Corruption(error)
+        return
+      }
       this.localRepairFailed(local, error)
       return
     }
@@ -282,32 +314,9 @@ class RepairEngine extends MonsterEngine {
     else { this.reportToLeader('repair_report', local, { report: local.report }) }
   }
 
-  requestRepairDb1Prepare(local) {
-    local.db1PrepareCid = this.nextLocalCid()
-    this.output('gate', { type: 'repair_db1_prepare', cid: local.db1PrepareCid, session: local.session })
-  }
-
-  receiveRepairDb1PrepareFinish(reply) {
-    const local = this.localRepair
-    if (!local || local.db1PrepareCid !== reply.cid || !utilr.sameSession(local.session, reply.session)) { return }
-    local.db1PrepareCid = null
-    const outcome = this.proc._repair1.finishPrepare()
-    if (!outcome) {
-      throw new Err.ErrorWithCode('DB1 preparation result is missing', Err.MONSTER_ILLEGAL)
-    }
-    const { result, error } = outcome
-    if (error) {
-      if (Err.isCorruptionError(error)) { throw error }
-      this.localRepairFailed(local, error, 'db1')
-      return
-    }
-    local.db1 = result
-    this.chooseDb2Groups()
-  }
-
-  requestRepairDb2Read(session, group, callback) {
+  requestRepairDb2Read(session, group, callback, direct = false) {
     const cid = this.nextLocalCid()
-    this.db2Reads.set(cid, { session, callback })
+    this.db2Reads.set(cid, { session, callback, direct })
     this.output('apply', { type: 'repair_db2_read', cid, session, group })
   }
 
@@ -316,7 +325,11 @@ class RepairEngine extends MonsterEngine {
     if (!read || !utilr.sameSession(read.session, reply.session)) { return }
     this.db2Reads.delete(reply.cid)
     const error = reply.error ? errorFromWire(reply.error) : null
-    if (error && Err.isCorruptionError(error)) { throw error }
+    if (error && Err.isCorruptionError(error)) {
+      if (read.direct) { read.callback(error, null) }
+      this.fenceDb2Corruption(error)
+      return
+    }
     read.callback(error, reply.result)
   }
 
@@ -409,7 +422,6 @@ class RepairEngine extends MonsterEngine {
       }
       utilr.copyHash(winner[0][1].hashes, hashes, index)
     }
-    if (!this.localRepair?.db1) { return }
     donor.hashes = hashes
     donor.context = contextKey(reference)
     donor.db2 = { pageSize: reference.pageSize, pageCount: reference.pageCount,
@@ -438,14 +450,15 @@ class RepairEngine extends MonsterEngine {
       const donor = this.donor
       if (this.stopped || this.fatalError || this.repairState !== Err.REPAIR_NONE ||
           !donor || donor.phase !== PHASE_DRAINING || this.state !== LEADER || this.pendingApply ||
-          this.pendingCommand || this.leaderCommand || this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
+          this.pendingCommit || this.pendingCommand || this.leaderCommand ||
+          this.appliedSeq < this.commitSeq || this.commitTerm !== this.term) { return }
       donor.phase = PHASE_COMMITTING
       const payload = pack({ type: 'repair_begin', session: donor.session, repairPages: donor.pages })
       const seq = this.appendEntry(payload, (error) => {
         if (this.donor !== donor) { return }
         if (error) { this.warn(error) }
       })
-      donor.session = { ...donor.session, seq, hash: utilm.digestEntry(this.term, payload) }
+      donor.session = { ...donor.session, seq, hash: this.log.headHash }
       return
     }
     if (this.donor && [PHASE_COMMITTING, PHASE_PINNING].includes(this.donor.phase)) { return }
@@ -607,8 +620,12 @@ class RepairEngine extends MonsterEngine {
           (error, reply) => {
             if (error) { received(error); return }
             try {
-              const pages = util.validate(utilr.repairPagesSchema, reply?.pages, 'repair_fetch pages')
-              received(null, { pages })
+              const packed = util.validate(
+                utilr.packedPagesSchema,
+                { start: reply?.start, count: reply?.count, kinds: reply?.kinds, pages: reply?.pages },
+                'repair_fetch pages',
+              )
+              received(null, packed)
             } catch (err) {
               this.warn(err)
               received(err)
@@ -625,7 +642,15 @@ class RepairEngine extends MonsterEngine {
     if (!sources) { throw failed('repair group is outside the winning image', Err.RPC_ILLEGAL) }
     this.fetchGroup(session, group, sources, (error, result) => {
       if (error) { this.rpcError(from, cid, error) }
-      else { this.repairAck(from, cid, { session, pages: result.pages }) }
+      else {
+        this.repairAck(from, cid, {
+          session,
+          start: result.start,
+          count: result.count,
+          kinds: result.kinds,
+          pages: result.pages,
+        })
+      }
     })
   }
 
@@ -655,7 +680,7 @@ class RepairEngine extends MonsterEngine {
         }
         if (donor.phase !== PHASE_READY) { this.repairAck(from, cid, { pending: true }); return }
         this.repairAck(from, cid, { session: donor.session, boundary: donor.boundary,
-          db1: this.localRepair.db1, db2: donor.db2 }); return
+          db2: donor.db2 }); return
       }
       if (message.type === 'repair_release') {
         if (session.leader !== from || session.term !== this.term || this.leader !== from) {
@@ -682,8 +707,16 @@ class RepairEngine extends MonsterEngine {
             !utilr.sameSession(this.localRepair.session, session)) { throw failed('repair snapshot is unavailable') }
         this.requestRepairDb2Read(session, message.group, (error, result) => {
           if (error) { this.rpcError(from, cid, error) }
-          else { this.repairAck(from, cid, { session, pages: result.pages }) }
-        })
+          else {
+            this.repairAck(from, cid, {
+              session,
+              start: result.start,
+              count: result.count,
+              kinds: result.kinds,
+              pages: result.pages,
+            })
+          }
+        }, true)
         return
       }
       if (message.type === 'repair_cancel') {
@@ -702,10 +735,9 @@ class RepairEngine extends MonsterEngine {
       }
       if (donor.phase !== PHASE_READY) { throw failed('repair image is not ready') }
       if (message.type === 'repair_read_db1') {
-        if (message.count > donor.pages || message.count > this.repair.repairPages) {
-          throw failed('DB1 repair group is too large', Err.RPC_ILLEGAL)
-        }
-        const result = this.proc._repair1.read(session, message.start, message.count)
+        const maxEntries = Math.min(message.maxEntries, this.opts.rpcMax)
+        const maxBytes = Math.min(message.maxBytes, this.opts.rpcMaxBytes)
+        const result = this.proc._repair1.readLog(session, message.toSeq, maxEntries, maxBytes)
         this.repairAck(from, cid, { session, ...result })
       } else { this.readRepairDb2(from, message, donor) }
     } catch (error) {

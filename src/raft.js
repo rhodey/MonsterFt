@@ -94,8 +94,7 @@ class RaftEngine {
   replicated() {}
 
   entry(seq) {
-    if (seq < 0n || seq > this.log.seq || seq < this.log.begin) { return null }
-    return this.log.iter(seq, { iterStepSize: 1 }).next().value ?? null
+    return this.log.get(seq)
   }
   warn(err) { this.queueLocalEvent('warn', err) }
 
@@ -418,9 +417,8 @@ class RaftEngine {
       rows++
     }
     if (rows === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
-    for (const record of this.log.iter(begin, { iterStepSize: rows })) {
-      data.push(record)
-      if (data.length >= rows) { break }
+    for (const record of this.log.range(begin, this.log.seq, rows)) {
+      data.push({ term: record.term, entry: record.entry })
     }
     if (data.length === 0) { throw failure('replication page is missing', Err.LOG_CORRUPT) }
     const term = this.term

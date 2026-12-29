@@ -95,10 +95,7 @@ test('candidate votes become sorted followers only when the final state is leade
       'leadership, sorted voters, and the election no-op appear in one final snapshot')
     t.equal(outputs(elected).at(-1).message.type, 'change')
     const hashes = completions.get('procA').outputs.map(checksum)
-    for (const role of ['procB', 'procC']) {
-      const expected = hashes.map((hash) => role === 'procB' ? hash.subarray(0, 8) : hash.subarray(8))
-      t.deepEqual(completions.get(role).outputs, expected, `${role} agrees on its half of every checksum`)
-    }
+    t.deepEqual(completions.get('procB').outputs, hashes, 'procB agrees on every full checksum')
     const steppedDown = f.rpc({ type: 'vote_request', term: term + 1n, termP: -1n, seqP: -1n }, 'e')
     t.deepEqual(messages(steppedDown, 'change', 'gate').map(({ status }) =>
       [status.state, status.followers]), [['follower', []]], 'stepping down clears public followers')
@@ -258,7 +255,8 @@ test('paired SYNC and CMD report one final change with captured commit status', 
       ['commit', 'change'], 'commit remains observable without a duplicate replication change')
     f.complete(messages(committed, 'execute', 'apply')[0])
     f.input('append', { clientId: rpcId('second'), items: [Buffer.from('second')] })
-    const decision = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.from(f.state().meta.applied_local_digest) }, 'b')
+    const decision = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: Buffer.from(f.state().meta.pending_local_digest) }, 'b')
+    f.completeCommit(messages(decision, 'commit', 'apply')[0])
     t.equal(messages(decision, 'change', 'gate').at(-1).status.seq, 3n,
       'the decision input appends both SYNC and the queued CMD')
     const finished = ack(page(decision))
@@ -432,17 +430,18 @@ test('a committed repair decision publishes its outputs and remains inert until 
       seqP: 1n, termP: 1n, data: [record(1n, decision)], commitSeq: 2n,
     }))
     t.equal(reply.type, 'ack', 'repair has a normal final completion')
-    t.equal(completions.length, 3, 'all three owners publish their completions')
+    t.equal(completions.length, 2, 'both owners publish their completions')
     t.equal(messages(reply, 'ack', 'b').length, 1, 'the replication ACK is preserved')
     t.equal(messages(reply, 'sync', 'gate').length, 1, 'the committed SYNC event is preserved')
+    t.equal(messages(reply, 'rollback', 'apply').length, 1, 'dissenting SYNC rolls back staged DB2 tx')
     t.equal(outputs(reply).at(-1).message.type, 'fence', 'the fence follows ordinary outputs')
     t.equal(f.state().meta.repair_state, BigInt(Err.REPAIR_OUTSIDE), 'the repair fence is durable')
     t.equal(f.state().meta.applied_seq, 2n, 'the repair decision remains applied')
     t.equal(f.state().meta.pending_cmd_seq, null, 'the decision clears the pending command')
     t.ok(f.procs.every((proc) => proc.isOpen && proc._fenced && proc._fatalError === null),
-      'all three owners remain alive and inert after committing the decision')
+      'both owners remain alive and inert after committing the decision')
     t.equal(f.diagnostics.filter(({ type, error }) =>
-      type === 'error' && error.code === Err.REPAIR_OUTSIDE).length, 3)
+      type === 'error' && error.code === Err.REPAIR_OUTSIDE).length, 2)
   } finally { f.close() }
   t.end()
 })
@@ -456,13 +455,14 @@ test('SYNC events preserve mixed fulfilled and rejected outcomes and omit intern
     }))
     const mixedOutcomes = [[0, 'ok'], [1, 'rejected item', Err.APPLY_ERROR, null]]
     f.complete(messages(command, 'execute', 'apply')[0], mixedOutcomes)
-    const digest = Buffer.from(f.state().meta.applied_local_digest)
+    const digest = Buffer.from(f.state().meta.pending_local_digest)
     const decision = pack({
       type: 'sync', cmdSeq: 1n, quorum: true, digest, agree: ['a', 'b'], disagree: [],
     })
-    const synced = f.rpc(append({
+    const pendingSync = f.rpc(append({
       seqP: 1n, termP: 1n, data: [record(1n, decision)], commitSeq: 2n,
     }))
+    const synced = f.completeCommit(messages(pendingSync, 'commit', 'apply')[0])
     t.deepEqual(messages(synced, 'sync', 'gate')[0].outcomes, mixedOutcomes,
       'SYNC retains wire outcomes including soft rejections when quorum agrees')
 
@@ -471,14 +471,16 @@ test('SYNC events preserve mixed fulfilled and rejected outcomes and omit intern
       seqP: 2n, termP: 1n, data: [record(1n, cmd([Buffer.from('two')]))], commitSeq: 3n,
     }))
     f.complete(messages(nextCmd, 'execute', 'apply')[0], [[0, 'two']])
-    const digest2 = Buffer.from(f.state().meta.applied_local_digest)
+    const digest2 = Buffer.from(f.state().meta.pending_local_digest)
     f.reopen()
     const sync2 = pack({
       type: 'sync', cmdSeq: 3n, quorum: true, digest: digest2, agree: ['a', 'b'], disagree: [],
     })
-    const synced2 = f.rpc(append({
+    const pendingSync2 = f.rpc(append({
       seqP: 3n, termP: 1n, data: [record(1n, sync2)], commitSeq: 4n,
     }))
+    const replayed2 = f.complete(messages(pendingSync2, 'execute', 'apply')[0], [[0, 'two']])
+    const synced2 = f.completeCommit(messages(replayed2, 'commit', 'apply')[0])
     t.equal(messages(synced2, 'sync', 'gate')[0].outcomes, null,
       'restarted node between CMD and SYNC emits null outcomes')
   } finally { f.close() }

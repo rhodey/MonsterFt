@@ -76,7 +76,7 @@ impl Cluster {
             let base = path.join(id);
             let mut locals = BTreeMap::new();
             let mut receivers = BTreeMap::new();
-            for role in ["procA", "procB", "procC", "apply"] {
+            for role in ["procA", "procB", "apply"] {
                 let (tx, rx) = mpsc::channel(64);
                 locals.insert(role.to_owned(), tx);
                 receivers.insert(role.to_owned(), rx);
@@ -93,14 +93,9 @@ impl Cluster {
                 if inject.get() == 2
                     && to != "procA"
                     && let Ok(monsterft::local::OrderedInput {
-                        input: monsterft::local::Input::ApplyResult { frame: reply_frame },
+                        input: monsterft::local::Input::ApplyCommitResult { .. },
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
-                    && let Ok(monsterft::local::LocalReply::Ack {
-                        receipt: Some(receipt),
-                        ..
-                    }) = monsterft::wire::decode_frame(&reply_frame)
-                    && receipt.seq > 0
                 {
                     return Ok(());
                 }
@@ -152,10 +147,9 @@ impl Cluster {
                 let mut opts = Options {
                     local_timeout: LOCAL_TIMEOUT,
                     protocol: protocol.clone(),
-                    ..Default::default()
                 };
-                opts.protocol.election_timeout = 3_000;
-                opts.protocol.append_timeout = 10_000;
+                opts.protocol.election_timeout = Duration::from_secs(3);
+                opts.protocol.append_timeout = Duration::from_secs(10);
                 let proc = Proc::new(role, id, ids.clone(), send, &base, opts).unwrap();
                 let capture = errors.clone();
                 proc.diagnostics
@@ -169,10 +163,10 @@ impl Cluster {
             let send: SendFrame = Box::new(move |_, frame| {
                 if inject.get() == 1
                     && let Ok(monsterft::local::LocalReply::Ack {
-                        receipt: Some(receipt),
+                        receipt: None,
+                        tick_count: Some(_),
                         ..
                     }) = monsterft::wire::decode_frame(&frame)
-                    && receipt.seq > 0
                 {
                     return Ok(());
                 }
@@ -292,12 +286,11 @@ async fn default_scrub_runs_through_gate_and_apply_without_calling_the_applicati
         for id in ["1", "2", "3"] {
             let db = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
             assert_eq!(db.query_row("SELECT n FROM counter", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-            for role in ["a", "b", "c"] {
+            for role in ["a", "b"] {
                 let db = Connection::open(dir.path().join(format!("{id}1{role}"))).unwrap();
                 let bytes: Vec<u8> = db.query_row("SELECT entry FROM raft_log WHERE seq=1", [], |row| row.get(0)).unwrap();
                 assert!(matches!(monsterft::wire::decode_payload::<monsterft::protocol::Entry>(&bytes).unwrap(),
                     monsterft::protocol::Entry::Cmd { scrub: Some(_), items, .. } if items.is_empty()));
-                assert_eq!(storage::read_meta(&db).unwrap().scrub_cmd_count, 0);
             }
         }
         let (seq, value) = cluster.gates[0].append(Bytes::from_static(b"ordinary")).await.unwrap();
@@ -343,8 +336,7 @@ async fn actual_scrub_hash_disagreement_uses_the_existing_repair_fences() {
                     Rc::new(Cell::new(0)),
                     monsterft::engine::Options {
                         scrub: Some(monsterft::engine::Scrub {
-                            interval_cmd: 0,
-                            interval_ms: 200,
+                            interval: Duration::from_millis(200),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -389,7 +381,7 @@ async fn actual_scrub_hash_disagreement_uses_the_existing_repair_fences() {
                 };
                 for gate in &cluster.gates {
                     if !gate.is_open() {
-                        for role in ["a", "b", "c"] {
+                        for role in ["a", "b"] {
                             let db =
                                 Connection::open(dir.path().join(format!("{}1{role}", gate.id())))
                                     .unwrap();
@@ -442,7 +434,7 @@ async fn no_quorum_stops_gates_with_three_durable_fences_and_live_owners() {
             .await
             .unwrap();
             for gate in cluster.gates.iter().filter(|gate| !gate.is_open()) {
-                for role in ["a", "b", "c"] {
+                for role in ["a", "b"] {
                     let db =
                         Connection::open(dir.path().join(format!("{}1{role}", gate.id()))).unwrap();
                     let meta = storage::read_meta(&db).unwrap();
@@ -580,30 +572,26 @@ async fn committed_receipt_recovers_after_ack_loss_and_partial_proc_import() {
                 timeout(WAIT_TIMEOUT, async {
                     loop {
                         let done = ["1", "2", "3"].iter().all(|id| {
-                            let path = dir.path().join(format!("{id}2"));
-                            let db = Connection::open(path).unwrap();
-                            let seq = db
-                                .query_row("SELECT seq FROM monsterft_meta_apply", [], |r| {
-                                    r.get::<_, i64>(0)
+                            let db2 = Connection::open(dir.path().join(format!("{id}2"))).unwrap();
+                            let db2_seq = storage::read_apply(&db2).unwrap().seq;
+                            db2_seq > 0
+                                && ["a", "b"].iter().all(|role| {
+                                    let db =
+                                        Connection::open(dir.path().join(format!("{id}1{role}")))
+                                            .unwrap();
+                                    let receipt_seq: i64 = db
+                                        .query_row(
+                                            "SELECT receipt_seq FROM monsterft_meta",
+                                            [],
+                                            |r| r.get(0),
+                                        )
+                                        .unwrap();
+                                    if mode == 2 && *role == "a" {
+                                        receipt_seq > 0
+                                    } else {
+                                        receipt_seq == 0
+                                    }
                                 })
-                                .unwrap();
-                            if seq <= 0 {
-                                return false;
-                            }
-                            ["a", "b", "c"].iter().all(|role| {
-                                let db = Connection::open(dir.path().join(format!("{id}1{role}")))
-                                    .unwrap();
-                                let applied: i64 = db
-                                    .query_row("SELECT applied_seq FROM monsterft_meta", [], |r| {
-                                        r.get(0)
-                                    })
-                                    .unwrap();
-                                if mode == 2 && *role == "a" {
-                                    applied == seq
-                                } else {
-                                    applied < seq
-                                }
-                            })
                         });
                         if done {
                             break;
@@ -613,7 +601,8 @@ async fn committed_receipt_recovers_after_ack_loss_and_partial_proc_import() {
                 })
                 .await
                 .unwrap();
-                // No acknowledged public result exists; all DB2 receipts are durable.
+                // Wait briefly for DB2 staging on the leader/followers when mode == 1;
+                // under deferred commit, closing rolls back uncommitted DB2 txs and recovery replays on SYNC.
                 cluster.close().await;
                 assert!(abandoned.await.is_err());
                 let recovered = Cluster::new(dir.path());

@@ -6,9 +6,10 @@ import xxhash from 'xxhash-addon'
 import * as Err from '../error.js'
 import * as util from '../util.js'
 import { readGeneration, canonicalGenerationPage } from '../generation.js'
-import { databasePaths, readDatabase, readState } from '../storage.js'
-import { claimGeneration, readApply, reconcileReceipt } from '../utils.js'
-import { digestEntry } from '../utilm.js'
+import { SQLiteLog, computeElectionHash } from '../log.js'
+import { PROCS, databasePaths, readDatabase, readState } from '../storage.js'
+import { claimGeneration, createMeta, readApply, reconcileReceipt, writeMetaRow, readMetaRaw } from '../utils.js'
+import { entryHash } from '../utilm.js'
 import { encodeFrame, decodeFrame } from '../wire.js'
 
 const { XXHash128 } = xxhash
@@ -19,7 +20,6 @@ const FREE_LEAF = 3
 const MAX_PAGE = 0xfffffffe
 const STEP_PAGES = 256
 const MAGIC = Buffer.from('SQLite format 3\0')
-const DB1_DOMAIN = Buffer.from('monsterft:db1:canonical:v1\0')
 const GROUP_DOMAIN = Buffer.from('monsterft:db2:repair:v1\0')
 const quoted = (schema) => `"${schema.replaceAll('"', '""')}"`
 const scalar = (db, statement) => Object.values(db.prepare(statement).get())[0]
@@ -85,9 +85,51 @@ function readRepairImage(db, kind='db2', schema='main') {
   let generationTemplate = null
   let prepared = false
   let preparation = null
+  const prepareSync = (options={}) => {
+    if (prepared) { return image }
+    active(options)
+    const expected = header.readUInt32BE(36)
+    if (expected >= pageCount) { corrupt('freelist count exceeds the image') }
+    const seen = new Uint8Array(leaves.length)
+    let total = 0
+    const visit = (pgno, leaf=false) => {
+      const index = (pgno - 1) >>> 3
+      const mask = 1 << ((pgno - 1) & 7)
+      if (pgno < 2 || pgno > pageCount || (seen[index] & mask)) {
+        corrupt('freelist contains an invalid, repeated, or cyclic page')
+      }
+      seen[index] |= mask
+      if (leaf) { leaves[index] |= mask }
+      total++
+    }
+    let trunk = header.readUInt32BE(32)
+    while (trunk !== 0) {
+      active(options)
+      visit(trunk)
+      const bytes = read(trunk)
+      const count = bytes.readUInt32BE(4)
+      if (count > (pageSize - 8) / 4) { corrupt('freelist trunk is overfull') }
+      for (let i = 0; i < count; i++) { visit(bytes.readUInt32BE(8 + i * 4), true) }
+      trunk = bytes.readUInt32BE(0)
+    }
+    if (total !== expected) { corrupt('freelist count does not match its graph') }
+    active(options)
+    if (kind === 'db2') {
+      const generation = readGeneration(db, schema)
+      generationRoot = generation.root
+      if (!Number.isInteger(generationRoot) || generationRoot <= 1 || generationRoot > pageCount ||
+          (seen[(generationRoot - 1) >>> 3] & (1 << ((generationRoot - 1) & 7)))) {
+        corrupt('generation root is outside the allocated image')
+      }
+      generationTemplate = canonicalGenerationPage(read(generationRoot), generation.generation)
+    }
+    prepared = true
+    return image
+  }
   const image = {
     db, pageSize, pageCount, autoVacuum: format.autoVacuum,
     close() { closed = true },
+    prepareSync,
     prepare(options={}) {
       preparation ??= (async () => {
         active(options)
@@ -163,6 +205,58 @@ function readRepairImage(db, kind='db2', schema='main') {
       }
       return Array.from({ length: count }, (_, offset) => image.page(start + offset))
     },
+    pagesPacked(start, count) {
+      if (!prepared || !Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 0 ||
+          start + count > pageCount + 1) {
+        throw new Err.ErrorWithCode('repair range is outside the image', Err.MONSTER_ILLEGAL)
+      }
+      const kinds = Buffer.allocUnsafeSlow(count)
+      const pages = Buffer.allocUnsafeSlow(count * pageSize)
+      for (let offset = 0; offset < count; offset++) {
+        const pgno = start + offset
+        // Read even normalized pages: an unreadable page must not be hidden by
+        // substituting its generation template or freelist zeros.
+        const raw = read(pgno)
+        const dst = pages.subarray(offset * pageSize, (offset + 1) * pageSize)
+        if (pgno === 1) {
+          kinds[offset] = HEADER
+          raw.copy(dst)
+          dst.fill(0, 24, 28)
+          dst.fill(0, 92, 96)
+        } else if (pgno === generationRoot) {
+          kinds[offset] = GENERATION
+          generationTemplate.copy(dst)
+        } else if (leaves[(pgno - 1) >>> 3] & (1 << ((pgno - 1) & 7))) {
+          kinds[offset] = FREE_LEAF
+          dst.fill(0)
+        } else {
+          kinds[offset] = ORDINARY
+          raw.copy(dst)
+        }
+      }
+      return { start, count, kinds, pages }
+    },
+    inventorySync(groupPages, options={}) {
+      if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
+        throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
+      }
+      prepareSync(options)
+      const groupCount = Math.ceil(pageCount / groupPages)
+      const hashes = Buffer.allocUnsafeSlow(groupCount * 16)
+      let groupIndex = 0
+      for (let start = 1; start <= pageCount; start += groupPages) {
+        const count = Math.min(groupPages, pageCount - start + 1)
+        const digest = createRepairGroupDigest(start, count)
+        for (let offset = 0; offset < count; offset++) {
+          active(options)
+          digest.update(image.page(start + offset))
+        }
+        digest.digest().copy(hashes, groupIndex * 16)
+        groupIndex++
+      }
+      active(options)
+      return { pageCount, hashes }
+    },
     async inventory(groupPages, options={}) {
       if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
         throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
@@ -179,6 +273,37 @@ function readRepairImage(db, kind='db2', schema='main') {
           digest.update(image.page(start + offset))
         }
         digest.digest().copy(hashes, groupIndex * 16)
+        groupIndex++
+        if (start + count <= pageCount) { await yieldWork(options) }
+      }
+      active(options)
+      return { pageCount, hashes }
+    },
+    async targetInventory(groupPages, options={}) {
+      if (!Number.isSafeInteger(groupPages) || groupPages < 1 || groupPages > MAX_PAGE) {
+        throw new Err.ErrorWithCode('repair group size is illegal', Err.MONSTER_ILLEGAL)
+      }
+      await image.prepare(options)
+      const groupCount = Math.ceil(pageCount / groupPages)
+      const hashes = new Array(groupCount)
+      let groupIndex = 0
+      for (let start = 1; start <= pageCount; start += groupPages) {
+        const count = Math.min(groupPages, pageCount - start + 1)
+        const digest = createRepairGroupDigest(start, count)
+        let bad = false
+        for (let offset = 0; offset < count; offset++) {
+          active(options)
+          try {
+            digest.update(image.page(start + offset))
+          } catch (err) {
+            if (Err.isCorruptionError(Err.wrapError(err))) {
+              bad = true
+              break
+            }
+            throw err
+          }
+        }
+        hashes[groupIndex] = bad ? null : digest.digest()
         groupIndex++
         if (start + count <= pageCount) { await yieldWork(options) }
       }
@@ -242,11 +367,91 @@ function repairGroupDigest(start, pages) {
   return hash.digest()
 }
 
-function createDb1Digest(pageSize, pageCount) {
+function packedGroupDigest(start, count, kinds, pages) {
+  if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1 ||
+      start + count - 1 > MAX_PAGE || !(kinds instanceof Uint8Array) || kinds.byteLength !== count ||
+      !(pages instanceof Uint8Array) || pages.byteLength === 0 || pages.byteLength % count !== 0) {
+    throw new Err.ErrorWithCode('packed repair pages are illegal', Err.RPC_ILLEGAL)
+  }
+  const pageSize = pages.byteLength / count
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+    throw new Err.ErrorWithCode('packed repair page size is illegal', Err.RPC_ILLEGAL)
+  }
+  const hash = new XXHash128(Buffer.alloc(8))
+  hash.update(GROUP_DOMAIN)
   const dimensions = Buffer.alloc(8)
-  dimensions.writeUInt32BE(pageSize)
-  dimensions.writeUInt32BE(pageCount, 4)
-  return pageDigest(DB1_DOMAIN, dimensions, 1, pageCount)
+  dimensions.writeUInt32BE(start)
+  dimensions.writeUInt32BE(count, 4)
+  hash.update(dimensions)
+  const identity = Buffer.alloc(5)
+  const pageBytes = Buffer.isBuffer(pages)
+    ? pages
+    : Buffer.from(pages.buffer, pages.byteOffset, pages.byteLength)
+  for (let i = 0; i < count; i++) {
+    const kind = kinds[i]
+    if (kind > FREE_LEAF) {
+      throw new Err.ErrorWithCode('packed repair page kind is illegal', Err.RPC_ILLEGAL)
+    }
+    identity.writeUInt32BE(start + i)
+    identity[4] = kind
+    hash.update(identity)
+    hash.update(pageBytes.subarray(i * pageSize, (i + 1) * pageSize))
+  }
+  return hash.digest()
+}
+
+// Streams verified descending raft_log batches straight into a fresh DB1 SQLite
+// file so target RAM stays bounded at O(rpcMaxBytes).
+function openDb1LogWriter(filename, options = {}) {
+  active(options)
+  util.deleteSQLiteFiles(filename)
+  const tempGen = randomBytes(16)
+  if (!tempGen.some((b) => b !== 0)) { tempGen[0] = 1 }
+  const log = new SQLiteLog(filename)
+  log.open({ initialize: (db1) => createMeta(db1, tempGen) })
+  let closed = false
+  try {
+    log.db.exec('PRAGMA synchronous = OFF')
+    const insert = log.db.prepare(
+      'INSERT INTO raft_log (seq, term, prev_hash, entry, entry_hash) VALUES (?, ?, ?, ?, ?)',
+    )
+    return {
+      writeBatch(rows) {
+        active(options)
+        if (closed) { throw new Err.ErrorWithCode('DB1 log writer is closed', Err.NODE_NOT_OPEN) }
+        log.db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const r of rows) {
+            const entryBuf = r.entry.byteLength ? Buffer.from(r.entry) : Buffer.alloc(0)
+            insert.run(r.seq, r.term, Buffer.from(r.prevHash), entryBuf, Buffer.from(r.entryHash))
+          }
+          log.db.exec('COMMIT')
+        } catch (err) {
+          if (log.db.isTransaction) { try { log.db.exec('ROLLBACK') } catch { } }
+          throw err
+        }
+      },
+      finish() {
+        active(options)
+        if (closed) { throw new Err.ErrorWithCode('DB1 log writer is closed', Err.NODE_NOT_OPEN) }
+        log.db.exec('PRAGMA synchronous = FULL')
+        const fd = fs.openSync(filename, 'r')
+        try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+        syncDirectory(filename)
+        closed = true
+        log.close()
+      },
+      close() {
+        if (closed) { return }
+        closed = true
+        try { log.close() } catch { }
+      },
+    }
+  } catch (err) {
+    closed = true
+    try { log.close() } catch { }
+    throw err
+  }
 }
 
 // The caller has stopped every old owner and durably created the repair marker.
@@ -292,6 +497,24 @@ function openRepairWriter(filename, format, { full=false, ...options }={}) {
             throw new Err.ErrorWithCode('repair write page is illegal', Err.RPC_ILLEGAL)
           }
           if (page.pgno !== lockPage) { write.run(page.pgno, page.canonical, 'repair') }
+        }
+      },
+      writePacked(start, count, pages) {
+        ready()
+        if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1 ||
+            start + count - 1 > MAX_PAGE || !(pages instanceof Uint8Array) ||
+            pages.byteLength !== count * pageSize) {
+          throw new Err.ErrorWithCode('repair write page is illegal', Err.RPC_ILLEGAL)
+        }
+        const buf = Buffer.isBuffer(pages)
+          ? pages
+          : Buffer.from(pages.buffer, pages.byteOffset, pages.byteLength)
+        for (let offset = 0; offset < count; offset++) {
+          active(options)
+          const pgno = start + offset
+          if (pgno !== lockPage) {
+            write.run(pgno, buf.subarray(offset * pageSize, (offset + 1) * pageSize), 'repair')
+          }
         }
       },
       finish(pageCount) {
@@ -363,79 +586,99 @@ function readPreservedElection(base) {
   }
   const paths = databasePaths(base)
   const elections = []
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of PROCS) {
     try {
       const state = readDatabase(paths[role], readState)
       elections.push(state.election)
     } catch { }
   }
-  for (const candidate of elections) {
-    if (elections.filter((peer) => sameElection(candidate, peer)).length >= 2) {
-      return { term: candidate.term, votedFor: candidate.votedFor }
+  if (elections.length === 0) { return null }
+  let best = elections[0]
+  for (const candidate of elections.slice(1)) {
+    if (candidate.term > best.term) {
+      best = candidate
+    } else if (candidate.term === best.term) {
+      if (best.votedFor === null && candidate.votedFor !== null) {
+        best = candidate
+      } else if (best.votedFor !== null && candidate.votedFor !== null &&
+          best.votedFor !== candidate.votedFor) {
+        // Conflicting non-null votes in the same term: advance term so Raft cannot double-vote.
+        best = { term: best.term + 1n, votedFor: null }
+      }
     }
   }
-  return null
+  return { term: best.term, votedFor: best.votedFor }
 }
 
-async function db1Digest(image, options) {
-  await image.prepare(options)
-  const hash = createDb1Digest(image.pageSize, image.pageCount)
-  for (let pgno = 1; pgno <= image.pageCount; pgno++) {
-    active(options)
-    hash.update(image.page(pgno))
-    if (pgno % STEP_PAGES === 0) { await yieldWork(options) }
-  }
-  return hash.digest()
-}
 function same(left, right) { return Buffer.from(left).equals(Buffer.from(right)) }
-function claim(filename, table, generation, election=null) {
+function claimDb2(filename, generation) {
   const db = new DatabaseSync(filename, { readBigInts: true })
   try {
     db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
-    claimGeneration(db, table, generation)
-    if (election !== null) {
-      const result = db.prepare(
-        'UPDATE raft_election SET current_term = ?, voted_for = ? WHERE id = 1',
-      ).run(election.term, election.votedFor)
-      if (result.changes !== 1n) { repairFailed('election row is missing') }
-    }
+    claimGeneration(db, 'monsterft_generation', generation)
     db.exec('COMMIT')
   } finally { db.close() }
 }
 
-async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boundary, election=null }, options={}) {
+async function finalizeRepair(base, { db2, generation=randomBytes(16), boundary, election=null }, options={}) {
   if (election !== null) {
     util.validate(util.logSchemas.election, election, 'preserved election', Err.REPAIR_FAILED)
   }
   const paths = databasePaths(base)
-  const roles = ['procA', 'procB', 'procC']
-  let donatedElection = null
-  for (const role of roles) {
+  const safeElection = election !== null && (
+    election.term > boundary.term ||
+    (election.term === boundary.term && election.votedFor !== null)
+  ) ? { term: election.term, votedFor: election.votedFor }
+    : { term: boundary.term, votedFor: null }
+  const electionRowHash = computeElectionHash({
+    current_term: safeElection.term,
+    voted_for: safeElection.votedFor,
+  })
+  const scrubMeta = boundary.scrubMeta ?? { nextPage: 1, cycleEnd: 0 }
+  for (const role of PROCS) {
     active(options)
-    const image = pinRepairImage(paths[role], 'db1')
+    const db = new DatabaseSync(paths[role], { readBigInts: true })
     try {
-      if (image.pageCount !== db1.pageCount || image.pageSize !== db1.pageSize ||
-          !same(await db1Digest(image, options), db1.digest)) { repairFailed(`${role} donation digest differs`) }
-      const state = readState(image.db)
-      if (state.meta.pending_cmd_seq !== null || state.meta.repair_state !== 0n ||
-          state.meta.applied_seq !== boundary.seq || state.head?.seq !== boundary.seq ||
-          !same(state.meta.applied_entry_hash, boundary.hash) ||
-          !same(digestEntry(state.head.term, state.head.entry), boundary.hash)) {
+      db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
+      const head = db.prepare(
+        'SELECT seq, term, prev_hash, entry, entry_hash FROM raft_log ORDER BY seq DESC LIMIT 1',
+      ).get()
+      if (!head || head.seq !== boundary.seq ||
+          !same(head.entry_hash, boundary.hash) ||
+          !same(entryHash(head.seq, head.term, head.prev_hash, head.entry), boundary.hash)) {
         repairFailed(`${role} does not contain the donated repair boundary`)
       }
-      donatedElection = state.election
-    } finally { image.close() }
-  }
-  const restoredElection = election !== null && donatedElection !== null && (
-    election.term > donatedElection.term ||
-    (election.term === donatedElection.term && election.votedFor !== null)
-  ) ? election : null
-  for (const role of roles) {
-    active(options)
-    claim(paths[role], 'monsterft_meta', generation, restoredElection)
+      const elecResult = db.prepare(
+        'UPDATE raft_election SET current_term = ?, voted_for = ?, row_hash = ? WHERE id = 1',
+      ).run(safeElection.term, safeElection.votedFor, electionRowHash)
+      if (elecResult.changes !== 1n) { repairFailed('election row is missing') }
+      readMetaRaw(db)
+      writeMetaRow(db, {
+        generation,
+        rev: 0n,
+        applied_seq: boundary.seq,
+        applied_entry_hash: Buffer.from(boundary.hash),
+        receipt_seq: boundary.receipt.seq,
+        receipt_entry_hash: Buffer.from(boundary.receipt.entry_hash),
+        repair_state: BigInt(Err.REPAIR_NONE),
+        pending_cmd_seq: null,
+        pending_local_digest: null,
+        applied_local_digest: Buffer.from(boundary.receipt.local_digest),
+        scrub_next_page: BigInt(scrubMeta.nextPage),
+        scrub_cycle_end: BigInt(scrubMeta.cycleEnd),
+        scrub_page_count: BigInt(db2.pageCount),
+      })
+      db.exec('COMMIT')
+    } catch (err) {
+      if (db.isTransaction) { try { db.exec('ROLLBACK') } catch { } }
+      throw err
+    } finally { db.close() }
+    const fd = fs.openSync(paths[role], 'r')
+    try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+    syncDirectory(paths[role])
   }
   active(options)
-  claim(paths.apply, 'monsterft_generation', generation)
+  claimDb2(paths.apply, generation)
   let receipt
   const image = pinRepairImage(paths.apply, 'db2')
   try {
@@ -452,16 +695,14 @@ async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boun
       repairFailed('DB2 receipt differs from the repair boundary')
     }
   } finally { image.close() }
-  let agreed = null
-  for (const role of roles) {
+  for (const role of PROCS) {
     active(options)
-    const image = pinRepairImage(paths[role], 'db1')
+    const db = new DatabaseSync(paths[role], { readOnly: true, readBigInts: true })
     try {
-      const digest = await db1Digest(image, options)
-      if (agreed !== null && !same(digest, agreed)) { repairFailed('DB1 generations do not agree') }
-      agreed = digest
-      reconcileReceipt(image.db, receipt)
-    } finally { image.close() }
+      db.exec('BEGIN')
+      reconcileReceipt(db, receipt)
+      db.exec('COMMIT')
+    } finally { db.close() }
   }
   active(options)
   return { generation, receipt }
@@ -469,7 +710,7 @@ async function finalizeRepair(base, { db1, db2, generation=randomBytes(16), boun
 
 export {
   pinRepairImage, readRepairImage, repairPageFormat,
-  createRepairGroupDigest, repairGroupDigest, createDb1Digest,
-  openRepairWriter, repairMarkerPath, writeRepairMarker, readRepairMarker,
+  createRepairGroupDigest, repairGroupDigest, packedGroupDigest,
+  openRepairWriter, openDb1LogWriter, repairMarkerPath, writeRepairMarker, readRepairMarker,
   removeRepairMarker, readPreservedElection, finalizeRepair,
 }

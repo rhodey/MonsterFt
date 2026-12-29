@@ -133,9 +133,9 @@ pub async fn setup(
             children.push(child);
         }
 
-        let children: [ChildSpec; 4] = children
+        let children: [ChildSpec; 3] = children
             .try_into()
-            .map_err(|_| error("expected four child roles"))?;
+            .map_err(|_| error("expected three child roles"))?;
 
         // Gate routes remote frames over TCP and local frames to one child.
         let remote = tcp_sender.clone();

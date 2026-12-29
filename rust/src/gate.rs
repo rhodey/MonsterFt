@@ -1,4 +1,4 @@
-//! Gate orders inputs and releases only outputs committed by all three Procs.
+//! Gate orders inputs and releases only outputs committed by both Procs.
 pub use crate::diagnostics::ListenerId;
 pub use crate::repair::target::{PreparedRepair, RepairContext};
 use crate::{
@@ -6,7 +6,7 @@ use crate::{
     diagnostics::{ErrorListener, Listeners, emit_error, emit_warn, panic_error},
     error::{Code, Error, Result},
     local::{self, COMPONENTS, Input, LocalReply, OrderedInput, PROCS, SendFrame, StartupRequest},
-    protocol::{self, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
+    protocol::{self, ApplyTx, CommandResult, Envelope, Event, Execute, Outcome, State, Status},
     repair::{
         pages,
         target::{Outgoing, RepairInstalled, RepairTarget},
@@ -40,7 +40,7 @@ const DEFAULT_MAX_INBOX: usize = 1024;
 fn count_database_files(database_path: &Path) -> Result<usize> {
     let paths = crate::storage::database_paths(database_path)?;
     let mut count = 0;
-    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+    for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
         match std::fs::symlink_metadata(path) {
             Ok(_) => count += 1,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -158,6 +158,7 @@ struct View {
     pending_corrupt_check: bool,
     before_repair: Option<BeforeRepair>,
     first_ever: bool,
+    verify_db1: bool,
 }
 enum Command {
     Open(Reply<()>),
@@ -238,6 +239,7 @@ impl Gate {
             pending_corrupt_check: false,
             before_repair: options.before_repair.clone(),
             first_ever,
+            verify_db1: false,
         }));
         let listeners = Listeners::default();
         let warnings = Listeners::default();
@@ -279,7 +281,6 @@ impl Gate {
             repair_reply: None,
             repair_session: None,
             repair_installed: None,
-            db1_prepare: BTreeMap::new(),
             phase_wait: BTreeSet::new(),
             captures: Vec::new(),
             reconciled: Vec::new(),
@@ -447,6 +448,9 @@ impl Gate {
     pub(crate) fn clear_first_ever(&self) {
         self.view.borrow_mut().first_ever = false;
     }
+    pub(crate) fn set_verify_db1(&self) {
+        self.view.borrow_mut().verify_db1 = true;
+    }
     pub fn stop(&self) -> Result<()> {
         if self.is_stopped() {
             return Ok(());
@@ -568,7 +572,6 @@ enum Stage {
 enum Component {
     ProcA,
     ProcB,
-    ProcC,
     Apply,
 }
 impl Component {
@@ -576,7 +579,6 @@ impl Component {
         match name {
             "procA" => Some(Self::ProcA),
             "procB" => Some(Self::ProcB),
-            "procC" => Some(Self::ProcC),
             "apply" => Some(Self::Apply),
             _ => None,
         }
@@ -585,7 +587,6 @@ impl Component {
         match self {
             Self::ProcA => "procA",
             Self::ProcB => "procB",
-            Self::ProcC => "procC",
             Self::Apply => "apply",
         }
     }
@@ -600,8 +601,9 @@ enum Purpose {
     Startup(bool),
     Input(i64),
     Apply(Execute),
+    ApplyCommit(ApplyTx),
+    ApplyRollback(ApplyTx),
     RepairApply(RepairApplyRequest),
-    RepairPrepare,
     Close,
 }
 struct Pending {
@@ -614,7 +616,7 @@ struct StoppedRequest {
 }
 struct Flight {
     input: OrderedInput,
-    outputs: [Option<Vec<Bytes>>; 3],
+    outputs: [Option<Vec<Bytes>>; 2],
 }
 struct Client {
     items: usize,
@@ -651,7 +653,6 @@ pub struct GateRunner {
     repair_reply: Option<Reply<()>>,
     repair_session: Option<RepairSession>,
     repair_installed: Option<RepairInstalled>,
-    db1_prepare: BTreeMap<u64, (RepairIdentity, BTreeSet<Component>)>,
     phase_wait: BTreeSet<String>,
     captures: Vec<Capture>,
     reconciled: Vec<Digest>,
@@ -770,7 +771,6 @@ impl GateRunner {
             let _ = reply.send(Err(error.clone()));
         }
         self.repair_installed = None;
-        self.db1_prepare.clear();
         let no_repair = self.view.borrow().repair_reason.is_none();
         for (key, pending) in std::mem::take(&mut self.requests) {
             if no_repair && !matches!(pending.purpose, Purpose::Close) {
@@ -1180,6 +1180,8 @@ impl GateRunner {
                 Stage::Open(_) => StartupRequest::Open {
                     cid,
                     first_ever: Some(self.view.borrow().first_ever),
+                    verify_db1: (component.is_proc() && self.view.borrow().verify_db1)
+                        .then_some(true),
                 },
                 Stage::Capture(_) => StartupRequest::Capture { cid },
                 Stage::Adopt => StartupRequest::Adopt { cid },
@@ -1233,7 +1235,8 @@ impl GateRunner {
                 self.startup(Stage::Capture(index + 1), &[PROCS[index + 1]])
             }
             Stage::Capture(_) => {
-                if self.captures.len() != 3 || !self.captures.iter().all(|c| c == &self.captures[0])
+                if self.captures.len() != PROCS.len()
+                    || !self.captures.iter().all(|c| c == &self.captures[0])
                 {
                     return Err(Error::new(
                         Code::LocalDisagree,
@@ -1251,7 +1254,7 @@ impl GateRunner {
                 {
                     return Err(Error::new(
                         Code::LocalDisagree,
-                        "reconciled DB1 pages disagree",
+                        "reconciled DB1 states disagree",
                     ));
                 }
                 self.startup(Stage::Ready, &["apply"])
@@ -1481,9 +1484,9 @@ impl GateRunner {
         let frame = wire::encode_frame(&input)?;
         self.current = Some(Flight {
             input: input.clone(),
-            outputs: [None, None, None],
+            outputs: [None, None],
         });
-        for to in [Component::ProcA, Component::ProcB, Component::ProcC] {
+        for to in [Component::ProcA, Component::ProcB] {
             self.request(
                 to,
                 input.cid,
@@ -1522,6 +1525,28 @@ impl GateRunner {
     fn capture_late_repair(&mut self, frame: &[u8], component: Component) -> Result<()> {
         let payload = wire::verify_frame(frame)?;
         let envelope: local::LocalEnvelope<'_> = wire::decode_payload(payload)?;
+        if component.is_proc() && envelope.kind == Some("db1_scrub_error") {
+            let value: Value = wire::decode_payload(payload)?;
+            let error: Error = local::decode_value(
+                local::field(&value, "error")
+                    .ok_or_else(|| Error::new(Code::RpcIllegal, "db1_scrub_error missing error"))?
+                    .clone(),
+            )?;
+            if error.code != Some(Code::RepairCorrupt) {
+                return Err(Error::new(
+                    Code::RpcIllegal,
+                    "db1_scrub_error must carry REPAIR_CORRUPT",
+                ));
+            }
+            let mut view = self.view.borrow_mut();
+            if view.repair_reason.is_none() {
+                view.repair_reason = Some(error);
+                view.local_repair_candidate = true;
+                view.pending_corrupt_check = false;
+                view.notify.notify_waiters();
+            }
+            return Ok(());
+        }
         if envelope.kind != Some("err") {
             return Ok(());
         }
@@ -1534,6 +1559,16 @@ impl GateRunner {
         };
         let error = match &stopped.purpose {
             Purpose::Apply(request) => {
+                let local::ApplyHeader::Err { tick_count, error } = wire::decode_payload(payload)?
+                else {
+                    return Ok(());
+                };
+                if tick_count != Some(request.tick_count) {
+                    return Ok(());
+                }
+                error
+            }
+            Purpose::ApplyCommit(request) | Purpose::ApplyRollback(request) => {
                 let local::ApplyHeader::Err { tick_count, error } = wire::decode_payload(payload)?
                 else {
                     return Ok(());
@@ -1576,9 +1611,7 @@ impl GateRunner {
                 "local reply has invalid sender",
             ));
         };
-        let can_capture_late_repair = self.stopped()
-            && self.view.borrow().repair_reason.is_none()
-            && !self.stopped_requests.is_empty();
+        let can_capture_late_repair = self.stopped() && self.view.borrow().repair_reason.is_none();
         if (self.stage == Stage::Idle && !self.stopped())
             || (self.stopped() && self.requests.is_empty() && !can_capture_late_repair)
         {
@@ -1593,34 +1626,31 @@ impl GateRunner {
         let kind = envelope
             .kind
             .ok_or_else(|| Error::new(Code::RpcIllegal, "message type is illegal"))?;
-        if kind == "repair_db1_prepare_result" {
-            if self.stopped() {
-                return Ok(());
-            }
-            let reply: RepairIdentity =
-                wire::decode_payload(payload).map_err(|error| error.with_code(Code::RpcIllegal))?;
-            reply.session.validate(true)?;
-            if reply.cid < 1 || !component.is_proc() {
+        if component.is_proc() && kind == "db1_scrub_error" {
+            let value: Value = wire::decode_payload(payload)?;
+            let error: Error = local::decode_value(
+                local::field(&value, "error")
+                    .ok_or_else(|| Error::new(Code::RpcIllegal, "db1_scrub_error missing error"))?
+                    .clone(),
+            )?;
+            if error.code != Some(Code::RepairCorrupt) {
                 return Err(Error::new(
                     Code::RpcIllegal,
-                    "DB1 preparation result is illegal",
+                    "db1_scrub_error must carry REPAIR_CORRUPT",
                 ));
             }
-            if let Some((original, ready)) = self.db1_prepare.get_mut(&reply.cid) {
-                if !reply.session.same_session(&original.session) {
-                    return Err(Error::new(
-                        Code::LocalDisagree,
-                        "DB1 preparation session disagrees",
-                    ));
+            if self.stopped() {
+                let mut view = self.view.borrow_mut();
+                if view.repair_reason.is_none() {
+                    view.repair_reason = Some(error);
+                    view.local_repair_candidate = true;
+                    view.pending_corrupt_check = false;
+                    view.notify.notify_waiters();
                 }
-                ready.insert(component);
-                if ready.len() == 3 {
-                    let reply = original.clone();
-                    self.db1_prepare.remove(&reply.cid);
-                    self.enqueue(Input::Repair(RepairInput::RepairDb1PrepareFinish { reply }))?;
-                }
+                return Ok(());
             }
-            return Ok(());
+            self.view.borrow_mut().local_repair_candidate = true;
+            return Err(error);
         }
         if kind == "repair_db2_inventory_result" {
             if self.stopped() {
@@ -1723,6 +1753,70 @@ impl GateRunner {
                 }
             }
         }
+        if let Purpose::ApplyCommit(request) = &pending.purpose {
+            let expected = request.tick_count;
+            let header: local::ApplyHeader = wire::decode_payload(payload)?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(expected) {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyCommitResult { frame });
+                }
+                local::ApplyHeader::Err { tick_count, error } => {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != expected {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    if error.code == Some(Code::RepairCorrupt) {
+                        self.view.borrow_mut().repair_reason = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if let Purpose::ApplyRollback(request) = &pending.purpose {
+            let expected = request.tick_count;
+            let header: local::ApplyHeader = wire::decode_payload(payload)?;
+            match header {
+                local::ApplyHeader::Ack { tick_count } => {
+                    if tick_count != Some(expected) {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    return self.enqueue(Input::ApplyRollbackResult { frame });
+                }
+                local::ApplyHeader::Err { tick_count, error } => {
+                    let tick_count = tick_count.ok_or_else(|| {
+                        Error::new(Code::RpcIllegal, "Apply error tickCount missing")
+                    })?;
+                    if tick_count != expected {
+                        return Err(Error::new(
+                            Code::MonsterIllegal,
+                            "Apply completion tickCount is illegal",
+                        ));
+                    }
+                    self.requests.remove(&key);
+                    if error.code == Some(Code::RepairCorrupt) {
+                        self.view.borrow_mut().repair_reason = Some(error.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
         let purpose = pending.purpose.clone();
         let reply: LocalReply = wire::decode_payload(payload)?;
         if let LocalReply::Ack {
@@ -1733,7 +1827,7 @@ impl GateRunner {
             && let Purpose::Input(expected) = &purpose
             && (*tick_count != Some(*expected)
                 || outputs.is_none()
-                || from != "procA" && outputs.as_ref().unwrap().iter().any(|p| p.len() != 8))
+                || from != "procA" && outputs.as_ref().unwrap().iter().any(|p| p.len() != 16))
         {
             return Err(Error::new(
                 Code::MonsterIllegal,
@@ -1774,7 +1868,7 @@ impl GateRunner {
                         self.hello_settings.insert(from.clone(), (timeout, repair));
                     }
                     self.hello_done.insert(from);
-                    if self.hello_done.len() == 4 {
+                    if self.hello_done.len() == COMPONENTS.len() {
                         let settings = self.hello_settings.get("procA").unwrap().clone();
                         if self.hello_settings.values().any(|other| other != &settings) {
                             return Err(Error::new(
@@ -1832,8 +1926,10 @@ impl GateRunner {
                     self.startup_reply(&from, selection, state, page_count, frame)
                 }
                 Purpose::Input(_) => self.input_reply(&from, outputs.unwrap()),
-                Purpose::Apply(_) | Purpose::RepairApply(_) => unreachable!(),
-                Purpose::RepairPrepare => Ok(()),
+                Purpose::Apply(_)
+                | Purpose::ApplyCommit(_)
+                | Purpose::ApplyRollback(_)
+                | Purpose::RepairApply(_) => unreachable!(),
                 Purpose::Close => {
                     self.finish_close();
                     Ok(())
@@ -1854,15 +1950,16 @@ impl GateRunner {
             return Ok(());
         }
         let flight = self.current.take().unwrap();
-        let [a, b, c] = flight.outputs.map(Option::unwrap);
-        if a.len() != b.len() || a.len() != c.len() {
+        let [a, b] = flight.outputs.map(Option::unwrap);
+        if a.len() != b.len() {
             return Err(Error::new(Code::LocalDisagree, "Proc outputs disagree"));
         }
         let mut hashes = Vec::with_capacity(a.len());
-        for ((payload, b), c) in a.iter().zip(&b).zip(&c) {
-            let mut hash = [0; 16];
-            hash[..8].copy_from_slice(b);
-            hash[8..].copy_from_slice(c);
+        for (payload, b) in a.iter().zip(&b) {
+            let hash: [u8; 16] = b
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::new(Code::LocalDisagree, "Proc outputs disagree"))?;
             if wire::checksum(payload) != hash {
                 return Err(Error::new(Code::LocalDisagree, "Proc outputs disagree"));
             }
@@ -1900,15 +1997,27 @@ impl GateRunner {
             if kind.starts_with("repair_") {
                 let request: RepairApplyRequest = local::decode_value(envelope.message)?;
                 request.validate()?;
-                if let RepairApplyRequest::RepairDb2Release { session, .. } = &request {
-                    self.db1_prepare
-                        .retain(|_, (work, _)| !work.session.same_attempt(session));
-                }
                 let cid = request.identity().cid;
                 return self.request(
                     Component::Apply,
                     cid,
                     Purpose::RepairApply(request),
+                    wire::frame_payload(&payload, &hash)?,
+                );
+            }
+            if kind == "commit" || kind == "rollback" {
+                let tx: ApplyTx = local::decode_value(envelope.message)?;
+                tx.validate()?;
+                let cid = tx.cid;
+                let purpose = if kind == "commit" {
+                    Purpose::ApplyCommit(tx)
+                } else {
+                    Purpose::ApplyRollback(tx)
+                };
+                return self.request(
+                    Component::Apply,
+                    cid,
+                    purpose,
                     wire::frame_payload(&payload, &hash)?,
                 );
             }
@@ -1930,17 +2039,7 @@ impl GateRunner {
                 wire::frame_payload(&payload, &hash)?,
             )
         } else if envelope.to == "gate" {
-            if kind == "repair_db1_prepare" {
-                let identity: RepairIdentity = local::decode_value(envelope.message.clone())?;
-                identity.session.validate(true)?;
-                self.db1_prepare
-                    .insert(identity.cid, (identity.clone(), BTreeSet::new()));
-                let frame = wire::encode_frame(&envelope.message)?;
-                for role in [Component::ProcA, Component::ProcB, Component::ProcC] {
-                    self.request(role, identity.cid, Purpose::RepairPrepare, frame.clone())?;
-                }
-                Ok(())
-            } else if kind == "fence" {
+            if kind == "fence" {
                 let GateNotice::Fence { code } = local::decode_value(envelope.message)?;
                 if !matches!(
                     code,

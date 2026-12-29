@@ -38,7 +38,7 @@ no findings
 
 ## `verifyEntry`
 
-Verifies that a stored log entry matches an expected hash.
+Verifies a stored log entry's `prev_hash`, `entry_hash`, and expected hash.
 
 ### findings
 
@@ -54,7 +54,8 @@ no findings
 
 ## `createMeta`
 
-Initializes DB1's protocol, repair-fence, and scrub-progress metadata.
+Initializes DB1's protocol, `rev`, repair-fence, scrub-progress, and `row_hash`
+metadata.
 
 ### findings
 
@@ -70,7 +71,19 @@ no findings
 
 ## `readMeta`
 
-Reads and validates the singleton protocol metadata in DB1.
+Reads, validates, and checks `row_hash` on the singleton protocol metadata in DB1.
+
+### findings
+
+no findings
+
+## `updateMeta` / `bumpRev`
+
+Updates DB1 metadata fields or increments `rev`, recomputing `row_hash`.
+
+### findings
+
+no findings
 
 ### findings
 

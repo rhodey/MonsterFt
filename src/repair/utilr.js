@@ -35,7 +35,22 @@ const attemptSchema = z.object({
 const sessionSchema = attemptSchema.extend({ seq: schemas.nonnegativeSeq, hash: schemas.digest })
 const request = z.looseObject({ cid: schemas.cid })
 const sessionRequest = request.extend({ session: sessionSchema })
-const readRequest = sessionRequest.extend({ start: page, count: page })
+const scrubMetaSchema = z.object({
+  nextPage: page,
+  cycleEnd: z.number().int().min(0).max(0xfffffffe),
+})
+const db1LogEntrySchema = z.object({
+  seq: schemas.nonnegativeSeq,
+  term: schemas.term,
+  prevHash: schemas.digest,
+  entry: schemas.bytes,
+  entryHash: schemas.digest,
+})
+const readRequest = sessionRequest.extend({
+  toSeq: schemas.nonnegativeSeq,
+  maxEntries: z.number().int().min(1),
+  maxBytes: z.number().int().min(1),
+})
 const groupRequest = sessionRequest.extend({ group: z.number().int().min(0) })
 const receiptSchema = z.object({
   seq: schemas.nonnegativeSeq, entry_hash: schemas.digest, local_digest: schemas.digest,
@@ -76,9 +91,6 @@ const localApplyRequests = {
   repair_db2_read: groupRequest,
   repair_db2_release: releaseRequest,
 }
-const localProcRequests = {
-  repair_db1_prepare: sessionRequest,
-}
 const resultReply = (identity, result) => z.union([
   identity.extend({ result, error: z.undefined().optional() }),
   identity.extend({ result: z.undefined().optional(), error: errorSchema }),
@@ -89,14 +101,31 @@ const inventoryResult = resultReply(sessionRequest, z.object({
 const repairPagesSchema = z.array(z.object({
   pgno: page, type: z.number().int().min(0).max(3), canonical: schemas.bytes,
 }))
+const packedPagesSchema = z.object({
+  start: page,
+  count: page,
+  kinds: schemas.bytes,
+  pages: schemas.bytes,
+}).refine((data) => {
+  if (data.start + data.count - 1 > 0xfffffffe) { return false }
+  if (data.kinds.byteLength !== data.count) { return false }
+  if (data.pages.byteLength === 0 || data.pages.byteLength % data.count !== 0) { return false }
+  const pageSize = data.pages.byteLength / data.count
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) { return false }
+  for (let i = 0; i < data.count; i++) {
+    if (data.kinds[i] > 3) { return false }
+  }
+  return true
+})
 const repairStatusSchema = z.looseObject({
   session: sessionSchema,
   boundary: z.looseObject({
     seq: schemas.nonnegativeSeq,
     hash: schemas.digest,
+    term: schemas.term,
     receipt: receiptSchema,
+    scrubMeta: scrubMetaSchema,
   }),
-  db1: format,
   db2: format.extend({
     repairPages: page,
     hashes: hashesSchema,
@@ -105,39 +134,36 @@ const repairStatusSchema = z.looseObject({
 const repairReplySchemas = {
   repair_db2_pin_result: resultReply(sessionRequest, format.extend({ receipt: receiptSchema })),
   repair_db2_inventory_result: inventoryResult,
-  repair_db2_read_result: resultReply(sessionRequest, z.object({ pages: repairPagesSchema })),
+  repair_db2_read_result: resultReply(sessionRequest, packedPagesSchema),
   repair_db2_release_result: resultReply(releaseRequest, z.object({})),
 }
 const repairInputSchemas = {
-  repair_db1_prepare_finish: z.object({ reply: sessionRequest }),
   repair_db2_pin_result: z.object({ frame: schemas.buffer }),
   repair_db2_inventory_result: z.object({ frame: schemas.buffer }),
   repair_db2_read_result: z.object({ frame: schemas.buffer }),
   repair_db2_release_result: z.object({ frame: schemas.buffer }),
 }
-const procResultSchema = sessionRequest.extend({ type: z.literal('repair_db1_prepare_result') })
 const inventoryResultSchema = z.object({
   type: z.literal('repair_db2_inventory_result'),
   reply: inventoryResult,
 })
 
 const normalizeScrubOptions = (opts) => {
-  const { scrubPages = 4_096, scrubIntervalCmd = 0, scrubIntervalMs = 4_000 } = opts
+  const { scrubPages = 4_096, scrubInterval = 4_000 } = opts
   if (scrubPages === 0) { return null }
-  for (const [name, value] of Object.entries({ scrubPages, scrubIntervalCmd, scrubIntervalMs })) {
+  for (const [name, value] of Object.entries({ scrubPages, scrubInterval })) {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new Err.ErrorWithCode(`${name} must be a nonnegative safe integer`, Err.ARGUMENT_ILLEGAL)
     }
   }
-  if (scrubPages > 0xfffffffe || (scrubIntervalCmd === 0 && scrubIntervalMs === 0)) {
+  if (scrubPages > 0xfffffffe || scrubInterval === 0) {
     throw new Err.ErrorWithCode(
-      'scrub requires scrubPages <= 4294967294 and at least one interval', Err.ARGUMENT_ILLEGAL,
+      'scrub requires scrubPages <= 4294967294 and a positive scrubInterval', Err.ARGUMENT_ILLEGAL,
     )
   }
   return {
     pages: scrubPages,
-    intervalCmd: scrubIntervalCmd === 0 ? null : BigInt(scrubIntervalCmd),
-    intervalMs: scrubIntervalMs === 0 ? null : scrubIntervalMs,
+    interval: scrubInterval,
   }
 }
 
@@ -170,14 +196,6 @@ const validateRepairApplyRequest = (message) => {
   if (!schema) { throw new Err.ErrorWithCode('unknown Apply repair request', Err.RPC_ILLEGAL) }
   return validate(schema, message, type)
 }
-const validateRepairProcRequest = (message) => {
-  const type = message?.type
-  const schema = typeof type === 'string' && Object.hasOwn(localProcRequests, type) ? localProcRequests[type] : null
-  if (!schema) { throw new Err.ErrorWithCode('unknown Proc repair request', Err.RPC_ILLEGAL) }
-  return validate(schema, message, type)
-}
-const validateRepairProcResult = (message) =>
-  validate(procResultSchema, message, 'DB1 repair preparation result')
 const validateRepairInventoryResult = (message) =>
   validate(inventoryResultSchema, message, 'DB2 repair inventory result')
 function parseRepairApplyReply(type, message) {
@@ -212,6 +230,7 @@ export {
   attemptKey, sameAttempt, sameSession,
   hashesSchema, hashCount, hashSlice, hashHexAt, hashEqualsAt, hashesEqual, copyHash,
   validateRepairMessage, validateRepairBegin, sessionSchema, reportSchema,
-  validateRepairApplyRequest, validateRepairProcRequest, validateRepairProcResult,
-  validateRepairInventoryResult, parseRepairApplyReply, repairInputSchemas, repairPagesSchema, repairStatusSchema,
+  validateRepairApplyRequest,
+  validateRepairInventoryResult, parseRepairApplyReply, repairInputSchemas,
+  repairPagesSchema, packedPagesSchema, repairStatusSchema, db1LogEntrySchema, scrubMetaSchema,
 }

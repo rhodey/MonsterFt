@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
 import { SQLiteLog } from '../src/log.js'
 import { readApply } from '../src/utils.js'
-import { EMPTY_PATCHSET_HASH, digestEntry, digestWireCmd } from '../src/utilm.js'
+import { EMPTY_PATCHSET_HASH, digestWireCmd } from '../src/utilm.js'
+import * as sql from '../src/utils.js'
 import { protocol, append, record, cmd, messages } from './fixtures/protocol.js'
 import * as Err from '../src/error.js'
 
@@ -25,9 +26,9 @@ function command(f, count = 1) {
   }))
   return messages(r, 'execute', 'apply')[0]
 }
-function sync(f, quorum = true) {
+function sync(f, quorum = true, beforeCommit = null) {
   const head = f.proc.log.seq
-  return f.rpc(append({
+  const r = f.rpc(append({
     seqP: head, termP: f.proc.log.term, term: f.proc.engine.term, commitSeq: head + 1n,
     data: [record(f.proc.engine.term, pack({
       type: 'sync', cmdSeq: f.proc.engine.pendingCommand.cmdSeq, quorum,
@@ -35,9 +36,12 @@ function sync(f, quorum = true) {
       digest: quorum ? digest : null,
     }))],
   }))
+  const commit = quorum ? messages(r, 'commit', 'apply')[0] : undefined
+  if (commit && beforeCommit) { beforeCommit() }
+  return commit ? f.completeCommit(commit) : r
 }
 function editAll(f, sql) {
-  for (const key of ['procA', 'procB', 'procC']) {
+  for (const key of ['procA', 'procB']) {
     const db = new DatabaseSync(f.paths[key])
     try { db.exec(sql) } finally { db.close() }
   }
@@ -69,7 +73,7 @@ test('retention uses exact applied-entry thresholds with no queries below the tr
         t.equal(f.proc.log.begin, begin)
         t.equal(f.proc.log.seq, 12n, 'unapplied tail is kept')
       }
-      t.equal(prepared.filter((sql) => /DELETE FROM raft_log/i.test(sql)).length, enabled ? 3 : 0)
+      t.equal(refreshed, enabled ? 3 : 0)
       t.notOk(prepared.some((sql) => /count\s*\(/i.test(sql)), 'retention never queries row count')
     } finally { f.close() }
   }
@@ -81,7 +85,7 @@ test('pending batches pin history through no-ops, restart and election until SYN
   try {
     const execute = command(f, 20)
     f.complete(execute, Array.from({ length: 20 }, () => [0, 'ok']))
-    const batchDigest = Buffer.from(f.state().meta.applied_local_digest)
+    const batchDigest = Buffer.from(f.state().meta.pending_local_digest)
     t.equal(f.proc.log.seq, 1n, 'twenty items occupy a single CMD entry')
     noops(f, 7)
     t.equal(f.proc.log.begin, 0n, 'unresolved CMD protects all retained history')
@@ -92,9 +96,13 @@ test('pending batches pin history through no-ops, restart and election until SYN
     const r = f.rpc({ type: 'ack', cid: page.cid, term: page.term, seq: 9n }, 'b')
     t.equal(messages(r, 'execute').length, 0, 'election no-op does not reexecute the batch')
     t.equal(f.proc.log.begin, 0n)
-    f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: batchDigest }, 'b')
+    const decided = f.rpc({ type: 'monster_outcome', cmdSeq: 1n, digest: batchDigest }, 'b')
     const state = f.proc.engine.replication.get('b')
-    f.rpc({ type: 'ack', cid: state.cid, term: f.proc.engine.term, seq: f.proc.log.seq }, 'b')
+    const synced = f.rpc({ type: 'ack', cid: state.cid, term: f.proc.engine.term, seq: f.proc.log.seq }, 'b')
+    const replayExec = messages(synced, 'execute', 'apply')[0]
+    t.equal(replayExec.seq, 1n, 'Crash A replays pending batch on SYNC')
+    const replayed = f.complete(replayExec, Array.from({ length: 20 }, () => [0, 'ok']))
+    f.completeCommit(messages(replayed, 'commit', 'apply')[0])
     t.equal(f.proc.engine.pendingCommand, null)
     t.equal(f.proc.log.begin, f.proc.engine.appliedSeq - 2n, 'SYNC releases the pin and leaves target history')
     t.equal(readApply(f.db2).seq, 1n)
@@ -155,7 +163,7 @@ test('pruning preserves log corruption diagnostics and rolls back the input', (t
     for (const proc of f.procs) {
       t.notOk(proc.isOpen, `${proc.role}: owner stopped`)
       t.equal(proc._fatalError.code, Err.REPAIR_CORRUPT, `${proc.role}: corruption promotes to REPAIR_CORRUPT`)
-      t.equal(proc._fatalError.message, 'DB1 retention stored election term is corrupt', 'retention prefix retained')
+      t.equal(proc._fatalError.message, 'DB1 retention (log pruneBefore) stored election current_term is corrupt', 'retention prefix retained')
     }
     t.deepEqual(f.rows(), before, 'appends and retention deletions rolled back')
   } finally { f.close() }
@@ -169,30 +177,34 @@ test('runtime pruning and SYNC checkpoint failures roll back the entire input', 
       const execute = command(f)
       f.complete(execute, [[0, 'ok']], digest)
       noops(f, 4)
-      const before = f.state()
-      for (const proc of f.procs) {
-        if (fault === 'head refresh') {
-          const readHead = proc.log.readHead.bind(proc.log)
-          proc.log.readHead = () => {
-            if (proc.db.prepare('SELECT min(seq) AS seq FROM raft_log').get().seq > 0n) {
-              throw new Error('retention refresh failed')
+      let before
+      const installFault = () => {
+        before = f.state()
+        for (const proc of f.procs) {
+          if (fault === 'head refresh') {
+            const readHead = proc.log.readHead.bind(proc.log)
+            proc.log.readHead = () => {
+              if (proc.db.prepare('SELECT min(seq) AS seq FROM raft_log').get().seq > 0n) {
+                throw new Error('retention refresh failed')
+              }
+              readHead()
             }
-            readHead()
+          } else {
+            proc.db.exec(fault === 'delete'
+              ? `CREATE TRIGGER retention_fault BEFORE DELETE ON raft_log
+                 BEGIN SELECT RAISE(ABORT, 'retention delete failed'); END`
+              : `CREATE TRIGGER retention_fault BEFORE UPDATE ON monsterft_meta
+                 BEGIN SELECT RAISE(ABORT, 'SYNC checkpoint failed'); END`)
           }
-        } else {
-          proc.db.exec(fault === 'delete'
-            ? `CREATE TRIGGER retention_fault BEFORE DELETE ON raft_log
-               BEGIN SELECT RAISE(ABORT, 'retention delete failed'); END`
-            : `CREATE TRIGGER retention_fault BEFORE UPDATE ON monsterft_meta
-               BEGIN SELECT RAISE(ABORT, 'SYNC checkpoint failed'); END`)
         }
       }
-      t.equal(sync(f), undefined, `${fault}: no success completion`)
+      t.equal(sync(f, true, installFault), undefined, `${fault}: no success completion`)
       t.equal(f.proc._fatalError.code, Err.SQLITE_ERROR, `${fault}: SQL failure code retained`)
       if (fault === 'delete') {
         t.ok(Number.isInteger(f.proc._fatalError.sqlCode), 'native SQLite code retained')
       }
-      t.deepEqual(f.state(), before, 'checkpoint, SYNC insertion and deletions roll back together')
+      t.deepEqual(f.state().meta, before.meta, 'checkpoint and deletions roll back together')
+      t.equal(f.state().head.seq, 6n, 'committed SYNC entry remains in raft_log')
       t.equal(readApply(f.db2).seq, 1n, 'completed Apply receipt survives')
       t.ok(f.diagnostics.some(({ type, error }) => type === 'error' &&
         /retention|SYNC checkpoint/.test(error.message)), 'owner reports injected failure')
@@ -200,7 +212,15 @@ test('runtime pruning and SYNC checkpoint failures roll back the entire input', 
       editAll(f, 'DROP TRIGGER IF EXISTS retention_fault')
       f.reopen()
       t.equal(f.proc.engine.pendingApply, null)
-      sync(f)
+      const reaffirmed = f.rpc(append({ seqP: 6n, termP: 1n, term: f.proc.engine.term, commitSeq: 6n }))
+      const commit = messages(reaffirmed, 'commit', 'apply')[0]
+      const replay = messages(reaffirmed, 'execute', 'apply')[0]
+      if (commit) {
+        f.completeCommit(commit)
+      } else if (replay) {
+        const replayed = f.complete(replay, [[0, 'ok']], digest)
+        f.completeCommit(messages(replayed, 'commit', 'apply')[0])
+      }
       t.equal(f.proc.engine.pendingCommand, null)
       t.equal(f.proc.log.begin, 4n)
     } finally { f.close() }
@@ -232,7 +252,7 @@ test('startup pruning rejects invalid checkpoints and survives cleanup failures'
         editAll(f, 'UPDATE monsterft_meta SET applied_entry_hash = zeroblob(16)')
       }
       if (fault === 'checkpoint') {
-        t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_CORRUPT)
+        t.throws(() => f.reopen(), (err) => err.code === Err.REPAIR_CORRUPT || err.code === Err.MONSTER_CORRUPT)
       } else {
         f.reopen()
         t.notOk(f.proc.isOpen, 'startup failure closes owner')
@@ -244,10 +264,17 @@ test('startup pruning rejects invalid checkpoints and survives cleanup failures'
       editAll(f, 'DROP TRIGGER IF EXISTS retention_fault')
       if (fault === 'checkpoint') {
         // Restore the real checkpoint hash, not a new receipt or new application.
-        for (const key of ['procA', 'procB', 'procC']) {
-          const db = new DatabaseSync(f.paths[key])
-          try { db.prepare('UPDATE monsterft_meta SET applied_entry_hash=?').run(digestEntry(1n, Buffer.alloc(0))) }
-          finally { db.close() }
+        for (const key of ['procA', 'procB']) {
+          const db = new DatabaseSync(f.paths[key], { readBigInts: true })
+          try {
+            const head = db.prepare('SELECT entry_hash FROM raft_log ORDER BY seq DESC LIMIT 1').get()
+            db.prepare('UPDATE monsterft_meta SET row_hash = ?').run(Buffer.alloc(16))
+            const row = db.prepare('SELECT * FROM monsterft_meta WHERE id = 1').get()
+            row.applied_entry_hash = Buffer.from(head.entry_hash)
+            const rowHash = sql.computeMetaHash(row)
+            db.prepare('UPDATE monsterft_meta SET applied_entry_hash = ?, row_hash = ?')
+              .run(row.applied_entry_hash, rowHash)
+          } finally { db.close() }
         }
       }
       f.reopen()

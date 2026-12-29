@@ -29,7 +29,9 @@ fn batch_size() -> usize {
     1
 }
 fn append_timeout_ms() -> u64 {
-    monsterft::engine::Options::default().append_timeout
+    monsterft::engine::Options::default()
+        .append_timeout
+        .as_millis() as u64
 }
 fn tick_ms() -> u64 {
     10

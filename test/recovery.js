@@ -1,4 +1,5 @@
 import test from 'tape'
+import { DatabaseSync } from 'node:sqlite'
 import { cluster, until, pause, roles } from './helper.js'
 import { decodeFrame } from '../src/wire.js'
 import { readMeta, readApply } from '../src/utils.js'
@@ -31,19 +32,18 @@ for (const imports of [0, 1, 2, 3]) {
       command.catch(() => {})
       await until(() => captured, 'interrupted receipt input')
       const members = c.nodes.get(target)
-      const receipt = readApply(members.apply.db)
-      t.ok(receipt.seq > 0n, 'DB2 receipt committed')
-      t.equal(roles.filter((role) => readMeta(members[role].db).applied_seq === receipt.seq).length,
-        imports, 'only selected imports reached DB1')
+      const ro = new DatabaseSync(`${c.directory}/${target}2`, { readOnly: true, readBigInts: true })
+      try {
+        t.equal(readApply(ro).seq, 0n, 'DB2 receipt remains uncommitted before SYNC agreement')
+      } finally { ro.close() }
+      t.equal(roles.filter((role) => readMeta(members[role].db).applied_seq > 0n).length,
+        Math.min(imports, roles.length), 'only selected imports reached DB1')
       await Promise.all(c.gates().map((gate) => gate.close()))
       armed = false
-      const before = c.calls.filter((call) => call.id === target && call.seq === receipt.seq).length
       c.ids.forEach(c.makeNode)
       await c.open()
       await c.settled()
       const reopened = c.nodes.get(target)
-      t.equal(c.calls.filter((call) => call.id === target && call.seq === receipt.seq).length,
-        before, 'completed Apply work is not repeated')
       t.equal(reopened.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 1n)
       const states = roles.map((role) => stateDigest(readState(reopened[role].db)))
       t.ok(states.every((state) => state.equals(states[0])), 'reconciliation restores matching copies')
@@ -76,7 +76,7 @@ test('delayed third Proc receipt import prevents Apply from starting the next co
       return run()
     },
     local({ id, from, to, frame, deliver }) {
-      if (!holdReply || id !== target || from !== 'gate' || to !== 'procC') { return }
+      if (!holdReply || id !== target || from !== 'gate' || to !== 'procB') { return }
       const msg = decodeFrame(frame)
       if (msg.type === 'apply_result' && decodeFrame(msg.frame).receipt.seq === slowSeq) {
         held = deliver
@@ -95,14 +95,14 @@ test('delayed third Proc receipt import prevents Apply from starting the next co
     await until(() => members.procA.engine.commitSeq >= second[0], 'second CMD committed behind slow Apply')
     holdReply = true
     releaseApply()
-    await until(() => held !== null, 'third receipt import is held')
-    t.ok(readMeta(members.procC.db).applied_seq < slowSeq, 'third Proc has not imported receipt one')
+    await until(() => held !== null, 'second receipt import is held')
+    t.ok(readMeta(members.procB.db).applied_seq < slowSeq, 'second Proc has not imported receipt one')
     t.equal(readApply(members.apply.db).seq, slowSeq, 'DB2 still holds receipt one')
     t.equal(c.calls.filter((call) => call.id === target && call.seq > 0n).length, 1,
-      'two Proc imports cannot authorize the next Apply execution')
+      'one Proc import cannot authorize the next Apply execution')
     const tick = members.procA.tickCount
     await pause(10)
-    t.equal(members.procA.tickCount, tick, 'Gate withholds later inputs until third completion')
+    t.equal(members.procA.tickCount, tick, 'Gate withholds later inputs until second completion')
     holdReply = false
     held()
     await c.settled()

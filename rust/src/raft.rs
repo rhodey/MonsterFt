@@ -17,12 +17,9 @@ impl Engine {
         if self.state == State::Leader {
             return Ok(());
         }
-        let jitter = self
-            .random
-            .int(0, (self.opts.election_timeout / 5).saturating_sub(1))?;
-        let delay = self
-            .opts
-            .election_timeout
+        let election_ms = self.opts.election_timeout_ms();
+        let jitter = self.random.int(0, (election_ms / 5).saturating_sub(1))?;
+        let delay = election_ms
             .checked_add(jitter)
             .ok_or_else(|| Error::new(Code::RaftIllegal, "election deadline overflow"))?;
         self.election_timer = Some(ctx.executor.after(delay, Task::Election, 0)?);
@@ -197,8 +194,8 @@ impl Engine {
                 );
             }
         }
-        let interval = (self.opts.election_timeout / 10) * 3
-            + ((self.opts.election_timeout % 10) * 3).div_ceil(10);
+        let election_ms = self.opts.election_timeout_ms();
+        let interval = (election_ms / 10) * 3 + ((election_ms % 10) * 3).div_ceil(10);
         self.heartbeat_timer = Some(ctx.executor.after(interval, Task::Heartbeat, interval)?);
         self.append_noop(ctx)?;
         self.leader_changed(ctx)
@@ -222,9 +219,9 @@ impl Engine {
         ctx.store.log.append_batch(&entries, None)?;
         let seq = ctx.store.log.seq;
         let id = self.operation()?;
-        let timer = ctx
-            .executor
-            .after(self.opts.append_timeout, Task::AppendTimeout { id }, 0)?;
+        let timer =
+            ctx.executor
+                .after(self.opts.append_timeout_ms(), Task::AppendTimeout { id }, 0)?;
         self.append_waiters
             .insert(id, AppendWaiter { seq, timer, kind });
         let states: Vec<_> = self
@@ -453,7 +450,7 @@ impl Engine {
             ctx,
             to.into(),
             message,
-            self.opts.election_timeout,
+            self.opts.election_timeout_ms(),
             kind,
             Error::new(Code::HeartbeatTimeout, "heartbeat timeout"),
         )?;
@@ -581,7 +578,7 @@ impl Engine {
             ctx,
             to.into(),
             message,
-            self.opts.append_timeout,
+            self.opts.append_timeout_ms(),
             kind,
             Error::new(Code::AppendTimeout, "append timeout"),
         )?;

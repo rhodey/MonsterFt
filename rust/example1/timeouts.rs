@@ -19,11 +19,11 @@ pub fn gate_options() -> GateOptions {
 
 pub fn proc_options() -> Options {
     let mut options = Options::default();
-    options.protocol.election_timeout = 100;
+    options.protocol.election_timeout = Duration::from_millis(100);
 
     if ci() {
-        options.protocol.election_timeout = 2_000;
-        options.protocol.append_timeout = 10_000;
+        options.protocol.election_timeout = Duration::from_secs(2);
+        options.protocol.append_timeout = Duration::from_secs(10);
         options.local_timeout = Duration::from_secs(10);
     }
 

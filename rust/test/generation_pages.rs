@@ -1,5 +1,5 @@
 use monsterft::{
-    dbpage::{Page, PageImage, read_db1_image, read_db2_image},
+    dbpage::{Page, PageImage, read_db2_image},
     error::{Code, Result},
     generation::{canonical_generation_page, create_generation, read_generation},
     rusqlite::{Connection, OpenFlags, config::DbConfig, params},
@@ -75,7 +75,6 @@ fn db2_generation_is_isolated_and_typed_pages_use_a_separate_domain() -> Result<
         encoded.extend_from_slice(&page.canonical);
     }
     assert_eq!(before.digest, wire::checksum(&encoded));
-    let (db1, _) = snapshot(&db, read_db1_image, "main")?;
     db.execute_batch("BEGIN IMMEDIATE")?;
     storage::claim_generation(&db, "monsterft_generation", &REPLACEMENT)?;
     db.execute_batch("COMMIT")?;
@@ -83,7 +82,6 @@ fn db2_generation_is_isolated_and_typed_pages_use_a_separate_domain() -> Result<
         snapshot(&db, read_db2_image, "main")?.0.digest,
         before.digest
     );
-    assert_ne!(snapshot(&db, read_db1_image, "main")?.0.digest, db1.digest);
 
     pages
         .iter_mut()

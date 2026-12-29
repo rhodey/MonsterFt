@@ -6,7 +6,7 @@ import { MonsterProc } from '../src/proc.js'
 import { MonsterApply } from '../src/apply.js'
 import { decodeFrame } from '../src/wire.js'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function until(check, message = 'condition', timeout = 5_000) {

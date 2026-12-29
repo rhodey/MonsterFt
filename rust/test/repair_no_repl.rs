@@ -50,7 +50,7 @@ impl Node {
         let ids = vec!["a".into(), "b".into(), "c".into()];
         let mut routes = BTreeMap::new();
         let mut receivers = BTreeMap::new();
-        for role in ["procA", "procB", "procC", "apply"] {
+        for role in ["procA", "procB", "apply"] {
             let (tx, rx) = mpsc::channel(64);
             routes.insert(role.to_owned(), tx);
             receivers.insert(role, rx);
@@ -118,7 +118,7 @@ impl Node {
                 local_timeout: Duration::from_secs(10),
                 ..Default::default()
             };
-            opts.protocol.election_timeout = 60_000;
+            opts.protocol.election_timeout = Duration::from_secs(60);
             let proc = Proc::new(role, "a", ids.clone(), send, base, opts).unwrap();
             let capture = errors.clone();
             proc.diagnostics.on_error(move |error| {
@@ -312,7 +312,7 @@ async fn race(seq: i64, boundary: Boundary) {
     }
     node.hold_fence.set(true);
     node.rpc(append(seq, seq, None, true));
-    until(|| node.fences.borrow().len() == 3).await;
+    until(|| node.fences.borrow().len() == ProcRole::ALL.len()).await;
     for (_, meta) in node.fences.borrow().values() {
         assert_eq!(
             meta.repair_state,
@@ -328,11 +328,11 @@ async fn race(seq: i64, boundary: Boundary) {
     for role in ProcRole::ALL {
         let frame = node.fences.borrow().get(role.as_str()).unwrap().0.clone();
         node.gate.on_receive(frame, Some(role.as_str())).unwrap();
-        if role != ProcRole::C {
+        if role != ProcRole::B {
             tokio::task::yield_now().await;
             assert!(
                 node.gate.is_open(),
-                "Gate waits for the third durable fence completion"
+                "Gate waits for the second durable fence completion"
             );
         }
     }
@@ -349,7 +349,7 @@ async fn race(seq: i64, boundary: Boundary) {
                 |(role, error)| role.starts_with("proc") && error.code == Some(Code::RepairNoRepl)
             )
             .count(),
-        3
+        2
     );
     assert!(
         !node
@@ -360,6 +360,7 @@ async fn race(seq: i64, boundary: Boundary) {
     );
 
     let committed = !matches!(boundary, Boundary::RollbackOnClose);
+    let db2_committed = committed && seq == 0;
     if committed {
         node.release.notify_one();
         until(|| node.receipts.borrow().len() == 1).await;
@@ -387,13 +388,13 @@ async fn race(seq: i64, boundary: Boundary) {
 
     let paths = storage::database_paths(&base).unwrap();
     let receipt = storage::read_database(&paths.apply, storage::read_apply).unwrap();
-    assert_eq!(receipt.seq, if committed { seq } else { seq - 1 });
+    assert_eq!(receipt.seq, if db2_committed { seq } else { seq - 1 });
     if seq == 1 {
         let rows: i64 = storage::read_database(&paths.apply, |db| {
             Ok(db.query_row("SELECT count(*) FROM items", [], |r| r.get(0))?)
         })
         .unwrap();
-        assert_eq!(rows, i64::from(committed));
+        assert_eq!(rows, 0);
     }
     let reopened = Node::new(&base, None);
     assert_eq!(
@@ -412,7 +413,10 @@ async fn race(seq: i64, boundary: Boundary) {
         let meta = reopened.meta(role);
         assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL);
         assert_eq!(meta.applied_seq, receipt.seq);
-        assert_eq!(meta.pending_cmd_seq, (committed && seq > 0).then_some(seq));
+        assert_eq!(
+            meta.pending_cmd_seq,
+            (db2_committed && seq > 0).then_some(seq)
+        );
     }
     reopened.finish().await;
 }

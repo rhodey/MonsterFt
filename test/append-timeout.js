@@ -70,7 +70,7 @@ test('queued appendBatch survives its public deadline and keeps the supplied buf
   const c = cluster({
     opts: { appendTimeout: 250, electionTimeout: 2_000 },
     local({ id, from, to, frame, deliver }) {
-      if (id !== target || from !== 'gate' || to !== 'procC' || !holdTick) { return }
+      if (id !== target || from !== 'gate' || to !== 'procB' || !holdTick) { return }
       if (decodeFrame(frame).type !== 'tick') { return }
       holdTick = false
       release = deliver

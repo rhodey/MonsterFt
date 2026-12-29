@@ -23,7 +23,7 @@ test('public components are explicitly wired and preserve command APIs', async (
       const gate = new api.Gate(id, ids,
         (to, frame) => nodes.get(to)?.gate.onReceive(frame), localSend('gate'), () => ({ ...opts, firstEver: true }))
       components.set('gate', gate)
-      for (const role of ['procA', 'procB', 'procC']) {
+      for (const role of ['procA', 'procB']) {
         components.set(role, new api.MonsterProc(role, id, ids, localSend(role), base, opts))
       }
       components.set('apply', new api.MonsterApply(id, localSend('apply'), base,
@@ -127,7 +127,7 @@ test('public constructor rejects malformed component configuration', (t) => {
     { code: api.ErrorCodes.ARGUMENT_ILLEGAL }, 'local transport is required')
   t.throws(() => new api.Gate('a', ['a', 'a', 'b'], () => {}, () => {}),
     { code: api.ErrorCodes.ARGUMENT_ILLEGAL })
-  for (const id of ['procA', 'procB', 'procC', 'apply', 'gate']) {
+  for (const id of ['procA', 'procB', 'apply', 'gate']) {
     for (const localId of [id, 'a']) {
       t.throws(() => new api.Gate(localId, ['a', 'b', id], () => {}, () => {}),
         { code: api.ErrorCodes.ARGUMENT_ILLEGAL, message: 'node ids must not name local destinations' },
@@ -191,11 +191,11 @@ test('public close shares its attempt with synchronous Proc close listeners', as
     const closing = gate.close()
     await closing
     t.equal(reentrantClose, closing, 'the Proc listener receives the existing close promise')
-    t.deepEqual(requests.sort(), ['apply', 'procA', 'procB', 'procC'],
+    t.deepEqual(requests.sort(), ['apply', 'procA', 'procB'],
       'each owner receives exactly one close request')
     t.equal(closeEvents, 1, 'Gate emits close only once')
     t.equal(gate.close(), closing, 'successful close remains shared')
-    t.equal(requests.length, 4, 'repeated close sends no more requests')
+    t.equal(requests.length, 3, 'repeated close sends no more requests')
   } finally { await c.close() }
   t.end()
 })
@@ -244,7 +244,7 @@ test('public close shares a failed attempt with synchronous Proc error listeners
     t.equal(reentrantClose, failedClose, 'the Proc error listener shares the failing attempt')
     t.equal(closeCalls, 1, 'the error listener does not retry the database close')
     t.equal(procA.db, db, 'the failed owner retains its database until process exit')
-    t.deepEqual(requests.sort(), ['apply', 'procA', 'procB', 'procC'],
+    t.deepEqual(requests.sort(), ['apply', 'procA', 'procB'],
       'the failing attempt sends one request to each owner')
     t.equal(closeEvents, 0, 'Gate reports no successful close during the failed attempt')
 
@@ -256,7 +256,7 @@ test('public close shares a failed attempt with synchronous Proc error listeners
     })
     t.equal(closeCalls, 1, 'later calls do not retry the database close')
     t.equal(procA.db, db, 'failed cleanup remains visible')
-    t.equal(requests.length, 4, 'later calls send no new requests')
+    t.equal(requests.length, 3, 'later calls send no new requests')
     t.equal(closeEvents, 0, 'failed cleanup never emits close')
     t.equal(c.errors.filter(({ id, role }) => id === 'a' && role === 'procA').length, 1,
       'the owning Proc reports its cleanup error once')
@@ -315,9 +315,9 @@ for (const localDelay of [0, 2]) {
         code: api.ErrorCodes.SQLITE_ERROR, sqlCode: 5, stack,
       })
       t.equal(apply.db, db, 'removing the fault does not retry owner cleanup')
-      t.ok(['procA', 'procB', 'procC'].every((role) => c.nodes.get('a')[role].db === null),
+      t.ok(['procA', 'procB'].every((role) => c.nodes.get('a')[role].db === null),
         'healthy Proc owners still close')
-      t.deepEqual(requests.sort(), ['apply', 'procA', 'procB', 'procC'],
+      t.deepEqual(requests.sort(), ['apply', 'procA', 'procB'],
         'each owner receives one close request')
       t.equal(closeEvents, 0, 'Gate never confirms failed coordinated cleanup')
       t.equal(c.errors.filter(({ id, role }) => id === 'a' && role === 'apply').length, 1,
@@ -375,9 +375,9 @@ test('late Apply cleanup cannot change a failed coordinated close', async (t) =>
     await until(() => node.apply.db === null, 'Apply to finish closing')
     t.equal(gate.close(), closing, 'late owner closure cannot replace the failed attempt')
     await assert.rejects(gate.close(), { code: api.ErrorCodes.LOCAL_TIMEOUT })
-    t.ok(['procA', 'procB', 'procC', 'apply'].every((role) => node[role].db === null),
+    t.ok(['procA', 'procB', 'apply'].every((role) => node[role].db === null),
       'owners may finish cleanup after Gate has already timed out')
-    t.deepEqual(requests.sort(), ['apply', 'procA', 'procB', 'procC'],
+    t.deepEqual(requests.sort(), ['apply', 'procA', 'procB'],
       'no second set of close requests is sent')
     t.equal(closeEvents, 0, 'late replies do not create a Gate close notification')
   } finally {

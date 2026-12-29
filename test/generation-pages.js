@@ -5,7 +5,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createGeneration, readGeneration, canonicalGenerationPage } from '../src/generation.js'
 import { createApply, checkGeneration, claimGeneration, readApply } from '../src/utils.js'
-import { readDb1Image, readDb2Image } from '../src/dbpage.js'
+import { readDb2Image } from '../src/dbpage.js'
 import { hash } from '../src/util.js'
 import * as Err from '../src/error.js'
 
@@ -71,12 +71,10 @@ test('DB2 isolates generation and hashes its typed canonical image under a separ
     t.deepEqual(before.digest, hash(Buffer.concat([
       Buffer.from('monsterft:db2:canonical:v1\0'), dimensions, ...tuples,
     ])), 'hash binds the DB2 domain, dimensions, page numbers, types, and bytes')
-    const db1 = snapshot(db, readDb1Image)
     db.exec('BEGIN IMMEDIATE')
     claimGeneration(db, 'monsterft_generation', replacement)
     db.exec('COMMIT')
     t.deepEqual(snapshot(db).digest, before.digest, 'a local claim preserves canonical DB2 equality')
-    t.notDeepEqual(snapshot(db, readDb1Image).digest, db1.digest, 'DB1 still compares generation bytes')
     generationPage.canonical.fill(99)
     t.deepEqual(snapshot(db).digest, before.digest, 'a returned page cannot modify the cached template')
     db.prepare('UPDATE monsterft_meta_apply SET seq=0, entry_hash=?, local_digest=?')

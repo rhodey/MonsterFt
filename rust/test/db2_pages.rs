@@ -94,7 +94,7 @@ impl Member {
             wire::checksum(format!("generation:{}:{}", self.id, self.generations.len()).as_bytes());
         self.generations.push(generation);
         for role in ProcRole::ALL {
-            let mut store = ProtocolStore::new(role, &self.base, 1024)?;
+            let mut store = ProtocolStore::new(role, &self.base)?;
             store.open(&generation)?;
             store.close()?;
         }
@@ -154,7 +154,14 @@ impl Member {
             }
             Some(items)
         };
-        self.apply
+        let entry_hash = monsterft::log::entry_hash(
+            seq,
+            7,
+            &monsterft::log::ZERO_HASH,
+            format!("entry:{seq}").as_bytes(),
+        );
+        let completion = self
+            .apply
             .as_mut()
             .unwrap()
             .execute(Execute {
@@ -164,11 +171,25 @@ impl Member {
                 tick_count: self.tick,
                 term: 7,
                 seq,
-                entry_hash: storage::digest_entry(7, format!("entry:{seq}").as_bytes()),
+                entry_hash,
                 items,
                 match_index: (seq != 0).then(|| vec![0, 0, seq - 1]),
+                defer_commit: Some(seq > 0),
             })
-            .await
+            .await?;
+        if seq > 0 {
+            self.tick += 1;
+            self.apply
+                .as_mut()
+                .unwrap()
+                .commit(monsterft::protocol::ApplyTx {
+                    cid: rpc_id(format!("commit-{}", self.tick)),
+                    tick_count: self.tick,
+                    seq,
+                    entry_hash,
+                })?;
+        }
+        Ok(completion)
     }
 
     fn checkpoint(&self, mode: &str) -> Result<()> {

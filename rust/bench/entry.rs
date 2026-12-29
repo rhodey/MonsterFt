@@ -42,9 +42,7 @@ async fn run() -> Result<()> {
             let config = Config::read(Path::new(&args[2]))?;
             node(args[1].clone(), config).await
         }
-        Some(role @ ("procA" | "procB" | "procC" | "apply")) => {
-            children::run(role, &args[1..]).await
-        }
+        Some(role @ ("procA" | "procB" | "apply")) => children::run(role, &args[1..]).await,
         _ => Err(error(
             "usage: monsterft-bench node <id> <config.json>, or an owner role with inherited arguments",
         )),

@@ -10,7 +10,7 @@ import * as Err from './error.js'
 // claim makes an old child process fail with GENERATION_DIFF on its next check.
 // This guards writes even if supervision leaves an old child process running;
 
-const ROLES = ['procA', 'procB', 'procC', 'apply']
+const ROLES = ['procA', 'procB', 'apply']
 const noop = () => {}
 const closed = () => new Err.ErrorWithCode('supervisor is stopped', Err.NODE_NOT_OPEN)
 const failure = (message) => new Err.ErrorWithCode(message, Err.SUPERVISOR_ERROR)
@@ -269,6 +269,7 @@ class Supervisor extends EventEmitter {
   async _loop() {
     let repair = null
     let localRepairRetry = null
+    let verifyDb1 = false
     let openedOnce = false
     while (!this._stopped) {
       let setup
@@ -295,6 +296,7 @@ class Supervisor extends EventEmitter {
         const entries = this._validate(setup)
         run.validated = true
         if (openedOnce) { setup.gate._clearFirstEver() }
+        if (verifyDb1) { setup.gate._setVerifyDb1() }
         if (this._stopped) { continue }
         this._gate = setup.gate
         run.onError = (err) => {
@@ -342,6 +344,7 @@ class Supervisor extends EventEmitter {
           return
         }
       }
+      let skipDelay = false
       if (!this._stopped && run.validated && setup?.gate?.repairNeeded) {
         const { gate } = setup
         if (gate._localRepairCandidate &&
@@ -349,9 +352,11 @@ class Supervisor extends EventEmitter {
               localRepairRetry.term !== gate.term ||
               localRepairRetry.seq !== gate.commitSeq)) {
           localRepairRetry = { term: gate.term, seq: gate.commitSeq }
+          verifyDb1 = true
           repair = null
         } else {
           localRepairRetry = null
+          verifyDb1 = false
           try {
             repair = await gate.prepareAutoRepair()
             if (repair === null) {
@@ -359,6 +364,7 @@ class Supervisor extends EventEmitter {
               this._openWait.reject(run.error ?? closed())
               return
             }
+            skipDelay = run.repair === null
           } catch (err) {
             this._stopped = true
             const error = Err.wrapError(err)
@@ -369,9 +375,10 @@ class Supervisor extends EventEmitter {
         }
       } else if (run.repair === null) {
         localRepairRetry = null
+        verifyDb1 = false
         repair = null
       }
-      await this._delay()
+      if (!skipDelay) { await this._delay() }
     }
   }
 }

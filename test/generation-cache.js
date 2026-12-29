@@ -9,7 +9,7 @@ import { ProtocolStore, openApplyDatabase } from '../src/storage.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
-const roles = ['procA', 'procB', 'procC']
+const roles = ['procA', 'procB']
 const seed = Buffer.alloc(16, 1)
 const replacement = Buffer.alloc(16, 2)
 

@@ -52,18 +52,18 @@ test('startup with one unreadable DB1 heals locally without entering online repa
     const reopened = c.makeNode(id)
     await reopened.gate.open()
     t.equal(callbacks, 0, 'single unreadable DB1 heals locally without online repair')
-    t.notOk(reopened.gate.repairNeeded, 'local 2-of-3 healing clears startup cleanly')
+    t.notOk(reopened.gate.repairNeeded, 'local 2-Proc healing clears startup cleanly')
     await appendOnLeader(c, Buffer.from('after local DB1 heal'))
     await c.settled()
     t.equal(reopened.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
       'locally healed node resumes ordinary replication and Apply')
-    t.ok(roles.every((role) => reopened[role].isOpen), 'all three DB1 owners open after local healing')
+    t.ok(roles.every((role) => reopened[role].isOpen), 'both DB1 owners open after local healing')
   } catch (error) { diagnose(t, c, error) }
   finally { await c.close() }
   t.end()
 })
 
-for (const damaged of [['procB', 'procC'], ['apply']]) {
+for (const damaged of [['procA', 'procB'], ['apply']]) {
   test(`startup with unreadable ${damaged[0] === 'apply' ? 'DB2' : 'two DB1s'} enters repair and rejoins`, async (t) => {
     let callbacks = 0
     const c = cluster({ opts: { repairPages: 2, repairTimeout: 10_000,
@@ -105,7 +105,7 @@ for (const damaged of [['procB', 'procC'], ['apply']]) {
       await c.settled()
       t.equal(target.apply.db.prepare('SELECT count(*) AS n FROM items').get().n, 2n,
         'the repaired target resumes ordinary replication and Apply')
-      t.ok(roles.every((role) => target[role].isOpen), 'all three replacement DB1 owners open')
+      t.ok(roles.every((role) => target[role].isOpen), 'both replacement DB1 owners open')
     } catch (error) { diagnose(t, c, error) }
     finally { await c.close() }
     t.end()
@@ -182,7 +182,7 @@ test('expired copy leaves a durable marker; restart repairs it and ignores retir
   t.end()
 })
 
-test('a checksummed altered page commits before full post-reopen validation rejects it', async (t) => {
+test('a checksummed altered page is rejected immediately by per-group digest verification', async (t) => {
   const requests = new Set()
   let changed = false
   let targetId = null
@@ -191,12 +191,11 @@ test('a checksummed altered page commits before full post-reopen validation reje
       if (message.type === 'repair_read_db2') { requests.add(message.cid) }
       if (changed || to !== targetId || !requests.has(message.cid) || !message.pages) { return }
       const pattern = Buffer.alloc(32, 42)
-      const selected = message.pages.find((page) => page.type === 0 && page.canonical.indexOf(pattern) >= 0)
-      if (!selected) { return }
-      const bytes = Buffer.from(selected.canonical)
-      bytes[bytes.indexOf(pattern) + 16] ^= 1
-      const pages = message.pages.map((page) => page === selected ? { ...page, canonical: bytes } : page)
-      const valid = encodeFrame({ to, message: { ...message, pages } })
+      const buf = Buffer.from(message.pages)
+      const pos = buf.indexOf(pattern)
+      if (pos < 0) { return }
+      buf[pos + 16] ^= 1
+      const valid = encodeFrame({ to, message: { ...message, pages: buf } })
       const invalid = Buffer.from(valid)
       invalid[0] ^= 1
       changed = true
@@ -222,18 +221,9 @@ test('a checksummed altered page commits before full post-reopen validation reje
     t.ok(changed, 'the test supplied a changed application-data byte')
     t.ok(c.warnings.some(({ id, error }) => id === targetId && error.code === Err.FRAME_CORRUPT),
       'a bad transport checksum is still rejected')
-    t.equal(failure.code, Err.REPAIR_FAILED)
-    t.equal(failure.message, 'repair pages: DB2 donation group digest differs',
-      'full installed-image validation detects the changed bytes')
-    const db = new DatabaseSync(databasePaths(context.databasePath).apply, { readOnly: true })
-    try {
-      const value = db.prepare('SELECT value FROM items WHERE id=1').get().value
-      t.equal(value.length, 32 * 1024)
-      t.equal(value.filter((byte) => byte !== 42).length, 1,
-        'a new reader sees the changed byte, proving the page transaction committed')
-      t.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok',
-        'the failure is canonical-image disagreement, not a damaged SQLite structure')
-    } finally { db.close() }
+    t.equal(failure.code, Err.RPC_ILLEGAL)
+    t.equal(failure.message, 'repair group digest mismatch',
+      'per-group digest verification rejects altered bytes immediately on receipt')
     t.ok(readRepairMarker(context.databasePath), 'failed validation leaves the repair marker durable')
     t.ok(roles.every((role) => !target[role].isOpen) && target.apply.db === null,
       'normal owners never start on the rejected image')

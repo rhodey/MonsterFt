@@ -1,6 +1,7 @@
 import test from 'tape'
-import { HASH_BYTES, hash, hashParts } from '../src/util.js'
-import { digestEntry } from '../src/utilm.js'
+import { HASH_BYTES, ZERO_HASH, hash, hashParts } from '../src/util.js'
+import { entryHash } from '../src/utilm.js'
+import { encodePayload } from '../src/wire.js'
 
 // Zero-seed vectors and input generator from xxHash v0.8.3's sanity checks:
 // https://github.com/Cyan4973/xxHash/blob/v0.8.3/cli/xsum_sanity_check.c
@@ -73,14 +74,19 @@ test('hash helpers respect Uint8Array offsets and lengths', (t) => {
   t.end()
 })
 
-test('digestEntry prefixes payload bytes with the unsigned little-endian term', (t) => {
-  // The upstream input starts with 00 52 92 9b b7 32 a3 24.
-  const term = 0x24a332b79b925200n
-  t.equal(digestEntry(term, sanityInput.subarray(8, 24)).toString('hex'), vectors[4][1],
-    'term prefix and payload reproduce the independent 24-byte vector')
-  const prefix = Buffer.from('0052929bb732a324', 'hex')
-  t.deepEqual(digestEntry(term, null), hash(prefix), 'null payload still hashes the term')
-  t.deepEqual(digestEntry(term, Buffer.alloc(0)), hash(prefix),
-    'empty payload uses the same framing as null')
+test('entryHash chains seq, term, prevHash, and entry payload with domain separation', (t) => {
+  const h0 = entryHash(0n, 1n, ZERO_HASH, Buffer.from('genesis'))
+  t.ok(Buffer.isBuffer(h0) && h0.length === HASH_BYTES)
+  t.deepEqual(
+    h0,
+    hashParts(Buffer.from('monsterft:entry:v1\0'), encodePayload([0n, 1n, ZERO_HASH, Buffer.from('genesis')])),
+    'matches domain-separated XXH3-128 encoding',
+  )
+  t.notDeepEqual(entryHash(1n, 1n, ZERO_HASH, Buffer.from('genesis')), h0, 'seq changes hash')
+  t.notDeepEqual(entryHash(0n, 2n, ZERO_HASH, Buffer.from('genesis')), h0, 'term changes hash')
+  t.notDeepEqual(entryHash(0n, 1n, h0, Buffer.from('genesis')), h0, 'prevHash changes hash')
+  t.notDeepEqual(entryHash(0n, 1n, ZERO_HASH, Buffer.from('other')), h0, 'entry changes hash')
+  t.deepEqual(entryHash(0n, 1n, ZERO_HASH, Buffer.alloc(0)), entryHash(0n, 1n, ZERO_HASH, new Uint8Array(0)),
+    'empty Buffer and Uint8Array match')
   t.end()
 })

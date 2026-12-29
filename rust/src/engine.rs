@@ -18,18 +18,35 @@ use crate::{
     storage::ProtocolStore,
 };
 use bytes::Bytes;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Duration,
+};
+
+pub(crate) fn duration_ms(value: Duration, min_ms: u64, message: &str) -> Result<u64> {
+    if !value.subsec_nanos().is_multiple_of(1_000_000) {
+        return Err(Error::new(Code::ArgumentIllegal, message));
+    }
+    u64::try_from(value.as_millis())
+        .ok()
+        .filter(|&ms| ms >= min_ms && ms <= i64::MAX as u64)
+        .ok_or_else(|| Error::new(Code::ArgumentIllegal, message))
+}
+
+pub(crate) fn to_ms(value: Duration) -> u64 {
+    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub election_timeout: u64,
-    pub append_timeout: u64,
+    pub election_timeout: Duration,
+    pub append_timeout: Duration,
     pub rpc_max: usize,
     pub rpc_max_bytes: usize,
     pub quorum: Option<usize>,
     pub keep: Option<Retention>,
     pub scrub: Option<Scrub>,
-    pub repair: RepairOptions,
+    pub repair: Option<RepairOptions>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
@@ -47,15 +64,13 @@ impl Default for Retention {
 #[derive(Clone, Copy, Debug)]
 pub struct Scrub {
     pub pages: u32,
-    pub interval_cmd: u64,
-    pub interval_ms: u64,
+    pub interval: Duration,
 }
 impl Default for Scrub {
     fn default() -> Self {
         Self {
             pages: 4_096,
-            interval_cmd: 0,
-            interval_ms: 4_000,
+            interval: Duration::from_millis(4_000),
         }
     }
 }
@@ -65,32 +80,36 @@ const DEFAULT_RPL_MAX_BYTES: usize = 32 * 1024 * 1024;
 impl Default for Options {
     fn default() -> Self {
         Self {
-            election_timeout: 1500,
-            append_timeout: 3000,
+            election_timeout: Duration::from_millis(1_500),
+            append_timeout: Duration::from_millis(3_000),
             rpc_max: DEFAULT_RPL_MAX,
             rpc_max_bytes: DEFAULT_RPL_MAX_BYTES,
             quorum: None,
             keep: Some(Retention::default()),
             scrub: Some(Scrub::default()),
-            repair: RepairOptions::default(),
+            repair: Some(RepairOptions::default()),
         }
     }
 }
 impl Options {
+    pub(crate) fn election_timeout_ms(&self) -> u64 {
+        to_ms(self.election_timeout)
+    }
+    pub(crate) fn append_timeout_ms(&self) -> u64 {
+        to_ms(self.append_timeout)
+    }
+    pub(crate) fn repair_pages(&self) -> u32 {
+        self.repair.map_or(0, |r| r.pages)
+    }
+    pub(crate) fn repair_timeout_ms(&self) -> u64 {
+        self.repair.map_or(0, |r| to_ms(r.timeout))
+    }
     pub fn validate(&self) -> Result<()> {
-        self.repair.validate()?;
-        if self.election_timeout < 10 || self.election_timeout > i64::MAX as u64 {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "electionTimeout is illegal",
-            ));
+        if let Some(repair) = self.repair {
+            repair.validate()?;
         }
-        if self.append_timeout == 0 || self.append_timeout > i64::MAX as u64 {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "appendTimeout is illegal",
-            ));
-        }
+        duration_ms(self.election_timeout, 10, "electionTimeout is illegal")?;
+        duration_ms(self.append_timeout, 1, "appendTimeout is illegal")?;
         if self.rpc_max == 0 || self.rpc_max > i64::MAX as usize {
             return Err(Error::new(Code::ArgumentIllegal, "rpcMax is illegal"));
         }
@@ -106,17 +125,20 @@ impl Options {
                 "keepTarget must be >= 2 and < keepTrigger",
             ));
         }
-        if self.scrub.is_some_and(|s| {
-            s.pages != 0
-                && (s.pages > 0xffff_fffe
-                    || s.interval_cmd > i64::MAX as u64
-                    || s.interval_ms > i64::MAX as u64
-                    || (s.interval_cmd == 0 && s.interval_ms == 0))
-        }) {
-            return Err(Error::new(
-                Code::ArgumentIllegal,
-                "scrub requires pages <= 4294967294 and at least one valid interval",
-            ));
+        if let Some(s) = self.scrub
+            && s.pages != 0
+        {
+            if s.pages > 0xffff_fffe {
+                return Err(Error::new(
+                    Code::ArgumentIllegal,
+                    "scrub requires pages <= 4294967294 and a valid interval",
+                ));
+            }
+            duration_ms(
+                s.interval,
+                1,
+                "scrub requires pages <= 4294967294 and a valid interval",
+            )?;
         }
         Ok(())
     }
@@ -150,6 +172,24 @@ pub enum Task {
     },
     Apply(ApplyCompletion),
     ApplyError {
+        cid: u64,
+        tick_count: i64,
+        error: Error,
+    },
+    ApplyCommit {
+        cid: u64,
+        tick_count: i64,
+    },
+    ApplyCommitError {
+        cid: u64,
+        tick_count: i64,
+        error: Error,
+    },
+    ApplyRollback {
+        cid: u64,
+        tick_count: i64,
+    },
+    ApplyRollbackError {
         cid: u64,
         tick_count: i64,
         error: Error,
@@ -277,10 +317,22 @@ pub(crate) struct LeaderCommand {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingCommand {
     pub seq: i64,
+    pub entry_hash: Hash,
     pub digest: Hash,
     pub scrub: Option<ScrubRange>,
     pub repair_complete: Option<String>,
     pub outcomes: Option<Vec<Outcome>>,
+    pub staged: bool,
+    pub committed: bool,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCommit {
+    pub cid: u64,
+    pub tick_count: i64,
+    pub seq: i64,
+    pub entry_hash: Hash,
+    pub local_digest: Hash,
+    pub reply: Option<(CommandRequest, i64, Option<Vec<Outcome>>)>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct PendingApply {
@@ -292,6 +344,7 @@ pub(crate) struct PendingApply {
     pub count: usize,
     pub scrub: Option<ScrubRange>,
     pub repair_complete: Option<String>,
+    pub replay: bool,
 }
 
 pub struct Engine {
@@ -322,13 +375,13 @@ pub struct Engine {
     pub(crate) repair_state: i64,
     pub(crate) pending_command: Option<PendingCommand>,
     pub(crate) pending_apply: Option<PendingApply>,
+    pub(crate) pending_commit: Option<PendingCommit>,
     pub(crate) reports: BTreeMap<String, Hash>,
     pub(crate) commands: VecDeque<CommandRequest>,
     pub(crate) leader_command: Option<LeaderCommand>,
     pub(crate) report_timer: Option<TimerId>,
     pub(crate) scrub_next_page: i64,
     pub(crate) scrub_cycle_end: i64,
-    pub(crate) scrub_cmd_count: i64,
     pub(crate) scrub_page_count: i64,
     pub(crate) scrub_timer: Option<TimerId>,
     pub(crate) scrub_due: bool,
@@ -353,6 +406,7 @@ impl Engine {
         let max_requests = protocol::env_positive_usize("FT_MAX_REQUESTS", 1024)?;
         opts.keep = opts.keep.filter(|keep| keep.target != 0);
         opts.scrub = opts.scrub.filter(|scrub| scrub.pages != 0);
+        opts.repair = opts.repair.filter(|repair| repair.pages != 0);
         let (nodes, quorum) = protocol::membership(&id, nodes, opts.quorum)?;
         let meta = store.load()?;
         let commit_seq = meta.applied_seq;
@@ -393,12 +447,16 @@ impl Engine {
                         ));
                     }
                 };
+                let entry_hash = record.entry_hash;
                 Ok(PendingCommand {
                     seq,
-                    digest: meta.applied_local_digest.expect("validated metadata"),
+                    entry_hash,
+                    digest: meta.pending_local_digest.expect("validated metadata"),
                     scrub,
                     repair_complete,
                     outcomes: None,
+                    staged: false,
+                    committed: meta.receipt_seq == seq,
                 })
             })
             .transpose()?;
@@ -432,13 +490,13 @@ impl Engine {
             repair_state: meta.repair_state,
             pending_command,
             pending_apply: None,
+            pending_commit: None,
             reports: BTreeMap::new(),
             commands: VecDeque::new(),
             leader_command: None,
             report_timer: None,
             scrub_next_page: meta.scrub_next_page,
             scrub_cycle_end: meta.scrub_cycle_end,
-            scrub_cmd_count: meta.scrub_cmd_count,
             scrub_page_count: meta.scrub_page_count,
             scrub_timer: None,
             scrub_due: false,
@@ -483,16 +541,17 @@ impl Engine {
         Ok(self.next_operation)
     }
     pub(crate) fn retryms(&self) -> u64 {
-        self.opts.election_timeout.div_ceil(10).max(2)
+        self.opts.election_timeout_ms().div_ceil(10).max(2)
     }
     pub(crate) fn rpc_timeout(&self) -> u64 {
-        (self.opts.election_timeout / 10) * 3 + ((self.opts.election_timeout % 10) * 3).div_ceil(10)
+        let election_ms = self.opts.election_timeout_ms();
+        (election_ms / 10) * 3 + ((election_ms % 10) * 3).div_ceil(10)
     }
     pub(crate) fn entry(&self, ctx: &Context<'_>, seq: i64) -> Result<Option<LogRow>> {
         if seq < 0 || seq > ctx.store.log.seq || seq < ctx.store.log.begin {
             return Ok(None);
         }
-        Ok(ctx.store.log.range(seq, seq, 1)?.into_iter().next())
+        ctx.store.log.get(seq)
     }
     pub fn followers(&self, now: u64) -> Vec<String> {
         if self.state != State::Leader {
@@ -505,7 +564,7 @@ impl Engine {
                     && self
                         .pongs
                         .get(*id)
-                        .is_some_and(|at| now.saturating_sub(*at) < self.opts.election_timeout)
+                        .is_some_and(|at| now.saturating_sub(*at) < self.opts.election_timeout_ms())
             })
             .cloned()
             .collect()
@@ -648,6 +707,16 @@ impl Engine {
                 tick_count,
                 error,
             } => self.receive_apply_error(ctx, cid, tick_count, error),
+            Task::ApplyCommit { cid, tick_count } => {
+                self.receive_apply_commit(ctx, cid, tick_count, None)
+            }
+            Task::ApplyCommitError {
+                cid,
+                tick_count,
+                error,
+            } => self.receive_apply_commit(ctx, cid, tick_count, Some(error)),
+            Task::ApplyRollback { .. } => Ok(()),
+            Task::ApplyRollbackError { error, .. } => Err(error),
             Task::Repair(task) => self.repair_task(ctx, task),
             Task::Election => {
                 self.vote_self(ctx)?;

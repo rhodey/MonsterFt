@@ -9,7 +9,8 @@ import { pack } from 'msgpackr'
 import { MonsterApply } from '../src/apply.js'
 import { ProtocolStore } from '../src/storage.js'
 import { readApply } from '../src/utils.js'
-import { digestCmd, digestEntry, outcomesPublic } from '../src/utilm.js'
+import { digestCmd, entryHash, outcomesPublic } from '../src/utilm.js'
+import { ZERO_HASH } from '../src/util.js'
 import { encodeFrame, decodeFrame } from '../src/wire.js'
 import * as Err from '../src/error.js'
 
@@ -26,7 +27,7 @@ const deferred = () => {
 function fixture(apply) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monster-apply-'))
   const base = path.join(dir, 'node')
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     const store = new ProtocolStore(role, base)
     store.open(seed)
     store.close()
@@ -56,9 +57,19 @@ function fixture(apply) {
     },
     execute(seq, items, extra={}) {
       return request({
-        type: 'execute', term: 3n, seq, entryHash: digestEntry(3n, buf(`${seq}`)),
+        type: 'execute', term: 3n, seq, entryHash: entryHash(seq, 3n, ZERO_HASH, buf(`${seq}`)),
         tickCount: ++tick, items,
         matchIndex: seq === 0n ? null : [-1n, 0n, seq - 1n], ...extra,
+      })
+    },
+    commit(seq) {
+      return request({
+        type: 'commit', tickCount: ++tick, seq, entryHash: entryHash(seq, 3n, ZERO_HASH, buf(`${seq}`)),
+      })
+    },
+    rollback(seq) {
+      return request({
+        type: 'rollback', tickCount: ++tick, seq, entryHash: entryHash(seq, 3n, ZERO_HASH, buf(`${seq}`)),
       })
     },
     async close(failed = false) {
@@ -98,7 +109,7 @@ test('Apply commits setup and CMD receipts without hashing receipt writes', asyn
     const setup = await f.execute(0n, null)
     t.equal(setup.type, 'ack')
     t.deepEqual(setup.receipt.local_digest, Buffer.alloc(16), 'setup uses zero digest')
-    t.deepEqual(setup.receipt.entry_hash, digestEntry(3n, buf('0')), 'setup keeps requested entry hash')
+    t.deepEqual(setup.receipt.entry_hash, entryHash(0n, 3n, ZERO_HASH, buf('0')), 'setup keeps requested entry hash')
     t.deepEqual(calls[0], { data: null, term: 3n, seq: 0n, index: 0, matchIndex: null },
       'setup callback arguments remain unchanged')
     const result = await f.execute(5n, [buf('7'), buf('9')], { tickCount: 7n })
@@ -397,7 +408,7 @@ test('Apply stops when a warning listener throws, including during reentrant clo
       t.equal(await reentrantExecution, undefined, 'reentrant execution is rejected quietly')
       t.equal(calls, 1, 'no later item or reentrant callback runs')
       t.equal(laterWarnings, 1, 'remaining warning listeners receive the current warning')
-      t.deepEqual(laterSql, [], 'no item SQL or commit follows the listener failure')
+      t.ok(laterSql.every((sql) => sql === 'ROLLBACK'), 'no item SQL or commit follows the listener failure')
       t.deepEqual(events, ['error', 'close'], 'error precedes a single cleanup notification')
       const diagnostic = f.diagnostics.find(({ type }) => type === 'error').err
       t.equal(diagnostic.code, 321)
@@ -678,7 +689,9 @@ test('Apply preserves the correct receipt on either side of COMMIT failure', asy
         }
         return exec(sql)
       }
-      const reply = await f.execute(1n, [buf('work')])
+      const staged = await f.execute(1n, [buf('work')])
+      t.equal(staged?.type, 'ack', 'staged execution succeeds before commit')
+      const reply = await f.commit(1n)
       await f.component.close()
       t.equal(reply?.type, 'err', 'failed commit sends best-effort ERR')
       t.equal(reply?.code, Err.APPLY_ERROR)
@@ -704,7 +717,7 @@ test('Apply preserves the correct receipt on either side of COMMIT failure', asy
       if (committed) {
         const duplicate = await receive({
           type: 'execute', cid: rpcId('duplicate'), tickCount: 1n, term: 3n, seq: 1n,
-          entryHash: digestEntry(3n, buf('1')), items: [buf('work')], matchIndex: [0n],
+          entryHash: entryHash(1n, 3n, ZERO_HASH, buf('1')), items: [buf('work')], matchIndex: [0n],
         })
         t.equal(duplicate?.type, 'err', 'duplicate execution returns ERR')
         t.equal(duplicate?.code, Err.MONSTER_ILLEGAL)
@@ -969,6 +982,7 @@ test('Apply scrub flushes PCache so out-of-band on-disk bit-flips are observed',
     await f.start()
     await f.execute(0n, null)
     await f.execute(1n, [buf('insert')])
+    await f.commit(1n)
     f.component.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
     const pageSize = Number(f.component.db.prepare('PRAGMA page_size').get().page_size)
     const rootPage = Number(
@@ -979,6 +993,7 @@ test('Apply scrub flushes PCache so out-of-band on-disk bit-flips are observed',
       scrub: { start: rootPage, count: 1, cycleEnd: pageCount },
     })
     t.equal(baseline.type, 'ack', 'single-page baseline scrub succeeds')
+    await f.commit(2n)
     // Read blobs row so rootPage is definitely warm in Apply SQLite PCache.
     t.equal(f.component.db.prepare('SELECT length(body) AS n FROM blobs WHERE id = 1').get().n, 200n)
 
@@ -1001,6 +1016,52 @@ test('Apply scrub flushes PCache so out-of-band on-disk bit-flips are observed',
     t.equal(afterFlip.type, 'ack', 'post-flip scrub returns digest')
     t.notDeepEqual(afterFlip.outcomes[0][1].digest, baseline.outcomes[0][1].digest,
       'scrub flushes PCache and detects out-of-band on-disk page bit-flip')
+    await f.rollback(3n)
+  } finally { await f.close() }
+  t.end()
+})
+
+test('Apply stages CMD transactions until commit or rollback', async (t) => {
+  const f = fixture((db, data, term, seq) => {
+    if (seq === 0n) { db.exec(schema); return }
+    db.prepare('INSERT INTO items VALUES (?, ?)').run(Number(seq), Number(data.toString()))
+    return Number(data.toString())
+  })
+  try {
+    await f.start()
+    await f.execute(0n, null)
+    const staged = await f.execute(1n, [buf('11')])
+    t.equal(staged.type, 'ack')
+    t.equal(f.component.db.isTransaction, true, 'DB2 write transaction remains open')
+    const ro = new DatabaseSync(`${f.base}2`, { readOnly: true, readBigInts: true })
+    try {
+      t.equal(readApply(ro).seq, 0n, 'external reader sees committed setup receipt')
+      t.equal(ro.prepare('SELECT count(*) AS n FROM items').get().n, 0n,
+        'external reader cannot see staged row')
+      const rolled = await f.rollback(1n)
+      t.equal(rolled.type, 'ack')
+      t.equal(f.component.db.isTransaction, false, 'rollback ends DB2 transaction')
+      t.equal(f.component.db.prepare('SELECT count(*) AS n FROM items').get().n, 0n,
+        'rollback discards staged row')
+      t.equal(readApply(f.component.db).seq, 0n, 'rollback discards staged receipt')
+      const staged2 = await f.execute(1n, [buf('22')])
+      t.equal(staged2.type, 'ack')
+      t.equal(f.component.db.isTransaction, true)
+      const committed = await f.commit(1n)
+      t.equal(committed.type, 'ack')
+      t.equal(f.component.db.isTransaction, false, 'commit ends DB2 transaction')
+      t.equal(readApply(ro).seq, 1n, 'external reader sees committed receipt')
+      t.equal(ro.prepare('SELECT value FROM items WHERE id = 1').get().value, 22n,
+        'external reader sees committed row')
+    } finally { ro.close() }
+    const staged3 = await f.execute(2n, [buf('33')])
+    t.equal(staged3.type, 'ack')
+    await f.component.close()
+    const afterClose = new DatabaseSync(`${f.base}2`, { readOnly: true, readBigInts: true })
+    try {
+      t.equal(readApply(afterClose).seq, 1n, 'close rolls back uncommitted staged transaction')
+      t.equal(afterClose.prepare('SELECT count(*) AS n FROM items').get().n, 1n)
+    } finally { afterClose.close() }
   } finally { await f.close() }
   t.end()
 })

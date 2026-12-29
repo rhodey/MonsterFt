@@ -38,16 +38,14 @@ use tokio::{
 pub enum ChildRole {
     ProcA,
     ProcB,
-    ProcC,
     Apply,
 }
 impl ChildRole {
-    pub const ALL: [Self; 4] = [Self::ProcA, Self::ProcB, Self::ProcC, Self::Apply];
+    pub const ALL: [Self; 3] = [Self::ProcA, Self::ProcB, Self::Apply];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ProcA => "procA",
             Self::ProcB => "procB",
-            Self::ProcC => "procC",
             Self::Apply => "apply",
         }
     }
@@ -130,14 +128,14 @@ type CleanupHook = Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<()>>>;
 
 pub struct Setup {
     pub gate: Gate,
-    pub children: [ChildSpec; 4],
+    pub children: [ChildSpec; 3],
     ready: Option<ReadyHook>,
     failed: Option<LocalBoxFuture<'static, Result<()>>>,
     stop: Option<Box<dyn FnOnce() -> Result<()>>>,
     cleanup: Option<CleanupHook>,
 }
 impl Setup {
-    pub fn new(gate: Gate, children: [ChildSpec; 4]) -> Self {
+    pub fn new(gate: Gate, children: [ChildSpec; 3]) -> Self {
         Self {
             gate,
             children,
@@ -811,6 +809,7 @@ impl SupervisorRunner {
         }
         let mut repair: Option<PreparedRepair> = None;
         let mut local_repair_retry: Option<(i64, i64)> = None;
+        let mut verify_db1 = false;
         loop {
             if self.requested.is_some() {
                 self.explicit_shutdown(None).await;
@@ -832,6 +831,9 @@ impl SupervisorRunner {
             };
             if self.view.borrow().opened {
                 setup.gate.clear_first_ever();
+            }
+            if verify_db1 {
+                setup.gate.set_verify_db1();
             }
             let mut active_repair = repair.take();
             let mut repair_error = None;
@@ -886,16 +888,22 @@ impl SupervisorRunner {
                 self.finish(Err(failure.error), None);
                 return;
             }
+            let mut skip_delay = false;
             if self.requested.is_none() && attempt.gate.repair_needed() {
                 let status = attempt.gate.status();
                 let key = (status.term, status.commit_seq);
                 if attempt.gate.local_repair_candidate() && local_repair_retry != Some(key) {
                     local_repair_retry = Some(key);
+                    verify_db1 = true;
                     repair = None;
                 } else {
                     local_repair_retry = None;
+                    verify_db1 = false;
                     match self.prepare_auto_repair(&attempt.gate).await {
-                        Ok(Some(prepared)) => repair = Some(prepared),
+                        Ok(Some(prepared)) => {
+                            skip_delay = active_repair.is_none();
+                            repair = Some(prepared);
+                        }
                         Ok(None) => {
                             let reason = if active_repair.is_some() {
                                 attempt_error
@@ -918,11 +926,15 @@ impl SupervisorRunner {
                 }
             } else if let Some(prepared) = active_repair {
                 local_repair_retry = None;
+                verify_db1 = false;
                 repair = Some(prepared);
             } else {
                 local_repair_retry = None;
+                verify_db1 = false;
             }
-            self.delay().await;
+            if !skip_delay {
+                self.delay().await;
+            }
         }
     }
 }

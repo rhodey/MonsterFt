@@ -233,7 +233,7 @@ test('Apply and Proc fail fatally when their background WAL checkpointer fails',
     const fromOwner = (role) => (to, frame) => {
       if (to === 'gate') { gate.onReceive(frame, role) }
     }
-    for (const role of ['procA', 'procB', 'procC']) {
+    for (const role of ['procA', 'procB']) {
       procErrors[role] = []
       procs[role] = new MonsterProc(role, 'a', nodes, fromOwner(role), base, {
         electionTimeout: 100, appendTimeout: 500,
@@ -266,7 +266,7 @@ test('Apply and Proc fail fatally when their background WAL checkpointer fails',
     if (prev === undefined) { delete process.env.FT_WAL_CHECKPOINT_MS }
     else { process.env.FT_WAL_CHECKPOINT_MS = prev }
     try { await gate?.close() } catch { }
-    for (const role of ['procA', 'procB', 'procC']) { try { procs[role]?.close() } catch { } }
+    for (const role of ['procA', 'procB']) { try { procs[role]?.close() } catch { } }
     try { await apply?.close() } catch { }
     fs.rmSync(dir, { recursive: true, force: true })
   }

@@ -7,9 +7,9 @@ Linux hosts using private TCP and local NVMe.
 ## Scenarios
 
 1. `idle`: flips 1 bit inside a single leaf page in the middle group of
-   `DB2` on node 3 and fences `DB1a/b/c` with `REPAIR_OUTSIDE`, measuring
+   `DB2` on node 3 and fences `DB1a/b` with `REPAIR_OUTSIDE`, measuring
    single-group partial repair end-to-end.
-2. `idle-full`: deletes all four database files (`1a`, `1b`, `1c`, `2`) on
+2. `idle-full`: deletes all three database files (`1a`, `1b`, `2`) on
    node 3 and boots with `FT_FIRST_EVER=0`, measuring a full blank-disk rebuild.
 3. `active-localized`: runs live `10,000 CMD/s` (`100` batches/s x `100`
    CMDs/batch) against hot keys (`1..=1,000`), injects a live `Apply` fault on
@@ -49,9 +49,9 @@ python3 bench/repair/remote.py \
 
 ## Results
 
-On December 20, 2026, three AWS `i8g.2xlarge` hosts (8 Graviton4 cores, 64 GiB
+On December 28, 2026, three AWS `i8g.2xlarge` hosts (8 Graviton4 cores, 64 GiB
 RAM, 1.7 TB local NVMe `ext4/noatime`) in `us-east-2b` (same-AZ private TCP)
-ran Rust `0.9.6` against a **100 GiB `DB2`** (`26,214,447` 4 KiB pages,
+ran Rust `0.9.7` against a **100 GiB `DB2`** (`26,214,447` 4 KiB pages,
 `25,601` 4 MiB repair groups, `26.14M` rows) using `repair.pages = 1_024`
 (library default) and `FT_IPC_POLL_US=60`. All trials passed 3/3 post-repair
 `receipt_seq`, row-count, and `tag_sum` agreement checks with `0` failed
@@ -61,21 +61,21 @@ workload batches.
 
 | Trial | Total time | Inventory + pin | DB2 transfer | Finalize + reopen | Groups transferred | Transfer rate | Peak donor WAL |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `idle` | 2.95 min (176.9 s) | 96.8 s | < 0.1 s | 78.4 s | 2 / 25,601 (8.1 MiB) | 162.8 MiB/s | < 0.01 GiB |
-| `idle-full` | 11.22 min (673.0 s) | 92.2 s | 499.1 s | 79.9 s | 25,601 / 25,601 (100.7 GiB) | 206.7 MiB/s | < 0.01 GiB |
-| `active-localized` | 3.37 min (202.1 s) | 112.3 s | < 0.1 s | 87.9 s | 1 / 25,601 (4.0 MiB) | 192.5 MiB/s | 6.83 GiB |
-| `active-uniform` | 8.13 min (487.6 s) | 224.0 s | 130.9 s | 128.9 s | 1,897 / 25,601 (7.5 GiB) | 58.4 MiB/s | 1.53 GiB |
-| `active-uniform-full` | 36.29 min (2,177.4 s) | 219.2 s | 1,868.7 s | 84.8 s | 25,601 / 25,601 (100.7 GiB) | 55.2 MiB/s | 12.48 GiB |
+| `idle` | 2.92 min (175.0 s) | 86.5 s | < 0.1 s | 86.7 s | 2 / 25,601 (8.0 MiB) | 181.2 MiB/s | < 0.01 GiB |
+| `idle-full` | 7.38 min (443.0 s) | 86.8 s | 263.4 s | 91.1 s | 25,601 / 25,601 (100.0 GiB) | 388.9 MiB/s | < 0.01 GiB |
+| `active-localized` | 3.01 min (180.6 s) | 90.1 s | < 0.1 s | 89.9 s | 1 / 25,601 (4.0 MiB) | 121.4 MiB/s | 6.64 GiB |
+| `active-uniform` | 5.31 min (318.9 s) | 95.8 s | 135.6 s | 86.8 s | 3,774 / 25,601 (14.7 GiB) | 111.3 MiB/s | 7.41 GiB |
+| `active-uniform-full` | 17.76 min (1,065.7 s) | 93.8 s | 880.3 s | 91.0 s | 25,601 / 25,601 (100.0 GiB) | 116.4 MiB/s | 9.69 GiB |
 
 ### Live workload during repair
 
-Target rate: `10,000 CMD/s` (`100` batches/s × `100` CMDs/batch, 16-batch
+Target rate: `10,000 CMD/s` (`100` batches/s × `100` CMDs/batch, 4-batch
 pipeline window). `active-uniform` and `active-uniform-full` are NVMe random
 read-modify-write bound across all `26.14M` rows on the 100 GiB dataset while
 concurrently serving donor reads.
 
 | Trial | Throughput | Failed batches | Batch p50 | Batch p99 | Batch max |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `active-localized` | 9,238 CMD/s | 0 | 6.3 ms | 67.7 ms | 436.7 ms |
-| `active-uniform` | 6,030 CMD/s | 0 | 67.9 ms | 135.0 ms | 218.4 ms |
-| `active-uniform-full` | 3,128 CMD/s | 0 | 138.0 ms | 240.0 ms | 373.3 ms |
+| `active-localized` | 9,851 CMD/s | 0 | 2.2 ms | 44.5 ms | 648.9 ms |
+| `active-uniform` | 5,960 CMD/s | 0 | 9.5 ms | 605.0 ms | 1,051.8 ms |
+| `active-uniform-full` | 2,359 CMD/s | 0 | 44.5 ms | 773.5 ms | 1,261.4 ms |

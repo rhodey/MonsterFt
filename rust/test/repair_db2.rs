@@ -3,7 +3,7 @@ use monsterft::{
     error::Code,
     repair::{
         db2::RepairDb2,
-        pages::{Inventory, RepairImage, RepairPage, repair_group_digest},
+        pages::{Inventory, RepairImage, packed_group_digest},
         types::{RepairApplyRequest, RepairSession},
     },
     storage::{self, ProcRole, ProtocolStore, Receipt},
@@ -30,7 +30,7 @@ fn session(index: u8) -> RepairSession {
 }
 fn fixture(base: &Path) -> (rusqlite::Connection, RepairDb2, Receipt) {
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, base, 128).unwrap();
+        let mut store = ProtocolStore::new(role, base).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }
@@ -45,19 +45,21 @@ fn fixture(base: &Path) -> (rusqlite::Connection, RepairDb2, Receipt) {
     db.execute_batch("COMMIT").unwrap();
     (db, RepairDb2::new(base.into()), receipt)
 }
-fn pin(helper: &RepairDb2, s: &RepairSession, receipt: Receipt, busy: bool) -> Value {
-    helper
-        .receive(
-            RepairApplyRequest::RepairDb2Pin {
-                cid: 1,
-                session: s.clone(),
-                receipt,
-                pages: 8,
-            },
-            &[1; 16],
-            busy,
-        )
-        .reply
+async fn pin(helper: &RepairDb2, s: &RepairSession, receipt: Receipt, busy: bool) -> Value {
+    let dispatch = helper.receive(
+        RepairApplyRequest::RepairDb2Pin {
+            cid: 1,
+            session: s.clone(),
+            receipt,
+            pages: 8,
+        },
+        &[1; 16],
+        busy,
+    );
+    match dispatch.reply {
+        Some(reply) => reply,
+        None => dispatch.completion.unwrap().await.unwrap(),
+    }
 }
 async fn inventory(helper: &RepairDb2, s: &RepairSession) -> Inventory {
     let dispatch = helper.receive(
@@ -68,7 +70,10 @@ async fn inventory(helper: &RepairDb2, s: &RepairSession) -> Inventory {
         &[1; 16],
         false,
     );
-    assert_eq!(field(&dispatch.reply, "accepted").as_bool(), Some(true));
+    assert_eq!(
+        field(&dispatch.reply.unwrap(), "accepted").as_bool(),
+        Some(true)
+    );
     let completed: monsterft::repair::types::RepairInventoryNotice =
         rmpv::ext::from_value(dispatch.completion.unwrap().await.unwrap()).unwrap();
     let reply = completed.reply;
@@ -83,7 +88,7 @@ async fn pin_precedes_new_writes_and_inventory_and_reads_share_snapshot() {
     let (db, helper, receipt) = fixture(&base);
     let s = session(1);
     assert_eq!(
-        field(&pin(&helper, &s, receipt, false), "type").as_str(),
+        field(&pin(&helper, &s, receipt, false).await, "type").as_str(),
         Some("ack")
     );
     db.execute_batch("UPDATE items SET v=randomblob(1500000)")
@@ -104,10 +109,17 @@ async fn pin_precedes_new_writes_and_inventory_and_reads_share_snapshot() {
             &[1; 16],
             true,
         );
-        let pages: Vec<RepairPage> =
-            rmpv::ext::from_value(field(&dispatch.reply, "pages").clone()).unwrap();
+        let reply = match dispatch.reply {
+            Some(reply) => reply,
+            None => dispatch.completion.unwrap().await.unwrap(),
+        };
+        let start = field(&reply, "start").as_u64().unwrap() as u32;
+        let count = field(&reply, "count").as_u64().unwrap() as u32;
+        let kinds = field(&reply, "kinds").as_slice().unwrap();
+        let pages = field(&reply, "pages").as_slice().unwrap();
+        assert_eq!(start, group as u32 * 8 + 1);
         assert_eq!(
-            repair_group_digest(group as u32 * 8 + 1, &pages).unwrap(),
+            packed_group_digest(start, count, kinds, pages).unwrap(),
             *hash
         );
     }
@@ -125,12 +137,12 @@ async fn receipt_digest_disagreement_is_voted_while_coordinate_mismatch_rejects_
     let mut different = receipt.clone();
     different.entry_hash = Some([2; 16]);
     assert_eq!(
-        field(&pin(&helper, &s, different, false), "code").as_i64(),
+        field(&pin(&helper, &s, different, false).await, "code").as_i64(),
         Some(Code::MonsterIllegal.number())
     );
     let mut different = receipt.clone();
     different.local_digest = Some([2; 16]);
-    let reply = pin(&helper, &s, different, false);
+    let reply = pin(&helper, &s, different, false).await;
     let actual: Receipt = rmpv::ext::from_value(field(&reply, "receipt").clone()).unwrap();
     assert_eq!(actual, receipt);
     inventory(&helper, &s).await;
@@ -144,7 +156,7 @@ async fn release_retires_pending_inventory_and_cannot_close_newer_snapshot() {
     let (_db, helper, receipt) = fixture(&base);
     let old = session(1);
     let new = session(2);
-    pin(&helper, &old, receipt.clone(), false);
+    pin(&helper, &old, receipt.clone(), false).await;
     let dispatch = helper.receive(
         RepairApplyRequest::RepairDb2Inventory {
             cid: 2,
@@ -155,11 +167,11 @@ async fn release_retires_pending_inventory_and_cannot_close_newer_snapshot() {
     );
     helper.release(&old).unwrap();
     assert_eq!(
-        field(&pin(&helper, &old, receipt.clone(), false), "code").as_i64(),
+        field(&pin(&helper, &old, receipt.clone(), false).await, "code").as_i64(),
         Some(Code::NodeNotOpen.number())
     );
     assert_eq!(
-        field(&pin(&helper, &new, receipt, false), "type").as_str(),
+        field(&pin(&helper, &new, receipt, false).await, "type").as_str(),
         Some("ack")
     );
     helper.release(&old).unwrap();
@@ -171,8 +183,8 @@ async fn release_retires_pending_inventory_and_cannot_close_newer_snapshot() {
     helper.close().unwrap();
 }
 
-#[test]
-fn release_before_pin_and_unfinished_apply_reject_reader_creation() {
+#[tokio::test(flavor = "current_thread")]
+async fn release_before_pin_and_unfinished_apply_reject_reader_creation() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("node");
     let (_db, helper, receipt) = fixture(&base);
@@ -180,15 +192,19 @@ fn release_before_pin_and_unfinished_apply_reject_reader_creation() {
     let current = session(2);
     helper.release(&retired).unwrap();
     assert_eq!(
-        field(&pin(&helper, &retired, receipt.clone(), false), "code").as_i64(),
+        field(
+            &pin(&helper, &retired, receipt.clone(), false).await,
+            "code"
+        )
+        .as_i64(),
         Some(Code::NodeNotOpen.number())
     );
     assert_eq!(
-        field(&pin(&helper, &current, receipt.clone(), true), "code").as_i64(),
+        field(&pin(&helper, &current, receipt.clone(), true).await, "code").as_i64(),
         Some(Code::MonsterIllegal.number())
     );
     assert_eq!(
-        field(&pin(&helper, &current, receipt, false), "type").as_str(),
+        field(&pin(&helper, &current, receipt, false).await, "type").as_str(),
         Some("ack")
     );
     helper.close().unwrap();
@@ -207,7 +223,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().join("node");
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, &base, 128).unwrap();
+        let mut store = ProtocolStore::new(role, &base).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }
@@ -255,6 +271,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             match_index: command.map(|_| vec![-1; 3]),
             scrub: None,
             repair_complete: None,
+            defer_commit: Some(seq == 2),
         },
     };
     let controller = async {
@@ -266,6 +283,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             StartupRequest::Open {
                 cid: 12,
                 first_ever: None,
+                verify_db1: None,
             },
             StartupRequest::Ready { cid: 13 },
         ] {
@@ -363,6 +381,7 @@ async fn control_releases_reader_during_waiting_callback(close_reader: bool) {
             Some(14)
         );
         assert!(replies.recv().await.is_none());
+        // Deferred commit: an interrupted/closed staged CMD rolls back to the last committed receipt (seq 1).
         assert_eq!(storage::read_apply(&db).unwrap().seq, 1);
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -391,7 +410,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().join("node");
     for role in ProcRole::ALL {
-        let mut store = ProtocolStore::new(role, &base, 128).unwrap();
+        let mut store = ProtocolStore::new(role, &base).unwrap();
         store.open(&[1; 16]).unwrap();
         store.close().unwrap();
     }
@@ -413,6 +432,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
         match_index: None,
         scrub: None,
         repair_complete: None,
+        defer_commit: None,
     };
     let receipt = apply.execute(setup).await.unwrap().receipt;
     let db = rusqlite::Connection::open(storage::database_paths(&base).unwrap().apply).unwrap();
@@ -455,6 +475,7 @@ async fn damaged_scrub_freelist_returns_repair_error_and_waits_for_gate_shutdown
             cycle_end: page_count,
         }),
         repair_complete: None,
+        defer_commit: None,
     };
     let error = apply.execute(scrub).await.unwrap_err();
     assert_eq!(error.code, Some(Code::RepairOutside));

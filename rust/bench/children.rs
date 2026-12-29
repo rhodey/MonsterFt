@@ -86,13 +86,14 @@ pub async fn run(role: &str, args: &[String]) -> Result<()> {
         let proc_role = match role {
             "procA" => ProcRole::A,
             "procB" => ProcRole::B,
-            "procC" => ProcRole::C,
             _ => return Err(error("invalid owner role")),
         };
         let mut options = Options::default();
-        options.protocol.append_timeout = args[5]
-            .parse()
-            .map_err(|_| error("invalid append timeout"))?;
+        options.protocol.append_timeout = std::time::Duration::from_millis(
+            args[5]
+                .parse()
+                .map_err(|_| error("invalid append timeout"))?,
+        );
         let proc = Proc::new(
             proc_role,
             &id,

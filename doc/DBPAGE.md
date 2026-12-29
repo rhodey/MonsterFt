@@ -22,7 +22,7 @@ no findings
 
 ## `readImage`
 
-Validates and exposes a canonical DB1 or DB2 image from a pinned transaction.
+Validates and exposes a canonical DB2 image from a pinned transaction.
 
 ### findings
 
@@ -31,13 +31,12 @@ Validates and exposes a canonical DB1 or DB2 image from a pinned transaction.
   and index expressions naming such functions, but not their implementations.
   A separate validation reader without those registrations can reject a healthy
   database during integrity checking. Ordinary CHECK constraints and built-in
-  functions are unaffected. The DB1 schema does not require custom functions;
-  support on DB2 repair readers is not planned. See also `finalizeRepair` in
-  [repair/PAGES.md](repair/PAGES.md).
+  functions are unaffected. Support on DB2 repair readers is not planned. See
+  also `finalizeRepair` in [repair/PAGES.md](repair/PAGES.md).
 
-## `readDb1Image` / `readDb2Image`
+## `readDb2Image`
 
-Return the canonical image and complete digest for the requested database kind.
+Returns the canonical image and complete digest for DB2.
 
 ### findings
 
@@ -59,12 +58,3 @@ current database dimensions.
 - **Deferred: VACUUM support.** Coordinated execution alone is not an established
   guarantee of page equality for VACUUM. Use coordinated ANALYZE rather than
   PRAGMA optimize for supported statistics maintenance.
-
-## `writeDb1Image`
-
-Installs a donor page image into the recipient transaction and verifies the
-pages visible before commit.
-
-### findings
-
-no findings

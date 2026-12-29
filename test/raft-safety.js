@@ -3,8 +3,7 @@ import test from 'tape'
 import { DatabaseSync } from 'node:sqlite'
 import { pack } from 'msgpackr'
 import { protocol, append, record, cmd, messages, outputs } from './fixtures/protocol.js'
-import { stateDigest } from '../src/storage.js'
-import { readDb1Image, writeDb1Image } from '../src/dbpage.js'
+import { copyDb1Into, readState, stateDigest } from '../src/storage.js'
 import * as Err from '../src/error.js'
 import * as wire from '../src/wire.js'
 
@@ -179,15 +178,14 @@ test('successive donor DB1 replacements cannot revive a delayed grant when a num
       const reader = new DatabaseSync(c.paths.procA, { readBigInts: true, readOnly: true })
       try {
         reader.exec('BEGIN')
-        const donor = readDb1Image(reader)
-        for (const role of ['procA', 'procB', 'procC']) {
-          const installer = new DatabaseSync(':memory:', { readBigInts: true, defensive: false })
+        const donorDigest = stateDigest(readState(reader))
+        for (const role of ['procA', 'procB']) {
+          const dest = new DatabaseSync(target.paths[role], { readBigInts: true })
           try {
-            installer.prepare('ATTACH DATABASE ? AS repair').run(target.paths[role])
-            installer.exec('PRAGMA repair.synchronous=FULL; BEGIN IMMEDIATE')
-            writeDb1Image(installer, donor)
-            installer.exec('COMMIT')
-          } finally { installer.close() }
+            dest.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE')
+            copyDb1Into(dest, reader, donorDigest)
+            dest.exec('COMMIT')
+          } finally { dest.close() }
         }
       } finally { reader.close() }
       target.open()
@@ -348,12 +346,19 @@ test('Raft read failures abort replication, commitment, and application inputs',
             if (++reads === 1) throw new Error(`${stage} read failed`)
             return termAt(...args)
           }
-        } else {
-          const all = proc.log._statements.range.all.bind(proc.log._statements.range)
+        } else if (stage === 'predecessor') {
+          const sizes = proc.log.sizes.bind(proc.log)
           let reads = 0
-          proc.log._statements.range.all = (...args) => {
+          proc.log.sizes = (...args) => {
             if (++reads === 1) throw new Error(`${stage} read failed`)
-            return all(...args)
+            return sizes(...args)
+          }
+        } else {
+          const get = proc.log._statements.get.get.bind(proc.log._statements.get)
+          let reads = 0
+          proc.log._statements.get.get = (...args) => {
+            if (++reads === 1) throw new Error(`${stage} read failed`)
+            return get(...args)
           }
         }
       }

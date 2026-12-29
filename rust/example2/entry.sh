@@ -7,7 +7,6 @@ cargo build --locked \
   --example example2-entry \
   --example example2-procA \
   --example example2-procB \
-  --example example2-procC \
   --example example2-apply || exit $?
 
 target_dir="${CARGO_TARGET_DIR:-target}"

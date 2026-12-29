@@ -40,11 +40,11 @@ async fn run() -> Result<()> {
             .join("example1/data")
             .join(id);
 
-        // Each node has four local inboxes: Proc A/B/C and Apply.
+        // Each node has three local inboxes: Proc A/B and Apply.
         let mut local = BTreeMap::new();
         let mut receivers = BTreeMap::new();
 
-        for role in ["procA", "procB", "procC", "apply"] {
+        for role in ["procA", "procB", "apply"] {
             let (tx, rx) = mpsc::channel(64);
             local.insert(role.to_string(), tx);
             receivers.insert(role.to_string(), rx);

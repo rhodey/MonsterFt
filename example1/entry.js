@@ -49,7 +49,7 @@ function createNode(id) {
 
   const opts = { electionTimeout: 100 }
   const databasePath = `${directory}/node-${id}.db`
-  for (const role of ['procA', 'procB', 'procC']) {
+  for (const role of ['procA', 'procB']) {
     local.set(role, new MonsterProc(
       role, id, nodeIds, localSend(role), databasePath, opts
     ))

@@ -43,14 +43,6 @@ Validates an Apply repair request against its message-specific schema.
 
 no findings
 
-## `validateRepairProcRequest`
-
-Validates a Proc repair request against its message-specific schema.
-
-### findings
-
-no findings
-
 ## `validateRepairBegin`
 
 Validates a stored repair boundary's shape, membership, and term.

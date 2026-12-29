@@ -82,6 +82,7 @@ impl LocalProcs {
                 wire::encode_frame(&StartupRequest::Open {
                     cid: rpc_id("open"),
                     first_ever: None,
+                    verify_db1: None,
                 })
                 .unwrap(),
                 "gate",
@@ -177,6 +178,7 @@ fn startup_lock_is_reported_without_requesting_repair() {
         StartupRequest::Open {
             cid: rpc_id("open"),
             first_ever: None,
+            verify_db1: None,
         },
     ] {
         proc.on_receive(wire::encode_frame(&request).unwrap(), "gate");
@@ -225,10 +227,8 @@ fn three_independent_startups_commit_matching_halves() {
         .collect::<Vec<_>>();
     assert_eq!(outputs[0].len(), 1);
     assert_eq!(outputs[1].len(), 1);
-    assert_eq!(outputs[2].len(), 1);
     let hash = wire::checksum(&outputs[0][0]);
-    assert_eq!(outputs[1][0].as_ref(), &hash[..8]);
-    assert_eq!(outputs[2][0].as_ref(), &hash[8..]);
+    assert_eq!(outputs[1][0].as_ref(), &hash[..]);
     for proc in &locals.procs {
         assert!(proc.store.db().unwrap().is_autocommit());
     }
@@ -750,11 +750,9 @@ fn assert_cancellation_completion(locals: &LocalProcs, tick: i64) {
         }
     ));
     assert_eq!(outputs[0].len(), outputs[1].len());
-    assert_eq!(outputs[0].len(), outputs[2].len());
     for (index, payload) in outputs[0].iter().enumerate() {
         let hash = wire::checksum(payload);
-        assert_eq!(outputs[1][index].as_ref(), &hash[..8]);
-        assert_eq!(outputs[2][index].as_ref(), &hash[8..]);
+        assert_eq!(outputs[1][index].as_ref(), &hash[..]);
     }
 }
 
@@ -771,14 +769,14 @@ fn cancellation_commits_before_publication_before_setup_and_remains_fenced_on_re
     assert_cancellation_completion(&locals, 2);
     assert_eq!(
         locals.fence_publications.borrow().len(),
-        3,
+        2,
         "each separate reader observes COMMIT before the completion is sent"
     );
     for (role, meta) in locals.fence_publications.borrow().iter() {
         assert_eq!(meta.repair_state, storage::REPAIR_NO_REPL, "{role:?}");
         assert_eq!(meta.applied_seq, -1);
     }
-    assert_eq!(*diagnostics.borrow(), vec![Some(Code::RepairNoRepl); 3]);
+    assert_eq!(*diagnostics.borrow(), vec![Some(Code::RepairNoRepl); 2]);
     let states: Vec<_> = locals
         .procs
         .iter()
@@ -911,7 +909,10 @@ fn latest_execute(locals: &LocalProcs) -> monsterft::protocol::Execute {
                 return None;
             }
             let ApplyRequest::Execute { execute } =
-                rmpv::ext::from_value(envelope.message).unwrap();
+                rmpv::ext::from_value(envelope.message).unwrap()
+            else {
+                return None;
+            };
             Some(execute)
         })
         .expect("input did not execute Apply")
@@ -1087,11 +1088,9 @@ fn repair_decisions_commit_before_agreed_completion_and_remain_inert_until_clean
             })
             .collect();
         assert_eq!(outputs[0].len(), outputs[1].len());
-        assert_eq!(outputs[0].len(), outputs[2].len());
         for (index, payload) in outputs[0].iter().enumerate() {
             let hash = wire::checksum(payload);
-            assert_eq!(outputs[1][index].as_ref(), &hash[..8]);
-            assert_eq!(outputs[2][index].as_ref(), &hash[8..]);
+            assert_eq!(outputs[1][index].as_ref(), &hash[..]);
         }
         let decoded: Vec<Envelope<Value>> = outputs[0]
             .iter()

@@ -12,7 +12,7 @@ const warnings = (f) => f.diagnostics.filter(({ type }) => type === 'warn')
 function warned(t, f, before, type, field, code = Err.RPC_ILLEGAL) {
   const found = f.diagnostics.slice(before)
   t.deepEqual(found.map(({ role, type }) => [role, type]),
-    ['procA', 'procB', 'procC'].map((role) => [role, 'warn']), 'each Proc warns locally once')
+    ['procA', 'procB'].map((role) => [role, 'warn']), 'each Proc warns locally once')
   for (const { error } of found) {
     t.equal(error.code, code)
     t.ok(error.message.includes('from b') && error.message.includes(type) &&
@@ -142,7 +142,7 @@ test('valid lower-term page and heartbeat ERR replies retain term-difference han
       f.rpc({ type: 'err', cid: request.cid, term: request.term - 1n,
         message: 'remote failure', code: Err.NOT_LEADER })
       t.deepEqual(f.diagnostics.slice(before).map(({ role, type, error }) => [role, type, error.code]),
-        ['procA', 'procB', 'procC'].map((role) => [role, 'warn', Err.TERM_DIFF]),
+        ['procA', 'procB'].map((role) => [role, 'warn', Err.TERM_DIFF]),
         'valid error follows the existing term-difference warning path')
       t.ok(f.procs.every((proc) => !proc.engine.requests.has(request.cid)), 'ERR settles the matching request')
       t.notOk(f.proc.executor.timers.has(timer), 'settled request deadline is cancelled')
@@ -169,11 +169,8 @@ test('malformed vote requests warn and retain negative vote responses', (t) => {
       t.deepEqual(messages(result, 'vote', 'b'), [{
         type: 'vote', from: 'a', term: 1n, voteGranted: false, termP: -1n, seqP: -1n,
       }])
-      for (const role of ['procB', 'procC']) {
-        const expected = result.outputs.map((output) => {
-          const hash = checksum(output)
-          return role === 'procB' ? hash.subarray(0, 8) : hash.subarray(8)
-        })
+      for (const role of ['procB']) {
+        const expected = result.outputs.map((output) => checksum(output))
         t.deepEqual(completions.get(role).outputs, expected, `${role} agrees on negative vote outputs`)
       }
       t.deepEqual(f.state(), snapshot, 'invalid request cannot change persisted term or vote')

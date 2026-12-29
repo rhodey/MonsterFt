@@ -150,10 +150,5 @@ test('append schema rejects MAX_INT seqP and undefined options fall back to defa
   t.ok(opts.rpcMax > 0)
   t.ok(opts.rpcMaxBytes > 0)
   t.throws(() => normalizeRaftOptions({ electionTimeout: null }), (err) => err.code === Err.ARGUMENT_ILLEGAL)
-
-  const log = new SQLiteLog('/tmp/unused-log-opts.sqlite', { iterStepSize: undefined })
-  t.equal(log.iterStepSize, 1024)
-  t.throws(() => new SQLiteLog('/tmp/unused-log-opts.sqlite', { iterStepSize: null }),
-    (err) => err.code === Err.ARGUMENT_ILLEGAL)
   t.end()
 })

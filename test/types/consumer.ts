@@ -158,21 +158,19 @@ expect<Promise<void>>(gate.drainCmd())
 
 const procOptions: ProcOptions = {
   localTimeout: 1000, electionTimeout: 1500, appendTimeout: 1500, quorum: 2,
-  rpcMax: 1024, rpcMaxBytes: 1024 * 1024, iterStepSize: 64,
+  rpcMax: 1024, rpcMaxBytes: 1024 * 1024,
   keepTarget: 100, keepTrigger: 200,
-  scrubPages: 256, scrubIntervalCmd: 1000, scrubIntervalMs: 60_000,
+  scrubPages: 256, scrubInterval: 60_000,
   repairPages: 256, repairTimeout: 600_000,
 }
 const disabledMaintenance: ProcOptions = { keepTarget: 0, scrubPages: 0, repairPages: 0, repairTimeout: 0 }
-const commandOnlyScrub: ProcOptions = { scrubIntervalCmd: 100, scrubIntervalMs: 0 }
-const timerOnlyScrub: ProcOptions = { scrubIntervalCmd: 0 }
+const timerOnlyScrub: ProcOptions = { scrubInterval: 60_000 }
 expect<ProcOptions>(disabledMaintenance)
-expect<ProcOptions>(commandOnlyScrub)
 expect<ProcOptions>(timerOnlyScrub)
 // @ts-expect-error Scrub page counts are numbers.
 const invalidScrubPages: ProcOptions = { scrubPages: '256' }
 // @ts-expect-error Scrub intervals are numbers.
-const invalidScrubInterval: ProcOptions = { scrubIntervalMs: 60n }
+const invalidScrubInterval: ProcOptions = { scrubInterval: 60n }
 // @ts-expect-error Repair timeouts are numbers of milliseconds.
 const invalidRepairTimeout: ProcOptions = { repairTimeout: '600000' }
 const role: ProcRole = 'procA'
@@ -236,7 +234,7 @@ const tcpOptions: TcpClusterOptions = {
 }
 const tcp = new TcpCluster('a', peers, tcpOptions)
 const udxOptions: UdxRouterOptions = { directory: '/tmp', maxFrameBytes: 1024 }
-const udx = new UdxRouter(['procA', 'procB', 'procC', 'apply'], udxOptions)
+const udx = new UdxRouter(['procA', 'procB', 'apply'], udxOptions)
 for (const transport of [tcp, udx]) {
   expect<Promise<void>>(transport.open())
   expect<boolean>(transport.isOpen)
@@ -268,7 +266,6 @@ const setup = (): SupervisorSetup<bigint> => ({
   children: {
     procA: { file: new URL('./procA.js', import.meta.url), args: ['a'] as const },
     procB: { file: './procB.js' },
-    procC: { file: './procC.js' },
     apply: { file: './apply.js' },
   },
   ready(children) {
@@ -296,7 +293,7 @@ expect<Promise<void>>(supervisor.drainCmd())
 // @ts-expect-error Graceful close takes a boolean.
 supervisor.close({ graceful: true })
 // @ts-expect-error Every setup must include an Apply child.
-const incomplete: SupervisorSetup = { gate, children: { procA: { file: 'a.js' }, procB: { file: 'b.js' }, procC: { file: 'c.js' } } }
+const incomplete: SupervisorSetup = { gate, children: { procA: { file: 'a.js' }, procB: { file: 'b.js' } } }
 
 const onConnectionError: FrameErrorHandler = (error, connection) => {
   expect<Error>(error)

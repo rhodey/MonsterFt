@@ -137,9 +137,9 @@ async fn dispatch() -> Result<()> {
                 serde_json::from_slice(&fs::read(&args[2])?).map_err(|e| error(e.to_string()))?;
             run_node(args[1].clone(), config).await
         }
-        Some(role @ ("procA" | "procB" | "procC" | "apply")) => run_child(role, &args[1..]).await,
+        Some(role @ ("procA" | "procB" | "apply")) => run_child(role, &args[1..]).await,
         _ => Err(error(
-            "usage: monsterft-repair-bench <seed|corrupt|wipe|inspect|node|procA|procB|procC|apply> ...",
+            "usage: monsterft-repair-bench <seed|corrupt|wipe|inspect|node|procA|procB|apply> ...",
         )),
     }
 }
@@ -249,15 +249,15 @@ fn corrupt_one_group(base: &Path, group: u32) -> Result<()> {
     let flipped_pg =
         flipped_pg.ok_or_else(|| error(format!("no leaf page found in group {group}")))?;
 
-    // Fence DB1a/b/c with REPAIR_OUTSIDE (10019) so Gate enters online repair immediately on boot.
-    for db1 in [&paths.proc_a, &paths.proc_b, &paths.proc_c] {
+    // Fence DB1a/b with REPAIR_OUTSIDE (10019) so Gate enters online repair immediately on boot.
+    for db1 in [&paths.proc_a, &paths.proc_b] {
         let c = Connection::open(db1)?;
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        c.execute(
-            "UPDATE monsterft_meta SET repair_state = ?1 WHERE id = 1",
-            [Code::RepairOutside.number()],
-        )?;
-        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;")?;
+        monsterft::storage::update_meta(&c, |row| {
+            row.repair_state = Code::RepairOutside.number();
+            Ok(())
+        })?;
+        c.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")?;
     }
     println!(
         "{}",
@@ -272,7 +272,7 @@ fn corrupt_one_group(base: &Path, group: u32) -> Result<()> {
 
 fn wipe_node(base: &Path) -> Result<()> {
     let paths = storage::database_paths(base)?;
-    for path in [&paths.proc_a, &paths.proc_b, &paths.proc_c, &paths.apply] {
+    for path in [&paths.proc_a, &paths.proc_b, &paths.apply] {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut p = path.as_os_str().to_os_string();
             p.push(suffix);
@@ -411,9 +411,9 @@ async fn setup_attempt(
             }
             children.push(spec);
         }
-        let children: [ChildSpec; 4] = children
+        let children: [ChildSpec; 3] = children
             .try_into()
-            .map_err(|_| error("expected four child roles"))?;
+            .map_err(|_| error("expected three child roles"))?;
         let remote = tcp_sender.clone();
         let send_tel = telemetry.clone();
         let send: SendFrame = Box::new(move |to, frame| {
@@ -1010,19 +1010,22 @@ async fn run_child(role: &str, args: &[String]) -> Result<()> {
         let proc_role = match role {
             "procA" => ProcRole::A,
             "procB" => ProcRole::B,
-            "procC" => ProcRole::C,
             _ => return Err(error("invalid proc role")),
         };
         let mut options = ProcOptions::default();
         if args[5] != "default" {
-            options.protocol.repair.timeout = args[5]
+            let ms = args[5]
                 .parse()
                 .map_err(|_| error("invalid repair timeout"))?;
+            if let Some(repair) = options.protocol.repair.as_mut() {
+                repair.timeout = Duration::from_millis(ms);
+            }
         }
         if args[6] != "default" {
-            options.protocol.append_timeout = args[6]
+            let ms = args[6]
                 .parse()
                 .map_err(|_| error("invalid append timeout"))?;
+            options.protocol.append_timeout = Duration::from_millis(ms);
         }
         let proc = Proc::new(
             proc_role,

@@ -48,7 +48,8 @@ no findings
 
 ## `_validate`
 
-Checks the setup result and normalizes the four child launch descriptions.
+Checks the setup result and normalizes the three child launch descriptions
+(`procA`, `procB`, `apply`).
 
 ### findings
 
