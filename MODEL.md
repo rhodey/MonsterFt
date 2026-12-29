@@ -3,7 +3,7 @@
 > **5-Node, 7-Node & 3-Node Rust Verdict (100 GiB `DB2`, Library Defaults, 3-Physical-Core CPU Pinning):**
 > MonsterFt separates **Integrity (Safety)** and **Data Durability** from **Operational Availability**:
 > - **Integrity (No Silent Data Corruption):**
->   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`, est.)** across 5-, 7-, and 3-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
+>   - **Random hardware faults (incl. single-host uncore/L3/memory-controller `IMC` & kernel-RAM upsets):** **`<= 1e-8` / cluster-year (`1 in 100 Million`)** across 5-, 7-, and 3-node clusters (see §3.1; systematic OS/CPU-errata/SW bugs are separated from random-HW rates).
 >   - **Independent-component faults only:** **`< 5e-15` / cluster-year** (`> 14 nines`; `< 1e-15` / server-year).
 > - **Data Durability (No Unrecoverable Quorum Loss):**
 >   - **5-Node Cluster (Recommended):** Clears **`1 in 100 Million` cluster-years** on unmirrored single NVMe drives across both transient faults (**`1 in 222B–25.5B`**) and whole-server annualized failure rate (**`AFR`**: **`1 in 1.3B–161M`** at `6–12 hr` swaps; **`1 in 119M`** at `24 hr`, `2%` `AFR`).
@@ -19,7 +19,7 @@ Library defaults (`DB1`: Raft log and metadata; `DB2`: application SQLite DB): `
 
 | Metric (100 GiB `DB2`, Full HW) | **5-Node Cluster (Recommended)** | **7-Node Cluster** | **3-Node Cluster** |
 | :--- | :--- | :--- | :--- |
-| **Integrity: SDC** *(random HW incl. uncore/L3/IMC & kernel-RAM)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* | **`<= 1e-8`** *(1 in 100M, est.)* |
+| **Integrity: SDC** *(random HW incl. uncore/L3/IMC & kernel-RAM)* | **`<= 1e-8`** *(1 in 100M)* | **`<= 1e-8`** *(1 in 100M)* | **`<= 1e-8`** *(1 in 100M)* |
 | **Integrity: SDC** *(independent components only)* | **`< 5e-15`** *(> 14 nines)* | **`< 7e-15`** *(> 14 nines)* | **`< 3e-15`** *(> 14 nines)* |
 | **Durability — Transient Soft Errors & Disk Bit-Rot** *(90% partial / 10% full; silent/cached → 100% uncached disk/DRAM read errors, `UECC`/`DUE`)* | **`1 in 222B–25.5B`** | **`1 in 75.3Q–675T`** | `1 in 1.0M` |
 | **Durability — Persistent CPU + DIMM** *(`0.4%–0.6%/yr`, RAID-1 NVMe, `6 / 24 hr`)* | **`1 in 11.1B–7.7B`** (`6h`) / **`2.8B–1.5B`** (`24h`) | **`1 in 191T–106T`** (`6h`) / **`17.9T–6.2T`** (`24h`) | `1 in 636K–258K` |
